@@ -9,9 +9,10 @@
 //! pushes the raw `ZipperBatch` to an
 //! `OrderedBytesSingle<ZipperBatch>` output. The reader still releases the
 //! in-flight gate at token consumption, preserving the unmapped-backlog budget.
-//! The reader thread, byte-budget gate, header handling, and finalize/Drop
-//! teardown are unchanged from the pre-split step. The writer also holds one
-//! encoded input batch and sends its token before writing it (see below).
+//! The reader thread, byte-budget gate, and header handling are unchanged from
+//! the pre-split step. The writer also holds one encoded input batch and sends
+//! its token before writing it (see below). Failure cleanup bounds its thread
+//! joins, since another process can retain a pipe.
 //!
 //! ## Shape
 //!
@@ -1769,6 +1770,9 @@ impl SubprocessAlignStep {
         let writer_result = match writer_result {
             Some(Ok(result)) => result,
             Some(Err(_panic)) => Err(io::Error::other("align-and-merge writer thread panicked")),
+            // A detached writer (after a reader failure, or an aligner failure
+            // following a clean read) is never the reported cause:
+            // rank_align_errors reports that reader or aligner failure first.
             None => Ok(()),
         };
         if let Some(err) = rank_align_errors(aligner_result, reader_result, writer_result) {
@@ -1831,15 +1835,15 @@ impl Drop for SubprocessAlignStep {
     /// `Arc` refcount hits zero, and `Drop` runs. `aligner.kill()`
     /// here kills the aligner's whole process group (SIGTERM, then
     /// SIGKILL after a short grace), not just its `/bin/bash -c`
-    /// wrapper, so every process holding the pipes exits, the reader
-    /// thread's stdout `read` unblocks, and the daemon cascade completes.
+    /// wrapper. Processes outside that group can still hold the pipes, so
+    /// daemon joins are bounded and unfinished threads are detached.
     ///
     /// Order is **disconnect-channels-then-kill-then-join** — the
     /// opposite of the clean `finalize` path. Two distinct blocking points
     /// have to be unblocked before we can join:
     ///
     /// * Reader blocked on `aligner_stdout.read(...)` → unblocked by
-    ///   killing the subprocess (closing its stdout fd).
+    ///   killing the subprocess, unless an outside-group process holds stdout.
     /// * Reader blocked on `out_tx.send(...)` → unblocked by
     ///   dropping `out_rx` (the receiver) so `send` returns
     ///   `SendError`. This case arises when downstream stopped
@@ -2834,11 +2838,13 @@ mod tests {
             "fixture must have a blocked writer"
         );
         let (tx, rx) = channel();
+        let started = std::time::Instant::now();
         let worker = thread::spawn(move || {
             let result = step.finalize();
             let _ = tx.send(result);
         });
         let result = rx.recv_timeout(Duration::from_secs(5));
+        let elapsed = started.elapsed();
         // Independent emergency cleanup makes the red test fail, not hang.
         if result.is_err() {
             release_pipe.write_all(b"\n").expect("release pipe holder even after reaping");
@@ -2850,6 +2856,13 @@ mod tests {
             rustix::process::test_kill_process(pid),
             Err(rustix::io::Errno::SRCH),
             "finalization must terminate and reap the pipe holder"
+        );
+        // A finalize that joined the blocked writer first would spend the whole
+        // join timeout before killing the aligner; the writer's pipe error is
+        // not returned on this path, so only the timing can tell.
+        assert!(
+            elapsed < crate::aligner::WORKER_JOIN_TIMEOUT,
+            "finalize spent the writer join timeout before terminating the aligner: {elapsed:?}"
         );
     }
 
@@ -3182,6 +3195,137 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "Drop took {elapsed:?}; expected <5s - long-running subprocess not killed?"
         );
+    }
+
+    /// An exited wrapper's diagnostics survive an unconfirmed group teardown.
+    #[cfg(unix)]
+    #[test]
+    fn finalize_reports_cached_failure_with_zombie_group_member() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let release = dir.path().join("release");
+        let command = format!(
+            "while [ ! -f '{}' ]; do sleep 0.01; done; echo fatal-index >&2; exit 7",
+            release.display()
+        );
+        let mut aligner = AlignerProcess::spawn(&command, 10).expect("spawn wrapper");
+        let mut member = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(i32::try_from(aligner.pid()).unwrap())
+            .spawn()
+            .expect("group member");
+        member.kill().expect("leave unreaped member");
+        std::fs::write(&release, b"ready").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !aligner.has_exited() {
+            assert!(std::time::Instant::now() < deadline, "wrapper never exited");
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut step = SubprocessAlignStep {
+            cfg: make_test_cfg(),
+            aligner: Some(aligner),
+            in_tx: None,
+            out_rx: None,
+            writer_thread: Some(thread::spawn(|| Ok(()))),
+            reader_thread: Some(thread::spawn(|| Err(io::Error::other("reader failure")))),
+            shared: Arc::new(SharedState::new()),
+            started_at: std::time::Instant::now(),
+            held_in: HeldSlot::new(),
+            held_out: HeldSlot::new(),
+            name: "SubprocessAlign",
+        };
+        let result = step.finalize();
+        member.wait().expect("reap zombie member");
+        let error = result.expect_err("wrapper failed").to_string();
+        assert!(error.contains("status 7") && error.contains("fatal-index"), "{error}");
+    }
+
+    /// An outside-group pipe holder cannot hold Drop indefinitely. The stdin
+    /// witness is a prefix consumed from a write larger than the pipe capacity;
+    /// the holder then stops reading until cleanup independently releases it.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::stdout(false)]
+    #[case::stdin(true)]
+    fn drop_is_bounded_with_pipe_held_outside_group(#[case] holds_stdin: bool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ready = dir.path().join("ready");
+        let done = dir.path().join("done");
+        let release = dir.path().join("release");
+        assert!(std::process::Command::new("mkfifo").arg(&release).status().unwrap().success());
+        let mut release =
+            std::fs::OpenOptions::new().read(true).write(true).open(&release).unwrap();
+        let witness = if holds_stdin {
+            // Past the FASTQ header, inside the multi-MiB sequence write. The
+            // unread remainder cannot fit in either platform's pipe buffer.
+            "IFS= read -r -t 15 -n 131072 -d '' prefix"
+        } else {
+            // A SAM header without a newline keeps the real parser waiting.
+            "printf '@HD\\tVN:1.6'"
+        };
+        let redirect = if holds_stdin { "<&0 >/dev/null" } else { "</dev/null" };
+        let command = format!(
+            "set -m; ( {witness} && printf ready > '{}'; \
+             read -r -t 15 < '{}'; exec 0<&- 1>&-; printf done > '{}' ) \
+             {redirect} 2>/dev/null & set +m; exec sleep 15",
+            ready.display(),
+            dir.path().join("release").display(),
+            done.display()
+        );
+        let mut step = SubprocessAlignStep::new(make_test_cfg(), &command).expect("spawn");
+        if holds_stdin {
+            // Larger than both the 1 MiB stdin encode buffer and Linux/macOS pipe buffers.
+            // Disconnect input as well, so a buffered write must be flushed.
+            let sequence = vec![b'A'; 2 * STDIN_ENCODE_BUF_BYTES];
+            let qualities = vec![b'I'; sequence.len()];
+            let records = [PAIRED | FIRST_SEGMENT, PAIRED | LAST_SEGMENT].map(|flags| {
+                let mut builder = fgumi_raw_bam::SamBuilder::new();
+                builder
+                    .read_name(b"large_pair")
+                    .flags(flags)
+                    .sequence(&sequence)
+                    .qualities(&qualities);
+                builder.build()
+            });
+            let template = Template::from_records(records.to_vec()).unwrap();
+            step.in_tx.take().unwrap().send(BamTemplateBatch::new(0, vec![template])).unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let witnessed = ready.exists();
+        let holder_released_early = done.exists();
+        let (tx, rx) = channel();
+        let worker = thread::spawn(move || {
+            drop(step);
+            let _ = tx.send(());
+        });
+        let completed = rx.recv_timeout(std::time::Duration::from_secs(6));
+        let holder_released_before_drop = done.exists();
+        // Release on success AND failure, without signalling a saved PID. Both
+        // shell waits also time out independently if the test unwinds early.
+        let release_result = writeln!(release, "release");
+        let joined = crate::aligner::join_until(
+            worker,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !done.exists() && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        release_result.expect("release holder");
+        assert!(
+            joined.is_some_and(|result| result.is_ok()),
+            "drop worker did not finish after release"
+        );
+        assert!(done.exists(), "holder did not close its pipes");
+        assert!(witnessed, "holder never observed the pipe I/O");
+        assert!(
+            !holder_released_early && !holder_released_before_drop,
+            "holder released before Drop completed"
+        );
+        completed.expect("Drop waited indefinitely for a pipe held outside the aligner group");
     }
 
     #[test]

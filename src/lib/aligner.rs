@@ -25,6 +25,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -91,16 +92,21 @@ fn killed_by(status: std::process::ExitStatus) -> String {
 /// as a fast subprocess exit rather than a hang.
 pub struct AlignerProcess {
     child: Child,
-    /// Exit status observed before teardown could have caused it.
+    /// Wrapper status observed before teardown can have caused its exit.
     exit_before_teardown: Option<std::process::ExitStatus>,
-    /// Once signalling begins, later statuses must not mask the reader's error.
+    /// Once signals start, their exit status must not mask a reader failure.
     teardown_started: bool,
     /// The child's stdin pipe, available until [`Self::take_stdin`] is called.
     stdin: Option<ChildStdin>,
     /// The child's stdout pipe, available until [`Self::take_stdout`] is called.
     stdout: Option<ChildStdout>,
-    /// Background thread that relays child stderr; returns the captured ring buffer.
-    stderr_thread: Option<JoinHandle<Vec<String>>>,
+    /// Background thread that relays child stderr into [`Self::stderr_capture`].
+    stderr_thread: Option<JoinHandle<()>>,
+    /// What the relay thread has captured of the aligner's stderr. Shared rather
+    /// than returned by the thread, so it can be read even when the relay is
+    /// still blocked on a stderr pipe that a process the aligner started holds
+    /// open (see [`STDERR_DRAIN_GRACE`]).
+    stderr_capture: Arc<parking_lot::Mutex<StderrCapture>>,
     /// The aligner's process group (its id is the wrapper shell's PID), which
     /// [`Self::kill`] signals so the aligner's own processes die with the
     /// wrapper. `None` once the group has been torn down or the wrapper exited
@@ -136,6 +142,17 @@ const PROCESS_GROUP_TERM_GRACE: Duration = Duration::from_millis(500);
 /// SIGKILL.
 const KILL_REAP_DEADLINE: Duration = Duration::from_secs(1);
 
+/// How long [`AlignerProcess::wait`] and `Drop` let the stderr relay drain after
+/// the aligner has exited. The relay ends at EOF on the stderr pipe, which a
+/// process the aligner started (and left running) can hold open indefinitely;
+/// past this grace the relay is left to finish on its own instead of hanging
+/// teardown.
+const STDERR_DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// Interval at which the bounded stderr-relay join polls for the relay's end.
+/// Short, since the relay usually ends within moments of the aligner's exit.
+const STDERR_JOIN_POLL: Duration = Duration::from_millis(5);
+
 /// Interval at which [`AlignerProcess::kill`] polls for exit.
 const KILL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -143,6 +160,8 @@ const KILL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub(crate) const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Join a worker only once finished, detaching it if the shared deadline passes.
+/// Never logs: this runs on teardown paths, where the logging sink (fgumi's
+/// stderr) may be blocked too.
 pub(crate) fn join_until<T>(
     handle: JoinHandle<T>,
     deadline: std::time::Instant,
@@ -150,26 +169,11 @@ pub(crate) fn join_until<T>(
     while !handle.is_finished() {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            log::warn!("aligner worker did not finish before teardown deadline; detaching");
             return None;
         }
         thread::sleep(remaining.min(KILL_POLL_INTERVAL));
     }
     Some(handle.join())
-}
-
-/// Convert an exit status and available stderr into the aligner's diagnostic.
-fn exit_result(status: std::process::ExitStatus, last_lines: &[String]) -> Result<()> {
-    if !status.success() {
-        let code = status.code().map_or_else(|| killed_by(status), |c| c.to_string());
-        let tail = if last_lines.is_empty() {
-            "(no stderr captured)".to_string()
-        } else {
-            last_lines.join("\n")
-        };
-        bail!("aligner process exited with status {code}. Last stderr lines:\n{tail}");
-    }
-    Ok(())
 }
 
 /// The mimalloc option environment variables (`MIMALLOC_PURGE_DELAY` and its
@@ -315,7 +319,9 @@ impl AlignerProcess {
         let stdout = child.stdout.take();
         let child_stderr = child.stderr.take().expect("stderr was configured as piped");
 
-        let stderr_thread = thread::spawn(move || relay_stderr(child_stderr, ring_size));
+        let stderr_capture = Arc::new(parking_lot::Mutex::new(StderrCapture::new(ring_size)));
+        let relay_capture = Arc::clone(&stderr_capture);
+        let stderr_thread = thread::spawn(move || relay_stderr(child_stderr, &relay_capture));
 
         Ok(Self {
             child,
@@ -324,6 +330,7 @@ impl AlignerProcess {
             stdin,
             stdout,
             stderr_thread: Some(stderr_thread),
+            stderr_capture,
             #[cfg(unix)]
             process_group,
             #[cfg(unix)]
@@ -378,10 +385,16 @@ impl AlignerProcess {
     ///
     /// Joins the stderr relay thread and includes the last captured
     /// stderr lines in the error message if the process exits with a
-    /// non-zero status. A failed exit or prior teardown bounds the relay join;
-    /// only a successful, non-teardown wait joins without a deadline. A helper
-    /// holding stderr after that clean exit can block until it exits, since a
-    /// clean wait never signals the process group.
+    /// non-zero status. A failed exit, or one after teardown began, first tears
+    /// the process group down. The join then waits at most `STDERR_DRAIN_GRACE`
+    /// (2 s): after a clean exit the group is never signalled, so a process the
+    /// wrapper started that still holds the stderr pipe is left running and its
+    /// stderr is still relayed, and a process that moved to another group can
+    /// hold it after any exit. The lines reported are then those captured
+    /// by the deadline (including a last line not yet ended by a newline), and
+    /// the message says later lines are not shown. If the detached relay still
+    /// holds the capture lock, the error reports the status without a tail
+    /// rather than waiting for that lock. Successful exits never copy the tail.
     ///
     /// # Errors
     ///
@@ -425,41 +438,79 @@ impl AlignerProcess {
             // group before collecting diagnostics, and bound even that join:
             // a custom command may have moved a helper into another group.
             self.kill();
-            let lines = self.join_stderr(Some(std::time::Instant::now() + WORKER_JOIN_TIMEOUT));
-            return exit_result(status, &lines);
+            return self.exit_result(status);
         }
         // A successful wait releases the group id without signalling it again.
         #[cfg(unix)]
         {
             self.process_group = None;
         }
-        self.join_stderr(None);
-        Ok(())
+        // Let the stderr relay drain (bounded: a process the aligner started may
+        // still hold the pipe open).
+        self.exit_result(status)
     }
 
-    /// Complete bounded failure cleanup, reporting only a wrapper failure
-    /// observed before teardown began. A teardown-caused signal must not hide
-    /// the original reader error, even when group teardown was unconfirmed.
+    /// Kill after a reader failure, retaining diagnostics from a natural exit.
+    /// Unlike `wait`, this never waits without a deadline for a live wrapper or
+    /// requires the process group to disappear before reporting a cached status.
     pub(crate) fn finish_teardown(&mut self) -> Result<()> {
         self.kill();
-        let lines = self.join_stderr(Some(std::time::Instant::now() + WORKER_JOIN_TIMEOUT));
-        self.exit_before_teardown.map_or(Ok(()), |status| exit_result(status, &lines))
+        match self.exit_before_teardown {
+            Some(status) => self.exit_result(status),
+            None => Ok(()),
+        }
     }
 
-    /// Collect a completed stderr ring, optionally detaching at a deadline.
-    fn join_stderr(&mut self, deadline: Option<std::time::Instant>) -> Vec<String> {
-        let result = self.stderr_thread.take().and_then(|handle| match deadline {
-            Some(deadline) => join_until(handle, deadline),
-            None => Some(handle.join()),
-        });
-        match result {
-            Some(Ok(lines)) => lines,
-            Some(Err(_)) => {
-                log::warn!("aligner stderr relay thread panicked; captured ring may be incomplete");
-                Vec::new()
-            }
-            None => Vec::new(),
+    /// Report an available wrapper status with a bounded stderr snapshot.
+    fn exit_result(&mut self, status: std::process::ExitStatus) -> Result<()> {
+        let drained = self.join_stderr_relay();
+        if status.success() {
+            return Ok(());
         }
+        // A detached relay can still be decoding a large line while holding
+        // the capture mutex. Never wait for that lock after the drain deadline.
+        let snapshot = self.stderr_capture.try_lock().map(|capture| capture.tail());
+        let incomplete = !drained || snapshot.is_none();
+        let mut last_lines = snapshot.unwrap_or_default();
+        if incomplete {
+            last_lines.push(
+                "(the aligner's stderr capture was incomplete when fgumi stopped waiting; \
+                 later lines are not shown)"
+                    .to_string(),
+            );
+        }
+
+        let code = status.code().map_or_else(|| killed_by(status), |c| c.to_string());
+        let tail = if last_lines.is_empty() {
+            "(no stderr captured)".to_string()
+        } else {
+            last_lines.join("\n")
+        };
+        bail!("aligner process exited with status {code}. Last stderr lines:\n{tail}");
+    }
+
+    /// Join the stderr relay once it reaches EOF, waiting at most
+    /// [`STDERR_DRAIN_GRACE`], and return whether it did. Called only after the
+    /// aligner has exited, when the relay ends as soon as every holder of the
+    /// stderr pipe has closed it and the relay has printed what it read. A
+    /// process the aligner started and left running (e.g. a backgrounded
+    /// helper) can hold the pipe open indefinitely, and a slow consumer of
+    /// fgumi's own stderr can hold the relay back; then the relay is left
+    /// detached (it keeps relaying and ends at EOF), rather than hanging.
+    /// Neither timeout nor panic logs on the caller: that sink may be blocked
+    /// too. Both mark the returned error's stderr snapshot as incomplete.
+    fn join_stderr_relay(&mut self) -> bool {
+        let Some(handle) = self.stderr_thread.take() else {
+            return true;
+        };
+        let deadline = std::time::Instant::now() + STDERR_DRAIN_GRACE;
+        while !handle.is_finished() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(STDERR_JOIN_POLL);
+        }
+        handle.join().is_ok()
     }
 
     /// Kill the aligner process.
@@ -474,9 +525,8 @@ impl AlignerProcess {
     /// call signals the group, and a call after [`Self::wait`] reaped the
     /// wrapper, or after the wrapper was reaped elsewhere (`ECHILD`), never does
     /// (the group id may have been reused). Later calls return the recorded
-    /// group teardown result: a reaped wrapper alone cannot confirm the rest
-    /// of the group exited. On other platforms only the wrapper is killed
-    /// (SIGKILL).
+    /// group result; a reaped wrapper alone cannot confirm group exit. On
+    /// other platforms only the wrapper is killed (SIGKILL).
     ///
     /// Then waits up to 1 s (`KILL_REAP_DEADLINE`) for the wrapper to be reaped
     /// and, on Unix, for the rest of the group to be gone. Returns `true` if
@@ -491,23 +541,22 @@ impl AlignerProcess {
     /// teardown hang this bounded kill exists to prevent.
     pub fn kill(&mut self) -> bool {
         #[cfg(unix)]
-        {
-            if let Some(confirmed) = self.group_teardown_confirmed {
-                return confirmed;
-            }
-            if let Some(group) = self.process_group.take() {
-                let confirmed = self.kill_process_group(group).unwrap_or(false);
-                self.group_teardown_confirmed = Some(confirmed);
-                return confirmed;
-            }
+        if let Some(confirmed) = self.group_teardown_confirmed {
+            return confirmed;
+        }
+        #[cfg(unix)]
+        if let Some(group) = self.process_group.take() {
+            let confirmed = self.kill_process_group(group).unwrap_or(false);
+            self.group_teardown_confirmed = Some(confirmed);
+            return confirmed;
         }
         self.kill_wrapper(std::time::Instant::now() + KILL_REAP_DEADLINE)
     }
 
     /// SIGTERM `group`, give it [`PROCESS_GROUP_TERM_GRACE`] to exit, then
     /// SIGKILL whatever is left, reap the wrapper, and confirm the group is
-    /// gone. Returns the confirmation status, or `ReapedElsewhere` if an
-    /// external reap made the group id unsafe to signal.
+    /// gone. An external wrapper reap stops signalling without confirming the
+    /// group is gone, since the group identity can no longer be trusted.
     ///
     /// The group's id is the wrapper's PID. While the wrapper is unreaped that
     /// PID cannot be reused, and once it is reaped (here) the id still cannot
@@ -520,24 +569,18 @@ impl AlignerProcess {
     fn kill_process_group(&mut self, group: rustix::process::Pid) -> Result<bool, WrapperState> {
         use rustix::process::Signal;
 
-        if self.wait_for_group(group, Duration::ZERO)? {
+        if self.wait_for_group(group, std::time::Instant::now())? {
             return Ok(true);
         }
-        self.teardown_started = true;
-        signal_process_group(group, Signal::TERM);
-        if self.wait_for_group(group, PROCESS_GROUP_TERM_GRACE)? {
+        self.teardown_started |= signal_process_group(group, Signal::TERM);
+        if self.wait_for_group(group, std::time::Instant::now() + PROCESS_GROUP_TERM_GRACE)? {
             return Ok(true);
         }
-        log::debug!(
-            "aligner process group {} still alive {PROCESS_GROUP_TERM_GRACE:?} after SIGTERM; \
-             sending SIGKILL",
-            group.as_raw_pid()
-        );
-        if self.wait_for_group(group, Duration::ZERO)? {
+        if self.wait_for_group(group, std::time::Instant::now())? {
             return Ok(true);
         }
         let deadline = std::time::Instant::now() + KILL_REAP_DEADLINE;
-        signal_process_group(group, Signal::KILL);
+        self.teardown_started |= signal_process_group(group, Signal::KILL);
         self.reap_killed_group(group, deadline)
     }
 
@@ -553,30 +596,18 @@ impl AlignerProcess {
         }
         // The wrapper is reaped; confirm no other member (the real aligner)
         // survived the SIGKILL, within the same reap deadline.
-        if self
-            .wait_for_group(group, deadline.saturating_duration_since(std::time::Instant::now()))?
-        {
-            return Ok(true);
-        }
-        log::warn!(
-            "aligner process group {} still has members {KILL_REAP_DEADLINE:?} after SIGKILL; \
-             a process may be stuck (e.g. uninterruptible I/O) or unreaped",
-            group.as_raw_pid()
-        );
-        Ok(false)
+        self.wait_for_group(group, deadline)
     }
 
-    /// Poll for up to `timeout` until the wrapper has exited (reaping it) and
-    /// `group` is empty. Returns whether both were seen. An external reap
-    /// returns `ReapedElsewhere`: group absence is unknown, and callers must
-    /// neither signal the group nor join threads waiting on its pipes.
+    /// Poll until `deadline` for the wrapper to exit (reaping it) and for
+    /// `group` to become empty. An external reap returns an error: signalling must
+    /// stop, but the group's exit is not confirmed by the wrapper alone.
     #[cfg(unix)]
     fn wait_for_group(
         &mut self,
         group: rustix::process::Pid,
-        timeout: Duration,
+        deadline: std::time::Instant,
     ) -> Result<bool, WrapperState> {
-        let deadline = std::time::Instant::now() + timeout;
         loop {
             // Probe the group only once the wrapper is reaped: an unreaped
             // (zombie) wrapper is still a member, so the probe would succeed.
@@ -608,77 +639,34 @@ impl AlignerProcess {
         }
     }
 
-    /// SIGKILL the wrapper only and wait until `deadline` for it to be reaped.
-    /// Returns as [`Self::kill`] does.
+    /// SIGKILL the wrapper only and wait until `deadline` for it
+    /// to be reaped. Returns as [`Self::kill`] does.
     fn kill_wrapper(&mut self, deadline: std::time::Instant) -> bool {
-        let pid = self.child.id();
-        if !self.teardown_started {
-            if let Ok(Some(status)) = self.child.try_wait() {
-                self.exit_before_teardown = Some(status);
-                return true;
-            }
-            self.teardown_started = true;
+        if !self.teardown_started
+            && let Ok(Some(status)) = self.child.try_wait()
+        {
+            self.exit_before_teardown = Some(status);
+            return true;
         }
-        let _ = self.child.kill();
-
-        // Use the caller's deadline so group confirmation cannot restart the budget.
-        // Tracks whether the loop gave up because the reap deadline elapsed while
-        // the process was still alive. Only that case warrants the leak warning.
-        let mut deadline_exceeded = false;
-        // Set only when exit is *positively confirmed*: a clean reap
-        // (`Ok(Some)`) or an `ECHILD` error (already reaped by a SIGCHLD
-        // handler). A deadline timeout or an unclassified `try_wait` errno
-        // leaves this `false`, so the caller must NOT follow up with an
-        // unbounded `wait()`.
-        let mut reaped = false;
+        self.teardown_started |= self.child.kill().is_ok();
         loop {
             match self.child.try_wait() {
-                // Reaped cleanly: resources cleaned up, no warning.
-                Ok(Some(_)) => {
-                    reaped = true;
-                    break;
+                Ok(Some(status)) => {
+                    if !self.teardown_started {
+                        self.exit_before_teardown = Some(status);
+                    }
+                    return true;
                 }
-                // Still alive: keep polling until the deadline.
                 Ok(None) => {
                     if std::time::Instant::now() >= deadline {
-                        deadline_exceeded = true;
-                        break;
+                        return false;
                     }
                     thread::sleep(KILL_POLL_INTERVAL);
                 }
-                // `try_wait` failed. `ECHILD` (the child was already reaped,
-                // e.g. by a SIGCHLD handler) is a benign non-leak that confirms
-                // exit. Any *other* errno is unexpected — the process may still
-                // be around — so we do NOT report it as reaped; we cannot make
-                // progress on a `try_wait` error either way, so stop polling.
-                Err(err) => {
-                    if is_already_reaped(&err) {
-                        log::debug!(
-                            "aligner process (pid {pid}) try_wait returned ECHILD after \
-                             SIGKILL; already reaped"
-                        );
-                        reaped = true;
-                    } else {
-                        log::warn!(
-                            "aligner process (pid {pid}) try_wait failed after SIGKILL: {err}; \
-                             unable to confirm exit, treating as not reaped"
-                        );
-                    }
-                    break;
-                }
+                // ECHILD confirms a prior reap; other errors leave exit unknown.
+                Err(error) => return is_already_reaped(&error),
             }
         }
-        if deadline_exceeded {
-            log::warn!(
-                "aligner process (pid {pid}) did not exit before the SIGKILL reap deadline; \
-                 it may be stuck (e.g. uninterruptible I/O) and left unreaped"
-            );
-        }
-        // Report reaped only when exit was positively confirmed (clean reap or
-        // `ECHILD`). A timeout on a still-running child or an unclassified
-        // `try_wait` errno reports `false` so the caller avoids a follow-up
-        // unbounded `wait()`.
-        reaped
     }
 
     /// Whether the aligner's process group has not yet been torn down by
@@ -708,18 +696,7 @@ impl AlignerProcess {
             // bounded `kill()` — returning `is_already_reaped` alone here would
             // drop the handle without ever attempting SIGKILL and leak the
             // subprocess. `kill()` re-classifies ECHILD as a confirmed reap.
-            Err(err) => {
-                if is_already_reaped(&err) {
-                    true
-                } else {
-                    log::warn!(
-                        "aligner process (pid {}) try_wait failed in Drop: {err}; \
-                         attempting bounded kill",
-                        self.child.id()
-                    );
-                    self.kill()
-                }
-            }
+            Err(err) => is_already_reaped(&err) || self.kill(),
         }
     }
 
@@ -781,15 +758,16 @@ enum WrapperState {
 
 impl Drop for AlignerProcess {
     fn drop(&mut self) {
-        // Determine whether the child's exit is *confirmed*. Only then is it
-        // safe to join the stderr relay thread: that thread blocks reading the
-        // child's stderr fd, which stays open while the child lives, so joining
-        // a still-alive child would hang teardown forever — the very hang the
-        // bounded `kill()` exists to prevent.
+        // Determine whether the child's exit is *confirmed*. Only then is the
+        // stderr relay joined: that thread blocks reading the child's stderr
+        // fd, which stays open while the child lives, so a join on a still-alive
+        // child could only end at the drain grace, spending it on a relay that
+        // cannot finish.
         //
         // Without a clean `wait()`, the aligner's process group is killed even
         // if the wrapper itself has exited: an orphaned grandchild holding the
-        // stderr pipe would otherwise hang the join below.
+        // stderr pipe would otherwise keep the relay running, so the join below
+        // would wait out the drain grace and leave the relay detached.
         //
         // A group teardown that already ran in `kill()` is authoritative:
         // reaping the wrapper alone cannot confirm that other group members
@@ -800,6 +778,8 @@ impl Drop for AlignerProcess {
         let recorded: Option<bool> = None;
         let exit_confirmed = match recorded {
             Some(false) => {
+                // A late wrapper exit still needs reaping, but cannot confirm
+                // group exit or justify another wait on its pipe holders.
                 let deadline = std::time::Instant::now() + KILL_REAP_DEADLINE;
                 while matches!(self.child.try_wait(), Ok(None)) {
                     #[cfg(all(test, unix))]
@@ -817,12 +797,12 @@ impl Drop for AlignerProcess {
             None if self.process_group_pending() => self.kill(),
             None => self.kill_unless_exited(),
         };
-        // Join the stderr relay only when exit is confirmed. If the child could
-        // not be confirmed dead (kill timed out / unclassified errno), skip the
-        // join: leaking a detached relay thread is the lesser evil versus
-        // hanging Drop indefinitely on a still-open stderr fd.
+        // Join the stderr relay only when exit is confirmed, and then only for
+        // the drain grace. If the child could not be confirmed dead (kill timed
+        // out / unclassified errno), skip the join: the relay cannot finish
+        // while the child holds the fd, so it is left detached at once.
         if exit_confirmed {
-            self.join_stderr(Some(std::time::Instant::now() + WORKER_JOIN_TIMEOUT));
+            let _ = self.join_stderr_relay();
         }
         #[cfg(all(test, unix))]
         if let Some(tx) = self.teardown_result_tx.take() {
@@ -831,18 +811,11 @@ impl Drop for AlignerProcess {
     }
 }
 
-/// Send `signal` to every process in `group`. A group that no longer exists
-/// (`ESRCH`) is the goal, not an error; any other failure is logged, since
-/// teardown has nowhere to surface it.
+/// Send `signal` to every process in `group`, returning whether the kernel
+/// accepted it. Do not log on bounded teardown paths: the sink can block too.
 #[cfg(unix)]
-fn signal_process_group(group: rustix::process::Pid, signal: rustix::process::Signal) {
-    match rustix::process::kill_process_group(group, signal) {
-        Ok(()) | Err(rustix::io::Errno::SRCH) => {}
-        Err(err) => log::warn!(
-            "failed to send {signal:?} to aligner process group {}: {err}",
-            group.as_raw_pid()
-        ),
-    }
+fn signal_process_group(group: rustix::process::Pid, signal: rustix::process::Signal) -> bool {
+    rustix::process::kill_process_group(group, signal).is_ok()
 }
 
 /// Whether `group` has no processes left (`kill(-group, 0)` reports `ESRCH`).
@@ -853,46 +826,103 @@ fn process_group_is_empty(group: rustix::process::Pid) -> bool {
     rustix::process::test_kill_process_group(group) == Err(rustix::io::Errno::SRCH)
 }
 
-/// Read lines from `stderr`, print each to fgumi's stderr, and retain
-/// the last `ring_size` lines in a [`VecDeque`] ring buffer.
-///
-/// Returns the captured lines when the child closes its stderr fd.
-fn relay_stderr(stderr: impl std::io::Read, ring_size: usize) -> Vec<String> {
+/// What the stderr relay has captured, shared with [`AlignerProcess`] so it can
+/// be read while the relay is still running.
+struct StderrCapture {
+    /// How many complete lines to keep; 0 disables capture (the relay still
+    /// drains and prints the pipe).
+    ring_size: usize,
+    /// The last `ring_size` complete lines.
+    lines: VecDeque<String>,
+    /// The bytes of the line being read, before its newline arrives. Part of
+    /// the tail too, so a last line without a newline is reported even while a
+    /// process the aligner started keeps the pipe open.
+    partial: Vec<u8>,
+}
+
+impl StderrCapture {
+    fn new(ring_size: usize) -> Self {
+        Self { ring_size, lines: VecDeque::with_capacity(ring_size), partial: Vec::new() }
+    }
+
+    /// End the line in `partial` (stripping a `\r` before a newline), keep it
+    /// in the ring, and return it for printing.
+    fn finish_line(&mut self, newline: bool) -> String {
+        let mut bytes = std::mem::take(&mut self.partial);
+        if newline && bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+        let line = String::from_utf8_lossy(&bytes).into_owned();
+        if self.ring_size > 0 {
+            if self.lines.len() == self.ring_size {
+                self.lines.pop_front();
+            }
+            self.lines.push_back(line.clone());
+        }
+        line
+    }
+
+    /// The last `ring_size` lines: the captured lines, then the unfinished
+    /// line, if any. The unfinished line takes one of the `ring_size` slots, so
+    /// the snapshot matches the one taken after EOF ends that line.
+    fn tail(&self) -> Vec<String> {
+        let has_partial = self.ring_size > 0 && !self.partial.is_empty();
+        let keep = self.ring_size.saturating_sub(usize::from(has_partial));
+        let skip = self.lines.len().saturating_sub(keep);
+        let mut tail: Vec<String> = self.lines.iter().skip(skip).cloned().collect();
+        if has_partial {
+            tail.push(String::from_utf8_lossy(&self.partial).into_owned());
+        }
+        tail
+    }
+}
+
+/// Read lines from `stderr`, print each to fgumi's stderr, and retain the last
+/// lines in `capture`, until the child closes its stderr fd. The capture is
+/// shared, so what was read so far can be read before this returns: each line
+/// is kept before it is printed, and a line still waiting for its newline is
+/// kept as it arrives.
+fn relay_stderr(stderr: impl std::io::Read, capture: &parking_lot::Mutex<StderrCapture>) {
     let mut reader = BufReader::new(stderr);
-    let mut ring: VecDeque<String> = VecDeque::with_capacity(ring_size);
-    let mut buf: Vec<u8> = Vec::new();
 
     // Byte-oriented drain: `BufRead::lines()` yields `Err` on a non-UTF-8 line,
     // and breaking on it would STOP draining the aligner's stderr — the aligner
     // then blocks once its stderr pipe fills (~64 KiB) and the whole align
-    // pipeline deadlocks. Read raw lines and decode lossily so invalid UTF-8
+    // pipeline deadlocks. Read raw bytes and decode lossily so invalid UTF-8
     // never halts the relay.
     loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            // EOF (child closed stderr) or an unrecoverable pipe read error:
-            // stop draining either way.
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            // An unrecoverable pipe read error: stop draining.
+            Err(_) => break,
+        };
+        // EOF: the child (and everything that inherited the pipe) closed it.
+        if chunk.is_empty() {
+            break;
         }
-        // Strip the line terminator to match `lines()` semantics.
-        if buf.last() == Some(&b'\n') {
-            buf.pop();
-            if buf.last() == Some(&b'\r') {
-                buf.pop();
+        let (used, line) = {
+            let mut capture = capture.lock();
+            if let Some(end) = chunk.iter().position(|&b| b == b'\n') {
+                capture.partial.extend_from_slice(&chunk[..end]);
+                (end + 1, Some(capture.finish_line(true)))
+            } else {
+                capture.partial.extend_from_slice(chunk);
+                (chunk.len(), None)
             }
-        }
-        let line = String::from_utf8_lossy(&buf).into_owned();
-        eprintln!("{line}");
-        if ring_size > 0 {
-            if ring.len() == ring_size {
-                ring.pop_front();
-            }
-            ring.push_back(line);
+        };
+        reader.consume(used);
+        if let Some(line) = line {
+            eprintln!("{line}");
         }
     }
-
-    ring.into_iter().collect()
+    // A last line without a newline.
+    let mut capture = capture.lock();
+    if !capture.partial.is_empty() {
+        let line = capture.finish_line(false);
+        drop(capture);
+        eprintln!("{line}");
+    }
 }
 
 // ============================================================================
@@ -2474,7 +2504,9 @@ mod tests {
         data.extend_from_slice(&[0xff, 0xfe, b'\n']); // invalid UTF-8 line
         data.extend_from_slice(b"third line\n");
 
-        let ring = relay_stderr(std::io::Cursor::new(data), 8);
+        let capture = parking_lot::Mutex::new(StderrCapture::new(8));
+        relay_stderr(std::io::Cursor::new(data), &capture);
+        let ring = capture.into_inner().lines;
 
         // All three lines were read (the invalid one lossily decoded), proving
         // the drain continued past the bad line to EOF.
@@ -2560,11 +2592,10 @@ mod tests {
         let mut process =
             AlignerProcess::spawn("printf 'failure-detail\\n' >&2; exit 42", 10).expect("spawn");
         process.child.wait().expect("child exit");
-        let captured = process.stderr_thread.take().expect("relay").join().expect("stderr capture");
+        process.stderr_thread.take().expect("relay").join().expect("stderr capture");
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         process.stderr_thread = Some(thread::spawn(move || {
             let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
-            captured
         }));
         if release_relay {
             release_tx.send(()).expect("release relay");
@@ -2879,6 +2910,10 @@ mod tests {
 
     #[cfg(unix)]
     impl KillOnDrop {
+        pub(crate) fn new(pid: u32) -> Self {
+            Self(Some(pid))
+        }
+
         /// Disarm cleanup once termination is confirmed, before PID reuse.
         pub(crate) fn wait_for_exit(&mut self, timeout: Duration) -> bool {
             if self.0.is_some_and(|pid| wait_for_exit(pid, timeout)) {
@@ -2901,7 +2936,7 @@ mod tests {
     /// `/bin/bash -c` wrapper. The command backgrounds a long-lived grandchild
     /// that inherits the stdout and stderr pipes; with only the wrapper killed,
     /// the grandchild keeps both pipes open, so the stdout reader never sees EOF
-    /// and `wait()` never finishes joining the stderr relay. The teardown here
+    /// (and the stderr relay is left running past its drain grace). The teardown here
     /// is the one `SubprocessAlignStep::drop` runs (`kill()` then `wait()`),
     /// bounded by a timeout so a regression fails instead of hanging. The
     /// `ignores_sigterm` case needs the SIGKILL that follows the SIGTERM grace.
@@ -3116,7 +3151,8 @@ mod tests {
 
     /// Dropping an `AlignerProcess` whose wrapper has exited but was never
     /// `wait()`ed still kills its process group: a grandchild left holding the
-    /// stdout and stderr pipes would otherwise hang `Drop`'s stderr-relay join.
+    /// stdout and stderr pipes would otherwise outlive fgumi, and keep `Drop`'s
+    /// stderr-relay join waiting out its drain grace.
     #[cfg(unix)]
     #[test]
     fn test_drop_kills_group_after_wrapper_exits_without_wait() {
@@ -3260,6 +3296,279 @@ mod tests {
         assert!(wait_for_exit(descendant, Duration::from_secs(5)), "descendant cleanup failed");
     }
 
+    /// A clean exit whose stderr pipe is still held open by a process the
+    /// aligner started (here a backgrounded `sleep` that inherited stderr)
+    /// must not hang `wait()` joining the stderr relay: it returns within the
+    /// drain grace, with the lines captured so far, and leaves that process
+    /// running. A failing exit tears the group down first, so its holder runs
+    /// in another process group (`set -m`), out of that teardown's reach; it
+    /// reports the stderr tail captured by then (including a last line without
+    /// a newline) and says it may be incomplete.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::clean_exit("", "echo started >&2", None)]
+    #[case::failing_exit("set -m; ", "echo started >&2; exit 3", Some("started"))]
+    #[case::failing_exit_unterminated_last_line(
+        "set -m; ",
+        "echo started >&2; printf 'fatal: bad index' >&2; exit 3",
+        Some("started\nfatal: bad index\n")
+    )]
+    fn test_wait_is_bounded_when_a_grandchild_holds_stderr(
+        #[case] wrapper_head: &str,
+        #[case] wrapper_tail: &str,
+        #[case] expected_tail: Option<&str>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("grandchild.pid");
+        let command = format!(
+            "{wrapper_head}(exec sleep 600 </dev/null >/dev/null) & echo $! > '{}'; {wrapper_tail}",
+            pid_file.display()
+        );
+        let proc = AlignerProcess::spawn(&command, 10).expect("spawn should succeed");
+        let grandchild_pid = read_pid_file(&pid_file);
+        let _cleanup = KillOnDrop::new(grandchild_pid);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = done_tx.send(proc.wait().map_err(|e| e.to_string()));
+        });
+        let result = done_rx
+            .recv_timeout(STDERR_DRAIN_GRACE + Duration::from_secs(20))
+            .expect("wait() hung on a stderr pipe held open by the aligner's child");
+        match expected_tail {
+            None => result.expect("a clean exit must succeed"),
+            Some(tail) => {
+                let msg = result.expect_err("a failing exit must be reported");
+                assert!(msg.contains("status 3"), "got: {msg}");
+                assert!(msg.contains(tail), "expected the tail {tail:?}, got: {msg}");
+                assert!(msg.contains("later lines are not shown"), "got: {msg}");
+            }
+        }
+        assert!(process_is_running(grandchild_pid), "wait() must not kill the aligner's child");
+    }
+
+    /// A capture lock held past relay timeout must not delay the exit result.
+    #[rstest]
+    #[case::success_complete(true, true, false, None)]
+    #[case::success_pending_ready(true, false, false, None)]
+    #[case::success_pending_locked(true, false, true, None)]
+    #[case::failure_complete(false, true, false, Some((true, false)))]
+    #[case::failure_pending_ready(false, false, false, Some((true, true)))]
+    #[case::failure_pending_locked(false, false, true, Some((false, true)))]
+    fn test_exit_result_does_not_wait_for_capture_lock(
+        #[case] success: bool,
+        #[case] relay_complete: bool,
+        #[case] capture_locked: bool,
+        #[case] expected_error: Option<(bool, bool)>,
+    ) {
+        let mut proc = AlignerProcess::spawn(if success { "true" } else { "exit 7" }, 10)
+            .expect("spawn wrapper");
+        let status = proc.child.wait().expect("reap wrapper");
+        #[cfg(unix)]
+        {
+            proc.process_group = None;
+        }
+        proc.stderr_thread.take().unwrap().join().expect("original relay");
+        proc.stderr_capture.lock().lines.push_back("fatal-index".to_string());
+        let capture = Arc::clone(&proc.stderr_capture);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (relay_done_tx, relay_done_rx) = std::sync::mpsc::channel();
+        let relay = thread::spawn(move || {
+            let _guard = capture_locked.then(|| capture.lock());
+            ready_tx.send(()).unwrap();
+            if !relay_complete {
+                let _ = release_rx.recv();
+            }
+            let _ = relay_done_tx.send(());
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).expect("capture fixture ready");
+        if relay_complete {
+            relay.join().expect("completed relay");
+        } else {
+            proc.stderr_thread = Some(relay);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _ = tx.send(proc.exit_result(status));
+        });
+        let result = rx.recv_timeout(STDERR_DRAIN_GRACE + Duration::from_secs(2));
+        // Release even a regressed blocking snapshot before asserting.
+        let _ = release_tx.send(());
+        let relay_done = relay_done_rx.recv_timeout(Duration::from_secs(5));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !worker.is_finished() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let joined = worker.is_finished().then(|| worker.join());
+        relay_done.expect("relay cleanup");
+        assert!(joined.is_some_and(|result| result.is_ok()), "exit result worker did not finish");
+        let result = result.expect("exit result waited for the capture lock");
+        if let Some((expected_tail, expected_incomplete)) = expected_error {
+            let error = result.expect_err("failed wrapper").to_string();
+            assert!(error.contains("status 7"), "{error}");
+            assert_eq!(error.contains("fatal-index"), expected_tail, "{error}");
+            assert_eq!(error.contains("later lines are not shown"), expected_incomplete, "{error}");
+        } else {
+            result.expect("successful wrapper");
+        }
+    }
+
+    /// A blocked logging sink must not extend bounded failure cleanup.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::stderr_drain(false)]
+    #[case::unconfirmed_group(true)]
+    fn test_stderr_timeout_does_not_write_to_logging_sink(#[case] zombie_group: bool) {
+        use std::os::unix::process::CommandExt;
+
+        struct BlockingLogger {
+            released: std::sync::Mutex<bool>,
+            ready: std::sync::Condvar,
+        }
+        impl log::Log for BlockingLogger {
+            fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+                true
+            }
+            fn log(&self, _: &log::Record<'_>) {
+                let mut released = self.released.lock().unwrap();
+                while !*released {
+                    released = self.ready.wait(released).unwrap();
+                }
+            }
+            fn flush(&self) {}
+        }
+        static LOGGER: BlockingLogger = BlockingLogger {
+            released: std::sync::Mutex::new(false),
+            ready: std::sync::Condvar::new(),
+        };
+        // libtest runs cases in one process; isolate the process-global logger
+        // so neither another case nor an unrelated test can install or release it.
+        let current_thread = thread::current();
+        let test_name = current_thread.name().expect("named test thread");
+        if std::env::var("FGUMI_BLOCKING_LOGGER_CASE").as_deref() != Ok(test_name) {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", test_name, "--nocapture"])
+                .env("FGUMI_BLOCKING_LOGGER_CASE", test_name)
+                .output()
+                .expect("run logger case in its own process");
+            assert!(output.status.success(), "logger case failed: {output:?}");
+            return;
+        }
+
+        log::set_logger(&LOGGER).expect("install logger in isolated test process");
+        log::set_max_level(log::LevelFilter::Warn);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("holder.pid");
+        let release = dir.path().join("release");
+        let command = if zombie_group {
+            format!("while [ ! -f '{}' ]; do sleep 0.01; done; exit 3", release.display())
+        } else {
+            // In its own process group (`set -m`), so the failed exit's group
+            // teardown leaves it holding stderr past the drain grace.
+            format!(
+                "set -m; sleep 30 </dev/null >/dev/null & echo $! > '{}'; exit 3",
+                pid_file.display()
+            )
+        };
+        let mut proc = AlignerProcess::spawn(&command, 10).expect("spawn aligner");
+        let mut member = zombie_group.then(|| {
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(i32::try_from(proc.pid()).unwrap())
+                .spawn()
+                .unwrap();
+            child.kill().unwrap();
+            std::fs::write(&release, b"ready").unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !proc.has_exited() {
+                assert!(std::time::Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+            child
+        });
+        let _cleanup = (!zombie_group).then(|| KillOnDrop::new(read_pid_file(&pid_file)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let result = if zombie_group { proc.finish_teardown() } else { proc.wait() };
+            let _ = tx.send(result);
+        });
+        let result = rx.recv_timeout(STDERR_DRAIN_GRACE + Duration::from_secs(2));
+        *LOGGER.released.lock().unwrap() = true;
+        LOGGER.ready.notify_all();
+        worker.join().expect("wait thread");
+        if let Some(member) = &mut member {
+            member.wait().unwrap();
+        }
+        let error = result
+            .expect("stderr timeout blocked on the logging sink")
+            .expect_err("wrapper failure")
+            .to_string();
+        assert!(error.contains("status 3"), "{error}");
+        if !zombie_group {
+            assert!(error.contains("later lines are not shown"), "{error}");
+        }
+    }
+
+    /// How an aligner is torn down, for
+    /// [`test_teardown_is_bounded_when_a_process_outside_the_group_holds_stderr`].
+    #[derive(Debug, Clone, Copy)]
+    enum Teardown {
+        /// The wrapper exits on its own and is dropped without `wait()`.
+        DropAfterExit,
+        /// The running wrapper is killed, then waited for.
+        KillThenWait,
+    }
+
+    /// `Drop` and `kill()` + `wait()` join the stderr relay for at most the drain
+    /// grace too. A process the aligner started in its own process group (here a
+    /// `set -m` background job) survives the group teardown and keeps the
+    /// inherited stderr open, so the relay never reaches EOF.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::drop_after_exit(Teardown::DropAfterExit)]
+    #[case::kill_then_wait(Teardown::KillThenWait)]
+    fn test_teardown_is_bounded_when_a_process_outside_the_group_holds_stderr(
+        #[case] teardown: Teardown,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("holder.pid");
+        let wrapper_tail = match teardown {
+            Teardown::DropAfterExit => "",
+            Teardown::KillThenWait => "; set +m; exec sleep 600",
+        };
+        let command = format!(
+            "set -m; (exec sleep 600 </dev/null >/dev/null) & echo $! > '{}'{wrapper_tail}",
+            pid_file.display()
+        );
+        let mut proc = AlignerProcess::spawn(&command, 10).expect("spawn should succeed");
+        let holder_pid = read_pid_file(&pid_file);
+        let _cleanup = KillOnDrop::new(holder_pid);
+        if matches!(teardown, Teardown::DropAfterExit) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !proc.has_exited() {
+                assert!(std::time::Instant::now() < deadline, "the wrapper did not exit");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            match teardown {
+                Teardown::DropAfterExit => drop(proc),
+                Teardown::KillThenWait => {
+                    proc.kill();
+                    let _ = proc.wait();
+                }
+            }
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(STDERR_DRAIN_GRACE + Duration::from_secs(20))
+            .expect("teardown hung on a stderr pipe held open outside the aligner's group");
+        assert!(process_is_running(holder_pid), "a process outside the group is not signalled");
+    }
+
     /// `is_already_reaped` confirms exit only for `ECHILD`. An unrelated errno
     /// (e.g. `EINVAL`) must NOT be treated as a confirmed reap, so `kill()`
     /// reports `false` and the caller avoids a follow-up unbounded `wait()`.
@@ -3273,6 +3582,57 @@ mod tests {
             std::io::Error::from_raw_os_error,
         );
         assert_eq!(is_already_reaped(&error), expected);
+    }
+
+    /// A relay panic must report an incomplete snapshot without logging on the
+    /// caller thread or implying that the stderr pipe necessarily stayed open.
+    #[test]
+    fn test_relay_panic_marks_stderr_snapshot_incomplete() {
+        let mut proc = AlignerProcess::spawn("exit 3", 10).unwrap();
+        proc.stderr_thread = Some(thread::spawn(|| panic!("intentional relay panic")));
+        let error = proc.wait().unwrap_err().to_string();
+        assert!(error.contains("status 3") && error.contains("capture was incomplete"), "{error}");
+    }
+
+    /// A wrapper exit observed by kill's own initial probe must retain its
+    /// diagnostic even if the caller's earlier running probe returned false.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::natural_failure("echo fatal-probe >&2; exit 7", Some("status 7"))]
+    #[case::natural_success("exit 0", None)]
+    fn test_teardown_observes_exit_after_prior_running_probe(
+        #[case] tail: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        let command =
+            format!("while [ ! -f '{}' ]; do sleep 0.01; done; {tail}", release.display());
+        let mut proc = AlignerProcess::spawn(&command, 10).unwrap();
+        assert!(!proc.has_exited());
+        std::fs::write(&release, b"ready").unwrap();
+        // Observe exit without reaping or using has_exited again: the next
+        // wrapper probe belongs to kill itself, as in the reviewed race.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = std::process::Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &proc.pid().to_string()])
+                .output()
+                .unwrap();
+            if String::from_utf8_lossy(&state.stdout).trim_start().starts_with('Z') {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let result = proc.finish_teardown();
+        match expected {
+            Some(status) => {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(status) && error.contains("fatal-probe"), "{error}");
+            }
+            None => result.unwrap(),
+        }
     }
 
     /// Preset command strings with the default-PATH binary (bare binary name,
@@ -4059,9 +4419,9 @@ mod tests {
         assert!(msg.contains("--aligner::command"), "should point to escape hatch: {msg}");
     }
 
-    /// `relay_stderr` with `ring_size = 0` still drains the pipe (so
-    /// the child doesn't block on stderr-write) but returns an empty
-    /// ring buffer.
+    /// `relay_stderr` with `ring_size = 0` still drains the pipe (so the
+    /// child doesn't block on stderr-write) but captures nothing, so `wait()`
+    /// reports "(no stderr captured)".
     #[test]
     fn test_stderr_ring_size_zero_disables_capture() {
         let proc =
@@ -4235,8 +4595,39 @@ mod tests {
     #[test]
     fn test_relay_stderr_ring_cap_evicts_oldest() {
         let data = b"l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n".to_vec();
-        let ring = relay_stderr(std::io::Cursor::new(data), 3);
-        assert_eq!(ring, vec!["l8".to_string(), "l9".to_string(), "l10".to_string()]);
+        let capture = parking_lot::Mutex::new(StderrCapture::new(3));
+        relay_stderr(std::io::Cursor::new(data), &capture);
+        assert_eq!(capture.into_inner().lines, ["l8", "l9", "l10"]);
+    }
+
+    /// An unfinished last line counts toward `ring_size`: a snapshot taken while
+    /// the pipe is still open returns the same last `ring_size` lines as one
+    /// taken after EOF ends that line. `ring_size = 0` captures nothing.
+    #[rstest]
+    #[case::partial_evicts_oldest(2, b"old\nnew\nfatal".as_slice(), &["new", "fatal"])]
+    #[case::partial_fills_ring(3, b"old\nnew\nfatal".as_slice(), &["old", "new", "fatal"])]
+    #[case::no_partial(2, b"old\nnew\nlast\n".as_slice(), &["new", "last"])]
+    #[case::only_partial(2, b"fatal".as_slice(), &["fatal"])]
+    #[case::ring_size_one(1, b"old\nfatal".as_slice(), &["fatal"])]
+    #[case::disabled(0, b"old\nfatal".as_slice(), &[])]
+    fn test_stderr_tail_counts_partial_line_toward_ring_size(
+        #[case] ring_size: usize,
+        #[case] data: &[u8],
+        #[case] expected: &[&str],
+    ) {
+        let mut capture = StderrCapture::new(ring_size);
+        for chunk in data.split_inclusive(|&b| b == b'\n') {
+            capture.partial.extend_from_slice(chunk);
+            if chunk.ends_with(b"\n") {
+                capture.partial.pop();
+                capture.finish_line(true);
+            }
+        }
+        assert_eq!(capture.tail(), expected, "open-pipe snapshot");
+        if !capture.partial.is_empty() {
+            capture.finish_line(false);
+        }
+        assert_eq!(capture.tail(), expected, "post-EOF snapshot");
     }
 
     // ------------------------------------------------------------------
