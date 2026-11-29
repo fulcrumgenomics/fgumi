@@ -79,8 +79,10 @@ impl FinalizeHook for GroupFinalizeHook {
         let mut family_size_counter: AHashMap<usize, u64> = AHashMap::new();
         let mut position_group_size_counter: AHashMap<usize, u64> = AHashMap::new();
         let mut total_filter_counts = TemplateFilterCounts::new();
+        let mut too_long_to_correct = 0;
         for slot in accumulators.slots() {
             let acc = slot.lock();
+            too_long_to_correct += acc.too_long_to_correct;
             for (&size, &count) in &acc.family_sizes {
                 *family_size_counter.entry(size).or_insert(0) += count;
             }
@@ -94,6 +96,7 @@ impl FinalizeHook for GroupFinalizeHook {
 
         // Log summary banner (verbatim from the original execute).
         log_umi_grouping_summary(&metrics);
+        crate::umi::warn_too_long_to_correct(too_long_to_correct);
 
         // Write individual flag outputs and --metrics prefix outputs when any
         // output path was requested.
@@ -248,21 +251,24 @@ pub(crate) fn build_group_process_step(
                 assigner.reset();
 
                 let mut templates = filtered_templates;
-                if let Err(e) = assign_umi_groups_impl(
+                let too_long_to_correct = match assign_umi_groups_impl(
                     &mut templates,
                     assigner,
                     raw_tag,
                     filter_config.min_umi_length,
                     no_umi,
                 ) {
-                    // A failed assignment means this position group's reads cannot be
-                    // grouped at all — an unparseable UMI for the chosen strategy, a
-                    // missing `RX` tag, mixed UMI lengths. Substituting an empty group
-                    // would silently drop every read in it and still exit 0, so fail
-                    // the run and let the user fix the input or the strategy. (Matches
-                    // the non-chain `Group::execute` path.)
-                    return Err(crate::umi::assign_umi_groups_error(&e));
-                }
+                    Ok(count) => count,
+                    Err(e) => {
+                        // A failed assignment means this position group's reads cannot be
+                        // grouped at all — an unparseable UMI for the chosen strategy, a
+                        // missing `RX` tag, mixed UMI lengths. Substituting an empty group
+                        // would silently drop every read in it and still exit 0, so fail
+                        // the run and let the user fix the input or the strategy. (Matches
+                        // the non-chain `Group::execute` path.)
+                        return Err(crate::umi::assign_umi_groups_error(&e));
+                    }
+                };
 
                 let distinct_mi_count: u64 =
                     templates.iter().filter_map(|t| t.mi.id()).max().map_or(0, |max_id| max_id + 1);
@@ -301,6 +307,7 @@ pub(crate) fn build_group_process_step(
                 }
                 accumulators.with_slot(|acc| {
                     acc.record_group(family_sizes.clone(), &filter_counts);
+                    acc.record_too_long_to_correct(too_long_to_correct);
                 });
 
                 // T1 fused inline-metrics tap: when a downstream consensus

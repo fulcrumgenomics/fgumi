@@ -197,6 +197,7 @@ impl FinalizeHook for DedupFinalizeHook {
             final_counts.duplicate_templates,
             final_counts.duplicate_rate() * 100.0
         );
+        crate::umi::warn_too_long_to_correct(final_counts.too_long_to_correct);
 
         // Check for missing tc tags (bail verbatim from the original execute).
         if final_counts.missing_tc_tag > 0 {

@@ -3908,3 +3908,62 @@ fn test_dedup_verify_rejects_coordinate_ordered_input() {
         "error should name the ordering requirement, got: {err:#}",
     );
 }
+
+/// A UMI over 32 bases cannot be error-corrected, so `dedup` groups it only with identical
+/// UMIs and ends the run with a warning counting the templates that had one: here two
+/// templates with the 33-base UMI and one with a neighbour one mismatch away, plus two more
+/// with the 33-base UMI at a second position.
+#[rstest]
+fn test_dedup_warns_about_umis_too_long_to_correct(#[values("1", "4")] threads: &str) {
+    let temp_dir = TempDir::new().unwrap();
+    let input_bam = temp_dir.path().join("input.bam");
+    let output_bam = temp_dir.path().join("output.bam");
+    let long = "A".repeat(33);
+    let near = format!("{}C", "A".repeat(32));
+    let mut records = create_duplicate_group("long", &long, 2, 100);
+    records.extend(create_duplicate_group("near", &near, 1, 100));
+    // A second position group, so the warning's count is summed across groups.
+    records.extend(create_duplicate_group("far", &long, 2, 5000));
+    create_sorted_bam(&input_bam, records);
+
+    let stderr = run_and_capture_logs(
+        "dedup",
+        &input_bam,
+        &output_bam,
+        &["--threads", threads, "--strategy", "adjacency", "--edits", "1"],
+    );
+    let expected = "5 templates had a UMI longer than 32 bases (each half, for the paired \
+                    strategy). UMIs that long cannot be error-corrected, so each was grouped \
+                    only with identical UMIs.";
+    let warnings: Vec<&str> =
+        stderr.lines().filter(|line| line.contains("cannot be error-corrected")).collect();
+    assert!(
+        warnings.len() == 1 && warnings[0].ends_with(expected),
+        "expected one line ending {expected:?}; got:\n{stderr}"
+    );
+
+    // Grouped only with identical UMIs: at each position one of the two templates with the
+    // 33-base UMI is the other's duplicate, and `near`, one mismatch away, is in a molecule of
+    // its own. Had it joined the `long` molecule, two of those three templates would be
+    // duplicates.
+    let (_, output) = read_raw(&output_bam);
+    let mut reads: BTreeMap<String, usize> = BTreeMap::new();
+    let mut duplicates: BTreeMap<String, usize> = BTreeMap::new();
+    for record in &output {
+        let name = String::from_utf8_lossy(fgumi_raw_bam::read_name(record)).into_owned();
+        if fgumi_raw_bam::RawRecordView::new(record).flags() & flags::DUPLICATE != 0 {
+            *duplicates.entry(name.clone()).or_default() += 1;
+        }
+        *reads.entry(name).or_default() += 1;
+    }
+    let expected_reads: BTreeMap<String, usize> = ["far_0", "far_1", "long_0", "long_1", "near_0"]
+        .into_iter()
+        .map(|name| (name.to_string(), 2))
+        .collect();
+    assert_eq!(reads, expected_reads, "every template's two reads are written");
+    assert!(!duplicates.contains_key("near_0"), "near_0 is not a duplicate: {duplicates:?}");
+    let prefixes: Vec<&str> =
+        duplicates.keys().map(|name| name.split('_').next().unwrap_or_default()).collect();
+    assert_eq!(prefixes, ["far", "long"], "one duplicate template per position: {duplicates:?}");
+    assert!(duplicates.values().all(|&reads| reads == 2), "both reads of each: {duplicates:?}");
+}

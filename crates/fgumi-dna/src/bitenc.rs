@@ -27,6 +27,9 @@ pub struct BitEnc {
 }
 
 impl BitEnc {
+    /// The most bases a `BitEnc` holds: 2 bits each in a `u64`.
+    pub const MAX_BASES: usize = 32;
+
     /// Encode a single DNA base to 2 bits.
     #[inline]
     const fn encode_base(base: u8) -> Option<u64> {
@@ -45,7 +48,7 @@ impl BitEnc {
     #[inline]
     #[must_use]
     pub fn from_bytes(seq: &[u8]) -> Option<Self> {
-        if seq.len() > 32 {
+        if seq.len() > Self::MAX_BASES {
             return None;
         }
 
@@ -72,7 +75,7 @@ impl BitEnc {
 
         for &byte in umi.as_bytes() {
             if let Some(encoded) = Self::encode_base(byte) {
-                if base_count >= 32 {
+                if base_count >= Self::MAX_BASES {
                     return None;
                 }
                 bits |= encoded << (base_count * 2);
