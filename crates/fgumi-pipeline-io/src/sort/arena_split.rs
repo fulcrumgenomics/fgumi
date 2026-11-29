@@ -599,6 +599,10 @@ impl<X: ArenaKeyExtractor> FindRecordBoundaries<X> {
             max_record_bytes: std::mem::take(&mut self.run_max_record),
         };
         self.cut(&arena, Some(run_end));
+        #[cfg(test)]
+        if let Some(probe) = &self.probe {
+            probe.scanned_run(self.next_seq);
+        }
         self.next_seq += 1;
         if seal.is_final() {
             self.finalized = true;
@@ -804,6 +808,10 @@ impl<X: ArenaKeyExtractor> ExtractKeys<X> {
             }
             _ => (None, None),
         };
+        // Stamped before anything that can release the held scan (the test
+        // probe), so a batch keyed during the scan is never stamped after the
+        // scan of its run ends.
+        let keyed_at = Instant::now();
         #[cfg(test)]
         if let Some(probe) = &self.probe {
             probe.extracted(batch.ordinal);
@@ -817,7 +825,7 @@ impl<X: ArenaKeyExtractor> ExtractKeys<X> {
             first_record_index: batch.first_record_index,
             refs,
             violation,
-            keyed_at: Instant::now(),
+            keyed_at,
             run_end: batch.run_end,
         };
         if let Err(unpushed) = ctx.outputs.push(out) {
@@ -1114,6 +1122,12 @@ impl<X: ArenaKeyExtractor> SortRun<X> {
             }
             None => vec![X::empty_chunk()],
         };
+        #[cfg(test)]
+        if self.census.runs == 0
+            && let (Some(probe), Some(&(_, keyed_at))) = (&self.probe, self.run_batches.first())
+        {
+            *probe.first_batch_overlapped.lock() = Some(keyed_at < end.scan_end);
+        }
         for (n, keyed_at) in self.run_batches.drain(..) {
             if keyed_at < end.scan_end {
                 self.census.overlapped_records += n;
@@ -1773,11 +1787,20 @@ pub type SortQuerynameRun<C> = SortRun<QuerynameKeys<C>>;
 pub(crate) struct SplitProbe {
     /// Hold the scan after batch 0 until it is extracted.
     pub(crate) hold_scan: bool,
+    /// After releasing the held scan, stall batch 0's extractor until the scan
+    /// has ended run 0: stands in for that thread being preempted meanwhile.
+    stall_until_run0_scanned: bool,
+    run0_scanned: std::sync::atomic::AtomicBool,
+    /// Whether the stalled extractor saw run 0's scan end (not a timeout).
+    pub(crate) stalled_past_run0: std::sync::atomic::AtomicBool,
     extracted_first: std::sync::atomic::AtomicBool,
     /// Names of the threads extraction ran on.
     pub(crate) extract_threads: parking_lot::Mutex<std::collections::BTreeSet<String>>,
     /// The run sort's census at its end.
     pub(crate) census: parking_lot::Mutex<Option<KeyOverlapCensus>>,
+    /// Whether the sort's first batch was keyed before its run's scan ended,
+    /// published when run 0 is sorted (batches arrive in ordinal order).
+    pub(crate) first_batch_overlapped: parking_lot::Mutex<Option<bool>>,
 }
 
 #[cfg(test)]
@@ -1787,9 +1810,31 @@ impl SplitProbe {
         Self { hold_scan: true, ..Self::default() }
     }
 
+    /// A probe that holds the scan after batch 0 until it is extracted, then
+    /// stalls batch 0's extractor until the scan has ended run 0.
+    pub(crate) fn holding_scan_then_stalling() -> Self {
+        Self { hold_scan: true, stall_until_run0_scanned: true, ..Self::default() }
+    }
+
+    fn scanned_run(&self, run_seq: u32) {
+        if run_seq == 0 {
+            self.run0_scanned.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     fn extracted(&self, ordinal: u64) {
         if ordinal == 0 {
             self.extracted_first.store(true, std::sync::atomic::Ordering::Release);
+            if self.stall_until_run0_scanned {
+                let deadline = Instant::now() + std::time::Duration::from_secs(10);
+                while !self.run0_scanned.load(std::sync::atomic::Ordering::Acquire)
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let seen = self.run0_scanned.load(std::sync::atomic::Ordering::Acquire);
+                self.stalled_past_run0.store(seen, std::sync::atomic::Ordering::Release);
+            }
         }
         let name = std::thread::current().name().unwrap_or("").to_string();
         self.extract_threads.lock().insert(name);

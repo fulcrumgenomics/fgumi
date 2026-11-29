@@ -5373,8 +5373,14 @@ fn a_one_permit_phase1_cap_completes_on_the_split_front(
 /// Extraction overlaps the scan: the boundary step holds after cutting the
 /// sort's first batch until that batch is extracted, without blocking its
 /// driver. Were extraction serialised behind the scan, the batch would never
-/// be extracted and the 30 s watchdog would fire. The census reports
-/// overlapped records.
+/// be extracted and the 30 s watchdog would fire. The run sort reports the
+/// first batch as overlapped; later batches may or may not overlap, depending
+/// on timing.
+///
+/// With `stall`, batch 0's extractor stalls after releasing the scan until the
+/// scan has ended run 0, as if it were preempted. Batch 0 was keyed before the
+/// release, so it still counts as overlapped: its key time is taken before the
+/// release, not after.
 #[rstest]
 fn split_extracts_while_the_scan_continues(
     #[values(
@@ -5385,10 +5391,16 @@ fn split_extracts_while_the_scan_continues(
     )]
     order: SortOrder,
     #[values(2usize, 4)] threads: usize,
+    #[values(false, true)] stall: bool,
 ) {
+    use crate::sort::arena_split::SplitProbe;
     let (header, records) = tie_heavy_records(3_000, 31);
     let n_ref = u32::try_from(header.reference_sequences().len()).unwrap();
-    let probe = Arc::new(crate::sort::arena_split::SplitProbe::holding_scan());
+    let probe = Arc::new(if stall {
+        SplitProbe::holding_scan_then_stalling()
+    } else {
+        SplitProbe::holding_scan()
+    });
     let caps = ChainCaps {
         batch_records: Some(64),
         probe: Some(Arc::clone(&probe)),
@@ -5417,6 +5429,14 @@ fn split_extracts_while_the_scan_continues(
     assert!(n > 0);
     let census = probe.census.lock().expect("the run sort published its census");
     assert!(census.overlapped_records > 0, "{census:?}");
+    let first = probe.first_batch_overlapped.lock().expect("the run sort published run 0");
+    assert!(first, "the first batch was keyed while the scan was held: {census:?}");
+    if stall {
+        assert!(
+            probe.stalled_past_run0.load(std::sync::atomic::Ordering::Acquire),
+            "the scan ended run 0 while batch 0's extractor stalled"
+        );
+    }
 }
 
 /// At one thread the reader holds the only pool worker, so extraction runs on
