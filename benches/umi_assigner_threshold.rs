@@ -219,6 +219,59 @@ fn bench_adjacency(c: &mut Criterion) {
     group.finish();
 }
 
+/// Edit and adjacency on dashed UMIs. `dash_at(i)` is where template `i`'s dash goes.
+fn bench_dashed(c: &mut Criterion, name: &str, dash_at: fn(usize) -> usize) {
+    let mut group = c.benchmark_group(name);
+    let threads = bench_threads();
+    for &n in &[256, 1024, 4096, 16384] {
+        let umis: Vec<Umi> = make_umis(n)
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut umi)| {
+                umi.insert(dash_at(i), '-');
+                umi
+            })
+            .collect();
+        group.throughput(Throughput::Elements(n as u64));
+        for (label, strategy) in [("edit", Strategy::Edit), ("adjacency", Strategy::Adjacency)] {
+            group.bench_with_input(
+                BenchmarkId::new(format!("{label}/sequential"), n),
+                &umis,
+                |b, umis| {
+                    b.iter(|| {
+                        let assigner = strategy.new_assigner_full(1, 1, INDEX_THRESHOLD);
+                        black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
+                    });
+                },
+            );
+        }
+        group.bench_with_input(BenchmarkId::new("edit/parallel", n), &umis, |b, umis| {
+            b.iter(|| {
+                let assigner = ParallelEditAssigner::new(1, threads);
+                black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
+            });
+        });
+        group.bench_with_input(BenchmarkId::new("adjacency/parallel", n), &umis, |b, umis| {
+            b.iter(|| {
+                let assigner = ParallelAdjacencyAssigner::new(1, threads);
+                black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
+            });
+        });
+    }
+    group.finish();
+}
+
+/// One dash layout (`ACGT-ACGT`): guards the `BitEnc` fast path of a real dashed kit.
+fn bench_dashed_single_layout(c: &mut Criterion) {
+    bench_dashed(c, "umi_assigner/dashed_1", |_| UMI_LEN / 2);
+}
+
+/// Two dash layouts, alternating by template: the pool is partitioned by layout and each
+/// part grouped on its own. Not a realistic pool; it bounds the cost of partitioning.
+fn bench_dashed_mixed_layouts(c: &mut Criterion) {
+    bench_dashed(c, "umi_assigner/dashed_mixed_2", |i| UMI_LEN / 2 + i % 2);
+}
+
 fn bench_paired(c: &mut Criterion) {
     let mut group = c.benchmark_group("umi_assigner/paired_1");
     let threads = bench_threads();
@@ -299,6 +352,8 @@ criterion_group!(
     bench_identity,
     bench_edit,
     bench_adjacency,
+    bench_dashed_single_layout,
+    bench_dashed_mixed_layouts,
     bench_paired,
 );
 criterion_main!(benches);
