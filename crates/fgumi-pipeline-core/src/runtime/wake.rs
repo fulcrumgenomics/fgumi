@@ -2673,17 +2673,23 @@ mod tests {
         let plan = super::tests_support::plan_with_pool(Arc::clone(&pool), 2);
         let h = PoolHandle::new(&plan, Some(&stats), StepIdx(1));
         assert_eq!(h.request_worker(), PoolRequest::AllAwake);
-        // An armed waiter: the first request wakes it, a second one before any
-        // acknowledgement is pending.
+        // An armed waiter: the first request wakes it.
         let waiter = armed_pool_waiter(&pool);
         assert_eq!(h.request_worker(), PoolRequest::Woken);
+        assert!(matches!(waiter.join().unwrap(), WaitOutcome::Woken | WaitOutcome::Notified));
+        // With a waiter still armed, requests before any acknowledgement are
+        // pending. The woken waiter cannot serve here: once it leaves the
+        // event-count the census sees no waiter and the request is `AllAwake`.
+        let waiter = armed_pool_waiter(&pool);
         assert_eq!(h.request_worker(), PoolRequest::Pending);
         assert_eq!(h.request_worker(), PoolRequest::Pending);
+        plan.acknowledge_request();
+        assert_eq!(h.request_worker(), PoolRequest::Woken);
         assert!(matches!(waiter.join().unwrap(), WaitOutcome::Woken | WaitOutcome::Notified));
         let s = stats.snapshot().steps[1].1;
         assert_eq!(
             (s.pool_requests_woken, s.pool_requests_all_awake, s.pool_requests_pending),
-            (1, 1, 2),
+            (2, 1, 2),
             "each outcome in its own counter; Unavailable is not counted"
         );
         assert_eq!(stats.snapshot().steps[0].1.pool_requests_woken, 0, "step A untouched");
