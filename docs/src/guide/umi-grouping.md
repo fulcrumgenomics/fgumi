@@ -80,6 +80,11 @@ The molecular IDs produced have structure: `{base}/{A|B}`. For example, UMI pair
 
 The `edit`, `adjacency`, and `paired` strategies use the `--edits` parameter to control matching of non-identical UMIs.
 
+These strategies match UMIs through a 2-bit encoding that holds 32 bases, so they cannot
+error-correct a longer UMI (for `paired`, a UMI with a half over 32 bases). Such a UMI is grouped
+only with identical UMIs, and for `paired` it is not matched with its opposite strand. `group` and
+`dedup` end the run with a warning that counts the templates that had one.
+
 > **Note:** `fgumi group` and fgbio's `GroupReadsByUmi` produce identical groupings but generally
 > assign different integer `MI` values to the same molecules. This is a known, expected
 > divergence — the `MI` integer is only a label for an equivalence class. See

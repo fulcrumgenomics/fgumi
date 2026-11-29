@@ -17,6 +17,7 @@ pub mod parallel_assigner;
 pub mod read_name;
 
 use anyhow::{Result, bail};
+use fgumi_dna::bitenc::BitEnc;
 use std::collections::BTreeMap;
 
 /// Prefix of the error `group` and `dedup` report when UMI assignment fails for a
@@ -117,8 +118,93 @@ pub(crate) fn truncate_umis(
     Ok(umis)
 }
 
+/// Whether `s` holds only `A`, `C`, `G`, `T` (either case) and `-`: the characters
+/// [`BitEnc::from_umi_str`] accepts, so a UMI made of them fails to encode only by length.
+fn is_bases_and_dashes(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't' | b'-'))
+}
+
+/// Whether the strategy can match `umi` only exactly because it is too long to encode:
+/// [`BitEnc::from_umi_str`], which the assigners match through, rejects it although it holds
+/// only bases and `-`, i.e. it has over [`BitEnc::MAX_BASES`] bases. For the paired strategy
+/// (`paired`), each half is checked after its orientation prefix (`aa:`, up to the last `:`,
+/// as the paired assigners strip it) is removed. UMIs with any other character are not
+/// counted: they cannot be encoded at any length.
+fn is_too_long_to_correct(umi: &str, paired: bool) -> bool {
+    let too_long = |s: &str| BitEnc::from_umi_str(s).is_none();
+    if paired {
+        // The orientation prefix ends at the last `:`, as the paired assigners strip it.
+        fn strip(half: &str) -> &str {
+            half.rsplit_once(':').map_or(half, |(_, bases)| bases)
+        }
+        umi.split_once('-').is_some_and(|(left, right)| {
+            let (left, right) = (strip(left), strip(right));
+            is_bases_and_dashes(left)
+                && is_bases_and_dashes(right)
+                && (too_long(left) || too_long(right))
+        })
+    } else {
+        is_bases_and_dashes(umi) && too_long(umi)
+    }
+}
+
+/// Counts the UMIs in `umis` that `assigner` should error-correct but can match only exactly
+/// because they are too long to encode (see [`is_too_long_to_correct`]). Each such UMI gets
+/// its own molecule unless another UMI is identical to it. Always zero for an assigner that
+/// groups only identical UMIs (identity, or edit and adjacency with `--edits 0`).
+fn count_too_long_to_correct(assigner: &dyn UmiAssigner, umis: &[String]) -> u64 {
+    if assigner.groups_identical_umis_only() {
+        return 0;
+    }
+    // Only the paired assigners keep both pair orientations in one group (they tell the strands
+    // apart by the UMI halves instead), so this identifies the paired strategy and its
+    // orientation-prefixed `aa:ACGT-bb:TTTT` keys.
+    let paired = !assigner.split_templates_by_pair_orientation();
+    // A UMI of at most `BitEnc::MAX_BASES` bytes cannot hold more bases, so nearly every UMI
+    // is ruled out without scanning it.
+    umis.iter()
+        .filter(|umi| umi.len() > BitEnc::MAX_BASES && is_too_long_to_correct(umi, paired))
+        .count() as u64
+}
+
+/// Logs the warning `group` and `dedup` print at the end of a run when `count` templates had
+/// a UMI too long to error-correct (see [`count_too_long_to_correct`]). Logs nothing when
+/// `count` is zero.
+pub(crate) fn warn_too_long_to_correct(count: u64) {
+    if let Some(message) = too_long_to_correct_message(count) {
+        log::warn!("{message}");
+    }
+}
+
+/// The text of [`warn_too_long_to_correct`]'s warning, or `None` when `count` is zero.
+fn too_long_to_correct_message(count: u64) -> Option<String> {
+    let templates = match count {
+        0 => return None,
+        1 => "1 template",
+        _ => &format!("{count} templates"),
+    };
+    Some(format!(
+        "{templates} had a UMI longer than {} bases (each half, for the \
+         paired strategy). UMIs that long cannot be error-corrected, so each was grouped only \
+         with identical UMIs.",
+        BitEnc::MAX_BASES
+    ))
+}
+
+/// Molecule ids from [`assign_umis`], with the number of UMIs it could match only exactly
+/// because they are too long to error-correct.
+#[derive(Debug)]
+pub(crate) struct AssignedUmis {
+    /// One molecule id per input UMI, in input order.
+    pub(crate) ids: Vec<MoleculeId>,
+    /// UMIs the strategy should error-correct but could match only exactly because they are
+    /// too long to encode.
+    pub(crate) too_long_to_correct: u64,
+}
+
 /// Assigns molecule ids to one position (and orientation) subgroup's UMIs, applying
-/// `--min-umi-length` the way fgbio's `GroupReadsByUmi.assignUmiGroups` does.
+/// `--min-umi-length` the way fgbio's `GroupReadsByUmi.assignUmiGroups` does, and counts the
+/// UMIs too long to error-correct (counted after `--min-umi-length` truncation).
 ///
 /// `umis` must already be normalized for the strategy (upper-cased, or prefixed for the
 /// paired strategy). With `None` they are assigned as given. With `Some(min_len)`:
@@ -137,16 +223,24 @@ pub(crate) fn assign_umis(
     assigner: &dyn UmiAssigner,
     mut umis: Vec<String>,
     min_umi_length: Option<usize>,
-) -> Result<Vec<MoleculeId>> {
-    let Some(min_len) = min_umi_length else { return assigner.assign(&umis) };
+) -> Result<AssignedUmis> {
+    // Past the second return the assigner groups only identical UMIs, for which
+    // `count_too_long_to_correct` is always zero, so those returns do not count.
+    let assign_and_count = |umis: &[String]| -> Result<AssignedUmis> {
+        Ok(AssignedUmis {
+            ids: assigner.assign(umis)?,
+            too_long_to_correct: count_too_long_to_correct(assigner, umis),
+        })
+    };
+    let Some(min_len) = min_umi_length else { return assign_and_count(&umis) };
     if !assigner.groups_identical_umis_only() {
-        return assigner.assign(&truncate_umis(umis, min_umi_length)?);
+        return assign_and_count(&truncate_umis(umis, min_umi_length)?);
     }
 
     remove_non_bases_and_check_length(&mut umis, min_len)?;
     let Some(splits) = split_by_prefix(&umis, min_len) else {
         truncate_to_shortest(&mut umis);
-        return assigner.assign(&umis);
+        return Ok(AssignedUmis { ids: assigner.assign(&umis)?, too_long_to_correct: 0 });
     };
 
     let mut assignments = vec![MoleculeId::None; umis.len()];
@@ -158,7 +252,7 @@ pub(crate) fn assign_umis(
             assignments[i] = id;
         }
     }
-    Ok(assignments)
+    Ok(AssignedUmis { ids: assignments, too_long_to_correct: 0 })
 }
 
 /// Splits the indices of bases-only `umis`, each at least `len` bases long, by their first
@@ -253,12 +347,15 @@ mod tests {
         ParallelEdit(u32),
         Adjacency(u32),
         ParallelAdjacency(u32),
+        Paired(u32),
+        ParallelPaired(u32),
     }
 
     impl TestAssigner {
         fn build(self) -> Box<dyn UmiAssigner> {
             use parallel_assigner::{
                 ParallelAdjacencyAssigner, ParallelEditAssigner, ParallelIdentityAssigner,
+                ParallelPairedAssigner,
             };
             match self {
                 Self::Identity => Strategy::Identity.new_assigner(0),
@@ -269,6 +366,8 @@ mod tests {
                 Self::ParallelAdjacency(edits) => {
                     Box::new(ParallelAdjacencyAssigner::new(edits, 2))
                 }
+                Self::Paired(edits) => Strategy::Paired.new_assigner(edits),
+                Self::ParallelPaired(edits) => Box::new(ParallelPairedAssigner::new(edits, 2)),
             }
         }
     }
@@ -280,7 +379,8 @@ mod tests {
         min_len: usize,
     ) -> BTreeSet<BTreeSet<usize>> {
         let ids = assign_umis(assigner.build().as_ref(), strings(umis), Some(min_len))
-            .expect("assignment should succeed");
+            .expect("assignment should succeed")
+            .ids;
         assert!(ids.iter().all(|id| *id != MoleculeId::None), "every UMI must be assigned");
         let mut by_id: BTreeMap<Option<usize>, BTreeSet<usize>> = BTreeMap::new();
         for (i, id) in ids.iter().enumerate() {
@@ -382,8 +482,110 @@ mod tests {
     fn test_assign_umis_without_min_length_assigns_as_given() {
         let assigner = Strategy::Identity.new_assigner(0);
         let ids = assign_umis(assigner.as_ref(), strings(&["ACGTA", "ACGTC"]), None)
-            .expect("assignment should succeed");
+            .expect("assignment should succeed")
+            .ids;
         assert_ne!(ids[0], ids[1]);
+    }
+
+    /// `n` copies of `A`.
+    fn a(n: usize) -> String {
+        "A".repeat(n)
+    }
+
+    #[rstest]
+    #[case::single_32(a(32), false, false)]
+    #[case::single_33(a(33), false, true)]
+    #[case::single_lowercase_33(a(33).to_lowercase(), false, true)]
+    // The dash is not a base: 16 + 17 bases is 33.
+    #[case::dashed_33(format!("{}-{}", a(16), a(17)), false, true)]
+    #[case::dashed_32(format!("{}-{}", a(16), a(16)), false, false)]
+    // A UMI with a non-base cannot be encoded at any length, so it is not counted.
+    #[case::single_with_n_33(format!("{}N", a(32)), false, false)]
+    #[case::paired_halves_32(format!("aa:{}-bb:{}", a(32), a(32)), true, false)]
+    #[case::paired_left_half_33(format!("aa:{}-bb:{}", a(33), a(4)), true, true)]
+    #[case::paired_right_half_33(format!("bb:{}-aa:{}", a(4), a(33)), true, true)]
+    #[case::paired_unprefixed_half_33(format!("{}-{}", a(4), a(33)), true, true)]
+    // The prefix ends at the last `:`, as the paired assigners strip it: 33 bases follow it.
+    #[case::paired_half_33_after_inner_colon(format!("aa:ACGT:{}-bb:GGGG", a(33)), true, true)]
+    #[case::paired_half_33_other_with_n(format!("aa:{}-bb:ACGN", a(33)), true, false)]
+    fn test_is_too_long_to_correct(
+        #[case] umi: String,
+        #[case] paired: bool,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(is_too_long_to_correct(&umi, paired), expected);
+    }
+
+    /// Two 33-base UMIs that differ by one base and one 8-base UMI: the error-correcting
+    /// strategies count the two long ones, and those that group only identical UMIs count none.
+    #[rstest]
+    #[case::identity(TestAssigner::Identity, 0)]
+    #[case::parallel_identity(TestAssigner::ParallelIdentity, 0)]
+    #[case::edit_0(TestAssigner::Edit(0), 0)]
+    #[case::edit_1(TestAssigner::Edit(1), 2)]
+    #[case::parallel_edit_1(TestAssigner::ParallelEdit(1), 2)]
+    #[case::adjacency_1(TestAssigner::Adjacency(1), 2)]
+    #[case::parallel_adjacency_1(TestAssigner::ParallelAdjacency(1), 2)]
+    fn test_assign_umis_counts_too_long_to_correct(
+        #[case] assigner: TestAssigner,
+        #[case] expected: u64,
+    ) {
+        let long = a(33);
+        let near = format!("{}C", a(32));
+        let assignment = assign_umis(
+            assigner.build().as_ref(),
+            vec![long.clone(), near, "ACGTACGT".to_string()],
+            None,
+        );
+        // Mixed lengths are not checked for UMIs too long to encode, so this succeeds.
+        let assignment = assignment.expect("assignment should succeed");
+        assert_eq!(assignment.too_long_to_correct, expected);
+    }
+
+    /// The paired strategy counts a UMI with a half over 32 bases, even with `--edits 0`: it
+    /// still pairs `A-B` with `B-A`, which it cannot do for a UMI it cannot encode.
+    #[rstest]
+    fn test_assign_umis_counts_too_long_paired(
+        #[values(
+            TestAssigner::Paired(0),
+            TestAssigner::Paired(1),
+            TestAssigner::ParallelPaired(0),
+            TestAssigner::ParallelPaired(1)
+        )]
+        assigner: TestAssigner,
+    ) {
+        let umis = vec![
+            format!("aa:{}-bb:ACGT", a(33)),
+            format!("bb:ACGT-aa:{}", a(33)),
+            "aa:ACGT-bb:TTTT".to_string(),
+        ];
+        let assignment =
+            assign_umis(assigner.build().as_ref(), umis, None).expect("assignment should succeed");
+        assert_eq!(assignment.too_long_to_correct, 2);
+    }
+
+    /// UMIs are counted after `--min-umi-length` truncates them: a 40-base UMI truncated to the
+    /// 30 bases of the shortest UMI can be error-corrected.
+    #[test]
+    fn test_assign_umis_counts_after_truncation() {
+        let assigner = TestAssigner::Edit(1).build();
+        let assignment = assign_umis(assigner.as_ref(), vec![a(40), a(30)], Some(8))
+            .expect("assignment should succeed");
+        assert_eq!(assignment.too_long_to_correct, 0);
+        assert_eq!(assignment.ids[0], assignment.ids[1], "both truncate to the same 30 bases");
+    }
+
+    #[rstest]
+    #[case::none(0, None)]
+    #[case::one(1, Some("1 template had"))]
+    #[case::many(3, Some("3 templates had"))]
+    fn test_too_long_to_correct_message(#[case] count: u64, #[case] expected: Option<&str>) {
+        let tail = " a UMI longer than 32 bases (each half, for the paired strategy). UMIs that \
+                    long cannot be error-corrected, so each was grouped only with identical UMIs.";
+        assert_eq!(
+            too_long_to_correct_message(count),
+            expected.map(|head| format!("{head}{tail}"))
+        );
     }
 
     #[test]

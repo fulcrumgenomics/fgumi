@@ -31,6 +31,9 @@ pub(crate) struct GroupMetricsAccumulator {
     pub(crate) family_sizes: AHashMap<usize, u64>,
     pub(crate) position_group_sizes: AHashMap<usize, u64>,
     pub(crate) filter_counts: TemplateFilterCounts,
+    /// Templates whose UMI was too long to error-correct, so it was grouped only with
+    /// identical UMIs (see `crate::umi::warn_too_long_to_correct`).
+    pub(crate) too_long_to_correct: u64,
 }
 
 impl GroupMetricsAccumulator {
@@ -47,6 +50,11 @@ impl GroupMetricsAccumulator {
             *self.position_group_sizes.entry(position_group_size as usize).or_insert(0) += 1;
         }
         self.filter_counts.merge(filter_counts);
+    }
+
+    /// Adds `count` templates whose UMI was too long to error-correct.
+    pub(crate) fn record_too_long_to_correct(&mut self, count: u64) {
+        self.too_long_to_correct += count;
     }
 }
 
@@ -199,13 +207,17 @@ pub(crate) fn create_umi_assigner(
 }
 
 /// Assign UMI groups to templates (static implementation).
+///
+/// Returns the number of templates whose UMI was too long to error-correct, so it was grouped
+/// only with identical UMIs (see `crate::umi::warn_too_long_to_correct`).
 pub(crate) fn assign_umi_groups_impl(
     templates: &mut [Template],
     assigner: &dyn UmiAssigner,
     raw_tag: [u8; 2],
     min_umi_length: Option<usize>,
     no_umi: bool,
-) -> Result<()> {
+) -> Result<u64> {
+    let mut too_long_to_correct = 0;
     // All templates are in raw-byte mode (Template always uses RawRecord)
 
     // Unlike `dedup`, `group` keeps the strand-of-origin split even under `--no-umi`:
@@ -231,7 +243,7 @@ pub(crate) fn assign_umi_groups_impl(
             subgroups.into_iter().collect();
         ordered_subgroups.sort_by_key(|(orientation, _)| *orientation);
         for (_orientation, indices) in &ordered_subgroups {
-            assign_umi_groups_for_indices_impl(
+            too_long_to_correct += assign_umi_groups_for_indices_impl(
                 templates,
                 indices,
                 assigner,
@@ -243,7 +255,7 @@ pub(crate) fn assign_umi_groups_impl(
     } else {
         // No splitting - process all templates together
         let all_indices: Vec<usize> = (0..templates.len()).collect();
-        assign_umi_groups_for_indices_impl(
+        too_long_to_correct += assign_umi_groups_for_indices_impl(
             templates,
             &all_indices,
             assigner,
@@ -253,13 +265,14 @@ pub(crate) fn assign_umi_groups_impl(
         )?;
     }
 
-    Ok(())
+    Ok(too_long_to_correct)
 }
 
 /// Assign UMI groups to a subset of templates (static implementation).
 ///
 /// This sets the `Template.mi` field with the `MoleculeId` enum. The actual BAM MI tag
-/// is set later during serialization, when we have the global offset.
+/// is set later during serialization, when we have the global offset. Returns the number of
+/// templates whose UMI was too long to error-correct.
 fn assign_umi_groups_for_indices_impl(
     templates: &mut [Template],
     indices: &[usize],
@@ -267,9 +280,9 @@ fn assign_umi_groups_for_indices_impl(
     raw_tag: [u8; 2],
     min_umi_length: Option<usize>,
     no_umi: bool,
-) -> Result<()> {
+) -> Result<u64> {
     if indices.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
 
     // Extract UMIs from templates
@@ -318,16 +331,16 @@ fn assign_umi_groups_for_indices_impl(
 
     // Assign UMI groups, applying --min-umi-length (skipped in no-umi mode) - returns
     // Vec<MoleculeId> indexed by input position
-    let assignments = assign_umis(assigner, umis, if no_umi { None } else { min_umi_length })?;
+    let assignment = assign_umis(assigner, umis, if no_umi { None } else { min_umi_length })?;
 
     // Store MoleculeId enum in Template.mi field
     // The actual MI tag string is set during serialization with global offset
     for (i, &idx) in indices.iter().enumerate() {
         let template = &mut templates[idx];
-        template.mi = assignments[i];
+        template.mi = assignment.ids[i];
     }
 
-    Ok(())
+    Ok(assignment.too_long_to_correct)
 }
 
 /// CLI value for `--parallel-group-min-templates`.
@@ -415,19 +428,22 @@ non-identical UMIs.
 By default, with the edit, adjacency, and paired strategies, the UMIs grouped together must all be
 the same length, or the command exits with an error. UMIs are grouped together when their reads are
 at the same position and, for edit and adjacency, also have the same pair orientation, so UMIs of
-different lengths on reads with different pair orientations do not cause an error. UMIs that
-cannot be encoded as bases are not checked: single UMIs longer than 32 bases, paired UMIs with a
-half longer than 32 bases, and UMIs with a character other than A, C, G, T in either case (or
-the dash between UMI segments). If --min-umi-length=len is specified (len must be at
-least 1) then reads that have a UMI shorter than len bases will be discarded, and when comparing
-UMIs of different lengths, the first m bases will be compared, where m is the number of bases in
-the shortest UMI being compared. The UMI length is the number of bases (A, C, G, T) in the UMI;
-dashes and all other characters are not counted. When comparing, these other characters are
-removed, so the bases of a multi-segment UMI (e.g. ACG-TACGT) are compared as one sequence and the
-position of the dash is ignored. For the identity strategy, and for other strategies with
---edits=0, UMIs are first split by their first len bases and m is computed separately for each
-split. This option is not implemented for reads with UMI pairs (i.e. using the paired assigner).
-UMIs are compared case-insensitively.
+different lengths on reads with different pair orientations do not cause an error. UMIs that cannot
+be encoded as bases are not checked: single UMIs longer than 32 bases, paired UMIs with a half
+longer than 32 bases, and UMIs with a character other than A, C, G, T in either case (or the dash
+between UMI segments). These UMIs cannot be error-corrected: each is grouped only with identical
+UMIs and, for paired, is not matched with its opposite strand. When UMIs too long to encode are
+found by edit or adjacency with --edits above 0, or by paired, the run ends with a warning counting
+the templates that had one. If --min-umi-length=len is specified (len must be at least 1) then
+reads that have a UMI shorter than len bases will be discarded, and when comparing UMIs of
+different lengths, the first m bases will be compared, where m is the number of bases in the
+shortest UMI being compared. The UMI length is the number of bases (A, C, G, T) in the UMI; dashes
+and all other characters are not counted. When comparing, these other characters are removed, so
+the bases of a multi-segment UMI (e.g. ACG-TACGT) are compared as one sequence and the position of
+the dash is ignored. For the identity strategy, and for other strategies with --edits=0, UMIs are
+first split by their first len bases and m is computed separately for each split. This option is
+not implemented for reads with UMI pairs (i.e. using the paired assigner). UMIs are compared
+case-insensitively.
 
 Note: the --min-map-q parameter defaults to 1 and is directly settable on the command line.
 (Duplicate marking is not performed by this command in fgumi; it is handled by `fgumi dedup`.)
@@ -2962,9 +2978,23 @@ mod tests {
         min_umi_length: Option<usize>,
         path: AssignerPath,
     ) -> Result<BTreeSet<BTreeSet<String>>> {
+        let at_one_position: Vec<(&str, &str, i32)> =
+            umis.iter().map(|&(name, umi)| (name, umi, 100)).collect();
+        group_families_at(&at_one_position, strategy, edits, min_umi_length, path)
+    }
+
+    /// Like [`group_families`], with each template's R1 at its own position (`(name, umi,
+    /// pos)`, its mate 200 bases on); templates must be given in position order.
+    fn group_families_at(
+        umis: &[(&str, &str, i32)],
+        strategy: Strategy,
+        edits: u32,
+        min_umi_length: Option<usize>,
+        path: AssignerPath,
+    ) -> Result<BTreeSet<BTreeSet<String>>> {
         let mut records = Vec::new();
-        for (name, umi) in umis {
-            let (r1, r2) = build_test_pair(name, 0, 100, 300, 60, 60, umi);
+        for &(name, umi, pos) in umis {
+            let (r1, r2) = build_test_pair(name, 0, pos, pos + 200, 60, 60, umi);
             records.push(r1);
             records.push(r2);
         }
@@ -3011,6 +3041,83 @@ mod tests {
         let umis = [("a01", "ACGTACGT"), ("a02", "ACGTACGA")];
         let got = group_families(&umis, Strategy::Identity, 0, Some(6), path)?;
         assert_eq!(got, families("a01 | a02"));
+        Ok(())
+    }
+
+    /// A UMI over 32 bases (a half, for the paired strategy) cannot be error-corrected: it is
+    /// grouped only with identical UMIs, so its one-mismatch neighbour stays apart, and the run
+    /// ends with a warning counting the templates that had one. Strategies that group only
+    /// identical UMIs (here, `--edits 0`) lose nothing, so they do not warn.
+    #[rstest]
+    #[case::edit(Strategy::Edit, 1, "", 3)]
+    #[case::adjacency(Strategy::Adjacency, 1, "", 3)]
+    #[case::paired(Strategy::Paired, 1, "-ACGT", 3)]
+    #[case::adjacency_edits_0(Strategy::Adjacency, 0, "", 0)]
+    fn test_umis_too_long_to_correct_group_exactly_and_warn(
+        #[case] strategy: Strategy,
+        #[case] edits: u32,
+        #[case] suffix: &str,
+        #[case] expected_count: u64,
+        #[values(AssignerPath::Sequential, AssignerPath::Parallel)] path: AssignerPath,
+    ) -> Result<()> {
+        use crate::commands::common::test_log_capture::{capture_logs, captured};
+
+        let long = format!("{}{suffix}", "A".repeat(33));
+        let near = format!("{}C{suffix}", "A".repeat(32));
+        let umis = [("a01", long.as_str()), ("a02", near.as_str()), ("a03", long.as_str())];
+
+        let _session = capture_logs();
+        let got = group_families(&umis, strategy, edits, None, path)?;
+        let warnings: Vec<String> = captured()
+            .into_iter()
+            .filter(|line| line.contains("cannot be error-corrected"))
+            .collect();
+
+        let expected_warnings: Vec<String> = if expected_count == 0 {
+            Vec::new()
+        } else {
+            vec![format!(
+                "{expected_count} templates had a UMI longer than 32 bases (each half, for the \
+                 paired strategy). UMIs that long cannot be error-corrected, so each was grouped \
+                 only with identical UMIs."
+            )]
+        };
+        assert_eq!((got, warnings), (families("a01 a03 | a02"), expected_warnings));
+        Ok(())
+    }
+
+    /// The warning counts templates across every position group, not just the last one seen:
+    /// three positions, each with too-long UMIs, give one warning with their total.
+    #[rstest]
+    fn test_umis_too_long_to_correct_counted_across_position_groups(
+        #[values(AssignerPath::Sequential, AssignerPath::Parallel)] path: AssignerPath,
+    ) -> Result<()> {
+        use crate::commands::common::test_log_capture::{capture_logs, captured};
+
+        let long = "A".repeat(33);
+        let near = format!("{}C", "A".repeat(32));
+        let umis = [
+            ("a01", long.as_str(), 100),
+            ("a02", near.as_str(), 100),
+            ("b01", long.as_str(), 1000),
+            ("c01", long.as_str(), 5000),
+            ("c02", long.as_str(), 5000),
+            ("c03", "ACGTACGT", 5000),
+        ];
+
+        let _session = capture_logs();
+        let got = group_families_at(&umis, Strategy::Adjacency, 1, None, path)?;
+        let warnings: Vec<String> = captured()
+            .into_iter()
+            .filter(|line| line.contains("cannot be error-corrected"))
+            .collect();
+
+        assert_eq!(got, families("a01 | a02 | b01 | c01 c02 | c03"));
+        assert_eq!(warnings.len(), 1, "one warning for the run: {warnings:?}");
+        assert!(
+            warnings[0].starts_with("5 templates had a UMI longer than 32 bases"),
+            "{warnings:?}"
+        );
         Ok(())
     }
 

@@ -117,6 +117,9 @@ pub struct DedupCounts {
     pub unmapped_orphans: u64,
     /// Primary reads not carrying the paired flag, i.e. single-end (diagnostic)
     pub unmated_templates: u64,
+    /// Templates whose UMI was too long to error-correct, so it was grouped only with
+    /// identical UMIs (logged as a warning; not written to the metrics file)
+    pub too_long_to_correct: u64,
 }
 
 impl DedupCounts {
@@ -143,6 +146,7 @@ impl DedupCounts {
         self.unmapped_pairs += other.unmapped_pairs;
         self.unmapped_orphans += other.unmapped_orphans;
         self.unmated_templates += other.unmated_templates;
+        self.too_long_to_correct += other.too_long_to_correct;
     }
 
     /// Templates emitted untouched by `--include-unmapped` or `--include-invalid-umis`,
@@ -781,7 +785,8 @@ fn get_pair_orientation(template: &Template) -> (bool, bool) {
     (r1_positive, r2_positive)
 }
 
-/// Assign UMI groups to a subset of templates.
+/// Assign UMI groups to a subset of templates. Returns the number of templates whose UMI was
+/// too long to error-correct.
 fn assign_umi_groups_for_indices(
     templates: &mut [Template],
     indices: &[usize],
@@ -789,9 +794,9 @@ fn assign_umi_groups_for_indices(
     raw_tag: SamTag,
     min_umi_length: Option<usize>,
     no_umi: bool,
-) -> Result<()> {
+) -> Result<u64> {
     if indices.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
 
     let mut umis = Vec::with_capacity(indices.len());
@@ -835,13 +840,13 @@ fn assign_umi_groups_for_indices(
     }
 
     // Apply --min-umi-length (skipped in no-umi mode) and assign
-    let assignments = assign_umis(assigner, umis, if no_umi { None } else { min_umi_length })?;
+    let assignment = assign_umis(assigner, umis, if no_umi { None } else { min_umi_length })?;
 
     for (i, &idx) in indices.iter().enumerate() {
-        templates[idx].mi = assignments[i];
+        templates[idx].mi = assignment.ids[i];
     }
 
-    Ok(())
+    Ok(assignment.too_long_to_correct)
 }
 
 /// Whether to sub-partition a position group by strand of origin before grouping.
@@ -885,7 +890,8 @@ fn assign_umi_groups(
     raw_tag: SamTag,
     min_umi_length: Option<usize>,
     no_umi: bool,
-) -> Result<()> {
+) -> Result<u64> {
+    let mut too_long_to_correct = 0;
     if splits_by_strand_of_origin(assigner, no_umi) {
         let mut subgroups: AHashMap<(bool, bool), Vec<usize>> =
             AHashMap::with_hasher(crate::hashing::deterministic_state());
@@ -902,7 +908,7 @@ fn assign_umi_groups(
             subgroups.into_iter().collect();
         ordered_subgroups.sort_by_key(|(orientation, _)| *orientation);
         for (_orientation, indices) in &ordered_subgroups {
-            assign_umi_groups_for_indices(
+            too_long_to_correct += assign_umi_groups_for_indices(
                 templates,
                 indices,
                 assigner,
@@ -913,7 +919,7 @@ fn assign_umi_groups(
         }
     } else {
         let all_indices: Vec<usize> = (0..templates.len()).collect();
-        assign_umi_groups_for_indices(
+        too_long_to_correct += assign_umi_groups_for_indices(
             templates,
             &all_indices,
             assigner,
@@ -923,7 +929,7 @@ fn assign_umi_groups(
         )?;
     }
 
-    Ok(())
+    Ok(too_long_to_correct)
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -1137,9 +1143,10 @@ pub(crate) fn process_position_group(
     // and R1/R2 orientation for `get_pair_orientation`) and writes
     // `Template::mi`; it never calls `records_mut()` or touches the BAM bytes.
     let mut templates: Vec<Template> = filtered_templates;
-    if let Err(e) = assign_umi_groups(&mut templates, assigner, raw_tag, min_umi_length, no_umi) {
+    match assign_umi_groups(&mut templates, assigner, raw_tag, min_umi_length, no_umi) {
+        Ok(count) => dedup_counts.too_long_to_correct = count,
         // Same wording as `group`'s chain step, with the full cause chain.
-        return Err(crate::umi::assign_umi_groups_error(&e));
+        Err(e) => return Err(crate::umi::assign_umi_groups_error(&e)),
     }
 
     // Clear existing duplicate flags before re-marking. This runs *after* UMI
@@ -1353,6 +1360,10 @@ pub struct DedupOptions {
     pub include_invalid_umis: bool,
 
     /// UMI grouping strategy
+    ///
+    /// The edit, adjacency and paired strategies cannot error-correct a UMI over 32 bases
+    /// (for paired, a half over 32 bases): it is grouped only with identical UMIs, and the run
+    /// ends with a warning counting the templates that had one.
     #[arg(short = 's', long = "strategy", value_enum, default_value = "adjacency")]
     pub strategy: Strategy,
 
