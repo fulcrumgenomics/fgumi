@@ -236,7 +236,7 @@
 //!   are tagged with dual UMIs and you need strand-aware consensus calling.
 
 use ahash::AHashMap;
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use rayon::ThreadPoolBuilder;
 use rayon::prelude::*;
 use std::any::Any;
@@ -244,6 +244,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::MoleculeId;
+use crate::dash_layout::{DashLayout, encode_single_umi};
 use fgumi_dna::BitEnc;
 
 use crate::index_threshold::{DEFAULT_INDEX_THRESHOLD, IndexThreshold};
@@ -803,6 +804,69 @@ pub const MIN_UMI_LENGTH_HINT: &str = "(use --min-umi-length to truncate UMIs to
 /// Returns `"Multiple UMI lengths: {lengths} {MIN_UMI_LENGTH_HINT}"` if any length differs.
 pub fn check_uniform_single_umi_length(lengths: impl IntoIterator<Item = usize>) -> Result<()> {
     check_uniform_umi_length(lengths).map_err(|e| anyhow::anyhow!("{e} {MIN_UMI_LENGTH_HINT}"))
+}
+
+/// Assign molecules to a pool whose encodable UMIs do not share one [`DashLayout`], one
+/// layout at a time.
+///
+/// UMIs are only ever compared within a layout: with the same length and the same dash
+/// positions, their dash-delimited segments have the same lengths, so no base is compared
+/// across a segment boundary. Within a layout `BitEnc` comparison is exact, so
+/// `assign_bucket` can be the caller's ordinary single-layout path.
+///
+/// `assign_bucket` is called once per layout, in ascending layout order, and then once for
+/// the UMIs [`encode_single_umi`] rejects, if there are any. It gets the bucket's UMIs in
+/// input order and must return exactly one id per UMI, with no id also returned for another
+/// bucket.
+///
+/// # Errors
+///
+/// Returns `Multiple UMI lengths: ...` if the encodable UMIs have more than one base count,
+/// before any bucket is assigned; the first error `assign_bucket` returns; or an error if
+/// `assign_bucket` returns the wrong number of ids for a bucket, or an id it also returned for
+/// an earlier bucket.
+pub fn assign_per_layout<F>(raw_umis: &[Umi], mut assign_bucket: F) -> Result<Vec<MoleculeId>>
+where
+    F: FnMut(&[Umi]) -> Result<Vec<MoleculeId>>,
+{
+    let mut buckets: BTreeMap<DashLayout, Vec<usize>> = BTreeMap::new();
+    let mut unencodable: Vec<usize> = Vec::new();
+    let mut base_counts: BTreeSet<usize> = BTreeSet::new();
+    for (i, umi) in raw_umis.iter().enumerate() {
+        match encode_single_umi(umi).zip(DashLayout::of(umi)) {
+            Some((encoding, layout)) => {
+                base_counts.insert(encoding.len());
+                buckets.entry(layout).or_default().push(i);
+            }
+            None => unencodable.push(i),
+        }
+    }
+    check_uniform_single_umi_length(base_counts)?;
+
+    let mut ids = vec![MoleculeId::None; raw_umis.len()];
+    // Ids handed out for earlier buckets; this path runs only for mixed-layout pools.
+    let mut used: HashSet<MoleculeId> = HashSet::new();
+    let unencodable = (!unencodable.is_empty()).then_some(&unencodable);
+    for indices in buckets.values().chain(unencodable) {
+        let bucket: Vec<Umi> = indices.iter().map(|&i| raw_umis[i].clone()).collect();
+        let bucket_ids = assign_bucket(&bucket)?;
+        ensure!(
+            bucket_ids.len() == bucket.len(),
+            "assign_per_layout: got {} molecule ids for a bucket of {} UMIs",
+            bucket_ids.len(),
+            bucket.len()
+        );
+        let distinct: HashSet<MoleculeId> = bucket_ids.iter().copied().collect();
+        ensure!(
+            distinct.is_disjoint(&used),
+            "assign_per_layout: a molecule id was returned for two dash layouts"
+        );
+        used.extend(distinct);
+        for (&i, id) in indices.iter().zip(bucket_ids) {
+            ids[i] = id;
+        }
+    }
+    Ok(ids)
 }
 
 /// Build the per-input `MoleculeId` vector, resolving each raw UMI with `resolve` and falling
@@ -3436,6 +3500,116 @@ mod tests {
 
         let ids = SimpleErrorUmiAssigner::new(1).assign(&umis).expect("assign should succeed");
         assert_eq!(partition_from_ids(&umis, &ids), brute_force_components(&umis, 1));
+    }
+
+    // ==================== assign_per_layout ====================
+
+    fn umi_vec(umis: &[&str]) -> Vec<Umi> {
+        umis.iter().map(|umi| (*umi).to_string()).collect()
+    }
+
+    /// The buckets `assign_per_layout` hands its callback, in order, and the ids each input
+    /// receives. Bucket order is the derived `Ord` of [`DashLayout`] (dash mask, then length;
+    /// bit `i` of the mask is set when byte `i` is `-`), then the unencodable UMIs last.
+    #[rstest]
+    #[case::two_layouts(&["AC-GT", "ACG-T", "AC-GA"], vec![vec!["AC-GT", "AC-GA"], vec!["ACG-T"]])]
+    #[case::plain_and_dashed(
+        &["ACGT", "AC-GT", "ACGA"],
+        vec![vec!["ACGT", "ACGA"], vec!["AC-GT"]]
+    )]
+    #[case::unencodable_last(
+        &["ACGN", "ACG-T", "AC-GT"],
+        vec![vec!["AC-GT"], vec!["ACG-T"], vec!["ACGN"]]
+    )]
+    #[case::case_insensitive(&["ac-gt", "AC-GA"], vec![vec!["ac-gt", "AC-GA"]])]
+    #[case::empty_segments(&["ACGT-", "-ACGT"], vec![vec!["-ACGT"], vec!["ACGT-"]])]
+    fn test_assign_per_layout_buckets(
+        #[case] umis: &[&str],
+        #[case] expected_buckets: Vec<Vec<&str>>,
+    ) {
+        let umis = umi_vec(umis);
+        let mut buckets: Vec<Vec<Umi>> = Vec::new();
+        let mut next_id = 0u64;
+        let ids = assign_per_layout(&umis, |bucket| {
+            buckets.push(bucket.to_vec());
+            // One fresh id per bucket, so each input's id names the bucket it was in.
+            let id = MoleculeId::Single(next_id);
+            next_id += 1;
+            Ok(vec![id; bucket.len()])
+        })
+        .expect("assign");
+        let expected: Vec<Vec<Umi>> =
+            expected_buckets.iter().map(|bucket| umi_vec(bucket)).collect();
+        assert_eq!(buckets, expected);
+        for (umi, id) in umis.iter().zip(&ids) {
+            let bucket = buckets.iter().position(|b| b.contains(umi)).expect("in a bucket");
+            assert_eq!(*id, MoleculeId::Single(bucket as u64), "{umi}");
+        }
+    }
+
+    /// Encodable UMIs with more than one base count are the `Multiple UMI lengths` error, raised
+    /// before any bucket is assigned; a non-encodable UMI is not checked.
+    #[rstest]
+    #[case::dash_vs_base(
+        &["ACGT-A", "ACGTAA"],
+        "Multiple UMI lengths: 5, 6 (use --min-umi-length to truncate UMIs to a common length)"
+    )]
+    #[case::invalid_not_checked(
+        &["AAAA", "AAA", "ACGN"],
+        "Multiple UMI lengths: 3, 4 (use --min-umi-length to truncate UMIs to a common length)"
+    )]
+    fn test_assign_per_layout_rejects_mixed_base_counts(
+        #[case] umis: &[&str],
+        #[case] message: &str,
+    ) {
+        let mut calls = 0;
+        let err = assign_per_layout(&umi_vec(umis), |bucket| {
+            calls += 1;
+            Ok(vec![MoleculeId::Single(0); bucket.len()])
+        })
+        .expect_err("mixed base counts must error");
+        assert_eq!(format!("{err:#}"), message);
+        assert_eq!(calls, 0);
+    }
+
+    /// An error from the callback is returned as is.
+    #[test]
+    fn test_assign_per_layout_propagates_callback_error() {
+        let mut calls = 0;
+        let err = assign_per_layout(&umi_vec(&["AC-GT", "ACG-T"]), |bucket| {
+            calls += 1;
+            if calls == 2 {
+                anyhow::bail!("second bucket failed");
+            }
+            Ok(vec![MoleculeId::Single(0); bucket.len()])
+        })
+        .expect_err("the callback's error is returned");
+        assert_eq!(format!("{err:#}"), "second bucket failed");
+    }
+
+    /// A callback that breaks the contract (the wrong number of ids for a bucket, or an id
+    /// reused across buckets) is an error, not a silently wrong assignment.
+    #[rstest]
+    #[case::too_few_ids(
+        |bucket: &[Umi]| Ok(vec![MoleculeId::Single(0); bucket.len() - 1]),
+        "assign_per_layout: got 1 molecule ids for a bucket of 2 UMIs"
+    )]
+    #[case::too_many_ids(
+        |bucket: &[Umi]| Ok(vec![MoleculeId::Single(0); bucket.len() + 1]),
+        "assign_per_layout: got 3 molecule ids for a bucket of 2 UMIs"
+    )]
+    #[case::id_reused_across_buckets(
+        |bucket: &[Umi]| Ok(vec![MoleculeId::Single(0); bucket.len()]),
+        "assign_per_layout: a molecule id was returned for two dash layouts"
+    )]
+    fn test_assign_per_layout_rejects_a_broken_callback(
+        #[case] callback: fn(&[Umi]) -> Result<Vec<MoleculeId>>,
+        #[case] message: &str,
+    ) {
+        // The first bucket has two UMIs, so a short or long id list is caught there.
+        let err = assign_per_layout(&umi_vec(&["AC-GT", "AC-GA", "ACG-T"]), callback)
+            .expect_err("a broken callback must error");
+        assert_eq!(format!("{err:#}"), message);
     }
 
     /// Same equivalence above the real threshold, on a group large enough that

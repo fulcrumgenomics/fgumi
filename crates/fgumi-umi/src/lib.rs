@@ -8,6 +8,7 @@
 //! - UMI grouping and family analysis
 
 pub mod assigner;
+pub mod dash_layout;
 pub(crate) mod hashing;
 pub mod index_threshold;
 
