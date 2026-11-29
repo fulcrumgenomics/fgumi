@@ -192,6 +192,16 @@ impl LivenessCounter {
         ThreadScope { previous: EXTERNAL_WAITS.with(|g| g.replace(gauge)) }
     }
 
+    /// [`Self::enter_thread`] for tests outside the crate: lets a downstream
+    /// step test observe the external waits its dispatch claims. Production
+    /// threads enter only through the worker loop.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    #[must_use = "the gauge is uninstalled when the scope is dropped"]
+    pub fn enter_thread_for_test(&self) -> impl Drop {
+        self.enter_thread()
+    }
+
     /// Number of [`external_wait`] calls currently blocked on this pipeline's
     /// threads. Read by the monitor once per poll.
     #[must_use]

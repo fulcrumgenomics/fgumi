@@ -281,6 +281,21 @@ struct StartupWait {
     claim: Option<ExternalWaitClaim>,
 }
 
+/// Records a reader-thread panic as the root cause. Without it a panic is seen
+/// only by joining the reader in `finalize`, which a successful drain enters
+/// only once the aligner has exited; an aligner that never exits would then
+/// hold the step until cancelled. Recorded, the panic is reported by the next
+/// dispatch and `Drop` tears the aligner down.
+struct ReaderPanicGuard(Arc<SharedState>);
+
+impl Drop for ReaderPanicGuard {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.record_error(io::Error::other("align-and-merge reader thread panicked"));
+        }
+    }
+}
+
 /// See [`SharedState`].
 #[derive(Default)]
 struct ErrorSlot {
@@ -456,6 +471,9 @@ pub(crate) struct SubprocessAlignStep {
     shared: Arc<SharedState>,
     /// Startup deadline is measured from spawn, not from the first dispatch.
     started_at: std::time::Instant,
+    /// Held while the drain waits for an aligner that closed its stdout to
+    /// exit, so the deadlock monitor counts it as an external wait.
+    exit_wait: Option<ExternalWaitClaim>,
 
     /// Held slot for a batch that was popped from `ctx.input` but
     /// couldn't be `try_send`'d to `in_chan` (writer thread is slow).
@@ -556,6 +574,9 @@ impl SubprocessAlignStep {
                     // instead of hanging (and `Drop`'s `writer_thread.join()`
                     // cannot deadlock on a panicked reader).
                     let _consumer_gone = ConsumerGoneGuard(&gate);
+                    // Declared after `_consumer_gone` so a panic is recorded
+                    // before the writer is released to record a cascade.
+                    let _panic = ReaderPanicGuard(Arc::clone(&shared));
                     reader_loop(token_rx, out_tx, aligner_stdout, cfg, shared, &gate)
                 })
                 .map_err(|e| {
@@ -574,6 +595,7 @@ impl SubprocessAlignStep {
             reader_thread: Some(reader_thread),
             shared,
             started_at,
+            exit_wait: None,
             held_in: HeldSlot::new(),
             held_out: HeldSlot::new(),
             name: "SubprocessAlign",
@@ -1670,14 +1692,49 @@ impl SubprocessAlignStep {
                     }
                 }
             }
-            // out_rx fully drained, reader finished, held_out empty → done.
-            return self.finalize();
+            // out_rx fully drained, reader finished, held_out empty → done
+            // once the aligner has exited.
+            return self.finalize_once_exited();
         }
         Ok(outcome(did_work))
     }
 }
 
 impl SubprocessAlignStep {
+    /// Finalize a successful drain once the aligner's wrapper has exited, else
+    /// return `NoProgress`. An aligner can close its stdout and keep running (a
+    /// wrapper doing more work, a misbehaving custom command); `finalize` must
+    /// not wait on it inside a dispatch, where a cancellation could never reach
+    /// it. Polling instead lets a cancelled run drop the step, and `Drop` tears
+    /// the process group down. The wait is on the outside world, so it is
+    /// counted as an external wait for the deadlock monitor, through
+    /// `finalize`'s bounded stderr-relay join. A failed exit probe is returned
+    /// as the step's error (`Drop` then tears the group down) rather than
+    /// falling back to a blocking wait.
+    fn finalize_once_exited(&mut self) -> io::Result<StepOutcome> {
+        if let Some(aligner) = self.aligner.as_mut() {
+            match aligner.probe_exit() {
+                Ok(true) => {}
+                Ok(false) => {
+                    if self.exit_wait.is_none() {
+                        self.exit_wait = ExternalWaitClaim::begin();
+                    }
+                    return Ok(StepOutcome::NoProgress);
+                }
+                Err(e) => {
+                    self.exit_wait = None;
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("failed to check whether the aligner exited: {e}"),
+                    ));
+                }
+            }
+        }
+        let result = self.finalize();
+        self.exit_wait = None;
+        result
+    }
+
     /// The writer thread exited while input remained. A root-cause error it (or
     /// the reader) recorded is returned at once. A cascade error alone (a
     /// broken pipe to the aligner's stdin, or the reader no longer taking
@@ -1706,14 +1763,18 @@ impl SubprocessAlignStep {
     /// once both I/O threads, child, and stderr relay have finished. A successful
     /// drain requires `out_rx` and `held_out` to be empty; the cascade path always
     /// fails, so any buffered output is discarded.
-    /// Joins the writer + reader daemons, waits for the aligner
-    /// subprocess, and surfaces the error [`rank_align_errors`] puts first (the
-    /// reader's, with the aligner's exit after it; else the aligner's exit;
-    /// else the writer's), with the `error_slot` as fallback. A reader error
+    ///
+    /// Joins the writer + reader daemons, collects the aligner's exit, and
+    /// surfaces the error [`rank_align_errors`] puts first (the reader's, with
+    /// the aligner's exit after it; else the aligner's exit; else the
+    /// writer's), with the `error_slot` as fallback. A reader error (or panic)
     /// usually never gets here: `try_run` returns it as soon as it is recorded.
-    /// Returns
-    /// `StepOutcome::Finished`. Both callers guarantee that the I/O threads have
-    /// finished. Direct failure cleanup also tears down the aligner before
+    /// Returns `StepOutcome::Finished`.
+    ///
+    /// Both callers guarantee that the I/O threads have finished, and that the
+    /// aligner's wrapper has exited (the cascade path, that the aligner and its
+    /// stderr relay are finished), so the wait for its status does not block;
+    /// the stderr-relay join is bounded by `STDERR_DRAIN_GRACE`. Direct failure cleanup also tears down the aligner before
     /// joining a potentially blocked writer, bounding or skipping that join.
     fn finalize(&mut self) -> io::Result<StepOutcome> {
         let writer_handle =
@@ -2613,6 +2674,76 @@ mod tests {
         }
     }
 
+    /// An aligner that closes its stdout and keeps running must not block
+    /// dispatch: the step polls the child's exit (returning `NoProgress`, so a
+    /// cancellation can drop the step and tear the group down), counts that
+    /// wait as external for the deadlock monitor, and finishes once the child
+    /// exits.
+    #[test]
+    fn successful_drain_polls_a_live_child_instead_of_waiting() {
+        use crate::pipeline::core::LivenessCounter;
+        use crate::pipeline::core::testing::StepProbe;
+
+        let mut step = SubprocessAlignStep::new(
+            make_test_cfg(),
+            "printf '@HD\\tVN:1.6\\n'; exec 1>&-; exec sleep 2",
+        )
+        .expect("spawn header-only aligner");
+        drop(step.in_tx.take());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !step.reader_thread.as_ref().expect("reader").is_finished()
+            || !step.writer_thread.as_ref().expect("writer").is_finished()
+        {
+            assert!(Instant::now() < deadline, "I/O threads must finish before the child exits");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let liveness = LivenessCounter::new(1);
+        let _scope = liveness.enter_thread_for_test();
+        let probe = StepProbe::new(&step);
+        probe.close_input();
+        let start = Instant::now();
+        let result = probe.try_run(&mut step);
+        assert!(start.elapsed() < Duration::from_secs(1), "dispatch must not wait on the child");
+        assert_eq!(result.expect("pending exit"), StepOutcome::NoProgress);
+        assert!(step.aligner.is_some(), "the step keeps the child so Drop can tear it down");
+        assert_eq!(liveness.external_waits(), 1, "the wait for the exit is external");
+        assert_eq!(probe.try_run(&mut step).expect("still pending"), StepOutcome::NoProgress);
+        assert_eq!(liveness.external_waits(), 1, "one claim, however many polls");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match probe.try_run(&mut step).expect("clean exit") {
+                StepOutcome::Finished => break,
+                StepOutcome::NoProgress => {}
+                other => panic!("unexpected outcome {other:?}"),
+            }
+            assert!(Instant::now() < deadline, "the step must finish once the child exits");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(step.aligner.is_none(), "finalize collected the child's exit");
+        assert_eq!(liveness.external_waits(), 0, "the claim ends with the wait");
+    }
+
+    /// A reader panic is recorded as the root cause, so the drain gate reports
+    /// it instead of waiting for an aligner that may never exit.
+    #[test]
+    fn reader_panic_guard_records_the_root_cause() {
+        let shared = Arc::new(SharedState::new());
+        let guard_shared = Arc::clone(&shared);
+        let result = thread::spawn(move || {
+            let _panic = ReaderPanicGuard(guard_shared);
+            panic!("reader failure");
+        })
+        .join();
+        assert!(result.is_err(), "the thread panicked");
+        let err = shared.take_root_cause().expect("the panic is the root cause");
+        assert_eq!(err.to_string(), "align-and-merge reader thread panicked");
+
+        let shared = Arc::new(SharedState::new());
+        drop(ReaderPanicGuard(Arc::clone(&shared)));
+        assert!(shared.take_root_cause().is_none(), "a normal exit records nothing");
+    }
+
     /// A closed stdin fails after token publication for FASTQ, or before it
     /// for the SAM header. Either failure is a cascade, so a later reader root wins.
     #[rstest::rstest]
@@ -2919,6 +3050,7 @@ mod tests {
             reader_thread: Some(reader),
             shared: Arc::new(SharedState::new()),
             started_at: std::time::Instant::now(),
+            exit_wait: None,
             held_in: HeldSlot::new(),
             held_out: HeldSlot::new(),
             name: "SubprocessAlign",
@@ -3087,6 +3219,7 @@ mod tests {
             reader_thread: Some(daemon(reader, "reader")),
             shared: Arc::new(SharedState::new()),
             started_at: std::time::Instant::now(),
+            exit_wait: None,
             held_in: HeldSlot::new(),
             held_out: HeldSlot::new(),
             name: "SubprocessAlign",
@@ -3230,6 +3363,7 @@ mod tests {
             reader_thread: Some(thread::spawn(|| Err(io::Error::other("reader failure")))),
             shared: Arc::new(SharedState::new()),
             started_at: std::time::Instant::now(),
+            exit_wait: None,
             held_in: HeldSlot::new(),
             held_out: HeldSlot::new(),
             name: "SubprocessAlign",
