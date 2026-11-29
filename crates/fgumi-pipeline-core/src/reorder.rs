@@ -187,8 +187,9 @@ pub struct ReorderStage<T: Send + HeapSize + 'static> {
 /// Unbounded sentinel for [`ReorderStage::max_overflow_bytes`].
 const REORDER_OVERFLOW_UNBOUNDED: u64 = u64::MAX;
 
-/// Type-erased setter for a [`ReorderStage`]'s overflow cap, so the runtime
-/// can size it without naming the branch's item type `T`. The framework
+/// Type-erased handle to a [`ReorderStage`]'s overflow stash, so the runtime can
+/// size its cap, and the deadlock monitor read what it holds, without naming the
+/// branch's item type `T`. The framework
 /// collects one per ordered byte-bounded branch and sets the cap in
 /// `apply_initial_queue_budget` (before any worker spawns). Kept separate
 /// from `BoundedQueueHandle` (the transport-resize handle) so existing
@@ -202,6 +203,15 @@ pub trait ReorderCapHandle: Send + Sync {
     /// real wedge (work stuck) from upstream starvation (everything empty); the
     /// cap-enforcement tests use it to observe stash growth.
     fn current_buffer_bytes(&self) -> u64;
+
+    /// Whether the overflow stash holds any item. Differs from
+    /// `current_buffer_bytes() > 0` for items whose `heap_size()` is 0; the
+    /// deadlock monitor asks this when the queues report no bytes. The default
+    /// falls back to the byte count, so an implementation that can hold
+    /// zero-heap items should override it.
+    fn holds_buffered_items(&self) -> bool {
+        self.current_buffer_bytes() > 0
+    }
 }
 
 impl<T: Send + HeapSize + 'static> ReorderCapHandle for ReorderStage<T> {
@@ -214,6 +224,10 @@ impl<T: Send + HeapSize + 'static> ReorderCapHandle for ReorderStage<T> {
 
     fn current_buffer_bytes(&self) -> u64 {
         self.state.lock().buffer_bytes
+    }
+
+    fn holds_buffered_items(&self) -> bool {
+        self.has_buffered_items()
     }
 }
 
@@ -598,9 +612,10 @@ impl<T: Send + HeapSize + 'static> ReorderStage<T> {
 
     /// Whether the reorder buffer holds any item (in order or not). With
     /// [`Self::is_empty`] true this means "reorder-blocked": later ordinals
-    /// wait for a missing earlier one. Takes the state lock; its only caller
-    /// (`BranchInputHandle::note_empty_poll`) reaches it only on an
-    /// instrumented edge.
+    /// wait for a missing earlier one. Takes the state lock. Two callers:
+    /// `BranchInputHandle::note_empty_poll`, only on an instrumented edge, and
+    /// the deadlock monitor (through `ReorderCapHandle::holds_buffered_items`),
+    /// once per poll and only when no bytes are in flight.
     #[must_use]
     pub(crate) fn has_buffered_items(&self) -> bool {
         !self.state.lock().buffer.is_empty()

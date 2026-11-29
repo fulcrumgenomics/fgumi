@@ -41,16 +41,10 @@
 //! 2. **Producer left items queued.** A header-blocked consumer pops
 //!    nothing, so `is_drained()` (which is `drained && empty`) stays
 //!    false and backstop 1 is unreachable — but those stranded items are
-//!    in flight, so the deadlock monitor sees non-zero `in_flight_bytes`,
-//!    classifies the run `Wedged` past the fatal timeout, and fails it
-//!    with `PipelineError::TimedOut`.
-//!
-//! Backstop 2 depends on the stranded items carrying real heap bytes:
-//! queue accounting is `HeapSize::heap_size()`-only, so a zero-heap item
-//! type leaves `in_flight_bytes` at 0, which classifies as `Starving` and
-//! resets the stall clock forever. That gap is general to the monitor
-//! rather than specific to headers; see the `in_flight_bytes` docs in
-//! `builder.rs`.
+//!    in flight, so the deadlock monitor sees them (as bytes, or as
+//!    queued items when their `heap_size()` is 0), classifies the run
+//!    `Wedged` past the fatal timeout, and fails it with
+//!    `PipelineError::TimedOut`.
 //!
 //! ### Consumer-side contract
 //!
@@ -292,7 +286,8 @@ mod tests {
 
         /// Item with a real heap payload, so a `ByteBounded` transport holding
         /// one reports non-zero `current_bytes` (the queue's accounting is
-        /// `heap_size()`-only — `size_of::<T>()` is not counted).
+        /// `heap_size()`-only — `size_of::<T>()` is not counted). With an empty
+        /// payload it reports zero, which the monitor sees as a queued item.
         pub struct Block {
             pub payload: Vec<u8>,
         }
@@ -331,8 +326,8 @@ mod tests {
                 self.remaining -= 1;
                 // Asserted, not discarded: backstop 2's whole premise is that
                 // these items are stranded IN the queue. A silently dropped push
-                // would leave `in_flight_bytes` at 0 and the test would pass for
-                // the wrong reason. Budgets below always admit every block.
+                // would leave nothing in flight and the test would pass for the
+                // wrong reason. Budgets below always admit every block.
                 ctx.outputs
                     .push(Block { payload: vec![0u8; self.block_bytes] })
                     .map_err(|_| io::Error::other("orphan test budget must admit every block"))?;
@@ -426,15 +421,19 @@ mod tests {
     /// (the blocked sink never consumes), so `is_drained()` stays false forever
     /// and the drained arm above can never fire. The deadlock monitor is what
     /// catches this: the stranded items are in flight on a `ByteBounded` edge,
-    /// so `in_flight_bytes` is non-zero, `classify_stall` returns `Wedged` past
-    /// the fatal timeout, and the run fails with `PipelineError::TimedOut`.
+    /// so the monitor sees them in flight (as bytes, or as held items when their
+    /// `heap_size()` is 0), `classify_stall` returns `Wedged` past the fatal
+    /// timeout, and the run fails with `PipelineError::TimedOut`.
     ///
-    /// The item must carry real heap bytes for that to hold — queue accounting
-    /// is `heap_size()`-only, so a zero-heap item type would leave
-    /// `in_flight_bytes` at 0, yielding `Starving`, which resets the stall clock
-    /// on every poll and leaves the wedge uncatchable.
-    #[test]
-    fn orphaned_setter_with_inflight_bytes_is_caught_by_the_deadlock_monitor() {
+    /// The `zero_heap_items` case (`block_bytes: 0`, an empty payload with no
+    /// capacity) holds no bytes at all: before issue #707's fix the queue
+    /// reported nothing in flight and the run hung.
+    #[rstest::rstest]
+    #[case::heap_bytes(4096)]
+    #[case::zero_heap_items(0)]
+    fn orphaned_setter_with_stranded_items_is_caught_by_the_deadlock_monitor(
+        #[case] block_bytes: usize,
+    ) {
         use std::sync::mpsc;
         use std::time::Duration;
 
@@ -450,7 +449,7 @@ mod tests {
             builder
                 .chain(orphan::OrphanedSetter {
                     remaining: 4,
-                    block_bytes: 4096,
+                    block_bytes,
                     spec: QueueSpec::ByteBounded { limit_bytes: 1 << 20 },
                     _handle: for_run.clone(),
                 })

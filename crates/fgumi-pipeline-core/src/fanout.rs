@@ -278,6 +278,10 @@ impl<R: HeapSize + Send + 'static> SideChannel for OrderedInbox<R> {
         Self::in_flight_bytes(self)
     }
 
+    fn holds_items(&self) -> bool {
+        Self::in_flight_bytes(self) > 0 || self.pending() > 0
+    }
+
     fn describe(&self) -> String {
         let s = self.state.lock();
         format!("inbox(next={}, pending={})", s.next, s.pending.len())
@@ -335,14 +339,14 @@ impl<R> Dispatched<R> {
 ///
 /// # Obligations
 ///
-/// The deadlock monitor sees fan-out work only through byte counts, so an
-/// implementation must keep it visible:
+/// Fan-out work is budgeted by byte counts, so an implementation must keep it
+/// visible to them:
 ///
 /// - A job and its [`Self::Output`] must report a non-zero
-///   [`HeapSize::heap_size`]. A queued job with a zero size is invisible to
-///   the job edge's budget and to the monitor's in-flight probe, and so is a
-///   delivered result to the inbox gauge; a stall on either then classifies as
-///   `Starving` instead of `Stalled`/`Wedged`.
+///   [`HeapSize::heap_size`]. A queued job with a zero size is free against
+///   the job edge's budget, and a delivered result with a zero size against
+///   the inbox gauge, so neither bound holds. (The deadlock monitor still sees
+///   such work, as held items, but the budgets do not.)
 /// - A blocking read (a `pread`, a file or pipe read) inside
 ///   [`Self::run_slice`] must be wrapped in [`crate::liveness::external_wait`],
 ///   so a slow device reads as an external wait, not a wedge.

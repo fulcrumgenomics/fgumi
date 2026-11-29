@@ -323,6 +323,14 @@ pub trait SideChannel: Send + Sync {
     /// Bytes currently held by this channel.
     fn in_flight_bytes(&self) -> u64;
 
+    /// Whether this channel holds any work. The deadlock monitor asks this when
+    /// nothing reports bytes, so work whose `heap_size()` is 0 is not mistaken
+    /// for idle. The default falls back to the byte count; a channel that can
+    /// hold zero-heap work should override it.
+    fn holds_items(&self) -> bool {
+        self.in_flight_bytes() > 0
+    }
+
     /// A short human-readable description, printed in the stall snapshot.
     fn describe(&self) -> String;
 }

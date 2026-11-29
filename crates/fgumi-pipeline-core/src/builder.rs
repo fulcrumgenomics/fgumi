@@ -287,8 +287,9 @@ impl Default for PipelineConfig {
             // What still blocks flipping this to `DEFAULT_DEADLOCK_TIMEOUT_SECS`
             // is `PipelineError::MonitorBlindTransport`: an armed monitor
             // *rejects* any chain with a non-`ByteBounded` edge, because its
-            // stall verdict distinguishes "idle" from "wedged" by counting bytes
-            // in flight and cannot see an `Unbounded` or `CountBounded` queue.
+            // stall verdict distinguishes "idle" from "wedged" by what the
+            // byte-bounded edges hold and cannot see an `Unbounded` or
+            // `CountBounded` queue.
             // `Process2` uses `CountBounded`, so defaulting this on would fail
             // those chains outright rather than merely watching them. Teaching
             // the verdict to handle byte-blind edges is its own change.
@@ -1527,7 +1528,7 @@ impl Pipeline {
         scheduler.bind(&contexts.bounded_queues);
 
         // 2-pre-monitor invariant: if the deadlock monitor will be armed, every
-        // output transport must be ByteBounded so `in_flight_bytes` can see a
+        // output transport must be ByteBounded so `in_flight` can see a
         // wedge on it. A CountBounded/Unbounded edge is invisible to the probe
         // and would silently disable fail-fast on that edge. Checked here in
         // every build (not debug-only — it returns a real `PipelineError`) while
@@ -1540,7 +1541,7 @@ impl Pipeline {
         // or not a stats handle is attached. Gating this on `stats.is_some()`
         // too — as it was when liveness was read out of `PipelineStats` — would
         // let an armed, stats-less run start on a blind edge, where
-        // `in_flight_bytes` reports 0, `classify_stall` reads that as
+        // `in_flight` reports nothing held, `classify_stall` reads that as
         // `Starving`, and the stall clock resets on every poll, so the wedge
         // never reaches the fatal timeout. The arming condition here must track
         // the one at the monitor spawn below.
@@ -2319,11 +2320,11 @@ pub const DEFAULT_DEADLOCK_TIMEOUT_SECS: u64 = 60;
 
 const DEADLOCK_FATAL_MULTIPLE: u64 = 6;
 
-/// Total bytes currently held across the **byte-bounded** transport queues and
-/// their reorder overflow stashes. Non-zero means work is stuck on a byte-bounded
-/// edge; zero means those edges are idle (e.g. waiting on a slow upstream pipe).
-/// This is the signal that distinguishes a real wedge from upstream starvation
-/// on byte-bounded edges.
+/// Total bytes currently held across the **byte-bounded** transport queues,
+/// their reorder overflow stashes and the side channels. Non-zero means work is
+/// stuck on a byte-bounded edge. Zero alone does not mean idle: items whose
+/// `heap_size()` is 0 hold no bytes, so the monitor's wedge-versus-starvation
+/// signal is [`in_flight`], which also asks whether any item is held.
 ///
 /// LIMITATION: only `ByteBounded` branches register a queue handle (see
 /// `build_chain_contexts_inner`), so a `CountBounded`/`Unbounded` transport — and
@@ -2343,22 +2344,12 @@ const DEADLOCK_FATAL_MULTIPLE: u64 = 6;
 /// verdict. Extending the probe to count-based queues for full defense-in-depth
 /// is tracked separately.
 ///
-/// SECOND LIMITATION: byte accounting is `T::heap_size()`-only —
-/// `ByteBoundedQueue` never counts `size_of::<T>()` — so a `ByteBounded` edge
-/// holding items whose `heap_size()` is 0 also reports zero here, however many
-/// are queued. A wedge stranding only such items therefore classifies as
-/// [`StallVerdict::Starving`], which resets the stall clock on every poll, so
-/// `deadlock_timeout_secs` can never fail it. Most production item types
-/// (record batches, BGZF blocks) carry real heap payloads, but at least one does
-/// not: `InflatedBlock` (the arena-ingest completion token, whose payload lives
-/// in the shared arena rather than on its own heap) reports `heap_size() == 0` by
-/// design, so a `ByteBounded` edge carrying only inflated-block tokens is
-/// invisible to this probe. That edge is **not** wired into a monitored
-/// production chain today (the arena front is exercised only by its own
-/// tests/benches). Before it is, close the gap at the source — give
-/// `InflatedBlock` a `size_of::<Self>()` base (as the sort control events already
-/// do) — or have the monitor consult queue *occupancy*, not just bytes, on the
-/// starvation branch. Until then this remains a latent, unreachable gap.
+/// Byte accounting is `T::heap_size()`-only (`ByteBoundedQueue` never counts
+/// `size_of::<T>()`), so an edge holding items whose `heap_size()` is 0 reports
+/// zero here however many are queued: `InflatedBlock`, the sort's arena-ingest
+/// token, is one. The monitor therefore does not read zero bytes as idle on its
+/// own; [`in_flight`] also asks whether any byte-bounded queue, reorder stash or
+/// side channel holds an item (issue #707).
 fn in_flight_bytes(contexts: &crate::runtime::contexts::ChainContexts) -> u64 {
     contexts
         .bounded_queues
@@ -2371,13 +2362,64 @@ fn in_flight_bytes(contexts: &crate::runtime::contexts::ChainContexts) -> u64 {
         + contexts.side_channels.iter().map(|c| c.in_flight_bytes()).sum::<u64>()
 }
 
+/// What the deadlock monitor found held in the pipeline at one poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InFlight {
+    /// Nothing held: no bytes and no items.
+    Idle,
+    /// This many bytes held (never zero; see [`in_flight_bytes`]).
+    Bytes(u64),
+    /// No bytes, but a byte-bounded queue, reorder stash or side channel holds
+    /// items whose `heap_size()` is 0.
+    ZeroHeapItems,
+}
+
+impl InFlight {
+    /// `bytes` held: [`InFlight::Bytes`], or [`InFlight::Idle`] for zero.
+    #[cfg(test)]
+    const fn bytes(bytes: u64) -> Self {
+        if bytes == 0 { Self::Idle } else { Self::Bytes(bytes) }
+    }
+
+    /// Nothing held: no bytes and no items.
+    const fn is_empty(self) -> bool {
+        matches!(self, Self::Idle)
+    }
+}
+
+impl std::fmt::Display for InFlight {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Idle => f.write_str("0 bytes"),
+            Self::Bytes(bytes) => write!(f, "{bytes} bytes"),
+            Self::ZeroHeapItems => f.write_str("items holding no heap bytes"),
+        }
+    }
+}
+
+/// What is held across the byte-bounded queues, their reorder stashes and the
+/// side channels: the deadlock monitor's wedge-versus-starvation signal. Asks
+/// whether any of them holds an item only when no bytes are held, so while
+/// bytes are in flight the poll costs only the byte sum, with no second pass
+/// over the queues, stashes and side channels.
+fn in_flight(contexts: &crate::runtime::contexts::ChainContexts) -> InFlight {
+    let bytes = in_flight_bytes(contexts);
+    if bytes > 0 {
+        return InFlight::Bytes(bytes);
+    }
+    let holds_items = contexts.bounded_queues.iter().any(|rq| {
+        rq.handle.holds_items() || rq.reorder_cap.as_ref().is_some_and(|r| r.holds_buffered_items())
+    }) || contexts.side_channels.iter().any(|c| c.holds_items());
+    if holds_items { InFlight::ZeroHeapItems } else { InFlight::Idle }
+}
+
 /// Return the first `(step_name, QueueSpec)` whose output transport is invisible
-/// to the deadlock monitor's [`in_flight_bytes`] probe — i.e. a `CountBounded`
+/// to the deadlock monitor's [`in_flight`] probe — i.e. a `CountBounded`
 /// or `Unbounded` branch, which registers no byte-probe handle. `None` means
 /// every output transport is monitor-visible (`ByteBounded`).
 ///
 /// Used by [`ensure_monitor_visible_transports`] to pin the "no production edge
-/// is monitor-blind" invariant the [`in_flight_bytes`] doc relies on. Iterates
+/// is monitor-blind" invariant the [`in_flight`] probe relies on. Iterates
 /// every branch the graph declares for each step (`0..branch_count`) rather than
 /// just the explicit `output_queues` entries: a step may declare fewer specs than
 /// it has branches, and `dag()`/context-building resolve those missing branches
@@ -2405,7 +2447,7 @@ fn first_monitor_blind_transport(
 }
 
 /// Invariant check (run only when the deadlock monitor is armed): every
-/// production output transport must be `ByteBounded` so the [`in_flight_bytes`]
+/// production output transport must be `ByteBounded` so the [`in_flight`]
 /// probe can see a wedge on it. A `CountBounded`/`Unbounded` edge would be
 /// invisible to the monitor, silently disabling fail-fast on that edge — exactly
 /// the blind spot this guard exists to catch. The framework still permits
@@ -2433,7 +2475,7 @@ fn ensure_monitor_visible_transports(
 /// Background deadlock monitor body. Polls `stats` every `poll_interval`,
 /// tracking the cumulative `progress + finished` counter across all steps.
 ///
-/// On a stall (no advance), it consults [`in_flight_bytes`] to tell a real
+/// On a stall (no advance), it consults [`in_flight`] to tell a real
 /// wedge from upstream starvation (mirrors legacy `check_deadlock_and_restore`):
 ///   - idle with nothing in flight → starvation, reset the clock, keep watching;
 ///   - a step blocked on I/O outside the pipeline ([`crate::liveness::external_wait`])
@@ -2470,7 +2512,7 @@ fn run_deadlock_monitor(
         let now_total = liveness.total();
         let progressed = now_total != mon_state.last_total;
         let stall_secs = now.duration_since(mon_state.stall_start).as_secs();
-        let stuck = in_flight_bytes(contexts);
+        let stuck = in_flight(contexts);
         let verdict = classify_stall(
             progressed,
             stall_secs,
@@ -2546,7 +2588,7 @@ fn apply_stall_verdict(
     now: std::time::Instant,
     now_total: u64,
     stall_secs: u64,
-    stuck: u64,
+    stuck: InFlight,
     warn_timeout: std::time::Duration,
     // Optional: the monitor no longer requires instrumentation to run, so an
     // uninstrumented run still reports the stall — just without the per-step
@@ -2587,7 +2629,7 @@ fn apply_stall_verdict(
                 && mon_state.last_warn.is_none_or(|w| now.duration_since(w) >= warn_timeout)
             {
                 log::warn!(
-                    "Pipeline waiting on external I/O for {}s with {stuck} bytes in flight: \
+                    "Pipeline waiting on external I/O for {}s with {stuck} in flight: \
                      a step is blocked reading or writing a pipe or file (a slow reader \
                      downstream, a slow writer upstream, or a slow filesystem). Not a \
                      deadlock; the run continues when the I/O completes.",
@@ -2602,8 +2644,8 @@ fn apply_stall_verdict(
             // diagnostics without spamming every poll.
             if mon_state.last_warn.is_none_or(|w| now.duration_since(w) >= warn_timeout) {
                 log::warn!(
-                    "Pipeline stall: no progress for {stall_secs}s with {stuck} bytes \
-                     still in flight. Snapshot follows."
+                    "Pipeline stall: no progress for {stall_secs}s with {stuck} still in \
+                     flight. Snapshot follows."
                 );
                 for line in stall_snapshot_lines(stats, side_channels) {
                     log::warn!("{line}");
@@ -2613,8 +2655,8 @@ fn apply_stall_verdict(
         }
         StallVerdict::Wedged => {
             log::error!(
-                "Pipeline deadlock: no progress for {stall_secs}s with {stuck} bytes \
-                 stuck in flight; failing the pipeline. Snapshot follows."
+                "Pipeline deadlock: no progress for {stall_secs}s with {stuck} stuck in \
+                 flight; failing the pipeline. Snapshot follows."
             );
             for line in stall_snapshot_lines(stats, side_channels) {
                 log::error!("{line}");
@@ -2735,8 +2777,8 @@ enum StallVerdict {
 /// - `progressed`: did the global progress counter advance since the last poll?
 /// - `stall_secs`: how long progress has been flat (0 if it just advanced).
 /// - `warn_secs` / `fatal_secs`: the warn and fatal stall thresholds.
-/// - `in_flight_bytes`: bytes currently held across transport queues **and**
-///   reorder buffers.
+/// - `in_flight`: what is held across transport queues **and** reorder buffers
+///   (see [`in_flight`]); bytes, or items that hold no heap bytes.
 /// - `waiting_externally`: is any step blocked on I/O outside the pipeline
 ///   (see [`crate::liveness::external_wait`])?
 ///
@@ -2752,13 +2794,13 @@ fn classify_stall(
     stall_secs: u64,
     warn_secs: u64,
     fatal_secs: u64,
-    in_flight_bytes: u64,
+    in_flight: InFlight,
     waiting_externally: bool,
 ) -> StallVerdict {
     if progressed {
         return StallVerdict::Progressing;
     }
-    if in_flight_bytes == 0 {
+    if in_flight.is_empty() {
         return StallVerdict::Starving;
     }
     if waiting_externally {
@@ -5848,7 +5890,10 @@ mod tests {
     fn classify_stall_progress_is_healthy() {
         // Any advance in the global progress counter clears the stall,
         // regardless of how long the prior stall was or what is in flight.
-        assert_eq!(classify_stall(true, 999, 10, 60, 1_000_000, false), StallVerdict::Progressing);
+        assert_eq!(
+            classify_stall(true, 999, 10, 60, InFlight::bytes(1_000_000), false),
+            StallVerdict::Progressing
+        );
     }
 
     #[test]
@@ -5856,39 +5901,153 @@ mod tests {
         // No progress, but nothing is stuck anywhere: the pipeline is idle
         // waiting on a slow upstream (e.g. a stdin pipe). Never fatal — mirrors
         // legacy `check_deadlock_and_restore`'s starvation guard.
-        assert_eq!(classify_stall(false, 120, 10, 60, 0, false), StallVerdict::Starving);
+        assert_eq!(
+            classify_stall(false, 120, 10, 60, InFlight::bytes(0), false),
+            StallVerdict::Starving
+        );
     }
 
-    /// The `in_flight_bytes` probe is blind to queued items whose `heap_size()`
-    /// is 0, because `ByteBoundedQueue` accounts `T::heap_size()` only and never
-    /// `size_of::<T>()`. A `ByteBounded` edge can therefore hold items and still
-    /// report zero bytes — which `classify_stall` reads as `Starving`, resetting
-    /// the stall clock on every poll so `deadlock_timeout_secs` never fires.
-    ///
-    /// This pins the accounting limitation documented on `in_flight_bytes`, so a
-    /// future change that starts counting `size_of::<T>()` (closing the blind
-    /// spot) fails here and prompts the doc to be updated with it.
-    #[test]
-    fn byte_bounded_queue_of_zero_heap_items_reports_no_bytes_in_flight() {
+    /// One byte-bounded branch for [`contexts_with_queues`]: its transport, and its
+    /// reorder stash if the branch is ordered.
+    type TestBranch = (
+        Arc<dyn crate::queues::BoundedQueueHandle>,
+        Option<Arc<dyn crate::reorder::ReorderCapHandle>>,
+    );
+
+    /// A context registering each `(queue, reorder stash)` pair as a byte-bounded
+    /// branch, plus `side_channels`.
+    fn contexts_with_queues(
+        queues: Vec<TestBranch>,
+        side_channels: Vec<Arc<dyn crate::SideChannel>>,
+    ) -> crate::runtime::contexts::ChainContexts {
+        use crate::runtime::contexts::{ChainContexts, RegisteredQueue};
+        use crate::topology::{BranchIdx, StepIdx};
+        let bounded_queues = queues
+            .into_iter()
+            .enumerate()
+            .map(|(i, (handle, reorder_cap))| RegisteredQueue {
+                producer_step_name: "test",
+                producer_step: StepIdx(i),
+                branch: BranchIdx(0),
+                handle,
+                reorder_cap,
+                budgeted: true,
+            })
+            .collect();
+        ChainContexts {
+            inputs: vec![],
+            outputs: vec![],
+            bounded_queues,
+            holder_only_queues: vec![],
+            edges: vec![],
+            step_counters: vec![],
+            side_channels,
+        }
+    }
+
+    /// Issue #707: `ByteBoundedQueue` accounts `T::heap_size()` only, so a queue of
+    /// items whose `heap_size()` is 0 reports no bytes. The monitor must still see
+    /// the items, or a wedge stranding only such items reads as `Starving`, whose
+    /// clock resets every poll, and `deadlock_timeout_secs` can never fail it. The
+    /// queue holding them is registered second, behind an empty one, so every
+    /// queue is checked, not just the first.
+    #[rstest]
+    #[case::queued(100, InFlight::ZeroHeapItems, StallVerdict::Wedged)]
+    #[case::drained(0, InFlight::Idle, StallVerdict::Starving)]
+    fn zero_heap_items_on_a_byte_bounded_queue_are_in_flight(
+        #[case] queued: u32,
+        #[case] expected: InFlight,
+        #[case] verdict: StallVerdict,
+    ) {
         use crate::queues::{ByteBoundedQueue, ItemQueue};
 
+        let empty = Arc::new(ByteBoundedQueue::<u32>::new(64 * 1024));
         // `u32: HeapSize` reports 0 heap bytes (see `item.rs`).
-        let q = ByteBoundedQueue::<u32>::new(64 * 1024);
-        for i in 0..100u32 {
+        let q = Arc::new(ByteBoundedQueue::<u32>::new(64 * 1024));
+        for i in 0..queued {
             q.try_push(i).expect("64 KiB budget accepts zero-heap items");
         }
-        assert!(!q.is_empty(), "the items really are queued");
-        assert_eq!(
-            q.current_bytes(),
-            0,
-            "heap_size()-only accounting reports zero for zero-heap items"
-        );
-        // ...and a wedge stranding exactly those items is unclassifiable.
-        assert_eq!(
-            classify_stall(false, 999, 10, 60, q.current_bytes(), false),
-            StallVerdict::Starving,
-            "a wedge holding only zero-heap items cannot reach Wedged"
-        );
+        let contexts = contexts_with_queues(vec![(empty, None), (q, None)], vec![]);
+
+        let held = in_flight(&contexts);
+        assert_eq!(held, expected);
+        assert_eq!(classify_stall(false, 60, 10, 60, held, false), verdict);
+    }
+
+    /// Issue #707, reorder side, wired as production wires it (one queue as both
+    /// the branch's transport and the reorder stage's): a zero-heap item stashed
+    /// behind a missing ordinal is in flight though the transport is empty and the
+    /// stash reports no bytes; once the missing ordinals arrive and every item is
+    /// popped, nothing is.
+    #[test]
+    fn zero_heap_items_in_a_reorder_stash_are_in_flight() {
+        use crate::queues::{BoundedQueueHandle, ByteBoundedQueue, ItemQueue};
+        use crate::reorder::{ReorderCapHandle, ReorderStage, Sequenced};
+
+        let transport = Arc::new(ByteBoundedQueue::<Sequenced<u32>>::new(64 * 1024));
+        let reorder = Arc::new(ReorderStage::with_max_overflow_bytes(transport.clone(), 100_000));
+        let handle: Arc<dyn BoundedQueueHandle> = transport.clone();
+        let cap: Arc<dyn ReorderCapHandle> = reorder.clone();
+        let contexts = contexts_with_queues(vec![(handle, Some(cap))], vec![]);
+
+        // Ordinal 0 is missing: popping moves 2 from the transport into the stash.
+        reorder.try_push(2, 2u32).unwrap();
+        assert_eq!(reorder.try_pop_in_order(), None);
+        assert!(transport.is_empty() && reorder.current_buffer_bytes() == 0);
+        assert_eq!(in_flight(&contexts), InFlight::ZeroHeapItems);
+
+        reorder.try_push(0, 0u32).unwrap();
+        reorder.try_push(1, 1u32).unwrap();
+        let popped: Vec<u32> = std::iter::from_fn(|| reorder.try_pop_in_order()).collect();
+        assert_eq!(popped, [0, 1, 2]);
+        assert_eq!(in_flight(&contexts), InFlight::Idle);
+    }
+
+    /// A side channel holding a zero-heap item is in flight too, through
+    /// `SideChannel::holds_items`.
+    #[test]
+    fn zero_heap_items_in_a_side_channel_are_in_flight() {
+        struct HoldsZeroHeapItems;
+        impl crate::SideChannel for HoldsZeroHeapItems {
+            fn in_flight_bytes(&self) -> u64 {
+                0
+            }
+            fn holds_items(&self) -> bool {
+                true
+            }
+            fn describe(&self) -> String {
+                "zero-heap inbox".to_owned()
+            }
+        }
+        let contexts = contexts_with_queues(vec![], vec![Arc::new(HoldsZeroHeapItems)]);
+        assert_eq!(in_flight(&contexts), InFlight::ZeroHeapItems);
+    }
+
+    /// While bytes are held the monitor reports the bytes; it reports items only
+    /// when no bytes are held. Checked through `in_flight` on a queue of items with
+    /// a heap payload, and through `is_empty`/`Display` for each state.
+    #[test]
+    fn in_flight_reports_bytes_when_any_are_held() {
+        use crate::queues::{ByteBoundedQueue, ItemQueue};
+
+        let q = Arc::new(ByteBoundedQueue::<Vec<u8>>::new(64 * 1024));
+        q.try_push(vec![0u8; 100]).unwrap();
+        let bytes = q.current_bytes();
+        assert!(bytes > 0);
+        let contexts = contexts_with_queues(vec![(q, None)], vec![]);
+        assert_eq!(in_flight(&contexts), InFlight::Bytes(bytes));
+    }
+
+    #[rstest]
+    #[case::bytes(InFlight::Bytes(4096), false, "4096 bytes")]
+    #[case::idle(InFlight::Idle, true, "0 bytes")]
+    #[case::zero_heap_items(InFlight::ZeroHeapItems, false, "items holding no heap bytes")]
+    fn in_flight_is_empty_and_display(
+        #[case] held: InFlight,
+        #[case] empty: bool,
+        #[case] shown: &str,
+    ) {
+        assert_eq!((held.is_empty(), held.to_string()), (empty, shown.to_string()));
     }
 
     /// Issue #1068: a step blocked on I/O outside the pipeline (a full output
@@ -5907,7 +6066,10 @@ mod tests {
         #[case] in_flight_bytes: u64,
         #[case] expected: StallVerdict,
     ) {
-        assert_eq!(classify_stall(progressed, stall_secs, 10, 60, in_flight_bytes, true), expected);
+        assert_eq!(
+            classify_stall(progressed, stall_secs, 10, 60, InFlight::bytes(in_flight_bytes), true),
+            expected
+        );
     }
 
     /// A fake [`crate::SideChannel`] holding a fixed byte count.
@@ -6231,20 +6393,29 @@ mod tests {
     fn classify_stall_stuck_work_below_fatal_only_warns() {
         // No progress with work stuck, but the stall has not persisted long
         // enough to be sure it is a wedge rather than one slow dispatch.
-        assert_eq!(classify_stall(false, 15, 10, 60, 4096, false), StallVerdict::Stalled);
+        assert_eq!(
+            classify_stall(false, 15, 10, 60, InFlight::bytes(4096), false),
+            StallVerdict::Stalled
+        );
     }
 
     #[test]
     fn classify_stall_below_warn_threshold_keeps_watching() {
         // Stalled with stuck work but not yet past the warn threshold: no-op.
-        assert_eq!(classify_stall(false, 5, 10, 60, 4096, false), StallVerdict::Watching);
+        assert_eq!(
+            classify_stall(false, 5, 10, 60, InFlight::bytes(4096), false),
+            StallVerdict::Watching
+        );
     }
 
     #[test]
     fn classify_stall_stuck_work_past_fatal_is_wedged() {
         // No progress with work stuck for >= the fatal threshold: a genuine
         // wedge — fail fast instead of hanging forever.
-        assert_eq!(classify_stall(false, 60, 10, 60, 4096, false), StallVerdict::Wedged);
+        assert_eq!(
+            classify_stall(false, 60, 10, 60, InFlight::bytes(4096), false),
+            StallVerdict::Wedged
+        );
     }
 
     /// L2.4: a Detached step legitimately blocked on EMPTY input (slow upstream)
@@ -6252,7 +6423,7 @@ mod tests {
     /// internal `SortMergeSlot` table — invisible to `in_flight_bytes` — and its
     /// framework input edge (setup events) is drained early, so while it waits
     /// for decompress the byte-bounded edges feeding it are EMPTY:
-    /// `in_flight_bytes == 0` → `Starving` (progress-shaped), never `Wedged`,
+    /// nothing in flight → `Starving` (progress-shaped), never `Wedged`,
     /// no matter how long the wait. The starvation guard already encodes this;
     /// this test pins the Detached interpretation against a regression.
     #[test]
@@ -6260,9 +6431,15 @@ mod tests {
         // Long stall, well past the fatal threshold, but nothing is stuck on a
         // visible byte-bounded edge (the Detached step is parked on its empty
         // input). Must be Starving, not Wedged.
-        assert_eq!(classify_stall(false, 600, 10, 60, 0, false), StallVerdict::Starving);
+        assert_eq!(
+            classify_stall(false, 600, 10, 60, InFlight::bytes(0), false),
+            StallVerdict::Starving
+        );
         // And the instant the slow producer feeds it, global progress advances.
-        assert_eq!(classify_stall(true, 600, 10, 60, 0, false), StallVerdict::Progressing);
+        assert_eq!(
+            classify_stall(true, 600, 10, 60, InFlight::bytes(0), false),
+            StallVerdict::Progressing
+        );
     }
 
     /// L2.4 (revision item 10): a *genuine* wedge of the Detached merge still
@@ -6273,7 +6450,10 @@ mod tests {
     /// because the upstream byte edge always reflects it.
     #[test]
     fn monitor_still_trips_on_genuine_detached_wedge() {
-        assert_eq!(classify_stall(false, 60, 10, 60, 1_048_576, false), StallVerdict::Wedged);
+        assert_eq!(
+            classify_stall(false, 60, 10, 60, InFlight::bytes(1_048_576), false),
+            StallVerdict::Wedged
+        );
     }
 
     /// A step with a single output branch of the given `QueueSpec`, used to
@@ -6556,7 +6736,7 @@ mod tests {
             now,
             0,
             60,
-            4096,
+            InFlight::bytes(4096),
             std::time::Duration::from_secs(10),
             Some(&stats),
             &[],
@@ -6593,7 +6773,7 @@ mod tests {
             now,
             0,
             15,
-            4096,
+            InFlight::bytes(4096),
             warn,
             Some(&stats),
             &[],
@@ -6611,7 +6791,7 @@ mod tests {
             now,
             0,
             16,
-            4096,
+            InFlight::bytes(4096),
             warn,
             Some(&stats),
             &[],
@@ -6644,7 +6824,7 @@ mod tests {
                 at,
                 0,
                 0,
-                4096,
+                InFlight::bytes(4096),
                 warn,
                 None,
                 &[],
@@ -6692,7 +6872,7 @@ mod tests {
             t0 + std::time::Duration::from_secs(1),
             0,
             1,
-            4096,
+            InFlight::bytes(4096),
             warn,
             None,
             &[],
@@ -6722,7 +6902,7 @@ mod tests {
             later,
             42,
             0,
-            0,
+            InFlight::bytes(0),
             warn,
             Some(&stats),
             &[],
@@ -6743,7 +6923,7 @@ mod tests {
             even_later,
             99,
             0,
-            0,
+            InFlight::bytes(0),
             warn,
             Some(&stats),
             &[],
