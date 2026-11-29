@@ -176,11 +176,21 @@ at a quarter of the resolved budget. The final merge starts after the input has
 been read, so its spill read-ahead is sized from the whole budget. The startup
 log names the size in force (`Read buffer: ...`), and when the input is closed a
 second line says how full the buffer got and how long it was full (`full N times
-for S s`): time during which the upstream process could block. If that is more
-than a few seconds, a larger buffer helps; `--read-buffer 0` turns it off. The
+for S s`): time during which the upstream process could block. If that is not
+zero, a larger buffer helps; `--read-buffer 0` turns it off. The
 sorted records and their order are identical at any size; only the `@PG`
 command line records the option. On non-Unix systems stdin cannot be inspected,
 so it is read without a buffer.
+
+**Sizing.** While a run is sealed the sort takes in no input, so the buffer must
+hold everything the upstream process writes during the longest seal: its output
+rate times the seal's duration. A seal takes longer the larger the sort buffer,
+so the 2 GiB default can be too small with a large `--max-memory`. For example,
+on a 32-vCPU machine sorting 30x human WGS from `bwa-mem3 | duplicate-marker` at
+about 400 MB/s with `-m` near 79 GiB, seals took 14 to 22 s. The default buffer
+was full five times for 21 s in all, while the aligner sat idle. A 6 GiB buffer
+was never full and peaked at 4.3 GiB. Raising it costs little, since the buffer
+comes out of `--max-memory` and is released before the final merge.
 
 ```bash
 aligner ... | duplicate-marker ... | fgumi sort -i - -o sorted.bam --order coordinate \
