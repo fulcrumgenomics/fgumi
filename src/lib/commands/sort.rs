@@ -518,6 +518,13 @@ pub struct Sort {
     /// buffer, a dedicated thread keeps reading the pipe into it in the
     /// meantime, so the upstream process keeps running.
     ///
+    /// Size it to hold everything the upstream process writes during the
+    /// longest seal: its output rate times the seal's duration. A seal takes
+    /// longer the larger the sort buffer, so with a large --max-memory the
+    /// default can be too small: at 400 MB/s a 15 s seal needs about 6 GB. The
+    /// line logged when the input is closed says how often the buffer was full
+    /// and for how long; if that is not zero, raise --read-buffer.
+    ///
     /// The buffer is taken out of --max-memory, which stays the total: the
     /// in-memory sort buffer is smaller by the same amount, so the sort may
     /// spill once or twice more. It is capped at a quarter of the resolved
