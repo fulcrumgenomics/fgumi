@@ -368,13 +368,14 @@ impl AlignerProcess {
 
     /// Check without blocking whether both the child and its stderr relay
     /// have finished, so [`Self::wait`] can collect their results immediately.
+    /// The child's exit is classified by [`Self::probe_exit`] (a wrapper reaped
+    /// elsewhere counts as exited, and `wait` then reports it).
     ///
     /// # Errors
     ///
     /// Returns an error if querying the child's exit status fails.
     pub(crate) fn is_finished(&mut self) -> std::io::Result<bool> {
-        Ok(self.child.try_wait()?.is_some()
-            && self.stderr_thread.as_ref().is_none_or(JoinHandle::is_finished))
+        Ok(self.probe_exit()? && self.stderr_thread.as_ref().is_none_or(JoinHandle::is_finished))
     }
 
     /// Wait for the aligner process to finish.
@@ -706,15 +707,29 @@ impl AlignerProcess {
     /// so. A wrapper reaped elsewhere (`ECHILD`) counts as exited; any other
     /// `try_wait` error does not.
     pub fn has_exited(&mut self) -> bool {
+        self.probe_exit().unwrap_or(false)
+    }
+
+    /// [`Self::has_exited`], but returning a `try_wait` error other than
+    /// `ECHILD` instead of reporting the wrapper as running, so a caller that
+    /// polls until exit does not poll forever on a persistent error. The one
+    /// classification of `try_wait` outcomes: `has_exited` and
+    /// [`Self::is_finished`] are built on it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `try_wait` error unless it is `ECHILD`.
+    pub(crate) fn probe_exit(&mut self) -> std::io::Result<bool> {
         match self.child.try_wait() {
             Ok(Some(status)) => {
                 if !self.teardown_started {
                     self.exit_before_teardown = Some(status);
                 }
-                true
+                Ok(true)
             }
-            Ok(None) => false,
-            Err(err) => is_already_reaped(&err),
+            Ok(None) => Ok(false),
+            Err(err) if is_already_reaped(&err) => Ok(true),
+            Err(err) => Err(err),
         }
     }
 
