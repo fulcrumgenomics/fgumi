@@ -244,7 +244,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::MoleculeId;
-use crate::dash_layout::{DashLayout, encode_single_umi};
+use crate::dash_layout::{DashLayout, encode_single_umi, has_uniform_dash_layout};
 use fgumi_dna::BitEnc;
 
 use crate::index_threshold::{DEFAULT_INDEX_THRESHOLD, IndexThreshold};
@@ -869,6 +869,15 @@ where
     Ok(ids)
 }
 
+/// The `(umi, bases)` pairs [`has_uniform_dash_layout`] reads, for the UMIs whose encoding (from
+/// [`encode_single_umi`]) is `Some`.
+fn encoded_pairs<'a>(
+    umis: &'a [Umi],
+    encodings: &'a [Option<BitEnc>],
+) -> impl Iterator<Item = (&'a [u8], usize)> {
+    umis.iter().zip(encodings).filter_map(|(umi, enc)| enc.map(|enc| (umi.as_bytes(), enc.len())))
+}
+
 /// Build the per-input `MoleculeId` vector, resolving each raw UMI with `resolve` and falling
 /// back to a per-string molecule for the ones `resolve` cannot place.
 ///
@@ -1209,7 +1218,8 @@ impl UnionFind {
 /// When a new UMI is encountered, it is compared against existing groups. If it matches any
 /// UMI in a group, it is added to that group. If it matches multiple groups, those groups
 /// are merged. This can lead to transitive clustering where UMIs are grouped together even
-/// if they differ by more than the threshold.
+/// if they differ by more than the threshold. UMIs with different dash layouts are never
+/// grouped.
 ///
 /// # Algorithm
 ///
@@ -1361,9 +1371,9 @@ impl SimpleErrorUmiAssigner {
     /// One such UMI aborts the whole build, so the caller must have a fallback
     /// that stays sane at the scale the index was reached for; it resumes the
     /// paused incremental merge, exactly as below the crossover. The notable
-    /// case is dashed dual UMIs (`AAAA-CCCC`): the caller's
-    /// `BitEnc::from_umi_str` filter *admits* them (it skips `-`) but the
-    /// index's `BitEnc::from_bytes` rejects them.
+    /// case is dashed UMIs (`AAAA-CCCC`): the caller's `encode_single_umi`
+    /// filter *admits* them (it skips `-`) but the index's
+    /// `BitEnc::from_bytes` rejects them.
     fn components_via_index(&self, distinct: &[&Umi]) -> Option<Vec<BTreeSet<Umi>>> {
         let umis: Vec<(usize, &str)> =
             distinct.iter().enumerate().map(|(i, umi)| (i, umi.as_str())).collect();
@@ -1415,21 +1425,23 @@ impl UmiAssigner for SimpleErrorUmiAssigner {
         // agreement on mixed-case input; it is a no-op for the uppercase UMIs the CLI emits.
         let upper_umis: Vec<Umi> = raw_umis.iter().map(|umi| umi.to_uppercase()).collect();
 
-        // Encode each UMI exactly once and reuse the result for both the length guard below and
-        // the per-UMI encodability check in the matching loop. `BitEnc` is a 16-byte `Copy`
+        // Encode each UMI exactly once and reuse the result for both the dash-layout check below
+        // and the per-UMI encodability check in the matching loop. `BitEnc` is a 16-byte `Copy`
         // struct, so caching it costs less than re-running the per-byte encode twice.
+        // `encode_single_umi` decides encodability for every edit/adjacency assigner (a UMI over
+        // 64 characters, possible only with dashes, is non-encodable).
         let encodings: Vec<Option<BitEnc>> =
-            upper_umis.iter().map(|umi| BitEnc::from_umi_str(umi)).collect();
+            upper_umis.iter().map(|umi| encode_single_umi(umi)).collect();
 
-        // Reject differing-length UMIs the way fgbio does (see check_uniform_umi_length),
-        // but only over the BitEnc-encodable UMIs — the same set the parallel edit assigner
-        // length-checks (it drops non-encodable UMIs before its guard). Without this filter,
-        // mixed valid/invalid input such as ["AAAA", "NNN"] fails here on differing lengths
-        // while the parallel path silently continues on the valid subset (GRP-01 parity).
-        // Genuinely differing-length *valid* UMIs (e.g. ["AAAA", "CCC"]) still trip the guard.
-        check_uniform_single_umi_length(
-            encodings.iter().filter_map(|enc| enc.map(|enc| enc.len())),
-        )?;
+        // UMIs are only compared within one dash layout (the same length, with dashes at the
+        // same positions). Every real UMI kit has one layout, and the check costs O(dashes)
+        // per UMI. A pool that mixes layouts is assigned one layout at a time. A pool whose
+        // encodable UMIs differ in base count is never uniform, so the `Multiple UMI lengths`
+        // error is raised there, in `assign_per_layout`. It covers only the encodable UMIs,
+        // so mixed valid and invalid input such as ["AAAA", "NNN"] does not fail (GRP-01).
+        if !has_uniform_dash_layout(encoded_pairs(&upper_umis, &encodings)) {
+            return assign_per_layout(raw_umis, |bucket| self.assign(bucket));
+        }
 
         // Group the distinct UMIs into connected components under the
         // "within `max_mismatches`" relation, in a single pass over the records.
@@ -2095,13 +2107,21 @@ impl UmiAssigner for AdjacencyUmiAssigner {
         #[cfg(feature = "profile-adjacency")]
         let t_start = std::time::Instant::now();
 
-        // Encode each UMI exactly once (skips dashes in paired UMIs; `None` means the UMI
-        // contains characters `BitEnc` cannot represent). The counting pass below, the
+        // Encode each UMI exactly once with `encode_single_umi` (dashes are skipped; `None` means
+        // the UMI holds a character other than a base or `-`, more than 32 bases, or more than
+        // 64 characters). The counting pass below, the
         // single-molecule fast path, and the final result mapping all read from this rather
         // than re-encoding. `BitEnc` is a 16-byte `Copy` struct, so this costs far less than
         // repeating the per-byte encode.
         let encodings: Vec<Option<BitEnc>> =
-            raw_umis.iter().map(|umi| BitEnc::from_umi_str(umi)).collect();
+            raw_umis.iter().map(|umi| encode_single_umi(umi)).collect();
+
+        // UMIs are only compared within one dash layout. `BitEnc` drops dashes, so it identifies
+        // a UMI only while every UMI has its dashes in the same places; a pool that mixes
+        // layouts is assigned one layout at a time (which also raises the length error).
+        if !has_uniform_dash_layout(encoded_pairs(raw_umis, &encodings)) {
+            return assign_per_layout(raw_umis, |bucket| self.assign(bucket));
+        }
 
         // Count UMIs using compact BitEnc representation (saves ~60-70% memory)
         // We store index into raw_umis to avoid cloning strings
@@ -2179,10 +2199,6 @@ impl UmiAssigner for AdjacencyUmiAssigner {
                 || MoleculeId::Single(self.next_id()),
             ));
         }
-
-        // Reject differing-length UMIs the way fgbio does (see check_uniform_umi_length).
-        // `BitEnc::len` is the base count (dashes excluded), so this checks base length.
-        check_uniform_single_umi_length(umi_counts.iter().map(|(enc, _, _)| enc.len()))?;
 
         // Build adjacency graph using BitEnc-based matching
         let (nodes, roots) = self.build_adjacency_graph_bitenc(&umi_counts, raw_umis);
@@ -3435,8 +3451,8 @@ mod tests {
         assert_eq!(indexed, scanned, "index/scan divergence at {max_mismatches} mismatch(es)");
     }
 
-    /// Dashed dual UMIs reach the index build and are declined by it
-    /// (`BitEnc::from_bytes` rejects `-`, while the caller's `from_umi_str`
+    /// Dashed UMIs reach the index build and are declined by it
+    /// (`BitEnc::from_bytes` rejects `-`, while the caller's `encode_single_umi`
     /// filter admits it), so the assigner must still produce fgbio's partition
     /// via the resumed incremental merge. Sized past [`MERGE_DEFER_POINT`] so
     /// the fallback is genuinely exercised.
@@ -3450,9 +3466,10 @@ mod tests {
     fn test_edit_dashed_umis_fall_back_within_indexed_path() {
         let halves = umis_with_distinct(MERGE_DEFER_POINT * 2, 4, 0xDA54);
         let dashed: Vec<Umi> = halves.iter().map(|h| format!("{h}-{h}")).collect();
-        // Dashed and plain together: `from_umi_str` skips the dash, so both
-        // encode to 8 bases and the uniform-length guard is satisfied, while
-        // `NgramIndex`'s `from_bytes` rejects the dashed ones and declines.
+        // Dashed and plain together: both have 8 bases, so the length guard is
+        // satisfied, and they are two dash layouts, so each is assigned on its own.
+        // The dashed bucket is still past the threshold, and `NgramIndex`'s
+        // `from_bytes` rejects its UMIs and declines.
         let plain: Vec<Umi> = umis_with_distinct(MERGE_DEFER_POINT, 8, 0xBEEF);
         let umis: Vec<Umi> = dashed.into_iter().chain(plain).collect();
 
@@ -3462,22 +3479,24 @@ mod tests {
         assert_eq!(partition_from_ids(&umis, &ids), brute_force_components(&umis, 1));
     }
 
-    /// One unencodable UMI aborts the whole index build, so a single stray dash
-    /// among otherwise-clean UMIs sends a position past
-    /// [`EDIT_INDEX_THRESHOLD`] down the fallback. That fallback resumes the
-    /// paused merge from [`MERGE_DEFER_POINT`], so it must neither drop the UMIs
-    /// set aside while counting nor double-count the ones already merged.
+    /// One unencodable UMI aborts the whole index build, so a pool of dashed UMIs
+    /// (all in one dash layout) past [`EDIT_INDEX_THRESHOLD`] goes down the
+    /// fallback. That fallback resumes the paused merge from [`MERGE_DEFER_POINT`],
+    /// so it must neither drop the UMIs set aside while counting nor double-count
+    /// the ones already merged.
     ///
     /// Unlike `test_edit_dashed_umis_fall_back_within_indexed_path`, this uses
     /// the *default* threshold: the index decision is made naturally, and the
-    /// paused merge is non-empty when the index declines.
+    /// paused merge is non-empty when the index declines. Every UMI is dashed
+    /// because a single stray dashed UMI would be a dash layout of its own,
+    /// assigned apart from the rest, and would no longer make the index decline.
     #[test]
-    fn test_edit_single_dashed_umi_falls_back_at_default_threshold() {
+    fn test_edit_dashed_pool_falls_back_at_default_threshold() {
         // Comfortably past `EDIT_INDEX_THRESHOLD` so the index is reached at the
         // default threshold, with 1-mismatch neighbours so there is real merging
         // to lose if the resume slice is wrong.
-        let mut umis = umis_with_distinct(EDIT_INDEX_THRESHOLD + 50, 8, 0x5D45);
-        let neighbours: Vec<Umi> = umis
+        let plain = umis_with_distinct(EDIT_INDEX_THRESHOLD + 50, 8, 0x5D45);
+        let neighbours: Vec<Umi> = plain
             .iter()
             .map(|umi| {
                 let mut bytes = umi.clone().into_bytes();
@@ -3485,11 +3504,13 @@ mod tests {
                 String::from_utf8(bytes).expect("ASCII")
             })
             .collect();
-        umis.extend(neighbours);
-        // The single stray dash. Nine characters, so it never string-matches an
-        // eight-character neighbour, but `from_umi_str` skips the dash and
-        // encodes eight bases, satisfying the uniform-length guard.
-        umis.push("AAAA-CCCC".to_string());
+        // One dash layout, `ACGT-ACGT`: `NgramIndex`'s `from_bytes` rejects the dash
+        // and the index declines.
+        let umis: Vec<Umi> = plain
+            .iter()
+            .chain(&neighbours)
+            .map(|umi| format!("{}-{}", &umi[..4], &umi[4..]))
+            .collect();
 
         let distinct: std::collections::HashSet<&str> =
             umis.iter().map(std::string::String::as_str).collect();
@@ -3500,6 +3521,171 @@ mod tests {
 
         let ids = SimpleErrorUmiAssigner::new(1).assign(&umis).expect("assign should succeed");
         assert_eq!(partition_from_ids(&umis, &ids), brute_force_components(&umis, 1));
+    }
+
+    /// A UMI of four bases and 61 dashes: 65 bytes, too long for a [`DashLayout`], so every
+    /// edit/adjacency assigner treats it as non-encodable (its own molecule, not length-checked).
+    const LONG_DASHED: &str = "ACGT-------------------------------------------------------------";
+
+    /// `LONG_DASHED` with its last base changed: one base from it, in the same dash layout.
+    const LONG_DASHED_ONE_OFF: &str =
+        "ACGA-------------------------------------------------------------";
+
+    /// Expected grouping (groups of input indices), or the expected error-message prefix.
+    type Expected = std::result::Result<Vec<Vec<usize>>, &'static str>;
+
+    /// Groups of input indices that share a molecule, each sorted, groups sorted.
+    fn index_partition(ids: &[MoleculeId]) -> Vec<Vec<usize>> {
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            match groups.iter_mut().find(|group| ids[group[0]] == *id) {
+                Some(group) => group.push(i),
+                None => groups.push(vec![i]),
+            }
+        }
+        groups.sort();
+        groups
+    }
+
+    /// Asserts that `got` groups the input indices as `expected` says, or fails with an error
+    /// whose message starts with the expected prefix.
+    fn assert_groups(got: Result<Vec<MoleculeId>>, expected: Expected) {
+        match expected {
+            Ok(groups) => assert_eq!(index_partition(&got.expect("assign")), groups),
+            Err(prefix) => {
+                let message = format!("{:#}", got.expect_err("mixed lengths must error"));
+                assert!(message.starts_with(prefix), "got: {message}");
+            }
+        }
+    }
+
+    /// The sequential edit or adjacency assigner with `edits` and `threshold`.
+    fn dash_assigner(
+        strategy: crate::assigner::Strategy,
+        edits: u32,
+        threshold: IndexThreshold,
+    ) -> Box<dyn UmiAssigner> {
+        match strategy {
+            crate::assigner::Strategy::Edit => {
+                Box::new(SimpleErrorUmiAssigner::new_with_index_threshold(edits, threshold))
+            }
+            crate::assigner::Strategy::Adjacency => {
+                Box::new(AdjacencyUmiAssigner::new(edits, 1, threshold))
+            }
+            crate::assigner::Strategy::Identity | crate::assigner::Strategy::Paired => {
+                unreachable!("edit and adjacency only")
+            }
+        }
+    }
+
+    /// The edit and adjacency assigners compare a UMI only with UMIs of the same dash layout:
+    /// the same dash-delimited segment lengths, empty segments counted (fgbio#1185). Encodable
+    /// UMIs with more than one base count are an error (`Multiple UMI lengths`). Every UMI here
+    /// appears once, except in `mixed_case`, whose case-folded counts (2 and 1) still pass the
+    /// adjacency count gate (1 <= 2/2 + 1), so both strategies give the same grouping. Both
+    /// index thresholds are run.
+    #[rstest]
+    #[case::dash_swap_k1(&["ACGT-ACGT", "ACGTA-CGT"], 1, Ok(vec![vec![0], vec![1]]))]
+    #[case::three_layouts_k1(&["AC-GA", "AC-GT", "ACG-T"], 1, Ok(vec![vec![0, 1], vec![2]]))]
+    #[case::bases_close_string_far(&["A-AAAA", "AA-AAC"], 1, Ok(vec![vec![0], vec![1]]))]
+    #[case::string_close_across_layouts_k2(&["A-ACAA", "ACAC-A"], 2, Ok(vec![vec![0], vec![1]]))]
+    #[case::trailing_dash_vs_inner(&["ACGT-A", "ACGTA-"], 1, Ok(vec![vec![0], vec![1]]))]
+    #[case::same_bases_different_layouts(
+        &["AC-GT", "ACG-T", "ACGT"],
+        1,
+        Ok(vec![vec![0], vec![1], vec![2]])
+    )]
+    #[case::edits0_dash_position_splits(&["AC-GT", "ACG-T"], 0, Ok(vec![vec![0], vec![1]]))]
+    #[case::base_count_equal_layout_differs(
+        &["ACGTACGT-A", "ACGTACGTA"],
+        1,
+        Ok(vec![vec![0], vec![1]])
+    )]
+    #[case::two_layouts_each_grouped(
+        &["AAAA-A", "AAAA-C", "AAAAA", "AAAAC"],
+        1,
+        Ok(vec![vec![0, 1], vec![2, 3]])
+    )]
+    #[case::empty_segments_count(
+        &["ACGT-", "-ACGT", "ACGT"],
+        1,
+        Ok(vec![vec![0], vec![1], vec![2]])
+    )]
+    #[case::mostly_dashes(&["-A--", "-C--", "A---"], 1, Ok(vec![vec![0, 1], vec![2]]))]
+    // Case is folded before comparing: `acgt-a` and `ACGT-A` are one UMI, `ACGT-C` is one base
+    // from it in the same layout (the gate admits a count of 1 under a count of 2), and
+    // `acgta-` is in another layout.
+    #[case::mixed_case(
+        &["acgt-a", "ACGT-A", "ACGT-C", "acgta-"],
+        1,
+        Ok(vec![vec![0, 1, 2], vec![3]])
+    )]
+    #[case::over_64_bytes_is_own_molecule(&[LONG_DASHED, "ACGT"], 1, Ok(vec![vec![0], vec![1]]))]
+    // Over 64 characters, two UMIs one base apart in one layout are still not corrected.
+    #[case::over_64_bytes_not_corrected(
+        &[LONG_DASHED, LONG_DASHED_ONE_OFF],
+        1,
+        Ok(vec![vec![0], vec![1]])
+    )]
+    #[case::mixed_layouts_with_invalid(
+        &["ACGT-A", "ACGT-C", "ACGTA-", LONG_DASHED, "ACGN-A"],
+        1,
+        Ok(vec![vec![0, 1], vec![2], vec![3], vec![4]])
+    )]
+    #[case::base_count_differs(
+        &["ACGT-A", "ACGTAA"],
+        1,
+        Err("Multiple UMI lengths: 5, 6 (use --min-umi-length")
+    )]
+    #[case::zero_and_one_base(
+        &["----", "---A"],
+        1,
+        Err("Multiple UMI lengths: 0, 1 (use --min-umi-length")
+    )]
+    #[case::extra_dash_later(
+        &["AC-GT", "A--GT"],
+        1,
+        Err("Multiple UMI lengths: 3, 4 (use --min-umi-length")
+    )]
+    fn test_groups_within_dash_layouts(
+        #[case] umis: &[&str],
+        #[case] edits: u32,
+        #[case] expected: Expected,
+        #[values(crate::assigner::Strategy::Edit, crate::assigner::Strategy::Adjacency)]
+        strategy: crate::assigner::Strategy,
+        #[values(IndexThreshold::Never, IndexThreshold::Always)] threshold: IndexThreshold,
+    ) {
+        assert_eq!(LONG_DASHED.len(), 65);
+        assert_eq!(LONG_DASHED_ONE_OFF.len(), 65);
+        let umis: Vec<Umi> = umis.iter().map(|umi| (*umi).to_string()).collect();
+        assert_groups(dash_assigner(strategy, edits, threshold).assign(&umis), expected);
+    }
+
+    /// The adjacency count gate applies within a dash layout: a child joins when its count is at
+    /// most its parent's count / 2 + 1, and never across layouts.
+    #[rstest]
+    // 2 <= 2 / 2 + 1: the gate admits.
+    #[case::gate_admits_within_layout(&["ACGT-A", "ACGT-A", "ACGT-C"], 1, Ok(vec![vec![0, 1, 2]]))]
+    // 3 > 3 / 2 + 1: the gate rejects, so equal-count neighbours stay apart.
+    #[case::gate_rejects_within_layout(
+        &["ACGT-A", "ACGT-A", "ACGT-A", "ACGT-C", "ACGT-C", "ACGT-C"],
+        1,
+        Ok(vec![vec![0, 1, 2], vec![3, 4, 5]])
+    )]
+    // `ACGTA-` is two characters from `ACGT-A` as written, but in another layout.
+    #[case::no_capture_across_layouts_k2(
+        &["ACGT-A", "ACGT-A", "ACGT-A", "ACGT-A", "ACGTA-"],
+        2,
+        Ok(vec![vec![0, 1, 2, 3], vec![4]])
+    )]
+    fn test_adjacency_count_gate_within_dash_layouts(
+        #[case] umis: &[&str],
+        #[case] edits: u32,
+        #[case] expected: Expected,
+        #[values(IndexThreshold::Never, IndexThreshold::Always)] threshold: IndexThreshold,
+    ) {
+        let umis: Vec<Umi> = umis.iter().map(|umi| (*umi).to_string()).collect();
+        assert_groups(AdjacencyUmiAssigner::new(edits, 1, threshold).assign(&umis), expected);
     }
 
     // ==================== assign_per_layout ====================

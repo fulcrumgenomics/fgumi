@@ -114,13 +114,20 @@ The algorithms are equivalent but fgumi's implementations are optimized for thro
 
 ### MI Tag Values
 
-`fgumi group` and fgbio's `GroupReadsByUmi` produce **identical UMI groupings** — the same reads
-are assigned to the same molecule — but they generally write **different integer `MI` values** for
-those molecules. This is a known, expected divergence: the grouping is what is biologically
-meaningful, while the `MI` integer is only an arbitrary label for an equivalence class. Verify
-equivalence with `fgumi compare bams --mode grouping`, which compares the partition of reads into
-families rather than the raw integers; it reports 0 mismatches between the two tools' outputs (run
-on the same source reads) even though the integers differ.
+`fgumi group` and fgbio's `GroupReadsByUmi` produce **identical UMI groupings** — the same reads are
+assigned to the same molecule (for UMIs that share one dash layout; released fgbio, 4.1.1 and
+earlier, also compares UMIs whose dashes fall in different places, which fulcrumgenomics/fgbio#1185
+changes to match fgumi) — but they generally write **different integer `MI` values** for those
+molecules. This is a known, expected divergence: the grouping is what is biologically meaningful,
+while the `MI` integer is only an arbitrary label for an equivalence class. Verify equivalence with
+`fgumi compare bams --mode grouping`, which compares the partition of reads into families rather
+than the raw integers; it reports 0 mismatches between the two tools' outputs (run on the same
+source reads) even though the integers differ.
+
+The groupings can differ for UMIs too long for fgumi's 2-bit encoding (the limits are listed under
+[Grouping Strategies](umi-grouping.md#grouping-strategies)). fgumi groups such a UMI only with
+identical UMIs, while fgbio still error-corrects it, so `compare bams --mode grouping` can report
+mismatches for those inputs.
 
 The two tools agree on the overall numbering scheme:
 

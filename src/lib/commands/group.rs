@@ -426,10 +426,13 @@ Strategies edit, adjacency, and paired make use of the --edits parameter to cont
 non-identical UMIs.
 
 By default, with the edit, adjacency, and paired strategies, the UMIs grouped together must all be
-the same length, or the command exits with an error. UMIs are grouped together when their reads are
-at the same position and, for edit and adjacency, also have the same pair orientation, so UMIs of
-different lengths on reads with different pair orientations do not cause an error. UMIs that cannot
-be encoded as bases are not checked: single UMIs longer than 32 bases, paired UMIs with a half
+the same length, or the command exits with an error. The edit and adjacency strategies only compare
+UMIs whose dashes are in the same places: UMIs whose dash-delimited segments differ in length
+(ACGT-ACGT and ACGTA-CGT, or ACGTACGT and ACGT-ACGT) are never grouped together, whatever --edits
+is. UMIs are grouped together when their reads are at the same position and, for edit and adjacency,
+also have the same pair orientation, so UMIs of different lengths on reads with different pair
+orientations do not cause an error. UMIs that cannot be encoded as bases are not checked: single
+UMIs longer than 32 bases or (without --min-umi-length) 64 characters, paired UMIs with a half
 longer than 32 bases, and UMIs with a character other than A, C, G, T in either case (or the dash
 between UMI segments). These UMIs cannot be error-corrected: each is grouped only with identical
 UMIs and, for paired, is not matched with its opposite strand. When UMIs too long to encode are
@@ -3078,8 +3081,9 @@ mod tests {
         } else {
             vec![format!(
                 "{expected_count} templates had a UMI longer than 32 bases (each half, for the \
-                 paired strategy). UMIs that long cannot be error-corrected, so each was grouped \
-                 only with identical UMIs."
+                 paired strategy) or, for edit and adjacency without --min-umi-length, over 64 \
+                 characters. UMIs that long cannot be error-corrected, so each was grouped only \
+                 with identical UMIs."
             )]
         };
         assert_eq!((got, warnings), (families("a01 a03 | a02"), expected_warnings));
@@ -3118,6 +3122,42 @@ mod tests {
             warnings[0].starts_with("5 templates had a UMI longer than 32 bases"),
             "{warnings:?}"
         );
+        Ok(())
+    }
+
+    /// Without `--min-umi-length`, edit and adjacency only compare UMIs whose dashes are in
+    /// the same places, on the sequential and the parallel assigners alike. A few representative
+    /// pools; the assigner unit tests cover the rest.
+    #[rstest]
+    #[case::one_edit_within_a_layout(
+        &[("a", "AC-GA"), ("b", "AC-GT"), ("c", "ACG-T"), ("d", "ACG-A")],
+        1,
+        "a b | c d"
+    )]
+    #[case::equal_base_count_is_not_an_error(
+        &[("a", "ACGTACGT-A"), ("b", "ACGTACGTA")],
+        1,
+        "a | b"
+    )]
+    #[case::edits_zero(&[("a", "AC-GT"), ("b", "ACG-T"), ("c", "AC-GT")], 0, "a c | b")]
+    // Over 64 characters a UMI is not error-corrected, even one base from another in its layout.
+    #[case::over_64_characters_not_corrected(
+        &[
+            ("a", "ACGT-------------------------------------------------------------"),
+            ("b", "ACGA-------------------------------------------------------------"),
+        ],
+        1,
+        "a | b"
+    )]
+    fn test_dashed_umis_group_only_within_a_dash_layout(
+        #[case] umis: &[(&str, &str)],
+        #[case] edits: u32,
+        #[case] expected: &str,
+        #[values(AssignerPath::Sequential, AssignerPath::Parallel)] path: AssignerPath,
+        #[values(Strategy::Edit, Strategy::Adjacency)] strategy: Strategy,
+    ) -> Result<()> {
+        let got = group_families(umis, strategy, edits, None, path)?;
+        assert_eq!(got, families(expected));
         Ok(())
     }
 
@@ -4648,6 +4688,38 @@ mod tests {
         ThreadingOptions::new(4),
         Some(ParallelMinTemplates::Fixed(1)),
         "3, 4"
+    )]
+    #[case::edit_dash_vs_base_sequential(
+        Strategy::Edit,
+        "ACGT-A",
+        "ACGTAA",
+        ThreadingOptions::none(),
+        None,
+        "5, 6"
+    )]
+    #[case::edit_dash_vs_base_parallel(
+        Strategy::Edit,
+        "ACGT-A",
+        "ACGTAA",
+        ThreadingOptions::new(4),
+        Some(ParallelMinTemplates::Fixed(1)),
+        "5, 6"
+    )]
+    #[case::adjacency_dash_vs_base_sequential(
+        Strategy::Adjacency,
+        "ACGT-A",
+        "ACGTAA",
+        ThreadingOptions::none(),
+        None,
+        "5, 6"
+    )]
+    #[case::adjacency_dash_vs_base_parallel(
+        Strategy::Adjacency,
+        "ACGT-A",
+        "ACGTAA",
+        ThreadingOptions::new(4),
+        Some(ParallelMinTemplates::Fixed(1)),
+        "5, 6"
     )]
     fn group_with_mixed_umi_lengths_returns_error(
         #[case] strategy: Strategy,

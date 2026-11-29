@@ -1361,9 +1361,14 @@ pub struct DedupOptions {
 
     /// UMI grouping strategy
     ///
+    /// The edit and adjacency strategies only compare UMIs whose dashes are in the same places,
+    /// so UMIs whose dash-delimited segments differ in length are never grouped together (with
+    /// `--min-umi-length`, dashes are removed and only bases are compared).
+    ///
     /// The edit, adjacency and paired strategies cannot error-correct a UMI over 32 bases
-    /// (for paired, a half over 32 bases): it is grouped only with identical UMIs, and the run
-    /// ends with a warning counting the templates that had one.
+    /// (for paired, a half over 32 bases; for edit and adjacency without `--min-umi-length`,
+    /// also a UMI over 64 characters): it is grouped only with identical UMIs, and the run ends
+    /// with a warning counting the templates that had one.
     #[arg(short = 's', long = "strategy", value_enum, default_value = "adjacency")]
     pub strategy: Strategy,
 
@@ -3327,6 +3332,10 @@ mod tests {
     const MIXED_3_4_WITH_HINT: &str =
         "Multiple UMI lengths: 3, 4 (use --min-umi-length to truncate UMIs to a common length)";
 
+    /// The same error for dashed UMIs of 5 and 6 bases.
+    const MIXED_5_6_WITH_HINT: &str =
+        "Multiple UMI lengths: 5, 6 (use --min-umi-length to truncate UMIs to a common length)";
+
     /// `--min-umi-length` truncates to the shortest UMI (fgbio `truncateUmis`), not to the
     /// option value: with 8-base UMIs and `--min-umi-length 6`, `ACGTACGT` and `ACGTACGA` stay
     /// distinct under identity instead of collapsing to `ACGTAC`.
@@ -3399,6 +3408,9 @@ mod tests {
     #[rstest]
     #[case::edit(Strategy::Edit, b"AAAA", b"AAA", MIXED_3_4_WITH_HINT)]
     #[case::adjacency(Strategy::Adjacency, b"AAAA", b"AAA", MIXED_3_4_WITH_HINT)]
+    // The length is the number of bases, dashes excluded: 5 and 6.
+    #[case::edit_dash_vs_base(Strategy::Edit, b"ACGT-A", b"ACGTAA", MIXED_5_6_WITH_HINT)]
+    #[case::adjacency_dash_vs_base(Strategy::Adjacency, b"ACGT-A", b"ACGTAA", MIXED_5_6_WITH_HINT)]
     #[case::paired(Strategy::Paired, b"ACT-ACT", b"ACT-AC", "Multiple UMI lengths: 5, 6")]
     fn assign_umi_groups_rejects_mixed_umi_lengths(
         #[case] strategy: Strategy,
@@ -3414,6 +3426,24 @@ mod tests {
         let err = assign_umi_groups(&mut templates, assigner.as_ref(), SamTag::RX, None, false)
             .expect_err("mixed UMI lengths must be an error");
         assert_eq!(err.to_string(), expected);
+    }
+
+    /// Edit and adjacency never group UMIs with different dash layouts, even when their bases
+    /// are within `--edits`: equal base counts are not an error, and the UMIs stay apart.
+    #[rstest]
+    #[case::edit(Strategy::Edit)]
+    #[case::adjacency(Strategy::Adjacency)]
+    fn assign_umi_groups_keeps_dash_layouts_apart(#[case] strategy: Strategy) {
+        let mut templates = vec![
+            template_with_strand_of_origin(b"a01", false, b"ACGTACGT-A"),
+            template_with_strand_of_origin(b"a02", false, b"ACGTACGTA"),
+            template_with_strand_of_origin(b"a03", false, b"ACGTACGT-C"),
+        ];
+        let assigner = strategy.new_assigner_full(1, 1, 100);
+        assign_umi_groups(&mut templates, assigner.as_ref(), SamTag::RX, None, false)
+            .expect("equal base counts must group");
+        assert_eq!(templates[0].mi, templates[2].mi, "one edit within a layout");
+        assert_ne!(templates[0].mi, templates[1].mi, "different layouts stay apart");
     }
 
     /// Groups `templates` and marks duplicates per family exactly as
