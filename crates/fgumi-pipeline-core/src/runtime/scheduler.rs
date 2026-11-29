@@ -384,6 +384,9 @@ mod tests {
         fn current_bytes(&self) -> u64 {
             self.0.load(std::sync::atomic::Ordering::Relaxed)
         }
+        fn holds_items(&self) -> bool {
+            self.current_bytes() > 0
+        }
         fn limit_bytes(&self) -> u64 {
             u64::MAX
         }

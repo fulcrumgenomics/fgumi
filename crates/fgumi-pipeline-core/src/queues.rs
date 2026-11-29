@@ -728,6 +728,10 @@ impl HolderQueue {
 pub trait BoundedQueueHandle: Send + Sync {
     /// Bytes currently held in the queue.
     fn current_bytes(&self) -> u64;
+    /// Whether the queue holds any item. Differs from `current_bytes() > 0` for
+    /// items whose `heap_size()` is 0, which the queue holds but does not count;
+    /// the deadlock monitor asks this when the queues report no bytes.
+    fn holds_items(&self) -> bool;
     /// Current byte-budget cap. May change between calls if a
     /// rebalancer is active.
     fn limit_bytes(&self) -> u64;
@@ -760,6 +764,9 @@ pub trait BoundedQueueHandle: Send + Sync {
 impl<T: Send + HeapSize + 'static> BoundedQueueHandle for ByteBoundedQueue<T> {
     fn current_bytes(&self) -> u64 {
         self.current_bytes()
+    }
+    fn holds_items(&self) -> bool {
+        !self.inner.is_empty()
     }
     fn limit_bytes(&self) -> u64 {
         self.limit_bytes()
