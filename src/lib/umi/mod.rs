@@ -13,6 +13,7 @@ pub use fgumi_umi::assigner::{
     Umi, UmiAssigner,
 };
 
+pub(crate) mod census;
 pub mod parallel_assigner;
 pub mod read_name;
 
@@ -229,14 +230,38 @@ pub(crate) struct AssignedUmis {
 /// Returns an error if any UMI has fewer than `min_len` bases, or if the assigner fails.
 pub(crate) fn assign_umis(
     assigner: &dyn UmiAssigner,
-    mut umis: Vec<String>,
+    umis: Vec<String>,
     min_umi_length: Option<usize>,
 ) -> Result<AssignedUmis> {
+    assign_umis_with_census(assigner, umis, min_umi_length, None)
+}
+
+/// [`assign_umis`], also appending one [`census::AssignCall`] to `census` for every
+/// [`UmiAssigner::assign`] call, counted on the UMIs that call receives (after
+/// `--min-umi-length` truncation, one per prefix split) and timing only that call.
+///
+/// # Errors
+///
+/// As [`assign_umis`].
+pub(crate) fn assign_umis_with_census(
+    assigner: &dyn UmiAssigner,
+    mut umis: Vec<String>,
+    min_umi_length: Option<usize>,
+    mut census: Option<&mut Vec<census::AssignCall>>,
+) -> Result<AssignedUmis> {
+    let mut assign = |umis: &[String]| -> Result<Vec<MoleculeId>> {
+        let Some(census) = census.as_deref_mut() else { return assigner.assign(umis) };
+        let call = census::AssignCall::count(umis);
+        let start = std::time::Instant::now();
+        let ids = assigner.assign(umis)?;
+        census.push(call.with_assign(start.elapsed()));
+        Ok(ids)
+    };
     // Past the second return the assigner groups only identical UMIs, for which
     // `count_too_long_to_correct` is always zero, so those returns do not count.
-    let assign_and_count = |umis: &[String]| -> Result<AssignedUmis> {
+    let mut assign_and_count = |umis: &[String]| -> Result<AssignedUmis> {
         Ok(AssignedUmis {
-            ids: assigner.assign(umis)?,
+            ids: assign(umis)?,
             too_long_to_correct: count_too_long_to_correct(assigner, umis),
         })
     };
@@ -248,7 +273,7 @@ pub(crate) fn assign_umis(
     remove_non_bases_and_check_length(&mut umis, min_len)?;
     let Some(splits) = split_by_prefix(&umis, min_len) else {
         truncate_to_shortest(&mut umis);
-        return Ok(AssignedUmis { ids: assigner.assign(&umis)?, too_long_to_correct: 0 });
+        return Ok(AssignedUmis { ids: assign(&umis)?, too_long_to_correct: 0 });
     };
 
     let mut assignments = vec![MoleculeId::None; umis.len()];
@@ -256,7 +281,7 @@ pub(crate) fn assign_umis(
         let mut split: Vec<String> =
             indices.iter().map(|&i| std::mem::take(&mut umis[i])).collect();
         truncate_to_shortest(&mut split);
-        for (i, id) in indices.into_iter().zip(assigner.assign(&split)?) {
+        for (i, id) in indices.into_iter().zip(assign(&split)?) {
             assignments[i] = id;
         }
     }

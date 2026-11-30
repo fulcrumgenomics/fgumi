@@ -58,6 +58,8 @@ pub(crate) struct GroupFinalizeHook {
     pub(crate) family_size_histogram: Option<std::path::PathBuf>,
     pub(crate) grouping_metrics: Option<std::path::PathBuf>,
     pub(crate) metrics_prefix: Option<std::path::PathBuf>,
+    /// Output prefix of the hidden `--assign-census`; `None` when it is off.
+    pub(crate) assign_census: Option<std::path::PathBuf>,
     pub(crate) timer: OperationTimer,
 }
 
@@ -72,6 +74,7 @@ impl FinalizeHook for GroupFinalizeHook {
             family_size_histogram,
             grouping_metrics,
             metrics_prefix,
+            assign_census,
             timer,
         } = *self;
 
@@ -80,9 +83,11 @@ impl FinalizeHook for GroupFinalizeHook {
         let mut position_group_size_counter: AHashMap<usize, u64> = AHashMap::new();
         let mut total_filter_counts = TemplateFilterCounts::new();
         let mut too_long_to_correct = 0;
+        let mut census = crate::commands::group_census::AssignCensus::default();
         for slot in accumulators.slots() {
             let acc = slot.lock();
             too_long_to_correct += acc.too_long_to_correct;
+            census.merge(&acc.census);
             for (&size, &count) in &acc.family_sizes {
                 *family_size_counter.entry(size).or_insert(0) += count;
             }
@@ -110,6 +115,10 @@ impl FinalizeHook for GroupFinalizeHook {
                 grouping_metrics.as_deref(),
                 metrics_prefix.as_deref(),
             )?;
+        }
+
+        if let Some(prefix) = &assign_census {
+            census.write(prefix)?;
         }
 
         timer.log_completion(metrics.accepted_records);
@@ -159,6 +168,10 @@ pub(crate) fn build_group_process_step(
     // `Some` exactly when `--realign-window` is set: the header used to name each
     // segment window's contig. `None` leaves every code path untouched.
     realign_window_header: Option<Arc<noodles::sam::Header>>,
+    // `true` under the hidden `--assign-census`: record every `assign` call and each
+    // position group's processing time into the accumulators (see
+    // `crate::commands::group_census`).
+    assign_census: bool,
 ) -> ProcessOrdered<
     BatchedRawPositionGroups,
     BatchedProcessedPositionGroups,
@@ -198,6 +211,8 @@ pub(crate) fn build_group_process_step(
                 };
 
             for group in groups {
+                let census_start = assign_census.then(std::time::Instant::now);
+                let mut census_calls: Vec<crate::umi::census::AssignCall> = Vec::new();
                 let mut filter_counts = TemplateFilterCounts::new();
                 let all_templates =
                     build_templates_from_records(group.records).map_err(io::Error::other)?;
@@ -257,6 +272,7 @@ pub(crate) fn build_group_process_step(
                     raw_tag,
                     filter_config.min_umi_length,
                     no_umi,
+                    census_start.is_some().then_some(&mut census_calls),
                 ) {
                     Ok(count) => count,
                     Err(e) => {
@@ -305,9 +321,13 @@ pub(crate) fn build_group_process_step(
                         *family_sizes.entry(current_count).or_insert(0) += 1;
                     }
                 }
+                let census_elapsed = census_start.map(|start| start.elapsed());
                 accumulators.with_slot(|acc| {
                     acc.record_group(family_sizes.clone(), &filter_counts);
                     acc.record_too_long_to_correct(too_long_to_correct);
+                    if let Some(elapsed) = census_elapsed {
+                        acc.census.record_group(templates.len(), &census_calls, elapsed);
+                    }
                 });
 
                 // T1 fused inline-metrics tap: when a downstream consensus

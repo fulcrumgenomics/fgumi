@@ -6,10 +6,12 @@ use crate::commands::common::{
     BamIoOptions, CompressionOptions, QueueMemoryOptions, SchedulerOptions, ThreadingOptions,
     append_suffix, is_r1_genomically_earlier_raw,
 };
+use crate::commands::group_census::AssignCensus;
 use crate::metrics::TemplateFilterCounts;
 use crate::metrics::group::UmiGroupingMetrics;
 use crate::template::Template;
-use crate::umi::assign_umis;
+use crate::umi::assign_umis_with_census;
+use crate::umi::census::AssignCall;
 use crate::umi::parallel_assigner::{
     ParallelAdjacencyAssigner, ParallelEditAssigner, ParallelIdentityAssigner,
     ParallelPairedAssigner,
@@ -34,6 +36,8 @@ pub(crate) struct GroupMetricsAccumulator {
     /// Templates whose UMI was too long to error-correct, so it was grouped only with
     /// identical UMIs (see `crate::umi::warn_too_long_to_correct`).
     pub(crate) too_long_to_correct: u64,
+    /// Assign-call census, filled only under the hidden `--assign-census` option.
+    pub(crate) census: AssignCensus,
 }
 
 impl GroupMetricsAccumulator {
@@ -210,12 +214,16 @@ pub(crate) fn create_umi_assigner(
 ///
 /// Returns the number of templates whose UMI was too long to error-correct, so it was grouped
 /// only with identical UMIs (see `crate::umi::warn_too_long_to_correct`).
+///
+/// With `census` set, one [`AssignCall`] is appended per `assign` call (see
+/// [`crate::commands::group_census`]).
 pub(crate) fn assign_umi_groups_impl(
     templates: &mut [Template],
     assigner: &dyn UmiAssigner,
     raw_tag: [u8; 2],
     min_umi_length: Option<usize>,
     no_umi: bool,
+    mut census: Option<&mut Vec<AssignCall>>,
 ) -> Result<u64> {
     let mut too_long_to_correct = 0;
     // All templates are in raw-byte mode (Template always uses RawRecord)
@@ -250,6 +258,7 @@ pub(crate) fn assign_umi_groups_impl(
                 raw_tag,
                 min_umi_length,
                 no_umi,
+                census.as_deref_mut(),
             )?;
         }
     } else {
@@ -262,6 +271,7 @@ pub(crate) fn assign_umi_groups_impl(
             raw_tag,
             min_umi_length,
             no_umi,
+            census,
         )?;
     }
 
@@ -280,6 +290,7 @@ fn assign_umi_groups_for_indices_impl(
     raw_tag: [u8; 2],
     min_umi_length: Option<usize>,
     no_umi: bool,
+    census: Option<&mut Vec<AssignCall>>,
 ) -> Result<u64> {
     if indices.is_empty() {
         return Ok(0);
@@ -331,7 +342,8 @@ fn assign_umi_groups_for_indices_impl(
 
     // Assign UMI groups, applying --min-umi-length (skipped in no-umi mode) - returns
     // Vec<MoleculeId> indexed by input position
-    let assignment = assign_umis(assigner, umis, if no_umi { None } else { min_umi_length })?;
+    let min_umi_length = if no_umi { None } else { min_umi_length };
+    let assignment = assign_umis_with_census(assigner, umis, min_umi_length, census)?;
 
     // Store MoleculeId enum in Template.mi field
     // The actual MI tag string is set during serialization with global offset
@@ -595,6 +607,13 @@ pub struct GroupReadsByUmi {
     #[arg(long = "parallel-group-min-templates", value_name = "N|auto")]
     pub parallel_group_min_templates: Option<ParallelMinTemplates>,
 
+    /// Developer option: write a census of the UMI assignment calls to
+    /// `PREFIX.assign_calls.txt` and `PREFIX.position_groups.txt` (distinct UMIs and
+    /// time per call, and assignment's share of each position group's processing
+    /// time). Used to size the assigners; see `crate::commands::group_census`.
+    #[arg(long = "assign-census", value_name = "PREFIX", hide = true)]
+    pub assign_census: Option<PathBuf>,
+
     /// The UMI assignment strategy
     #[arg(short = 's', long = "strategy", value_enum)]
     pub strategy: Strategy,
@@ -734,6 +753,10 @@ pub struct GroupOptions {
     /// Optional output prefix for the full set of metrics files.
     #[arg(short = 'M', long = "metrics")]
     pub metrics_prefix: Option<PathBuf>,
+    /// Output prefix of the assign-call census (`fgumi group --assign-census`); not
+    /// exposed by `runall`.
+    #[arg(skip)]
+    pub assign_census: Option<PathBuf>,
     /// Verify the input is in strict template-coordinate sort order (`--verify`).
     #[arg(long = "verify", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub verify: bool,
@@ -767,6 +790,7 @@ impl Default for GroupOptions {
             family_size_histogram: None,
             grouping_metrics: None,
             metrics_prefix: None,
+            assign_census: None,
             verify: false,
             realign_window: false,
         }
@@ -866,6 +890,7 @@ impl GroupReadsByUmi {
             family_size_histogram: self.family_size_histogram.clone(),
             grouping_metrics: self.grouping_metrics.clone(),
             metrics_prefix: self.metrics.clone(),
+            assign_census: self.assign_census.clone(),
             verify: self.verify,
             realign_window: self.realign_window,
         }
@@ -938,7 +963,22 @@ impl Command for GroupReadsByUmi {
         for path in &metrics_files {
             outputs.push((path.as_path(), "--metrics"));
         }
+        let census_files: Vec<PathBuf> = match &self.assign_census {
+            Some(prefix) => crate::commands::group_census::census_paths(prefix)?.into(),
+            None => Vec::new(),
+        };
+        for path in &census_files {
+            outputs.push((path.as_path(), "--assign-census"));
+        }
         crate::commands::common::reject_output_collisions(&outputs)?;
+        // The census is written after the run, so a census path on the input would replace
+        // it; reject that before anything is read.
+        let census_outputs: Vec<(&Path, &str)> =
+            census_files.iter().map(|path| (path.as_path(), "--assign-census")).collect();
+        crate::commands::common::reject_writes_aliasing_inputs(
+            &[(self.io.input.as_path(), "--input")],
+            &census_outputs,
+        )?;
 
         // --min-umi-length, --no-umi with paired, --index-threshold always.
         validate_umi_grouping_flags(
@@ -1678,6 +1718,7 @@ mod tests {
             queue_memory: QueueMemoryOptions::default(),
             allow_unmapped: false,
             parallel_group_min_templates: None,
+            assign_census: None,
             #[cfg(feature = "memory-debug")]
             debug_memory: false,
             #[cfg(feature = "memory-debug")]
