@@ -337,10 +337,23 @@ impl HeldFifo {
 
     /// Start feeding the existing FIFO at `path`.
     fn feed(path: &Path, bytes: Vec<u8>) -> Self {
-        let (close, closed) = mpsc::channel::<()>();
         let path = path.to_path_buf();
+        Self::spawn(move || File::options().write(true).open(&path).ok(), bytes)
+    }
+
+    /// Start feeding through `fifo`, a write end already open (see
+    /// [`open_fifo_once_read`]).
+    fn feed_open(fifo: File, bytes: Vec<u8>) -> Self {
+        Self::spawn(move || Some(fifo), bytes)
+    }
+
+    /// Feed `bytes` on a thread: `open` yields the write end (`None` means the
+    /// writer exits without feeding), then all but the BGZF EOF block is
+    /// written and the end is held open until [`Self::close`] or one minute.
+    fn spawn(open: impl FnOnce() -> Option<File> + Send + 'static, bytes: Vec<u8>) -> Self {
+        let (close, closed) = mpsc::channel::<()>();
         let writer = std::thread::spawn(move || {
-            let Ok(mut fifo) = File::options().write(true).open(&path) else { return };
+            let Some(mut fifo) = open() else { return };
             let _ = fifo.write_all(&bytes[..bytes.len() - BGZF_EOF_LEN]);
             let _ = closed.recv_timeout(Duration::from_mins(1));
         });
@@ -360,6 +373,34 @@ impl Drop for HeldFifo {
         self.close.take();
         // The writer may still be blocked opening a FIFO nobody read; leave it.
     }
+}
+
+/// Wait until `fgumi` has opened the FIFO at `path` for reading, and return a
+/// write end held open (so fgumi does not see end-of-file) with nothing written
+/// yet.
+///
+/// For a command built by `build_for` (such as `group`), the input is opened
+/// inside the chain build, whose termination scope is already open, so once
+/// this returns a signal will be accepted. The startup banner is logged before
+/// that scope opens, and a signal in between kills fgumi at once. This does
+/// not hold for a command that opens its input before any scope (`merge` opens
+/// its inputs first) or that opens no scope at all (`sort --verify`).
+fn open_fifo_once_read(fgumi: &mut Fgumi, path: &Path) -> File {
+    use rustix::fs::{Mode, OFlags};
+    let opened = std::cell::OnceCell::new();
+    fgumi.wait_until(Duration::from_secs(10), "fgumi to open its input", |_| {
+        // A non-blocking write open fails with ENXIO until a reader has the
+        // FIFO open (or is blocked opening it).
+        let flags = OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        match rustix::fs::open(path, flags, Mode::empty()) {
+            Ok(fd) => opened.set(fd).is_ok(),
+            Err(rustix::io::Errno::NXIO) => false,
+            Err(e) => panic!("open {} for writing: {e}", path.display()),
+        }
+    });
+    let fd = opened.into_inner().expect("the FIFO was opened");
+    rustix::fs::fcntl_setfl(&fd, OFlags::empty()).expect("clear O_NONBLOCK");
+    File::from(fd)
 }
 
 fn unsorted_bam(dir: &Path, n: usize) -> PathBuf {
@@ -509,10 +550,9 @@ fn signal_with_nothing_registered_kills_at_once() {
     let mut command = fgumi();
     command.args(["sort", "--verify", "-i", p(&fifo_path), "--order", "coordinate"]);
     let mut fgumi = Fgumi::spawn(command, dir);
-    // Blocked opening a FIFO nobody writes.
-    fgumi.wait_until(Duration::from_secs(10), "startup", |f| {
-        f.stderr().contains("Running fgumi version")
-    });
+    // Past its input open (blocked reading a FIFO nobody writes), so a scope
+    // opened around that open would be caught.
+    let _fifo = open_fifo_once_read(&mut fgumi, &fifo_path);
     fgumi.send(Sig::Int, Target::Group);
     fgumi.assert_dies_by(Sig::Int, Duration::from_secs(2));
     assert!(!fgumi.stderr().contains(NOTICE), "{}", fgumi.stderr());
@@ -620,12 +660,10 @@ fn signal_during_setup_leaves_a_direct_output_untouched() {
         .args(["group", "-i", p(&fifo_path), "-o", p(&output), "--strategy", "identity"])
         .env("FGUMI_SIGNAL_GRACE_SECS", "30");
     let mut fgumi = Fgumi::spawn(command, dir);
-    fgumi.wait_until(Duration::from_secs(10), "startup", |f| {
-        f.stderr().contains("Running fgumi version")
-    });
+    let fifo = open_fifo_once_read(&mut fgumi, &fifo_path);
     fgumi.send(Sig::Term, Target::Process);
     fgumi.wait_for_notice();
-    let _fifo = HeldFifo::feed(&fifo_path, bam);
+    let _fifo = HeldFifo::feed_open(fifo, bam);
     fgumi.assert_dies_by(Sig::Term, Duration::from_secs(7));
     assert_eq!(std::fs::read(&output).expect("read output"), SENTINEL, "output was replaced");
 }
