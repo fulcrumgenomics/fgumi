@@ -202,12 +202,21 @@
 //! | Strategy   | Time Complexity      | Space | Best For                    |
 //! |------------|---------------------|-------|------------------------------|
 //! | Identity   | O(n)                | O(u)  | Q30+ UMIs, maximum speed     |
-//! | Edit       | O(n * u * m)        | O(u)  | Small datasets, simple logic |
+//! | Edit       | O(n * u * m) worst  | O(u)  | Small datasets, simple logic |
 //! | Adjacency  | O(u^2 * m) worst    | O(u)  | High depth, conservative     |
 //! |            | O(u log u) typical  |       | grouping                     |
 //! | Paired     | O(u^2 * m) worst    | O(u)  | Duplex sequencing           |
 //!
 //! Where: n = total reads, u = unique UMIs, m = UMI length
+//!
+//! **Neighbour-hash**: on large position groups, the sequential Edit assigner can
+//! instead enumerate the `N(m, k)` sequences within `k` mismatches of each UMI and
+//! look each one up, in O(u * N(m, k)) time, when `--index-threshold` is numeric and a cost
+//! gate says it is cheaper (see `NeighbourHash::chooses`): at one mismatch only in place of
+//! the N-gram index, once the index's expected candidates per UMI outweigh the
+//! enumeration; at two or more once `N(m, k)` is a small enough fraction of `u` and the
+//! pool is not so dense that the pairwise path stops early. It yields the same molecule
+//! ids as the other paths.
 //!
 //! **Multi-threading**: Adjacency and Paired strategies support multi-threading via
 //! `new_assigner_with_threads()`, which parallelizes the candidate matching step.
@@ -218,15 +227,22 @@
 //!   you need to exactly match reference implementations.
 //!
 //! - **Use Edit** if: You have moderate error rates and transitive clustering is
-//!   acceptable for your application. At one mismatch (`--edits 1`), once a
-//!   position reaches `--index-threshold` distinct UMIs -- a numeric threshold
-//!   being floored at [`EDIT_INDEX_THRESHOLD`], edit's own measured crossover --
-//!   candidate neighbours come from an N-gram index rather than from the
-//!   incremental set-merge, so large position groups no longer cost quadratic
-//!   time. Every other `--edits` value always uses the set-merge, whatever the
-//!   threshold: the crossover was measured at one mismatch, and past it the
-//!   index's partitions get too short to be selective while single linkage
-//!   collapses the group, which makes the scan cheaper rather than dearer.
+//!   acceptable for your application. Small position groups use the incremental
+//!   set-merge. A large group, under a numeric `--index-threshold` (the default),
+//!   finds its neighbours by neighbour-hash -- enumerating every sequence within
+//!   `--edits` of each UMI and looking it up -- once that enumeration costs less
+//!   than the alternative: at one mismatch only where the index below would run,
+//!   and at two or more in place of the set-merge. Otherwise, at one mismatch (`--edits 1`),
+//!   once a position reaches `--index-threshold` distinct UMIs -- a numeric
+//!   threshold being floored at [`EDIT_INDEX_THRESHOLD`], edit's own measured
+//!   crossover -- candidate neighbours come from an N-gram index rather than from
+//!   the set-merge, so large position groups no longer cost quadratic time. Other
+//!   `--edits` values never index, whatever the threshold: the crossover was
+//!   measured at one mismatch, and past it the index's partitions get too short
+//!   to be selective while single linkage collapses the group, which makes the
+//!   scan cheaper rather than dearer. An explicit `--index-threshold always` or
+//!   `never` turns neighbour-hash off, so the index or the set-merge is used as
+//!   stated.
 //!
 //! - **Use Adjacency** if: You have high sequencing depth (10-100x+ per molecule),
 //!   need conservative error correction, or are doing variant calling where
@@ -248,6 +264,7 @@ use crate::dash_layout::{DashLayout, encode_single_umi, has_uniform_dash_layout}
 use fgumi_dna::BitEnc;
 
 use crate::index_threshold::{DEFAULT_INDEX_THRESHOLD, IndexThreshold};
+use crate::neighbour_hash::{discover_edges, neighbour_count};
 
 /// Minimum distinct UMIs before the `Edit` strategy builds its N-gram index.
 ///
@@ -279,15 +296,203 @@ pub const EDIT_INDEX_THRESHOLD: usize = 200;
 /// Distinct-UMI count at which the `Edit` strategy stops merging and simply
 /// counts, deferring the choice of algorithm until the position is fully read.
 ///
-/// Deliberately far below [`EDIT_INDEX_THRESHOLD`]: the point of stopping early
-/// is that whichever way the count lands, little work is in flight. Below the
-/// crossover the merge resumes from here and nothing is repeated; above it, the
-/// only cost is having merged this many UMIs the slow way -- a couple of
+/// The deferred choice is between resuming the merge, the N-gram index and
+/// neighbour-hash. Deliberately far below [`EDIT_INDEX_THRESHOLD`]: the point of
+/// stopping early is that whichever way the count lands, little work is in flight.
+/// When neither the index nor neighbour-hash is chosen, the merge resumes from here
+/// and nothing is repeated; when one is, the only cost is having merged this many
+/// UMIs the slow way -- a couple of
 /// thousand comparisons against a job orders of magnitude larger.
 ///
 /// Stopping *at* the crossover instead would be far worse: merging 200 UMIs is
 /// most of the work for a position holding 213, so it would be paid twice.
 const MERGE_DEFER_POINT: usize = 64;
+
+/// The k=1 constant of the neighbour-hash cost gate (see [`NeighbourHash::chooses`]): at one
+/// mismatch neighbour-hash replaces only the N-gram index, and is chosen when
+/// `N * 4^(L/2) < NH_K1_INDEX_COST * 2 * U`, where `N = neighbour_count(L, 1)`, `U` is the
+/// distinct UMI count and `2 * U / 4^(L/2)` the index's modelled candidates per query (two
+/// partitions of `L / 2` bases).
+///
+/// Fitted on EC2 c6a.8xlarge `umi_assigner_threshold` runs 1 and 2 (2026-11-30), with the
+/// measured times corrected for the neighbour-hash table's load penalty that
+/// `neighbour_hash::build_index` now removes (those runs predate that fix; run 3 confirmed
+/// it, taking forced neighbour-hash at 7/8-load sizes from 1.11-1.49x the index to
+/// 0.85-1.13x): the corrected crossovers are below 210 distinct at L6/L8/L9, ~1,200 (edit)
+/// to ~1,500 (adjacency) at L10, ~4,500 (edit) to ~6,500 (adjacency) at L12, and above 58k at
+/// L16. 8 puts every one of them below the threshold with 25% to 2x margin; 16 sat on edit's
+/// break-even and chose neighbour-hash early for adjacency (L12 / 5,439 distinct, 7.8%
+/// slower). Thresholds (distinct UMIs): L6 72 (so the index floor decides), L8 384, L9 432,
+/// L10 1,920, L12 9,216, L16 196,608. It forgoes 9 to 12% wins at L8 / 213 and edit L10 /
+/// 1,816.
+pub(crate) const NH_K1_INDEX_COST: u128 = 8;
+
+/// The `Edit` strategy's k=2 neighbour-hash cost, as `(numerator, denominator)`: chosen when
+/// `N < (num / den) * U` (with the density guard, [`NH_DENSITY_GUARD`] and
+/// [`NH_EDGE_COST`]), compared as `N * den < num * U` so the boundary is exact. The quadratic
+/// competitor is the set-merge.
+///
+/// Fitted on EC2 c6a.8xlarge runs 1 and 2 (2026-11-30): the measured k=2 crossovers are
+/// ~900 distinct at L12 (`N / U` ~ 0.7) and ~450 at L8 (~0.6), so `2 * N < U` (L12 1,260,
+/// L8 552) leaves 1.2 to 1.4x margin. It forgoes 11 to 18% wins at L12 / 925 to 1,133.
+pub(crate) const EDIT_NH_K2_COST: (u128, u128) = (1, 2);
+
+/// The `Edit` strategy's neighbour-hash cost at three or more mismatches, as
+/// `(numerator, denominator)`: `N < U`, the k>=3 counterpart of [`EDIT_NH_K2_COST`].
+///
+/// Fitted on EC2 c6a.8xlarge runs 1 and 2 (2026-11-30): the L12 k=3 crossover is ~4,300
+/// distinct (`N / U` ~ 1.5), so `N < U` (L12 6,570) leaves 1.5x margin; it rests on five
+/// winning rows of that one shape (0.43 to 0.82x the set-merge at 7,268 to 57,880 distinct).
+/// k=4 is unmeasured; the density guard keeps L12 k=4 off neighbour-hash.
+pub(crate) const EDIT_NH_K3_COST: (u128, u128) = (1, 1);
+
+/// The probe term of the k>=2 density guard: neighbour-hash is chosen only when
+/// `N^2 * (4^L + NH_EDGE_COST * U) < NH_DENSITY_GUARD * 4^(2L)`, i.e. its `N` probes per UMI
+/// plus its edges per UMI (`U * N / 4^L`, weighted by [`NH_EDGE_COST`]) stay below the
+/// set-merge's ~`NH_DENSITY_GUARD * 4^L / N` compares per UMI once the pool percolates and
+/// each insert stops at its first match. As `U` shrinks it reduces to `N^2 < 3 * 4^L`.
+///
+/// Calibrated on EC2 c6a.8xlarge runs 1 and 2 (2026-11-30): edit L12 k=3 at 57,880 distinct
+/// (`N^2 / 4^L` = 2.57, ~23 edges per UMI) still ran neighbour-hash at 0.82x the set-merge,
+/// and at the same edges per UMI L8 k=2 (5,148 distinct) agreed at 0.80x. That L8 row
+/// calibrates this guard only: [`NH_EDGE_COST`] is set to keep clear of the losing L8 k=2 row
+/// at 3,493 distinct without relying on the load fix, so the gate forgoes it.
+pub(crate) const NH_DENSITY_GUARD: u128 = 3;
+
+/// The edge term of the k>=2 density guard (see [`NH_DENSITY_GUARD`]): the cost of one
+/// materialised edge, in probes. Neighbour-hash materialises every edge; the set-merge does
+/// not, so on a dense pool its cost per UMI grows with `U` (edit L8 k=2: 3.4 us per UMI at
+/// 898 distinct, 10.3 at 38,134) while the set-merge's stays flat.
+///
+/// Calibrated on EC2 c6a.8xlarge runs 1 and 2 (2026-11-30): the physical ratio is ~5 to 15;
+/// 32 is the smallest power of two that keeps neighbour-hash off every measured losing row
+/// without relying on the load fix (16 lets in edit L8 k=2 / 3,493 distinct). Windows it
+/// leaves (distinct UMIs, with the cost term): L8 k=2 553 to 3,237; L12 k=3 6,571 to 87,048;
+/// L12 k=2 1,261 to 65,961,675 (effectively unbounded); never L8 k=3, L10 k=3, L6 k=2 or L7
+/// k=2 (`N^2 >= 3 * 4^L`, or at L7 k=2 a guard edge of 58 below the cost edge of 420).
+pub(crate) const NH_EDGE_COST: u128 = 32;
+
+/// When a sequential assigner discovers edges by neighbour-hash (enumerate each UMI's
+/// neighbours and look them up) rather than through the index or the pairwise scan.
+///
+/// Every policy yields identical molecule ids; this only picks the discovery algorithm.
+/// Exposed for benchmarks and tests, not as a user-facing option.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NeighbourHash {
+    /// Use neighbour-hash when the cost gate says it is cheaper.
+    #[default]
+    Auto,
+    /// Use neighbour-hash whenever the assigner reaches its discovery decision.
+    Always,
+    /// Never use neighbour-hash: exactly the behaviour from before it existed.
+    Never,
+}
+
+impl NeighbourHash {
+    /// Whether this policy could ever choose neighbour-hash at `max_mismatches` under
+    /// `index_threshold`.
+    ///
+    /// `Auto` applies only with a numeric [`IndexThreshold::MinUmis`] (the default): an
+    /// explicit `--index-threshold always` or `never` states which of the index or the scan
+    /// to use, so `Auto` steps aside for it. `Always` and `Never` force their choice
+    /// regardless of the threshold.
+    pub(crate) fn possible(self, max_mismatches: u32, index_threshold: IndexThreshold) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Auto => {
+                max_mismatches >= 1 && matches!(index_threshold, IndexThreshold::MinUmis(_))
+            }
+        }
+    }
+
+    /// Whether a pool of `distinct` UMIs of `len` bases (the `BitEnc` base count, not the
+    /// string length, which includes dashes) discovers its edges by neighbour-hash.
+    ///
+    /// The single cost gate for every sequential assigner. Under `Auto`, when neighbour-hash
+    /// is [possible](Self::possible), with `N = neighbour_count(len, k)`, `U = distinct` and
+    /// `p = 4^len`:
+    ///
+    /// - k=1: neighbour-hash replaces only the N-gram index, so it needs `uses_index` (the
+    ///   strategy's own index gate, which for `Edit` includes [`EDIT_INDEX_THRESHOLD`]'s
+    ///   floor) and `N * 4^(L/2) < NH_K1_INDEX_COST * 2 * U` ([`NH_K1_INDEX_COST`]).
+    /// - k>=2 with `multi_mismatch_cost = Some((num, den))` (`Edit`: [`EDIT_NH_K2_COST`] at k=2,
+    ///   [`EDIT_NH_K3_COST`] above): `N * den < num * U`, `N^2 < 3 * p` and
+    ///   `(32 * U * N^2) >> 2L < 3 * p - N^2` ([`NH_DENSITY_GUARD`], [`NH_EDGE_COST`]). The
+    ///   last is exactly `N^2 * (p + 32 * U) < 3 * p^2` (`a >> s < b` iff `a < b * 2^s`),
+    ///   without forming `3 * p^2`, which overflows `u128` at L = 32.
+    /// - k>=2 with `None`: never.
+    ///
+    /// The arithmetic is exact integer arithmetic in `u128`; a saturated `N`, or a product or
+    /// power that overflows, never reads as cheap.
+    pub(crate) fn chooses(
+        self,
+        max_mismatches: u32,
+        index_threshold: IndexThreshold,
+        distinct: usize,
+        len: usize,
+        uses_index: bool,
+        multi_mismatch_cost: Option<(u128, u128)>,
+    ) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Auto => {
+                self.possible(max_mismatches, index_threshold)
+                    && (max_mismatches > 1 || uses_index)
+                    && neighbour_hash_is_cheaper(max_mismatches, distinct, len, multi_mismatch_cost)
+            }
+        }
+    }
+}
+
+/// The cost terms of [`NeighbourHash::chooses`] (everything but the policy and the k=1
+/// `uses_index` condition), in exact `u128` arithmetic. False for a zero length, a saturated
+/// `neighbour_count`, any product or power that does not fit, and k>=2 without a
+/// `multi_mismatch_cost`.
+fn neighbour_hash_is_cheaper(
+    max_mismatches: u32,
+    distinct: usize,
+    len: usize,
+    multi_mismatch_cost: Option<(u128, u128)>,
+) -> bool {
+    let n = neighbour_count(len, max_mismatches);
+    if len == 0 || n == u64::MAX {
+        return false;
+    }
+    let n = u128::from(n);
+    let Ok(u) = u128::try_from(distinct) else {
+        return false;
+    };
+    let pow4 = |exp: usize| u32::try_from(exp).ok().and_then(|exp| 4_u128.checked_pow(exp));
+    // `lhs < rhs`, false when either side does not fit.
+    let less =
+        |lhs: Option<u128>, rhs: Option<u128>| matches!((lhs, rhs), (Some(l), Some(r)) if l < r);
+    if max_mismatches == 1 {
+        // The index splits each UMI into 2 (k + 1) partitions of `len / 2` bases.
+        return less(
+            pow4(len / 2).and_then(|p| n.checked_mul(p)),
+            (NH_K1_INDEX_COST * 2).checked_mul(u),
+        );
+    }
+    let Some((num, den)) = multi_mismatch_cost else {
+        return false;
+    };
+    let Some(p) = pow4(len) else {
+        return false;
+    };
+    let nn = n.checked_mul(n);
+    let three_p = p.checked_mul(NH_DENSITY_GUARD);
+    // `N^2 * (p + 32 * U) < 3 * p^2`, as `(32 * U * N^2) >> 2L < 3 * p - N^2`: `p = 2^(2L)`
+    // fits, so `2L < 128` and the shift is in range.
+    let edges = nn
+        .and_then(|nn| NH_EDGE_COST.checked_mul(u)?.checked_mul(nn))
+        .and_then(|e| e.checked_shr(u32::try_from(2 * len).ok()?));
+    less(n.checked_mul(den), num.checked_mul(u))
+        && less(nn, three_p)
+        && less(edges, three_p.zip(nn).and_then(|(t, nn)| t.checked_sub(nn)))
+}
 
 /// A node in the BK-tree.
 ///
@@ -453,6 +658,28 @@ pub(crate) mod index_probe {
     /// The builds recorded on this thread since the last call, resetting the count.
     pub(crate) fn take() -> usize {
         BUILDS.with(|builds| builds.replace(0))
+    }
+}
+
+/// Counts the neighbour-hash edge discoveries the sequential assigners run, so tests can tell
+/// a neighbour-hash assignment from one through the index or the scan: all produce the same
+/// molecule ids, so the output alone cannot. Per thread, and compiled only for tests.
+#[cfg(test)]
+pub(crate) mod neighbour_hash_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static RUNS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Record one neighbour-hash discovery on this thread.
+    pub(crate) fn record() {
+        RUNS.with(|runs| runs.set(runs.get() + 1));
+    }
+
+    /// The discoveries recorded on this thread since the last call, resetting the count.
+    pub(crate) fn take() -> usize {
+        RUNS.with(|runs| runs.replace(0))
     }
 }
 
@@ -705,6 +932,10 @@ impl Strategy {
     /// Callers use this to reject an [`IndexThreshold`] that
     /// [demands indexing](IndexThreshold::demands_indexing) under a configuration that
     /// cannot deliver it.
+    ///
+    /// Neighbour-hash discovery is not an index and is not reported here. Under the
+    /// default [`NeighbourHash::Auto`] it never pre-empts an explicit
+    /// [`IndexThreshold::Always`], so what this reports for `always` is what happens.
     #[must_use]
     pub fn can_use_index(&self, edits: u32) -> bool {
         match self {
@@ -1310,6 +1541,7 @@ impl UnionFind {
 pub struct SimpleErrorUmiAssigner {
     max_mismatches: u32,
     index_threshold: IndexThreshold,
+    neighbour_hash: NeighbourHash,
     counter: AtomicU64,
 }
 
@@ -1340,19 +1572,65 @@ impl SimpleErrorUmiAssigner {
     ///   into sets pairwise. Consulted only once a position exceeds
     ///   `MERGE_DEFER_POINT` distinct UMIs, so every [`IndexThreshold::MinUmis`] at
     ///   or below `MERGE_DEFER_POINT` — including `0` — behaves identically, as does
-    ///   [`IndexThreshold::Always`]. [`IndexThreshold::Never`] never indexes.
+    ///   [`IndexThreshold::Always`]. [`IndexThreshold::Never`] never indexes. Under the
+    ///   default [`NeighbourHash::Auto`], an explicit `Always` or `Never` also turns
+    ///   neighbour-hash discovery off.
     #[must_use]
     pub fn new_with_index_threshold<T: Into<IndexThreshold>>(
         max_mismatches: u32,
         index_threshold: T,
     ) -> Self {
-        Self { max_mismatches, index_threshold: index_threshold.into(), counter: AtomicU64::new(0) }
+        Self {
+            max_mismatches,
+            index_threshold: index_threshold.into(),
+            neighbour_hash: NeighbourHash::default(),
+            counter: AtomicU64::new(0),
+        }
+    }
+
+    /// Set when edges are discovered by neighbour-hash (default [`NeighbourHash::Auto`]).
+    /// Every policy yields identical molecule ids.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_neighbour_hash(mut self, policy: NeighbourHash) -> Self {
+        self.neighbour_hash = policy;
+        self
+    }
+
+    /// Whether neighbour-hash could ever be chosen at `max_mismatches`, i.e. whether
+    /// `assign` must track distinct UMIs and defer merging so the choice can be made.
+    /// Under [`NeighbourHash::Auto`], false with an explicit [`IndexThreshold::Always`] or
+    /// [`IndexThreshold::Never`] (see [`NeighbourHash::possible`]).
+    fn neighbour_hash_possible(&self) -> bool {
+        self.neighbour_hash.possible(self.max_mismatches, self.index_threshold)
+    }
+
+    /// Whether a deferred position of `distinct` UMIs of `len` bases (the `BitEnc` base
+    /// count, not the string length, which includes dashes) discovers its edges by
+    /// neighbour-hash: [`NeighbourHash::chooses`] with [`Self::uses_index`] and
+    /// [`EDIT_NH_K2_COST`] at two mismatches or [`EDIT_NH_K3_COST`] above. At one mismatch it
+    /// only ever replaces the index.
+    fn uses_neighbour_hash(&self, distinct: usize, len: usize) -> bool {
+        // Read only at two or more mismatches; at one, `chooses` uses the k=1 index cost.
+        let multi_mismatch_cost = match self.max_mismatches {
+            2 => EDIT_NH_K2_COST,
+            _ => EDIT_NH_K3_COST,
+        };
+        self.neighbour_hash.chooses(
+            self.max_mismatches,
+            self.index_threshold,
+            distinct,
+            len,
+            self.uses_index(distinct),
+            Some(multi_mismatch_cost),
+        )
     }
 
     /// Whether the edit strategy consults its N-gram index at all, at `max_mismatches`.
     ///
-    /// This is the single source of truth for edit's edit-distance gate: `assign` gates
-    /// its defer/index branch on it, [`Self::uses_index`] folds it in, and
+    /// This is the single source of truth for edit's edit-distance gate on the index:
+    /// `assign` defers merging when it holds (or when neighbour-hash is possible),
+    /// [`Self::uses_index`] folds it in to decide the index, and
     /// [`Strategy::can_use_index`] reports it to the CLI. Binding all three to one
     /// predicate is deliberate — when the gate lived only in `assign` as a bare
     /// `max_mismatches == 1`, the docs, the startup log line and the index/scan parity
@@ -1380,10 +1658,12 @@ impl SimpleErrorUmiAssigner {
     /// [`PairedUmiAssigner::uses_index`].)
     ///
     /// Eligibility is necessary but not sufficient. The index is only *reached* once a
-    /// position exceeds `MERGE_DEFER_POINT` distinct UMIs, and `NgramIndex::from_encoded`
-    /// then declines UMIs too short to split into `max_mismatches + 1` pieces — after
-    /// which the paused set-merge resumes. Dashed UMIs are indexed on their bases (see
-    /// `components_via_index`); non-encodable UMIs never reach the index.
+    /// position exceeds `MERGE_DEFER_POINT` distinct UMIs; neighbour-hash, when its cost
+    /// gate picks it (only ever under a numeric threshold with the default policy), then
+    /// pre-empts the index; and `NgramIndex::from_encoded` declines UMIs too short to split
+    /// into `max_mismatches + 1` pieces — after which the paused set-merge resumes. Dashed
+    /// UMIs are indexed on their bases (see `components_via_index`); non-encodable UMIs never
+    /// reach the index.
     #[must_use]
     pub fn uses_index(&self, num_umis: usize) -> bool {
         self.index_threshold.admits(num_umis) && Self::indexes_at_edit_distance(self.max_mismatches)
@@ -1459,11 +1739,44 @@ impl SimpleErrorUmiAssigner {
         #[cfg(test)]
         index_probe::record();
 
+        let edges = distinct.iter().enumerate().flat_map(|(i, (_, enc))| {
+            index
+                .find_within_encoded(enc, self.max_mismatches)
+                .into_iter()
+                .map(move |(j, _)| (i, j))
+        });
+        Some(Self::components_from_edges(distinct, edges))
+    }
+
+    /// Build the components by neighbour-hash: every pair within `max_mismatches` comes from
+    /// [`discover_edges`] and goes straight into union-find as it is found (no edge list is
+    /// held), exactly as in [`Self::components_via_index`].
+    ///
+    /// `discover_edges` needs distinct UMIs of one length. `assign` reaches here only for one
+    /// dash layout of distinct upper-cased UMIs, so their encodings are distinct and share a
+    /// base count, and base distance equals string distance (see `components_via_index`).
+    fn components_via_neighbour_hash(&self, distinct: &[(&Umi, BitEnc)]) -> Vec<BTreeSet<Umi>> {
+        debug_assert!(
+            has_uniform_dash_layout(distinct.iter().map(|(umi, enc)| (umi.as_bytes(), enc.len()))),
+            "neighbour-hash compares bases only, so it must only see one dash layout"
+        );
+        #[cfg(test)]
+        neighbour_hash_probe::record();
+
+        let encoded: Vec<BitEnc> = distinct.iter().map(|&(_, enc)| enc).collect();
+        Self::components_from_edges(distinct, discover_edges(&encoded, self.max_mismatches))
+    }
+
+    /// The connected components of `distinct` under `edges` (pairs of indices into
+    /// `distinct`), assembled by union-find; each component holds its UMIs' strings. The
+    /// components come back in no particular order: `assign` numbers them by smallest UMI.
+    fn components_from_edges(
+        distinct: &[(&Umi, BitEnc)],
+        edges: impl IntoIterator<Item = (usize, usize)>,
+    ) -> Vec<BTreeSet<Umi>> {
         let mut components = UnionFind::new(distinct.len());
-        for (i, (_, enc)) in distinct.iter().enumerate() {
-            for (j, _dist) in index.find_within_encoded(enc, self.max_mismatches) {
-                components.union(i, j);
-            }
+        for (i, j) in edges {
+            components.union(i, j);
         }
 
         let mut by_root: AHashMap<usize, BTreeSet<Umi>> =
@@ -1471,7 +1784,7 @@ impl SimpleErrorUmiAssigner {
         for (i, (umi, _)) in distinct.iter().enumerate() {
             by_root.entry(components.find(i)).or_default().insert((*umi).clone());
         }
-        Some(by_root.into_values().collect())
+        by_root.into_values().collect()
     }
 
     /// Generate the next unique molecule ID
@@ -1552,17 +1865,26 @@ impl UmiAssigner for SimpleErrorUmiAssigner {
         // distinct UMIs: merging 200 of them is most of the work for a position
         // holding 213, so it gets paid for twice.
         //
-        // `distinct` is tracked only when indexing is possible at all, so
-        // `max_mismatches != 1` pays nothing for any of this.
+        // A third method, neighbour-hash, enumerates each UMI's neighbours and looks
+        // them up; it wins once the pool is large relative to the neighbourhood
+        // (`uses_neighbour_hash`). It is chosen at the same deferred decision point,
+        // before the index.
+        //
+        // The defer gate is `can_defer`: `distinct` is tracked, and merging paused,
+        // only when indexing or neighbour-hash is possible at all, so when neither is
+        // (e.g. `max_mismatches != 1` with `--index-threshold always` or `never`, or
+        // `max_mismatches != 1` under `NeighbourHash::Never`) the position pays nothing
+        // for any of this.
         //
         // `test_edit_matches_brute_force_across_regimes` checks all three
         // regimes against an independent oracle.
         //
-        // The edit-distance gate is `indexes_at_edit_distance`, not a bare
-        // `max_mismatches == 1` written out here, so that `Strategy::can_use_index`
-        // (which the CLI validates `--index-threshold always` against) reports exactly
-        // what this branch does.
-        let can_index = Self::indexes_at_edit_distance(self.max_mismatches);
+        // The index decision alone is bound to `indexes_at_edit_distance` (through
+        // `uses_index`), not to a bare `max_mismatches == 1` written out here, so that
+        // `Strategy::can_use_index` (which the CLI validates `--index-threshold always`
+        // against) reports exactly when this branch can index.
+        let can_defer =
+            Self::indexes_at_edit_distance(self.max_mismatches) || self.neighbour_hash_possible();
         let mut distinct: Vec<(&Umi, BitEnc)> = Vec::new();
         let mut seen: std::collections::HashSet<&str> =
             std::collections::HashSet::with_capacity(upper_umis.len());
@@ -1586,11 +1908,12 @@ impl UmiAssigner for SimpleErrorUmiAssigner {
                 continue;
             }
 
-            if can_index {
+            if can_defer {
                 distinct.push((umi, encoding));
 
                 if !deferred && distinct.len() > MERGE_DEFER_POINT {
-                    // Enough diversity that this *might* end up indexed. Stop
+                    // Enough diversity that this *might* end up indexed or
+                    // matched by neighbour-hash. Stop
                     // merging and just keep collecting, so that little work is
                     // in flight whichever way the count lands. Nothing is
                     // discarded: if the group turns out to be small the merge
@@ -1611,21 +1934,29 @@ impl UmiAssigner for SimpleErrorUmiAssigner {
         }
 
         if deferred {
-            // Diverse enough for the index to pay for itself? The paused merge
-            // covered at most `MERGE_DEFER_POINT` UMIs, so discarding it and
-            // rebuilding every component from the index is cheap relative to the
-            // position being grouped.
-            let indexed = if self.uses_index(distinct.len()) {
+            // Diverse enough for neighbour-hash or the index to pay for itself? The
+            // paused merge covered at most `MERGE_DEFER_POINT` UMIs, so discarding it
+            // and rebuilding every component is cheap relative to the position being
+            // grouped. Neighbour-hash is preferred to the index. Either way the
+            // components are numbered below by their smallest UMI, so the ids do not
+            // depend on which method found them.
+            //
+            // One dash layout means one base count, so the first UMI's is everyone's.
+            let len = distinct[0].1.len();
+            let rebuilt = if self.uses_neighbour_hash(distinct.len(), len) {
+                Some(self.components_via_neighbour_hash(&distinct))
+            } else if self.uses_index(distinct.len()) {
                 self.components_via_index(&distinct)
             } else {
                 None
             };
 
-            if let Some(components) = indexed {
+            if let Some(components) = rebuilt {
                 umi_sets = components;
             } else {
-                // Below the crossover, or the index declined the input (UMIs too
-                // short to partition, which in one dash layout cannot outnumber
+                // Neither neighbour-hash nor the index was chosen (below both
+                // gates), or the index declined the input (UMIs too short to
+                // partition, which in one dash layout cannot outnumber
                 // `MERGE_DEFER_POINT`, so in practice never). Either way, resume the
                 // merge for the UMIs set aside while counting. The set-merge is
                 // incremental and order-independent, so this costs exactly what
@@ -3508,11 +3839,13 @@ mod tests {
     /// boundary, and the two together pin the resume path in between -- the one
     /// that must reproduce work it deliberately postponed.
     ///
-    /// Both edit distances are swept because they take different paths: `can_index` gates
+    /// Both edit distances are swept because they take different paths: the index gates
     /// on `indexes_at_edit_distance`, so one mismatch reaches the index above the
-    /// threshold while two is always the pure set-merge. Unlike the index/scan parity
-    /// test, this one is non-vacuous either way -- the oracle is independent of both
-    /// paths.
+    /// threshold while two never does. Every [`NeighbourHash`] policy is swept too:
+    /// `Always` takes neighbour-hash past the defer point, `Auto` above its cost gate, and
+    /// `Never` is the index-or-merge behaviour from before neighbour-hash (at two
+    /// mismatches, the pure set-merge). Unlike the index/scan parity test, this one is
+    /// non-vacuous either way -- the oracle is independent of every path.
     #[rstest]
     #[case::below_defer_point(10)]
     #[case::just_below_defer(63)]
@@ -3526,14 +3859,472 @@ mod tests {
     fn test_edit_matches_brute_force_across_regimes(
         #[case] target_distinct: usize,
         #[values(1, 2)] edits: u32,
+        #[values(NeighbourHash::Auto, NeighbourHash::Always, NeighbourHash::Never)]
+        policy: NeighbourHash,
     ) {
         let umis = umis_with_distinct(target_distinct, 8, 0x51ED ^ target_distinct as u64);
-        let ids = SimpleErrorUmiAssigner::new(edits).assign(&umis).expect("assign should succeed");
+        let ids = SimpleErrorUmiAssigner::new(edits)
+            .with_neighbour_hash(policy)
+            .assign(&umis)
+            .expect("assign should succeed");
         assert_eq!(
             partition_from_ids(&umis, &ids),
             brute_force_components(&umis, edits),
-            "regime mismatch at {target_distinct} distinct, edits={edits}"
+            "regime mismatch at {target_distinct} distinct, edits={edits}, {policy:?}"
         );
+    }
+
+    /// The neighbour-hash gate written out for the parity tests' expected probe counts,
+    /// with literal constants, independently of [`NeighbourHash::chooses`]:
+    ///
+    /// - k=1: the index would run (`index_in_use`) and `N * 4^(L/2) < 16 * U`;
+    /// - k>=2: with `multi_mismatch_cost = Some((num, den))`, `N * den < num * U` and the density
+    ///   guard `N^2 < 3 * p` and `N^2 * (p + 32 * U) < 3 * p^2` (`p = 4^L`, written
+    ///   unshifted here); with `None`, never,
+    ///
+    /// where `N = neighbour_count(len, k)` and `U = distinct`. Only for the small `len` the
+    /// parity pools use, so nothing here overflows.
+    fn parity_gate_expects_nh(
+        len: usize,
+        k: u32,
+        distinct: usize,
+        index_in_use: bool,
+        multi_mismatch_cost: Option<(u128, u128)>,
+    ) -> bool {
+        let n = u128::from(neighbour_count(len, k));
+        let u = distinct as u128;
+        let p = 4_u128.pow(u32::try_from(len).expect("small len"));
+        if k == 1 {
+            let half = 4_u128.pow(u32::try_from(len / 2).expect("small len"));
+            index_in_use && n * half < 16 * u
+        } else {
+            multi_mismatch_cost.is_some_and(|(num, den)| {
+                n * den < num * u && n * n < 3 * p && n * n * (p + 32 * u) < 3 * p * p
+            })
+        }
+    }
+
+    /// How [`test_edit_neighbour_hash_matches_existing_paths`] builds its pool.
+    #[derive(Clone, Copy, Debug)]
+    enum NeighbourHashPool {
+        /// `umis_with_distinct(distinct, len, ..)`: exactly `distinct` plain UMIs.
+        Plain,
+        /// `dashed_pool(distinct, &[len], ..)`: 8 bases with a dash at `len`, one layout.
+        Dashed,
+        /// Half `dashed_pool` with a dash at `len`, half at `len - 1`: two layouts.
+        MixedLayout,
+        /// Plain, with every third UMI lower-cased and an upper-case copy of each of those.
+        MixedCase,
+        /// Plain, with every tenth UMI given an `N` (non-encodable).
+        InvalidMixed,
+    }
+
+    fn neighbour_hash_pool(
+        pool: NeighbourHashPool,
+        len: usize,
+        distinct: usize,
+        seed: u64,
+    ) -> Vec<Umi> {
+        match pool {
+            NeighbourHashPool::Plain => umis_with_distinct(distinct, len, seed),
+            NeighbourHashPool::Dashed => dashed_pool(distinct, &[len], seed),
+            NeighbourHashPool::MixedLayout => dashed_pool(distinct / 2, &[len], seed)
+                .into_iter()
+                .chain(dashed_pool(distinct / 2, &[len - 1], seed ^ 0xFF))
+                .collect(),
+            NeighbourHashPool::MixedCase => {
+                let mut umis = umis_with_distinct(distinct, len, seed);
+                let mut copies = Vec::new();
+                for umi in umis.iter_mut().step_by(3) {
+                    copies.push(umi.clone());
+                    umi.make_ascii_lowercase();
+                }
+                umis.extend(copies);
+                umis
+            }
+            NeighbourHashPool::InvalidMixed => {
+                let mut umis = umis_with_distinct(distinct, len, seed);
+                for umi in umis.iter_mut().step_by(10) {
+                    umi.replace_range(0..1, "N");
+                }
+                umis
+            }
+        }
+    }
+
+    /// The distinct encodable UMIs of `umis`, upper-cased, bucketed by dash layout (the
+    /// dash positions): the pools the assigners group separately.
+    fn layout_buckets(umis: &[Umi]) -> HashMap<Vec<usize>, HashSet<String>> {
+        let mut per_layout: HashMap<Vec<usize>, HashSet<String>> = HashMap::new();
+        for umi in umis.iter().map(|umi| umi.to_uppercase()) {
+            if encode_single_umi(&umi).is_some() {
+                let dashes = umi.match_indices('-').map(|(at, _)| at).collect();
+                per_layout.entry(dashes).or_default().insert(umi);
+            }
+        }
+        per_layout
+    }
+
+    /// The partition `ids` gives the encodable UMIs, compared case-insensitively: the
+    /// shape of [`brute_force_components`] over the same UMIs.
+    fn encodable_partition(umis: &[Umi], ids: &[MoleculeId]) -> (Vec<Umi>, Vec<Vec<Umi>>) {
+        let (valid, valid_ids): (Vec<Umi>, Vec<MoleculeId>) = umis
+            .iter()
+            .map(|umi| umi.to_uppercase())
+            .zip(ids.iter().copied())
+            .filter(|(umi, _)| encode_single_umi(umi).is_some())
+            .unzip();
+        let partition = partition_from_ids(&valid, &valid_ids);
+        (valid, partition)
+    }
+
+    /// Neighbour-hash and the existing paths give identical ids (not just partitions), and
+    /// both give fgbio's partition (the independent `brute_force_components` oracle).
+    ///
+    /// `neighbour_hash_probe` tells a neighbour-hash discovery from the index or the merge,
+    /// which yield the same ids: under `Always` it must fire whenever merging was deferred
+    /// (more than [`MERGE_DEFER_POINT`] distinct UMIs, per layout), and never otherwise or
+    /// under `Never`. Under `Auto` it must fire for exactly the deferred buckets that pass
+    /// the cost gate, and the ids must still equal `Never`'s.
+    #[rstest]
+    // 300 distinct L8 k=1: the index runs (300 >= 200) but the cost term does not pass
+    // (6,144 >= 16 * 300 = 4,800), so `Auto` keeps the index.
+    #[case::l8_k1(8, 1, 300, NeighbourHashPool::Plain)]
+    #[case::l12_k1(12, 1, 300, NeighbourHashPool::Plain)]
+    #[case::l8_k2(8, 2, 300, NeighbourHashPool::Plain)]
+    #[case::l12_k3(12, 3, 120, NeighbourHashPool::Plain)]
+    #[case::defer_boundary_64(8, 1, 64, NeighbourHashPool::Plain)]
+    #[case::defer_boundary_65(8, 1, 65, NeighbourHashPool::Plain)]
+    // Pool from `dashed_pool(300, &[4], seed)`: 597 distinct of 8 bases, one layout
+    // (6,144 < 16 * 597 = 9,552, so `Auto` takes neighbour-hash).
+    #[case::dashed(4, 1, 300, NeighbourHashPool::Dashed)]
+    // 408 distinct 9-character UMIs of 8 bases, past edit's index floor (200): between the
+    // gate on the base count (24 * 4^4 = 6,144 < 16 * U from U = 385) and the gate on the
+    // string length (27 * 4^4 = 6,912 < 16 * U from U = 433), so `Auto` takes neighbour-hash
+    // only if the gate counts bases.
+    #[case::dashed_near_gate(4, 1, 204, NeighbourHashPool::Dashed)]
+    // Half dashed at 4, half at 3: `assign_per_layout` splits (994 and 995 distinct, both
+    // past 385).
+    #[case::mixed_layout(4, 1, 1000, NeighbourHashPool::MixedLayout)]
+    // Every third UMI lower-cased, plus exact case-duplicates (500 distinct, past 385).
+    #[case::mixed_case(8, 1, 500, NeighbourHashPool::MixedCase)]
+    // Every tenth UMI with an N (500 distinct encodable, past 385).
+    #[case::invalid_mixed(8, 1, 500, NeighbourHashPool::InvalidMixed)]
+    // Large enough that `Auto` takes neighbour-hash at two mismatches (2 * 276 < 1,500, and
+    // within the L8 k=2 guard, U <= 3,237).
+    #[case::l8_k2_above_gate(8, 2, 1500, NeighbourHashPool::Plain)]
+    // Past the k=2 cost term (2 * 276 < 3,500) but past the L8 k=2 guard edge (3,237): the
+    // edge term of the density guard keeps `Auto` on the set-merge.
+    #[case::l8_k2_past_guard(8, 2, 3500, NeighbourHashPool::Plain)]
+    // Past the k>=3 cost term (1,788 < 3,700) but dense (1,788^2 >= 3 * 4^8): the
+    // density guard keeps `Auto` on the set-merge.
+    #[case::l8_k3_dense(8, 3, 3700, NeighbourHashPool::Plain)]
+    fn test_edit_neighbour_hash_matches_existing_paths(
+        #[case] len: usize,
+        #[case] k: u32,
+        #[case] distinct: usize,
+        #[case] pool: NeighbourHashPool,
+    ) {
+        let umis = neighbour_hash_pool(pool, len, distinct, 0x4E48 ^ distinct as u64);
+
+        // Distinct encodable UMIs in the smallest dash-layout bucket: merging defers, and so
+        // neighbour-hash can fire, only once a bucket exceeds `MERGE_DEFER_POINT`.
+        let per_layout = layout_buckets(&umis);
+        let smallest = per_layout.values().map(HashSet::len).min().expect("valid UMIs");
+        let buckets = per_layout.len();
+        // Buckets where `Auto` reaches its decision and the cost gate admits neighbour-hash,
+        // computed here from the gate's formula rather than through `uses_neighbour_hash`, so
+        // a bug in that predicate cannot pass both the assigner and this expectation. Edit's
+        // index runs at one mismatch from `EDIT_INDEX_THRESHOLD` (200) distinct UMIs.
+        let auto_buckets = per_layout
+            .values()
+            .filter(|bucket| {
+                let bases = bucket
+                    .iter()
+                    .next()
+                    .and_then(|umi| encode_single_umi(umi))
+                    .expect("bucket holds encodable UMIs")
+                    .len();
+                let index_in_use = k == 1 && bucket.len() >= 200;
+                bucket.len() > MERGE_DEFER_POINT
+                    && parity_gate_expects_nh(
+                        bases,
+                        k,
+                        bucket.len(),
+                        index_in_use,
+                        Some(if k == 2 { (1, 2) } else { (1, 1) }),
+                    )
+            })
+            .count();
+
+        neighbour_hash_probe::take();
+        let hashed = SimpleErrorUmiAssigner::new(k)
+            .with_neighbour_hash(NeighbourHash::Always)
+            .assign(&umis)
+            .expect("assign should succeed");
+        let probes = neighbour_hash_probe::take();
+        if smallest > MERGE_DEFER_POINT {
+            assert_eq!(probes, buckets, "Always must take neighbour-hash once deferred");
+        } else {
+            assert_eq!(probes, 0, "no deferral, so no neighbour-hash");
+        }
+
+        let existing = SimpleErrorUmiAssigner::new(k)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(neighbour_hash_probe::take(), 0, "Never must not take neighbour-hash");
+
+        let auto = SimpleErrorUmiAssigner::new(k)
+            .with_neighbour_hash(NeighbourHash::Auto)
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(neighbour_hash_probe::take(), auto_buckets, "Auto must follow its cost gate");
+
+        assert_eq!(hashed, existing, "neighbour-hash must not change molecule ids");
+        assert_eq!(auto, existing, "Auto must not change molecule ids");
+        let (valid, partition) = encodable_partition(&umis, &hashed);
+        assert_eq!(partition, brute_force_components(&valid, k));
+    }
+
+    /// The edit strategy's neighbour-hash gate under `Auto`. Every expectation is hand
+    /// computed from `N = neighbour_count(L, k)` (L6 k1: 18, L8 k1: 24, L12 k1: 36, L6 k2: 153,
+    /// L7 k2: 210, L8 k2: 276, L12 k2: 630, L32 k2: 4,560, L8 k3: 1,788, L10 k3: 3,675, L12 k3:
+    /// 6,570, L12 k4: 46,665) and `p = 4^L`, not through the gate:
+    ///
+    /// - k=1: `uses_index(U)` and `N * 4^(L/2) < 8 * 2 * U`.
+    /// - k>=2: `2 * N < U` at k=2, `N < U` at k>=3, and the density guard
+    ///   `N^2 * (p + 32 * U) < 3 * p^2` (which needs `N^2 < 3 * p`).
+    #[rstest]
+    // k=1, index threshold lowered to 100 so only the cost term decides:
+    // 24 * 4^4 = 6,144 < 16 * U  <=>  U > 384 (16 * 384 = 6,144; 16 * 385 = 6,160).
+    #[case::l8_k1_cost_at_boundary(8, 1, 100, 384, false)]
+    #[case::l8_k1_cost_above_boundary(8, 1, 100, 385, true)]
+    // At edit's floor (200) the L8 cost term is what binds, not the floor: 6,144 >= 3,200.
+    #[case::l8_k1_at_edit_floor(8, 1, 200, 200, false)]
+    // 18 * 4^3 = 1,152 < 16 * U  <=>  U > 72, so for L6 only the index floor (200) decides.
+    #[case::l6_k1_below_index(6, 1, 200, 199, false)]
+    #[case::l6_k1_at_index(6, 1, 200, 200, true)]
+    // 36 * 4^6 = 147,456 < 16 * U  <=>  U > 9,216 (16 * 9,216 = 147,456; 16 * 9,217 = 147,472).
+    #[case::l12_k1_at_boundary(12, 1, 200, 9_216, false)]
+    #[case::l12_k1_above_boundary(12, 1, 200, 9_217, true)]
+    // A higher numeric threshold keeps the index (and so NH) off: 9,217 < 10,000.
+    #[case::l12_k1_below_raised_threshold(12, 1, 10_000, 9_217, false)]
+    // k=2, L12: 2 * 630 = 1,260 < U  <=>  U > 1,260. Guard at 1,261: N^2 = 396,900 < 3p =
+    // 50,331,648, and 32 * 1,261 * 396,900 = 16,015,708,800 >> 24 = 954 < 3p - N^2 =
+    // 49,934,748.
+    #[case::l12_k2_at_boundary(12, 2, 200, 1_260, false)]
+    #[case::l12_k2_above_boundary(12, 2, 200, 1_261, true)]
+    // k>=2 never needs the index: below the index threshold it still decides on cost.
+    #[case::l12_k2_ignores_index_threshold(12, 2, 1_000_000, 1_261, true)]
+    // Guard edge, L12 k=2: 32 * U * 396,900 < 49,934,748 * 4^12 = 837,766,053,101,568
+    // <=> U <= 65,961,675 (32 * 65,961,675 * 396,900 = 837,766,041,840,000; at 65,961,676
+    // it is 837,766,054,540,800). Effectively unbounded.
+    #[case::l12_k2_guard_at_edge(12, 2, 200, 65_961_675, true)]
+    #[case::l12_k2_guard_past_edge(12, 2, 200, 65_961_676, false)]
+    // k=3, L12: 6,570 < U  <=>  U > 6,570. Guard: 43,164,900 < 50,331,648.
+    #[case::l12_k3_at_boundary(12, 3, 200, 6_570, false)]
+    #[case::l12_k3_above_boundary(12, 3, 200, 6_571, true)]
+    // Guard edge, L12 k=3: 32 * U * 43,164,900 < (50,331,648 - 43,164,900) * 4^12 =
+    // 7,166,748 * 16,777,216 = 120,238,079,213,568 <=> U <= 87,048 (32 * 87,048 * 43,164,900
+    // = 120,237,382,886,400; at 87,049 it is 120,238,764,163,200).
+    #[case::l12_k3_guard_at_edge(12, 3, 200, 87_048, true)]
+    #[case::l12_k3_guard_past_edge(12, 3, 200, 87_049, false)]
+    // k=2, L8: 2 * 276 = 552 < U  <=>  U > 552.
+    #[case::l8_k2_at_boundary(8, 2, 200, 552, false)]
+    #[case::l8_k2_above_boundary(8, 2, 200, 553, true)]
+    // Guard edge, L8 k=2: N^2 = 76,176 < 196,608; 32 * U * 76,176 < (196,608 - 76,176) * 4^8
+    // = 120,432 * 65,536 = 7,892,631,552 <=> U <= 3,237 (32 * 3,237 * 76,176 =
+    // 7,890,614,784; at 3,238 it is 7,893,052,416).
+    #[case::l8_k2_guard_at_edge(8, 2, 200, 3_237, true)]
+    #[case::l8_k2_guard_past_edge(8, 2, 200, 3_238, false)]
+    // Never: N^2 >= 3 * 4^L. L8 k3: 1,788^2 = 3,196,944 >= 196,608 (cost passes from
+    // U = 1,789). L10 k3: 3,675^2 = 13,505,625 >= 3,145,728. L6 k2: 153^2 = 23,409 >= 12,288.
+    // L12 k4: 46,665^2 = 2,177,622,225 >= 50,331,648.
+    #[case::l8_k3_dense_just_past_cost(8, 3, 200, 1_789, false)]
+    #[case::l8_k3_dense_large(8, 3, 200, 1_000_000, false)]
+    #[case::l10_k3_dense(10, 3, 200, 1_000_000, false)]
+    #[case::l6_k2_dense(6, 2, 200, 1_000_000, false)]
+    #[case::l12_k4_dense(12, 4, 200, 100_000_000, false)]
+    // Never, L7 k2: 210^2 = 44,100 < 3 * 4^7 = 49,152, but the guard needs 32 * U * 44,100 <
+    // 5,052 * 16,384 = 82,771,968, i.e. U <= 58, while the cost needs U > 420.
+    #[case::l7_k2_guard_below_cost(7, 2, 200, 421, false)]
+    #[case::l7_k2_cost_below_guard(7, 2, 200, 58, false)]
+    // L32 k2: 3 * 4^64 would overflow u128; the shifted guard does not. 2 * 4,560 < 10^6, and
+    // 32 * 10^6 * 4,560^2 >> 64 = 0 < 3 * 4^32 - 4,560^2.
+    #[case::l32_k2_no_overflow(32, 2, 200, 1_000_000, true)]
+    // Saturation: `neighbour_count(1000, 1000)` saturates at `u64::MAX`, and 4^(1000/2)
+    // overflows even `u128`; neither may read as cheap.
+    #[case::saturated_count(1_000, 1_000, 200, usize::MAX, false)]
+    #[case::overflowing_power(1_000, 1, 0, usize::MAX, false)]
+    fn test_edit_uses_neighbour_hash_gate(
+        #[case] len: usize,
+        #[case] k: u32,
+        #[case] index_threshold: usize,
+        #[case] distinct: usize,
+        #[case] expected: bool,
+    ) {
+        let assigner = |policy| {
+            SimpleErrorUmiAssigner::new_with_index_threshold(
+                k,
+                IndexThreshold::MinUmis(index_threshold),
+            )
+            .with_neighbour_hash(policy)
+        };
+        assert_eq!(assigner(NeighbourHash::Auto).uses_neighbour_hash(distinct, len), expected);
+        assert!(assigner(NeighbourHash::Always).uses_neighbour_hash(distinct, len), "Always");
+        assert!(!assigner(NeighbourHash::Never).uses_neighbour_hash(distinct, len), "Never");
+    }
+
+    /// `Auto` is the default policy, and `Auto` declines a zero-length UMI and zero edits.
+    /// `new` floors the index threshold at [`EDIT_INDEX_THRESHOLD`] (200), so at one mismatch
+    /// on 6 bases (where the cost term already holds from 73: 18 * 4^3 = 1,152 < 16 * U)
+    /// neighbour-hash starts at 200.
+    #[rstest]
+    #[case::default_is_auto(8, 1, 1_000_000, true)]
+    #[case::default_floor_below(6, 1, 199, false)]
+    #[case::default_floor_at(6, 1, 200, true)]
+    #[case::zero_len(0, 1, 1_000_000, false)]
+    #[case::zero_edits(8, 0, 1_000_000, false)]
+    fn test_edit_neighbour_hash_auto_edge_cases(
+        #[case] len: usize,
+        #[case] k: u32,
+        #[case] distinct: usize,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(NeighbourHash::default(), NeighbourHash::Auto);
+        assert_eq!(SimpleErrorUmiAssigner::new(k).uses_neighbour_hash(distinct, len), expected);
+    }
+
+    /// The CLI factory floors the shared `--index-threshold` (default 100) at
+    /// [`EDIT_INDEX_THRESHOLD`] (200), so an edit assigner it builds takes neighbour-hash at one
+    /// mismatch on 6 bases from 200 distinct UMIs, not from 73 where the cost term starts
+    /// (18 * 4^3 = 1,152 < 16 * U).
+    #[rstest]
+    #[case::below_floor(199, 0)]
+    #[case::at_floor(200, 1)]
+    fn test_edit_factory_neighbour_hash_respects_index_floor(
+        #[case] distinct: usize,
+        #[case] expected_neighbour_hash: usize,
+    ) {
+        let umis = umis_with_distinct(distinct, 6, 0xF100 ^ distinct as u64);
+        neighbour_hash_probe::take();
+        super::Strategy::Edit
+            .new_assigner_full(1, 1, DEFAULT_INDEX_THRESHOLD)
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(neighbour_hash_probe::take(), expected_neighbour_hash);
+    }
+
+    /// Under [`NeighbourHash::Auto`], an explicit [`IndexThreshold::Always`] or
+    /// [`IndexThreshold::Never`] turns neighbour-hash off: `Always` takes the index and
+    /// `Never` the set-merge, on a pool whose cost gate admits neighbour-hash
+    /// (500 >= 200 and 24 * 4^4 = 6,144 < 16 * 500 = 8,000), which a numeric threshold takes.
+    /// The ids are the same either way.
+    #[rstest]
+    #[case::min_umis(IndexThreshold::MinUmis(EDIT_INDEX_THRESHOLD), 1, 0)]
+    #[case::always(IndexThreshold::Always, 0, 1)]
+    #[case::never(IndexThreshold::Never, 0, 0)]
+    fn test_edit_explicit_index_threshold_disables_auto_neighbour_hash(
+        #[case] threshold: IndexThreshold,
+        #[case] expected_neighbour_hash: usize,
+        #[case] expected_index: usize,
+    ) {
+        let umis = umis_with_distinct(500, 8, 0xD1);
+        let expected = SimpleErrorUmiAssigner::new_with_index_threshold(1, IndexThreshold::Never)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .assign(&umis)
+            .expect("assign should succeed");
+
+        neighbour_hash_probe::take();
+        index_probe::take();
+        let ids = SimpleErrorUmiAssigner::new_with_index_threshold(1, threshold)
+            .with_neighbour_hash(NeighbourHash::Auto)
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(neighbour_hash_probe::take(), expected_neighbour_hash, "neighbour-hash runs");
+        assert_eq!(index_probe::take(), expected_index, "index builds");
+        assert_eq!(ids, expected, "the path must not change molecule ids");
+    }
+
+    /// UMIs of 4 to 12 bases for the neighbour-hash parity proptests: every one of
+    /// `min_centres` to 149 distinct centres once as-is, then up to `max_reads` reads drawn
+    /// from the centres (so counts vary), some with one base changed (so there are neighbours
+    /// to find), some lower-cased and some with an `N`.
+    fn umi_pool(
+        min_centres: usize,
+        max_reads: usize,
+    ) -> impl proptest::strategy::Strategy<Value = Vec<Umi>> {
+        use proptest::collection::{hash_set, vec};
+        use proptest::option;
+        use proptest::prelude::any;
+        use proptest::sample::Index;
+        use proptest::strategy::Strategy as _;
+
+        (4usize..=12)
+            .prop_flat_map(move |bases| {
+                (
+                    hash_set(vec(0usize..4, bases), min_centres..150)
+                        .prop_map(|centres| centres.into_iter().collect::<Vec<_>>()),
+                    vec(
+                        (any::<Index>(), option::of((any::<Index>(), 0usize..4)), 0u8..20),
+                        1..max_reads,
+                    ),
+                )
+            })
+            .prop_map(|(centres, reads)| {
+                let exact = centres
+                    .iter()
+                    .map(|centre| centre.iter().map(|&base| char::from(b"ACGT"[base])).collect());
+                let drawn = reads.into_iter().map(|(centre, edit, flavour)| {
+                    let mut umi: Vec<u8> = centres[centre.index(centres.len())]
+                        .iter()
+                        .map(|&base| b"ACGT"[base])
+                        .collect();
+                    if let Some((at, base)) = edit {
+                        let at = at.index(umi.len());
+                        umi[at] = b"ACGT"[base];
+                    }
+                    match flavour {
+                        0 => umi.make_ascii_lowercase(),
+                        1 => umi[0] = b'N',
+                        _ => {}
+                    }
+                    String::from_utf8(umi).expect("ASCII")
+                });
+                exact.chain(drawn).collect()
+            })
+    }
+
+    mod edit_neighbour_hash_parity {
+        use super::{
+            MERGE_DEFER_POINT, NeighbourHash, SimpleErrorUmiAssigner, UmiAssigner,
+            neighbour_hash_probe, umi_pool,
+        };
+        use proptest::prelude::{ProptestConfig, prop_assert, prop_assert_eq, proptest};
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(300))]
+            #[test]
+            // Over `MERGE_DEFER_POINT` distinct centres, so merging always defers.
+            fn prop_edit_neighbour_hash_ids_match(
+                umis in umi_pool(MERGE_DEFER_POINT + 1, 400),
+                k in 1u32..=3,
+            ) {
+                neighbour_hash_probe::take();
+                let hashed = SimpleErrorUmiAssigner::new(k)
+                    .with_neighbour_hash(NeighbourHash::Always)
+                    .assign(&umis)
+                    .expect("assign should succeed");
+                // Non-vacuous: the pool always defers, so `Always` takes neighbour-hash.
+                prop_assert!(neighbour_hash_probe::take() >= 1, "neighbour-hash did not run");
+                let existing = SimpleErrorUmiAssigner::new(k)
+                    .with_neighbour_hash(NeighbourHash::Never)
+                    .assign(&umis)
+                    .expect("assign should succeed");
+                prop_assert_eq!(&hashed, &existing, "k={} umis={:?}", k, umis);
+            }
+        }
     }
 
     /// Molecule ids must be dense and ordered by each group's smallest UMI --
@@ -3588,12 +4379,14 @@ mod tests {
     /// scan against itself; `assert!(distinct > MERGE_DEFER_POINT)` below keeps
     /// that from recurring.
     ///
-    /// Only one mismatch is swept: `can_index` gates on `indexes_at_edit_distance`, so at
+    /// Only one mismatch is swept: the index gates on `indexes_at_edit_distance`, so at
     /// any other distance the threshold is never consulted and both sides run the
     /// identical set-merge -- the comparison would be vacuous in exactly the way the
-    /// padding above exists to prevent. The set-merge itself is checked against an
-    /// independent oracle by `test_edit_matches_brute_force_across_regimes`, and the
-    /// index's recall at other distances by `test_ngram_index_matches_brute_force`.
+    /// padding above exists to prevent. Both sides pin [`NeighbourHash::Never`] for the
+    /// same reason: otherwise neighbour-hash would pre-empt the index. The set-merge itself
+    /// is checked against an independent oracle by
+    /// `test_edit_matches_brute_force_across_regimes`, and the index's recall at other
+    /// distances by `test_ngram_index_matches_brute_force`.
     #[rstest]
     #[case::pure_acgt(&["AAAAAAAA", "AAAAAAAC", "AAAAAACC", "TTTTTTTT", "TTTTTTTG"])]
     #[case::all_singletons(&["AAAAAAAA", "CCCCCCCC", "GGGGGGGG", "TTTTTTTT"])]
@@ -3618,14 +4411,18 @@ mod tests {
 
         // `Always` and `Never` name the two sides directly, so the test cannot
         // silently compare the scan against itself the way a pair of numbers can.
+        index_probe::take();
         let indexed = SimpleErrorUmiAssigner::new_with_index_threshold(
             max_mismatches,
             IndexThreshold::Always,
         )
+        .with_neighbour_hash(NeighbourHash::Never)
         .assign(&umis)
         .expect("assign should succeed");
+        assert_eq!(index_probe::take(), 1, "the Always side must reach the index");
         let scanned =
             SimpleErrorUmiAssigner::new_with_index_threshold(max_mismatches, IndexThreshold::Never)
+                .with_neighbour_hash(NeighbourHash::Never)
                 .assign(&umis)
                 .expect("assign should succeed");
         assert_eq!(indexed, scanned, "index/scan divergence at {max_mismatches} mismatch(es)");
@@ -3648,6 +4445,7 @@ mod tests {
 
         index_probe::take();
         let ids = SimpleErrorUmiAssigner::new_with_index_threshold(1, 0)
+            .with_neighbour_hash(NeighbourHash::Never)
             .assign(&umis)
             .expect("assign should succeed");
         assert_eq!(index_probe::take(), 2, "each layout must be indexed");
@@ -3673,13 +4471,33 @@ mod tests {
         );
 
         index_probe::take();
-        let ids = SimpleErrorUmiAssigner::new(1).assign(&umis).expect("assign should succeed");
+        let ids = SimpleErrorUmiAssigner::new(1)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .assign(&umis)
+            .expect("assign should succeed");
         assert_eq!(index_probe::take(), 1, "the default threshold must index this pool");
         assert_eq!(partition_from_ids(&umis, &ids), brute_force_components(&umis, 1));
         let scanned = SimpleErrorUmiAssigner::new_with_index_threshold(1, IndexThreshold::Never)
+            .with_neighbour_hash(NeighbourHash::Never)
             .assign(&umis)
             .expect("assign should succeed");
         assert_eq!(ids, scanned, "indexing must not change molecule ids");
+    }
+
+    /// A one-mismatch, single-threaded `strategy` assigner at `threshold` that discovers
+    /// edges through the index or the scan only: edit's neighbour-hash is pinned off, or it
+    /// would pre-empt the index these tests are probing.
+    fn index_only_assigner(
+        strategy: crate::assigner::Strategy,
+        threshold: IndexThreshold,
+    ) -> Box<dyn UmiAssigner> {
+        match strategy {
+            crate::assigner::Strategy::Edit => Box::new(
+                SimpleErrorUmiAssigner::new_with_index_threshold(1, threshold)
+                    .with_neighbour_hash(NeighbourHash::Never),
+            ),
+            _ => strategy.new_assigner_full(1, 1, threshold),
+        }
     }
 
     /// A pool of `distinct` 8-base UMIs (two copies each) plus a one-base neighbour of each, so
@@ -3726,7 +4544,7 @@ mod tests {
         strategy: crate::assigner::Strategy,
     ) {
         let umis = dashed_pool(MERGE_DEFER_POINT * 2, dashes, 0x1DE7);
-        let assigner = strategy.new_assigner_full(1, 1, IndexThreshold::Always);
+        let assigner = index_only_assigner(strategy, IndexThreshold::Always);
         index_probe::take();
         assigner.assign(&umis).expect("assign should succeed");
         assert_eq!(index_probe::take(), 1, "{strategy:?} dashes={dashes:?}");
@@ -3750,12 +4568,11 @@ mod tests {
             .into_iter()
             .chain(dashed_pool(MERGE_DEFER_POINT * 2, &[3], 0xB0C2))
             .collect();
-        let assigner = strategy.new_assigner_full(1, 1, IndexThreshold::Always);
+        let assigner = index_only_assigner(strategy, IndexThreshold::Always);
         index_probe::take();
         let ids = assigner.assign(&umis).expect("assign should succeed");
         assert_eq!(index_probe::take(), 2, "{strategy:?}");
-        let scanned = strategy
-            .new_assigner_full(1, 1, IndexThreshold::Never)
+        let scanned = index_only_assigner(strategy, IndexThreshold::Never)
             .assign(&umis)
             .expect("assign should succeed");
         assert_eq!(ids, scanned, "{strategy:?}: indexing must not change molecule ids");
@@ -3770,8 +4587,8 @@ mod tests {
     /// just the same partition, for both edit and adjacency.
     mod dashed_index_parity {
         use super::{
-            AdjacencyUmiAssigner, IndexThreshold, MERGE_DEFER_POINT, SimpleErrorUmiAssigner, Umi,
-            UmiAssigner, encode_single_umi, index_probe,
+            AdjacencyUmiAssigner, IndexThreshold, MERGE_DEFER_POINT, NeighbourHash,
+            SimpleErrorUmiAssigner, Umi, UmiAssigner, encode_single_umi, index_probe,
         };
         use proptest::collection::vec;
         use proptest::option;
@@ -3837,11 +4654,13 @@ mod tests {
 
                 index_probe::take();
                 let indexed = SimpleErrorUmiAssigner::new_with_index_threshold(1, IndexThreshold::Always)
+                    .with_neighbour_hash(NeighbourHash::Never)
                     .assign(&umis)
                     .expect("assign should succeed");
                 // Edit reaches its index only past `MERGE_DEFER_POINT` distinct UMIs.
                 prop_assert_eq!(index_probe::take(), usize::from(distinct.len() > MERGE_DEFER_POINT));
                 let scanned = SimpleErrorUmiAssigner::new_with_index_threshold(1, IndexThreshold::Never)
+                    .with_neighbour_hash(NeighbourHash::Never)
                     .assign(&umis)
                     .expect("assign should succeed");
                 prop_assert_eq!(&indexed, &scanned, "edit umis={:?}", umis);
@@ -4162,12 +4981,19 @@ mod tests {
             umis.push(String::from_utf8(neighbour).expect("ASCII"));
         }
 
+        // Neighbour-hash pinned off on both sides, or it would pre-empt both the index and
+        // the scan at this size.
+        index_probe::take();
         let indexed = SimpleErrorUmiAssigner::new_with_index_threshold(1, 0)
+            .with_neighbour_hash(NeighbourHash::Never)
             .assign(&umis)
             .expect("assign should succeed");
+        assert_eq!(index_probe::take(), 1, "the indexed side must build the index");
         let scanned = SimpleErrorUmiAssigner::new_with_index_threshold(1, usize::MAX)
+            .with_neighbour_hash(NeighbourHash::Never)
             .assign(&umis)
             .expect("assign should succeed");
+        assert_eq!(index_probe::take(), 0, "the scanned side must not build the index");
         assert_eq!(indexed, scanned);
         // Sanity: the input really does form non-trivial components.
         let distinct_ids: std::collections::HashSet<_> = indexed.iter().collect();

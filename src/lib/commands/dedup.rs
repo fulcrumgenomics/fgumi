@@ -1387,11 +1387,16 @@ pub struct DedupOptions {
     /// When to match UMIs through the N-gram/BK-tree index instead of comparing every
     /// pair. Either `always`, `never`, or a minimum number of distinct UMIs at a
     /// position. The number is a minimum, not a switch, so `0` gates the index on for
-    /// every group exactly as `always` does; only `always` additionally errors when the
+    /// every group, as `always` does. Unlike any number, `always` and `never` also stop the
+    /// sequential Edit and Adjacency assigners from finding neighbours by enumeration (see
+    /// below), and only `always` errors when the
     /// strategy can never index. The index is a pure optimization: it never changes
     /// which reads group together. Edit and Adjacency index only at --edits 1, and Edit
     /// floors a numeric threshold at its own measured crossover (200 distinct UMIs);
-    /// Paired indexes at every --edits value.
+    /// Paired is index-eligible at every --edits value, but its keys carry a `-` that the
+    /// N-gram and BK-tree indexes cannot encode, so in practice Paired always scans. With a
+    /// numeric threshold, large Edit and Adjacency position groups may find neighbours by
+    /// enumeration instead.
     #[arg(long = "index-threshold", default_value = "100")]
     pub index_threshold: IndexThreshold,
 
