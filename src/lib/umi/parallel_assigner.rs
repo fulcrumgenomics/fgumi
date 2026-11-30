@@ -23,6 +23,7 @@ use crate::template::MoleculeId;
 
 use fgumi_umi::assigner::{assign_per_layout, check_uniform_umi_length};
 use fgumi_umi::dash_layout::{UniformLayout, encode_single_umi, has_uniform_dash_layout};
+use fgumi_umi::neighbour_hash;
 
 use super::{Umi, UmiAssigner};
 
@@ -198,139 +199,12 @@ impl UnionFind {
     }
 }
 
-/// Generate all UMI neighbors within Hamming distance 1.
-///
-/// For a UMI of length L, generates 3×L neighbors (3 possible substitutions per position).
-#[inline]
-fn generate_neighbors(umi: &BitEnc) -> impl Iterator<Item = BitEnc> + '_ {
-    (0..umi.len()).flat_map(move |pos| {
-        let current_base = umi.base_at(pos);
-        (0..4u8)
-            .filter(move |&base| base != current_base)
-            .map(move |base| umi.with_base_at(pos, base))
-    })
-}
-
-/// Generate all UMI neighbors within Hamming distance k (for k > 1).
-///
-/// Uses recursive neighbor generation with memoization.
-fn generate_neighbors_k(umi: &BitEnc, k: u32) -> Vec<BitEnc> {
-    if k == 0 {
-        return vec![*umi];
-    }
-    if k == 1 {
-        return generate_neighbors(umi).collect();
-    }
-
-    // For k > 1, we generate all sequences within hamming distance k
-    // This is done by generating all combinations of positions to mutate
-    let mut result = AHashSet::new();
-    generate_neighbors_k_recursive(umi, k, 0, &mut result);
-    result.into_iter().collect()
-}
-
-/// Recursive helper for generating neighbors within distance k.
-fn generate_neighbors_k_recursive(
-    umi: &BitEnc,
-    remaining_edits: u32,
-    start_pos: usize,
-    result: &mut AHashSet<BitEnc>,
-) {
-    if remaining_edits == 0 {
-        result.insert(*umi);
-        return;
-    }
-
-    // Include the current UMI (using fewer than max edits)
-    result.insert(*umi);
-
-    // Try mutating each position from start_pos onwards
-    for pos in start_pos..umi.len() {
-        let current_base = umi.base_at(pos);
-        for new_base in 0..4u8 {
-            if new_base != current_base {
-                let mutated = umi.with_base_at(pos, new_base);
-                generate_neighbors_k_recursive(&mutated, remaining_edits - 1, pos + 1, result);
-            }
-        }
-    }
-}
-
-/// Parallel edge discovery for UMIs within edit distance 1.
-///
-/// Returns a list of (i, j) pairs where UMI i and UMI j are within edit distance 1.
-/// Each edge is reported once (i < j).
-///
-/// Uses rayon parallel iteration; callers should invoke within a configured thread pool
-/// via `pool.install(|| ...)` to control the number of threads.
-///
-/// # Complexity
-/// O(U × L / P) where U = unique UMIs, L = UMI length, P = threads
+/// Edge discovery over the unique UMIs (drops the counts), via the shared
+/// [`neighbour_hash::discover_edges_par`]; call within `pool.install` to pick the pool.
 #[must_use]
-pub fn discover_edges_parallel_k1(
-    umis: &[(BitEnc, usize)], // (encoded UMI, count)
-) -> Vec<(usize, usize)> {
-    // Build lookup map: BitEnc -> index
-    let mut umi_to_idx: AHashMap<BitEnc, usize> =
-        AHashMap::with_hasher(crate::hashing::deterministic_state());
-    umi_to_idx.extend(umis.iter().enumerate().map(|(i, (enc, _))| (*enc, i)));
-
-    umis.par_iter()
-        .enumerate()
-        .flat_map(|(i, (enc, _))| {
-            let mut edges = Vec::new();
-            for neighbor in generate_neighbors(enc) {
-                if let Some(&j) = umi_to_idx.get(&neighbor)
-                    && i < j
-                {
-                    edges.push((i, j));
-                }
-            }
-            edges
-        })
-        .collect()
-}
-
-/// Parallel edge discovery for UMIs within edit distance k (k > 1).
-///
-/// Uses neighbor generation with hash lookup instead of O(n²) pairwise comparison.
-///
-/// # Complexity
-/// O(U × L^k × 3^k / P) where U = unique UMIs, L = UMI length, k = max edits, P = threads
-#[must_use]
-pub fn discover_edges_parallel_k(
-    umis: &[(BitEnc, usize)],
-    max_mismatches: u32,
-) -> Vec<(usize, usize)> {
-    if max_mismatches == 1 {
-        return discover_edges_parallel_k1(umis);
-    }
-
-    // Build lookup map: BitEnc -> index
-    let mut umi_to_idx: AHashMap<BitEnc, usize> =
-        AHashMap::with_hasher(crate::hashing::deterministic_state());
-    umi_to_idx.extend(umis.iter().enumerate().map(|(i, (enc, _))| (*enc, i)));
-
-    // For k > 1, generate all neighbors within distance k and check hash map
-    // This is still faster than O(n²) for reasonable k (1-3) and large n
-    umis.par_iter()
-        .enumerate()
-        .flat_map(|(i, (enc, _))| {
-            let mut edges = Vec::new();
-            let neighbors = generate_neighbors_k(enc, max_mismatches);
-            for neighbor in neighbors {
-                if let Some(&j) = umi_to_idx.get(&neighbor)
-                    && i < j
-                {
-                    // Verify actual distance (neighbors may include closer matches)
-                    if enc.hamming_distance(&neighbor) <= max_mismatches {
-                        edges.push((i, j));
-                    }
-                }
-            }
-            edges
-        })
-        .collect()
+fn discover_edges_parallel(umis: &[(BitEnc, usize)], max_mismatches: u32) -> Vec<(usize, usize)> {
+    let encs: Vec<BitEnc> = umis.iter().map(|(enc, _)| *enc).collect();
+    neighbour_hash::discover_edges_par(&encs, max_mismatches)
 }
 
 /// Parallel reverse-orientation edge discovery for the paired assigner.
@@ -348,31 +222,14 @@ fn discover_paired_reverse_edges(
     reverse_encs: &[BitEnc],
     max_mismatches: u32,
 ) -> Vec<(usize, usize)> {
-    let mut umi_to_idx: AHashMap<BitEnc, usize> =
-        AHashMap::with_hasher(crate::hashing::deterministic_state());
-    umi_to_idx.extend(forward.iter().enumerate().map(|(i, (enc, _))| (*enc, i)));
-
-    reverse_encs
-        .par_iter()
-        .enumerate()
-        .flat_map(|(i, rev_enc)| {
-            let mut edges = Vec::new();
-            let neighbors: Vec<BitEnc> = if max_mismatches == 1 {
-                generate_neighbors(rev_enc).collect()
-            } else {
-                generate_neighbors_k(rev_enc, max_mismatches)
-            };
-            for neighbor in neighbors {
-                if let Some(&j) = umi_to_idx.get(&neighbor) {
-                    // Distinct canonical forms are never exact reverses of each other,
-                    // so `i == j` can only arise for a palindromic form; skip it.
-                    if i != j && rev_enc.hamming_distance(&neighbor) <= max_mismatches {
-                        edges.push((i.min(j), i.max(j)));
-                    }
-                }
-            }
-            edges
-        })
+    let forward_encs: Vec<BitEnc> = forward.iter().map(|(enc, _)| *enc).collect();
+    // Enumeration is exact (distance 1..=k, never the form itself).
+    neighbour_hash::discover_cross_edges_par(&forward_encs, reverse_encs, max_mismatches)
+        .into_iter()
+        // Distinct canonical forms are never exact reverses of each other, so `i == j` can
+        // only arise for a palindromic form; skip it.
+        .filter(|&(i, j)| i != j)
+        .map(|(i, j)| (i.min(j), i.max(j)))
         .collect()
 }
 
@@ -727,7 +584,7 @@ impl ParallelEditAssigner {
         // Discover edges and build components using the configured thread pool
         let max_mismatches = self.max_mismatches;
         let (edges, uf) = self.pool.install(|| {
-            let edges = discover_edges_parallel_k(&unique_umis, max_mismatches);
+            let edges = discover_edges_parallel(&unique_umis, max_mismatches);
             let uf = UnionFind::new(unique_umis.len());
             uf.union_parallel(&edges);
             (edges, uf)
@@ -869,7 +726,7 @@ impl ParallelAdjacencyAssigner {
 
         // Phase 1: Parallel edge discovery (using configured thread pool)
         let max_mismatches = self.max_mismatches;
-        let edges = self.pool.install(|| discover_edges_parallel_k(&unique_umis, max_mismatches));
+        let edges = self.pool.install(|| discover_edges_parallel(&unique_umis, max_mismatches));
 
         // Build adjacency list
         let mut adj_list: Vec<Vec<usize>> = vec![Vec::new(); unique_umis.len()];
@@ -1283,7 +1140,7 @@ impl ParallelPairedAssigner {
                     .map(|(umi, _, _)| Self::reverse_paired(umi).unwrap_or_else(|| umi.clone()))
                     .collect();
                 let edges =
-                    self.pool.install(|| discover_edges_parallel_k(unique_umis, max_mismatches));
+                    self.pool.install(|| discover_edges_parallel(unique_umis, max_mismatches));
                 (edges, ReverseForms::Spelled(reverse_strs))
             }
             Some(unique_umis) => {
@@ -1298,7 +1155,7 @@ impl ParallelPairedAssigner {
                     })
                     .collect();
                 let edges = self.pool.install(|| {
-                    let forward = discover_edges_parallel_k(unique_umis, max_mismatches);
+                    let forward = discover_edges_parallel(unique_umis, max_mismatches);
                     let reverse =
                         discover_paired_reverse_edges(unique_umis, &reverse_encs, max_mismatches);
                     // Dedup the forward/reverse union (they can overlap) before handing the
@@ -1537,47 +1394,6 @@ mod tests {
         }
     }
 
-    // ==================== Neighbor Generation Tests ====================
-
-    #[test]
-    fn test_generate_neighbors() {
-        let umi = BitEnc::from_bytes(b"AA").expect("valid DNA sequence");
-        let neighbors: Vec<_> = generate_neighbors(&umi).collect();
-
-        // 2 positions × 3 alternatives = 6 neighbors
-        assert_eq!(neighbors.len(), 6);
-
-        // Check specific neighbors
-        assert!(neighbors.contains(&BitEnc::from_bytes(b"CA").expect("valid DNA sequence")));
-        assert!(neighbors.contains(&BitEnc::from_bytes(b"GA").expect("valid DNA sequence")));
-        assert!(neighbors.contains(&BitEnc::from_bytes(b"TA").expect("valid DNA sequence")));
-        assert!(neighbors.contains(&BitEnc::from_bytes(b"AC").expect("valid DNA sequence")));
-        assert!(neighbors.contains(&BitEnc::from_bytes(b"AG").expect("valid DNA sequence")));
-        assert!(neighbors.contains(&BitEnc::from_bytes(b"AT").expect("valid DNA sequence")));
-    }
-
-    #[test]
-    fn test_generate_neighbors_k2() {
-        let umi = BitEnc::from_bytes(b"AA").expect("valid DNA sequence");
-        let neighbors = generate_neighbors_k(&umi, 2);
-
-        // Should include: original, all 1-edit, all 2-edit neighbors
-        // 1 + 6 + 9 = 16 (including original)
-        // Actually: for 2-base UMI with k=2, we can change both bases
-        // Total combinations: 4^2 = 16 (all possible 2-base sequences)
-        assert_eq!(neighbors.len(), 16);
-
-        // Should include original
-        assert!(neighbors.contains(&umi));
-
-        // Should include 1-edit neighbors
-        assert!(neighbors.contains(&BitEnc::from_bytes(b"CA").expect("valid DNA sequence")));
-
-        // Should include 2-edit neighbors
-        assert!(neighbors.contains(&BitEnc::from_bytes(b"CC").expect("valid DNA sequence")));
-        assert!(neighbors.contains(&BitEnc::from_bytes(b"TT").expect("valid DNA sequence")));
-    }
-
     // ==================== Edge Discovery Tests ====================
 
     #[test]
@@ -1588,7 +1404,7 @@ mod tests {
             (BitEnc::from_bytes(b"TTTT").expect("valid DNA sequence"), 3), // 4 edits from AAAA
         ];
 
-        let edges = discover_edges_parallel_k1(&umis);
+        let edges = discover_edges_parallel(&umis, 1);
 
         // Only AAAA-AAAT should be connected
         assert_eq!(edges.len(), 1);
@@ -1603,7 +1419,7 @@ mod tests {
             (BitEnc::from_bytes(b"TTTT").expect("valid DNA sequence"), 3), // 4 edits from AAAA, 2 from AATT
         ];
 
-        let edges = discover_edges_parallel_k(&umis, 2);
+        let edges = discover_edges_parallel(&umis, 2);
 
         // AAAA-AATT (2 edits) and AATT-TTTT (2 edits) should be connected
         assert_eq!(edges.len(), 2);
@@ -1620,7 +1436,7 @@ mod tests {
             (BitEnc::from_bytes(b"AATT").expect("valid DNA sequence"), 3), // 1 edit from AAAT, 2 from AAAA
         ];
 
-        let edges = discover_edges_parallel_k1(&umis);
+        let edges = discover_edges_parallel(&umis, 1);
 
         // Should have edges 0-1 and 1-2
         assert_eq!(edges.len(), 2);
@@ -2421,6 +2237,39 @@ mod tests {
         assert_eq!(parallel[0], parallel[4], "parallel: AAAaAA should capture AAAAAC");
         assert_ne!(sequential[0], sequential[2], "sequential: AAAGAC is a separate molecule");
         assert_ne!(parallel[0], parallel[2], "parallel: AAAGAC is a separate molecule");
+    }
+
+    /// Sequential/parallel adjacency parity on a count-skewed pool: several high-count UMIs
+    /// compete for shared low-count neighbours, so `child <= parent/2 + 1` admits some edges
+    /// and rejects others. The parallel assigner's ids must equal the sequential assigner's
+    /// exactly.
+    #[rstest]
+    #[case::k1(1)]
+    #[case::k2(2)]
+    fn test_sequential_and_parallel_adjacency_agree_on_count_skewed_pool(#[case] edits: u32) {
+        let pool: [(&str, usize); 9] = [
+            ("AAAAAA", 20),
+            ("AAAACC", 16),
+            ("AAAGAA", 14),
+            ("AAAAAC", 9),
+            ("AAAAAG", 12),
+            ("AAAACA", 8),
+            ("AAAAAT", 11),
+            ("AAAACT", 9),
+            ("AAAACG", 10),
+        ];
+        let umis: Vec<String> = pool
+            .iter()
+            .flat_map(|(umi, count)| std::iter::repeat_n((*umi).to_string(), *count))
+            .collect();
+
+        let sequential = crate::umi::AdjacencyUmiAssigner::new(edits, 1, 100)
+            .assign(&umis)
+            .expect("assign should succeed");
+        let parallel =
+            ParallelAdjacencyAssigner::new(edits, 4).assign(&umis).expect("assign should succeed");
+
+        assert_eq!(sequential, parallel, "adjacency ids must match exactly at k={edits}");
     }
 
     #[test]
@@ -3327,10 +3176,10 @@ mod tests {
                     (0usize..5, any::<bool>(), prop::option::of(0usize..8)),
                     1..=24,
                 ),
-                // Exercise the k=2 reverse-edge path (`generate_neighbors_k`, k>1) too,
-                // not just the k=1 fast path. These pools stay well under the sequential
-                // assigner's index threshold, so the sequential also uses its matcher
-                // (reverse-aware) path and remains the correct oracle at k=2.
+                // Exercise reverse-edge discovery at k=2 too, not just at k=1. These pools
+                // stay well under the sequential assigner's index threshold, so the
+                // sequential also uses its matcher (reverse-aware) path and remains the
+                // correct oracle at k=2.
                 max_mismatches in 1u32..=2,
             ) {
                 let umis = build_pool(&molecules, &reads);
