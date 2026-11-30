@@ -121,17 +121,22 @@ fn debug_assert_one_length(umis: &[BitEnc]) {
     );
 }
 
-/// Every pair of `umis` within `max_mismatches`, as `(i, j)` with `i < j`, sorted by `(i, j)`.
+/// Every pair of `umis` within `max_mismatches`, as `(i, j)` with `i < j`, in `(i, j)` order.
+///
+/// The pairs are yielded lazily, one UMI's at a time, so a caller that consumes them as they
+/// come (union-find, neighbour lists) never holds storage proportional to the edge count.
 ///
 /// `umis` must be distinct and of one length; both are checked in debug builds only. In a
 /// release build, a duplicated UMI keeps only its last index, so pairs involving its earlier
 /// copies are missed; and enumeration never changes a UMI's length, so no pair of different
 /// lengths is ever reported.
-#[must_use]
-pub fn discover_edges(umis: &[BitEnc], max_mismatches: u32) -> Vec<(usize, usize)> {
+pub fn discover_edges(
+    umis: &[BitEnc],
+    max_mismatches: u32,
+) -> impl Iterator<Item = (usize, usize)> + '_ {
     debug_assert_one_length(umis);
     let index = build_index(umis);
-    umis.iter().enumerate().flat_map(|(i, u)| edges_for(i, u, &index, max_mismatches)).collect()
+    umis.iter().enumerate().flat_map(move |(i, u)| edges_for(i, u, &index, max_mismatches))
 }
 
 /// Parallel form of `discover_edges`: every pair of `umis` within `max_mismatches`, as
@@ -148,6 +153,49 @@ pub fn discover_edges_par(umis: &[BitEnc], max_mismatches: u32) -> Vec<(usize, u
     umis.par_iter()
         .enumerate()
         .flat_map_iter(|(i, u)| edges_for(i, u, &index, max_mismatches))
+        .collect()
+}
+
+/// Every `(q, t)` where `targets[t]` is within Hamming distance `1..=max_mismatches` of
+/// `queries[q]`, sorted by `(q, t)`. A query equal to a target (distance 0) is not reported
+/// against it.
+///
+/// `targets` must be distinct, and every target and query of one length; both are checked in
+/// debug builds only. Queries need not be distinct. In a release build, a duplicated target
+/// keeps only its last index, so its earlier copies are never reported; and enumeration never
+/// changes a query's length, so no query is paired with a target of another length.
+#[must_use]
+pub fn discover_cross_edges_par(
+    targets: &[BitEnc],
+    queries: &[BitEnc],
+    max_mismatches: u32,
+) -> Vec<(usize, usize)> {
+    debug_assert!(
+        {
+            let mut all = targets.iter().chain(queries);
+            let first = all.next().map(BitEnc::len);
+            all.all(|u| Some(u.len()) == first)
+        },
+        "neighbour-hash needs UMIs of one length"
+    );
+    // Nothing can pair, and enumerating a query's neighbours could still be astronomical.
+    if targets.is_empty() || queries.is_empty() {
+        return Vec::new();
+    }
+    let index = build_index(targets);
+    queries
+        .par_iter()
+        .enumerate()
+        .flat_map_iter(|(q, query)| {
+            let mut hits = Vec::new();
+            for_each_neighbour(query, max_mismatches, |nb| {
+                if let Some(&t) = index.get(&nb) {
+                    hits.push(t);
+                }
+            });
+            hits.sort_unstable();
+            hits.into_iter().map(move |t| (q, t))
+        })
         .collect()
 }
 
@@ -258,8 +306,26 @@ mod tests {
     ) {
         let umis: Vec<BitEnc> =
             umis.iter().map(|s| BitEnc::from_bytes(s.as_bytes()).unwrap()).collect();
-        assert_eq!(discover_edges(&umis, k), expected);
+        assert_eq!(discover_edges(&umis, k).collect::<Vec<_>>(), expected);
         assert_eq!(discover_edges_par(&umis, k), expected);
+    }
+
+    #[rstest]
+    #[case::empty_targets(&[], &["ACGT", "ACGA"], 2, &[])]
+    #[case::empty_queries(&["ACGT"], &[], 2, &[])]
+    // 4^32 - 1 neighbours: returns only because an empty input skips enumeration.
+    #[case::empty_targets_skip_enumeration(&[], &["ACGTACGTACGTACGTACGTACGTACGTACGT"], 32, &[])]
+    #[case::exact_match_not_reported(&["ACGT", "ACGA"], &["ACGT"], 1, &[(0, 1)])]
+    fn test_discover_cross_edges_edge_cases(
+        #[case] targets: &[&str],
+        #[case] queries: &[&str],
+        #[case] k: u32,
+        #[case] expected: &[(usize, usize)],
+    ) {
+        let encode = |umis: &[&str]| -> Vec<BitEnc> {
+            umis.iter().map(|s| BitEnc::from_bytes(s.as_bytes()).unwrap()).collect()
+        };
+        assert_eq!(discover_cross_edges_par(&encode(targets), &encode(queries), k), expected);
     }
 
     fn pool() -> impl Strategy<Value = (Vec<BitEnc>, u32)> {
@@ -283,12 +349,45 @@ mod tests {
                     }
                 }
             }
-            prop_assert_eq!(discover_edges(&umis, k), expected);
+            prop_assert_eq!(discover_edges(&umis, k).collect::<Vec<_>>(), expected);
         }
 
         #[test]
         fn prop_par_matches_seq((umis, k) in pool()) {
-            prop_assert_eq!(discover_edges_par(&umis, k), discover_edges(&umis, k));
+            prop_assert_eq!(discover_edges_par(&umis, k), discover_edges(&umis, k).collect::<Vec<_>>());
+        }
+
+        #[test]
+        fn prop_cross_edges_match_pairwise(
+            (targets, k) in pool(),
+            picks in prop::collection::vec(any::<prop::sample::Index>(), 0..60),
+            seed in any::<usize>(),
+        ) {
+            // Queries: some targets themselves (distance 0, never reported), some one-base
+            // variants of targets, and duplicates; queries need not be distinct.
+            let len = targets[0].len();
+            let queries: Vec<BitEnc> = picks
+                .iter()
+                .enumerate()
+                .map(|(n, pick)| {
+                    let target = targets[pick.index(targets.len())];
+                    if n % 3 == 0 {
+                        target
+                    } else {
+                        let at = seed.wrapping_add(n) % len;
+                        target.with_base_at(at, (target.base_at(at) + 1) % 4)
+                    }
+                })
+                .collect();
+            let mut expected = Vec::new();
+            for (q, query) in queries.iter().enumerate() {
+                for (t, target) in targets.iter().enumerate() {
+                    if (1..=k).contains(&query.hamming_distance(target)) {
+                        expected.push((q, t));
+                    }
+                }
+            }
+            prop_assert_eq!(discover_cross_edges_par(&targets, &queries, k), expected);
         }
     }
 }
