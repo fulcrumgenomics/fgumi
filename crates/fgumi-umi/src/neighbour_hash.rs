@@ -11,7 +11,7 @@ use rayon::prelude::*;
 /// Number of sequences at Hamming distance `1..=max_mismatches` from a sequence of `len`
 /// bases: `sum_{d=1..=min(k,len)} C(len,d) * 3^d`. Saturates at `u64::MAX`.
 #[must_use]
-pub fn neighbour_count(len: usize, max_mismatches: u32) -> u64 {
+pub(crate) fn neighbour_count(len: usize, max_mismatches: u32) -> u64 {
     let max_d = (max_mismatches as usize).min(len);
     let mut total: u64 = 0;
     // binom = C(len, d), pow3 = 3^d, built incrementally. Every term is a lower bound on the
@@ -73,14 +73,20 @@ fn emit_from_position(
     }
 }
 
-/// Edges `(i, j)` with `j > i` from UMI `i`, sorted by `j`.
+/// Edges `(i, j)` with `j > i` from UMI `i` of `n`, sorted by `j`. The last UMI has no later
+/// endpoint, so its neighbours are not enumerated (at a large `max_mismatches` they could be
+/// astronomical, e.g. `4^32 - 1` for one 32-base UMI at 32 mismatches).
 fn edges_for(
     i: usize,
+    n: usize,
     umi: &BitEnc,
     index: &AHashMap<BitEnc, usize>,
     max_mismatches: u32,
 ) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
+    if i + 1 >= n {
+        return out;
+    }
     for_each_neighbour(umi, max_mismatches, |nb| {
         if let Some(&j) = index.get(&nb)
             && j > i
@@ -130,13 +136,15 @@ fn debug_assert_one_length(umis: &[BitEnc]) {
 /// release build, a duplicated UMI keeps only its last index, so pairs involving its earlier
 /// copies are missed; and enumeration never changes a UMI's length, so no pair of different
 /// lengths is ever reported.
-pub fn discover_edges(
+pub(crate) fn discover_edges(
     umis: &[BitEnc],
     max_mismatches: u32,
 ) -> impl Iterator<Item = (usize, usize)> + '_ {
     debug_assert_one_length(umis);
     let index = build_index(umis);
-    umis.iter().enumerate().flat_map(move |(i, u)| edges_for(i, u, &index, max_mismatches))
+    umis.iter()
+        .enumerate()
+        .flat_map(move |(i, u)| edges_for(i, umis.len(), u, &index, max_mismatches))
 }
 
 /// Parallel form of `discover_edges`: every pair of `umis` within `max_mismatches`, as
@@ -152,7 +160,7 @@ pub fn discover_edges_par(umis: &[BitEnc], max_mismatches: u32) -> Vec<(usize, u
     let index = build_index(umis);
     umis.par_iter()
         .enumerate()
-        .flat_map_iter(|(i, u)| edges_for(i, u, &index, max_mismatches))
+        .flat_map_iter(|(i, u)| edges_for(i, umis.len(), u, &index, max_mismatches))
         .collect()
 }
 
@@ -298,6 +306,8 @@ mod tests {
     #[rstest]
     #[case::empty(&[], 2, &[])]
     #[case::single(&["ACGT"], 2, &[])]
+    // 4^32 - 1 neighbours: returns only because the last UMI skips enumeration.
+    #[case::single_skips_enumeration(&["ACGTACGTACGTACGTACGTACGTACGTACGT"], 32, &[])]
     #[case::k_exceeds_len(&["AA", "AC", "CG", "TT"], 3, &[(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)])]
     fn test_discover_edges_edge_cases(
         #[case] umis: &[&str],
