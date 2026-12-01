@@ -52,6 +52,15 @@ pipeline's own threads, so it adds up to N threads to the process (at `--threads
 in all were measured, 8 of them the pool's). Size a cgroup or a scheduler slot for that, not for
 N alone. Output is identical at every `--threads` value.
 
+Adjacency retains at most 2^24 neighbour entries across the shared pool: only one position may
+keep lists at a time, through its graph walk. Concurrent positions look neighbours up on demand
+without waiting. On 64-bit builds, list capacity is bounded by 512 MiB, including spare capacity
+(up to four slots for a one-entry list), plus 24 bytes per distinct UMI in that one position for
+list headers. The index, graph, temporary discovery chunks, and other working buffers are
+separate; these allocations are outside `--max-memory`, which budgets pipeline queues.
+A position that exceeds or is predicted to exceed the entry cap also uses on-demand lookup.
+These fallbacks change only speed, not molecule IDs or record order.
+
 `--strategy paired` with `--allow-unmapped` or `--parallel-group-min-templates` uses its own
 parallel assigner, which builds a pool of N threads per assigner (see `fgumi group --help`).
 With `edit`, `adjacency` or `identity`, these two flags no longer select a parallel assigner.

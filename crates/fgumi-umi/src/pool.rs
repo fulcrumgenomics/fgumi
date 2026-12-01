@@ -5,6 +5,7 @@
 //! falls back to sequential execution. Assignment output is identical with or without
 //! the pool; only speed changes.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Handle to a per-run, lazily built rayon pool used to speed up UMI assignment.
@@ -23,6 +24,8 @@ struct Inner {
     threads: usize,
     /// `None` inside the cell means the build was attempted and failed.
     pool: OnceLock<Option<rayon::ThreadPool>>,
+    /// At most one position retains neighbour lists across every clone of this run's handle.
+    retaining_neighbours: AtomicBool,
     #[cfg(test)]
     fail_build: bool,
     /// Build attempts, for tests that check a failed build is not retried.
@@ -38,6 +41,7 @@ impl AssignerPool {
             inner: Arc::new(Inner {
                 threads,
                 pool: OnceLock::new(),
+                retaining_neighbours: AtomicBool::new(false),
                 #[cfg(test)]
                 fail_build: false,
                 #[cfg(test)]
@@ -53,6 +57,7 @@ impl AssignerPool {
             inner: Arc::new(Inner {
                 threads,
                 pool: OnceLock::new(),
+                retaining_neighbours: AtomicBool::new(false),
                 fail_build: true,
                 builds: std::sync::atomic::AtomicUsize::new(0),
             }),
@@ -72,6 +77,17 @@ impl AssignerPool {
     #[must_use]
     pub fn is_built(&self) -> bool {
         self.inner.pool.get().is_some()
+    }
+
+    /// Admits one position to retain bounded neighbour lists until the returned permit drops.
+    /// Never waits or builds the pool: a busy caller can use on-demand lookup instead, so
+    /// concurrent positions do not multiply the retained-list memory bound.
+    pub(crate) fn try_retain_neighbours(&self) -> Option<NeighbourRetention> {
+        self.inner
+            .retaining_neighbours
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| NeighbourRetention { inner: Arc::clone(&self.inner) })
     }
 
     /// Returns the pool, building it on first call. `None` when `threads <= 1`
@@ -109,6 +125,18 @@ impl AssignerPool {
                 .build();
         }
         builder.build()
+    }
+}
+
+/// Exclusive admission for one position's retained neighbours, shared by every pool clone.
+/// Keep this after the lists it protects so their allocation is freed before admission returns.
+pub(crate) struct NeighbourRetention {
+    inner: Arc<Inner>,
+}
+
+impl Drop for NeighbourRetention {
+    fn drop(&mut self) {
+        self.inner.retaining_neighbours.store(false, Ordering::Release);
     }
 }
 
