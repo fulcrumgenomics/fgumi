@@ -1086,6 +1086,7 @@ dependencies = [
  "anyhow",
  "clap",
  "fgumi-dna",
+ "log",
  "proptest",
  "rayon",
  "rstest",

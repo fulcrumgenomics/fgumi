@@ -11,6 +11,7 @@ license.workspace = true
 ahash = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true, optional = true }
+log = { workspace = true }
 rayon = { workspace = true }
 fgumi-dna = { workspace = true }
 
