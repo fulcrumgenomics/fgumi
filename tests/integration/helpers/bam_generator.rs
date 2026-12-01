@@ -696,6 +696,69 @@ pub fn mi_record(name: &[u8], pos: i32, mi: &str) -> RawRecord {
     b.build()
 }
 
+/// A position's worth of UMI families for the thread-count identity tests: `centres` 12-base
+/// centre UMIs with `templates_per_centre` templates each, and per centre one variant at one
+/// mismatch, one at another single mismatch, and two at two mismatches, each with one
+/// template. Returns `(umi, templates)` pairs, centres first, then variants; every UMI is
+/// distinct (a variant that collides with an earlier UMI is dropped).
+///
+/// Centres are pseudo-random (splitmix64 from a fixed seed), so a few lie within reach of one
+/// another; most families stay separate, which is what the tests' molecule-count guards check.
+/// The variants' counts (1) are at most half a centre's plus one, so adjacency can absorb them.
+pub fn planted_umi_families(centres: usize, templates_per_centre: usize) -> Vec<(String, usize)> {
+    const LEN: usize = 12;
+    let mut state: u64 = 0x5EED_F00D;
+    let mut next = move || {
+        let out = splitmix64(state);
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        out
+    };
+    let decode = |code: u64| -> Vec<u8> {
+        (0..LEN).map(|digit| b"ACGT"[((code >> (2 * digit)) & 3) as usize]).collect()
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut centre_umis = Vec::with_capacity(centres);
+    while centre_umis.len() < centres {
+        let umi = decode(next() & ((1 << (2 * LEN)) - 1));
+        if seen.insert(umi.clone()) {
+            centre_umis.push(umi);
+        }
+    }
+    let mut families: Vec<(String, usize)> = centre_umis
+        .iter()
+        .map(|umi| (String::from_utf8(umi.clone()).unwrap(), templates_per_centre))
+        .collect();
+    // Change each listed position to one of the other three bases, chosen by `shift`.
+    let mutate = |umi: &[u8], positions: &[usize], shift: u64| -> Vec<u8> {
+        let mut out = umi.to_vec();
+        for &pos in positions {
+            let base = b"ACGT".iter().position(|&b| b == out[pos]).unwrap() as u64;
+            out[pos] = b"ACGT"[usize::try_from((base + 1 + shift % 3) % 4).unwrap()];
+        }
+        out
+    };
+    let len = LEN as u64;
+    for centre in &centre_umis {
+        let draw = next();
+        // Two different positions: `second` is `first` moved on by 1..LEN.
+        let first = usize::try_from(draw % len).unwrap();
+        let second = (first + 1 + usize::try_from((draw >> 8) % (len - 1)).unwrap()) % LEN;
+        let variants = [
+            vec![first],
+            vec![second],
+            vec![first, (first + 3) % LEN],
+            vec![second, (second + 5) % LEN],
+        ];
+        for (n, positions) in (0_u64..).zip(&variants) {
+            let variant = mutate(centre, positions, draw >> (16 + 8 * n));
+            if seen.insert(variant.clone()) {
+                families.push((String::from_utf8(variant).unwrap(), 1));
+            }
+        }
+    }
+    families
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

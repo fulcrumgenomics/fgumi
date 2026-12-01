@@ -1,0 +1,28 @@
+//! Oracles over the production UMI assigners, for tests that must check an input reaches
+//! the assigner route they exercise rather than trust hand arithmetic.
+
+/// Whether the production assigner for `strategy` at `edits` mismatches, with a 4-thread
+/// shared pool, sends one position holding `families` (`(umi, templates)`, one UMI per
+/// template) to the pool, and how many molecules it makes.
+///
+/// The thread-count identity tests size their input with this rather than by hand: it runs
+/// the real neighbour-hash gate and the `PAR_MIN_PROBES` routing gate on the exact UMI list
+/// `group` and `dedup` hand the assigner, so a shape that stops reaching the pool fails the
+/// test's own assertion instead of passing vacuously.
+pub fn pool_routing(
+    strategy: fgumi_umi::assigner::Strategy,
+    edits: u32,
+    families: &[(String, usize)],
+) -> (bool, usize) {
+    let umis: Vec<String> = families
+        .iter()
+        .flat_map(|(umi, templates)| std::iter::repeat_n(umi.clone(), *templates))
+        .collect();
+    let pool = fgumi_umi::AssignerPool::new(4);
+    let ids = strategy
+        .new_assigner_with_pool(edits, fgumi_umi::IndexThreshold::default(), pool.clone())
+        .assign(&umis)
+        .expect("assign should succeed");
+    let molecules: std::collections::HashSet<_> = ids.into_iter().collect();
+    (pool.is_built(), molecules.len())
+}

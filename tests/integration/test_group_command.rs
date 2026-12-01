@@ -16,9 +16,11 @@ use tempfile::TempDir;
 
 use crate::helpers::assertions::assert_bam_sorted;
 use crate::helpers::bam_generator::{
-    create_minimal_header, create_umi_family, create_umi_family_at_pos, to_record_buf,
+    create_minimal_header, create_umi_family, create_umi_family_at_pos, planted_umi_families,
+    to_record_buf,
 };
-use crate::helpers::cli::run_and_capture_logs;
+use crate::helpers::cli::{run_and_capture_logs, run_args_and_capture_logs, utf8_path};
+use crate::helpers::umi_routing::pool_routing;
 use fgumi_lib::sam::SamTag;
 use fgumi_raw_bam::{RawRecord, SamBuilder, flags};
 
@@ -1353,17 +1355,18 @@ fn test_group_assign_census_counts_after_min_umi_length(
 }
 
 /// `--assign-census` only observes: the output records (MI values and order included)
-/// are identical with and without it, on the sequential assigners, the batch-wide and
-/// the per-group parallel assigners, and the paired strategy.
+/// are identical with and without it, on the sequential assigners (including adjacency
+/// with the paired-only parallel flags, which it ignores), and on the paired strategy's
+/// sequential, batch-wide parallel (`--allow-unmapped`) and per-group parallel assigners.
 #[rstest]
 #[case::adjacency(census_input_with_unmapped, &["--strategy", "adjacency"])]
 #[case::identity(census_input_with_unmapped, &["--strategy", "identity", "--edits", "0"])]
 #[case::edit_threaded(census_input_with_unmapped, &["--strategy", "edit", "--threads", "2"])]
-#[case::allow_unmapped_parallel(
+#[case::allow_unmapped_threaded(
     census_input_with_unmapped,
     &["--strategy", "adjacency", "--allow-unmapped", "--threads", "2"]
 )]
-#[case::per_group_parallel(
+#[case::min_templates_threaded(
     census_input_with_unmapped,
     &["--strategy", "adjacency", "--parallel-group-min-templates", "0", "--threads", "2"]
 )]
@@ -1376,6 +1379,10 @@ fn test_group_assign_census_counts_after_min_umi_length(
 #[case::paired_per_group_parallel(
     fr_rf_dashed_pairs,
     &["--strategy", "paired", "--parallel-group-min-templates", "0", "--threads", "2"]
+)]
+#[case::paired_allow_unmapped_parallel(
+    fr_rf_dashed_pairs,
+    &["--strategy", "paired", "--allow-unmapped", "--threads", "2"]
 )]
 fn test_group_assign_census_does_not_change_output(
     #[case] fixture: fn(&std::path::Path),
@@ -1464,4 +1471,173 @@ fn test_group_assign_census_rejects_collision_with_output(#[case] suffix: &str) 
     let message = format!("{err:#}");
     assert!(message.contains("--assign-census"), "{message}");
     assert!(!output.exists(), "nothing may be written on a rejected collision");
+}
+
+// ============================================================================
+// Thread-count identity when UMI neighbour discovery runs on the shared pool
+// ============================================================================
+
+/// `templates` unmapped reads per `(umi, templates)` in `families`, all in the single unmapped
+/// position group that `--allow-unmapped` forms.
+fn create_unmapped_umi_bam(path: &std::path::Path, families: &[(String, usize)]) {
+    let header = create_minimal_header("chr1", 10000);
+    let mut writer =
+        bam::io::Writer::new(fs::File::create(path).expect("Failed to create BAM file"));
+    writer.write_header(&header).expect("Failed to write header");
+    let reads = families.iter().flat_map(|(umi, templates)| std::iter::repeat_n(umi, *templates));
+    for (i, umi) in reads.enumerate() {
+        let mut b = SamBuilder::new();
+        b.read_name(format!("unmapped_{i:05}").as_bytes())
+            .ref_id(-1)
+            .pos(-1)
+            .flags(flags::UNMAPPED)
+            .sequence(b"ACGTACGT")
+            .qualities(&[30; 8]);
+        b.add_string_tag(SamTag::RX, umi.as_bytes());
+        writer
+            .write_alignment_record(&header, &to_record_buf(&b.build()))
+            .expect("Failed to write record");
+    }
+    writer.try_finish().expect("Failed to finish BAM");
+}
+
+/// `group` output is identical at `--threads 1` and `--threads 4`, including when a position
+/// group's UMI neighbour discovery runs on the shared assigner pool, the one route that
+/// differs between the two (at `--threads 1` no pool is built).
+///
+/// The input is one position group of 1,000 12-base centre UMIs with four templates each,
+/// plus about 4,000 planted one- and two-mismatch variants with one template each
+/// ([`planted_umi_families`]), so the run makes many multi-UMI molecules. At `--edits 2` both
+/// strategies' sequential gates choose neighbour-hash (edit needs `U > 2 * 630`; adjacency's
+/// scan visits about `U_variants * U` pairs, above `5 * 630 * U` once there are more than
+/// 3,150 variants) and the probes (`U * 630`) pass the pool's 2^18 threshold; `pool_routing`
+/// checks both on the real gates rather than trusting that arithmetic. The `--edits 1` and
+/// `--parallel-group-min-templates 0` cases pin that edit's MI numbering no longer depends on
+/// `--threads` where the pool is never used or the flag used to select a parallel assigner.
+#[rstest]
+#[case::edit_edits_2("edit", "2", &[], true)]
+#[case::adjacency_edits_2("adjacency", "2", &[], true)]
+#[case::edit_edits_1("edit", "1", &[], false)]
+#[case::adjacency_edits_1("adjacency", "1", &[], false)]
+#[case::edit_min_templates_0("edit", "2", &["--parallel-group-min-templates", "0"], true)]
+fn test_group_pooled_discovery_matches_across_threads(
+    #[case] strategy: &str,
+    #[case] edits: &str,
+    #[case] extra: &[&str],
+    #[case] routed: bool,
+) {
+    let families = planted_umi_families(1_000, 4);
+    let reads: usize = families.iter().map(|(_, templates)| templates).sum();
+    let parsed_strategy = match strategy {
+        "edit" => fgumi_umi::assigner::Strategy::Edit,
+        "adjacency" => fgumi_umi::assigner::Strategy::Adjacency,
+        other => panic!("no case uses --strategy {other}"),
+    };
+    let (pooled, molecules) = pool_routing(parsed_strategy, edits.parse().unwrap(), &families);
+    assert_eq!(pooled, routed, "the input must reach the pool exactly when expected");
+    assert!(molecules > 100, "the input must make many molecules, got {molecules}");
+
+    let dir = TempDir::new().expect("temp dir");
+    let input = dir.path().join("input.bam");
+    create_unmapped_umi_bam(&input, &families);
+    let run = |threads: &str| {
+        let output = dir.path().join(format!("threads{threads}.bam"));
+        let mut args = vec![
+            "group",
+            "--input",
+            input.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--strategy",
+            strategy,
+            "--edits",
+            edits,
+            "--allow-unmapped",
+            "--threads",
+            threads,
+            "--compression-level",
+            "1",
+        ];
+        args.extend_from_slice(extra);
+        GroupReadsByUmi::try_parse_from(args)
+            .expect("failed to parse group args")
+            .execute("fgumi group")
+            .unwrap_or_else(|e| panic!("group (--threads {threads}) failed: {e:#}"));
+        read_group_records(&output)
+    };
+    let threads1 = run("1");
+    let threads4 = run("4");
+    assert_eq!(threads1.len(), reads, "every read is grouped");
+    let mi = SamTag::MI.to_noodles_tag();
+    let distinct_mi: std::collections::HashSet<String> = threads1
+        .iter()
+        .map(|record| format!("{:?}", record.data().get(&mi).expect("MI tag")))
+        .collect();
+    assert!(distinct_mi.len() > 100, "many molecules, got {}", distinct_mi.len());
+    assert!(
+        distinct_mi.len() < reads / 2,
+        "molecules span several reads, got {}",
+        distinct_mi.len()
+    );
+    assert_eq!(threads1, threads4, "--threads 4 output must match --threads 1 record for record");
+}
+
+/// The group chain logs the ignored-`parallel-group-min-templates` warning exactly once per
+/// run where the flag changes nothing (a strategy with no parallel assigner, or `--no-umi`),
+/// and not for `--strategy paired`, in both `fgumi group` and `fgumi runall` (which spells
+/// the group options `--group::*`). The message names the strategy or `--no-umi` as given,
+/// never the identity strategy `--no-umi` resolves to.
+#[rstest]
+#[case::group_edit("group", "edit", false, Some("with the edit strategy"))]
+#[case::group_adjacency("group", "adjacency", false, Some("with the adjacency strategy"))]
+#[case::group_no_umi("group", "adjacency", true, Some("with no-umi"))]
+#[case::group_paired("group", "paired", false, None)]
+#[case::runall_edit("runall", "edit", false, Some("with the edit strategy"))]
+#[case::runall_no_umi("runall", "edit", true, Some("with no-umi"))]
+#[case::runall_paired("runall", "paired", false, None)]
+fn test_group_chain_warns_once_for_ignored_min_templates(
+    #[case] command: &str,
+    #[case] strategy: &str,
+    #[case] no_umi: bool,
+    #[case] expected: Option<&str>,
+) {
+    const WARNING: &str = "parallel-group-min-templates applies only to the paired strategy";
+    let dir = TempDir::new().expect("temp dir");
+    let input = dir.path().join("input.bam");
+    fr_rf_dashed_pairs(&input);
+    let output = dir.path().join("output.bam");
+    let prefix = if command == "runall" { "--group::" } else { "--" };
+    let strategy_flag = format!("{prefix}strategy");
+    let min_templates_flag = format!("{prefix}parallel-group-min-templates");
+    let no_umi_flag = format!("{prefix}no-umi");
+    let mut args = vec![
+        command,
+        "-i",
+        utf8_path(&input),
+        "-o",
+        utf8_path(&output),
+        strategy_flag.as_str(),
+        strategy,
+        min_templates_flag.as_str(),
+        "0",
+        "--threads",
+        "2",
+    ];
+    if command == "runall" {
+        args.extend(["--start-from", "group", "--stop-after", "group"]);
+    }
+    if no_umi {
+        args.push(no_umi_flag.as_str());
+    }
+    let args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
+    let stderr = run_args_and_capture_logs(&args);
+    let warnings: Vec<&str> = stderr.lines().filter(|line| line.contains(WARNING)).collect();
+    match expected {
+        Some(reason) => {
+            assert_eq!(warnings.len(), 1, "expected one warning; got:\n{stderr}");
+            assert!(warnings[0].contains(reason), "expected {reason:?} in {:?}", warnings[0]);
+            assert!(!warnings[0].contains("identity"), "names identity: {:?}", warnings[0]);
+        }
+        None => assert!(warnings.is_empty(), "expected no warning; got:\n{stderr}"),
+    }
 }
