@@ -42,6 +42,12 @@
 //!   - `parallel_reused/t<N>`: built once outside the timed loop, then `reset` +
 //!     assign per iteration: the shape a run-wide shared pool would give.
 //!     `parallel_reused/t1` always runs: it is the 1-thread neighbour-hash arm.
+//!   - `pooled_nh_always/t<N>` / `pooled_auto/t<N>` (edit and adjacency shapes with k>=2):
+//!     configured once with a shared `AssignerPool::new(N)` and warmed with one `assign`, then
+//!     `reset` + assign per iteration. `pooled_nh_always` forces neighbour-hash and bypasses
+//!     parallel discovery's mismatch/probe thresholds (the speedup S over `parallel_reused/t1`),
+//!     but pool availability and adjacency's retention guards still apply; `pooled_auto` uses
+//!     the defaults, which is what production does.
 //! - `FGUMI_BENCH_SIZES=1024,4096`: template counts for every sweep shape, replacing
 //!   each shape's own list (for example to reach a census maximum).
 //! - `FGUMI_BENCH_SEQ_MAX=N`: run a sweep shape's `sequential` arm only up to `N`
@@ -78,7 +84,8 @@ use fgumi_lib::umi::parallel_assigner::{
     ParallelAdjacencyAssigner, ParallelEditAssigner, ParallelIdentityAssigner,
     ParallelPairedAssigner,
 };
-use fgumi_umi::IndexThreshold;
+use fgumi_umi::assigner::ParallelDiscovery;
+use fgumi_umi::{AssignerPool, IndexThreshold};
 
 /// Group sizes with extra resolution around expected cross-over regions:
 ///   - Paired: ~128-256 (per earlier coarse bench)
@@ -869,6 +876,46 @@ impl SweepShape {
         }
     }
 
+    /// The sequential assigner built as in [`Self::sequential_nh`], routed onto the shared
+    /// `pool` under `policy`, with neighbour-hash discovery forced to `nh` when given and
+    /// otherwise left at its default. `None` for shapes that never use the pool: paired,
+    /// identity, and anything below two edits.
+    fn pooled(
+        &self,
+        pool: &AssignerPool,
+        policy: ParallelDiscovery,
+        nh: Option<NeighbourHash>,
+    ) -> Option<Box<dyn UmiAssigner>> {
+        if self.edits < 2 {
+            return None;
+        }
+        let index_threshold = IndexThreshold::from(INDEX_THRESHOLD);
+        match self.strategy {
+            SweepStrategy::Edit => {
+                let mut assigner = SimpleErrorUmiAssigner::new_with_index_threshold(
+                    self.edits,
+                    index_threshold.floored_at(EDIT_INDEX_THRESHOLD),
+                )
+                .with_pool(pool.clone())
+                .with_parallel_discovery(policy);
+                if let Some(nh) = nh {
+                    assigner = assigner.with_neighbour_hash(nh);
+                }
+                Some(Box::new(assigner))
+            }
+            SweepStrategy::Adjacency => {
+                let mut assigner = AdjacencyUmiAssigner::new(self.edits, index_threshold)
+                    .with_pool(pool.clone())
+                    .with_parallel_discovery(policy);
+                if let Some(nh) = nh {
+                    assigner = assigner.with_neighbour_hash(nh);
+                }
+                Some(Box::new(assigner))
+            }
+            SweepStrategy::Identity | SweepStrategy::Paired => None,
+        }
+    }
+
     /// The parallel assigner for this shape, with its own `threads`-thread pool.
     fn parallel(&self, threads: usize) -> Box<dyn UmiAssigner> {
         match self.strategy {
@@ -917,6 +964,42 @@ fn singleton_umis(umis: &[Umi]) -> usize {
 /// Number of distinct strings in `umis`, which is what assignment cost follows.
 fn distinct_umis(umis: &[Umi]) -> usize {
     umis.iter().map(String::as_str).collect::<std::collections::HashSet<&str>>().len()
+}
+
+/// The `pooled_nh_always/t<N>` and `pooled_auto/t<N>` arms for one shape and size, each on
+/// a shared pool handle with a warm-up assignment outside the timed loop. The pool builds only
+/// if discovery passes routing and retention guards; a one-thread handle never builds it.
+fn bench_pooled_arms(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    shape: &SweepShape,
+    threads: &[usize],
+    n: usize,
+    umis: &[Umi],
+) {
+    for &t in threads {
+        let pool = AssignerPool::new(t);
+        for (arm, policy, nh) in [
+            ("pooled_nh_always", ParallelDiscovery::Always, Some(NeighbourHash::Always)),
+            ("pooled_auto", ParallelDiscovery::Auto, None),
+        ] {
+            let Some(assigner) = shape.pooled(&pool, policy, nh) else {
+                continue;
+            };
+            // Warm: the first routed call builds the pool's threads.
+            assigner.assign(umis).expect("assign should succeed");
+            // A forced arm that silently ran sequentially would corrupt the speedup S(t).
+            assert!(
+                t <= 1 || arm != "pooled_nh_always" || pool.is_built(),
+                "{arm}/t{t} at {n} never reached the pool"
+            );
+            group.bench_with_input(BenchmarkId::new(format!("{arm}/t{t}"), n), umis, |b, umis| {
+                b.iter(|| {
+                    assigner.reset();
+                    black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
+                });
+            });
+        }
+    }
 }
 
 fn bench_sweep(c: &mut Criterion) {
@@ -1018,6 +1101,7 @@ fn bench_sweep(c: &mut Criterion) {
                     },
                 );
             }
+            bench_pooled_arms(&mut group, shape, &threads, n, &umis);
         }
         group.finish();
     }
