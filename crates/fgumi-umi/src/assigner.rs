@@ -338,7 +338,8 @@ impl BkTree {
 
     /// Build a BK-tree from a list of UMIs with their indices.
     ///
-    /// Returns None if any UMI contains non-ACGT bases (cannot be encoded).
+    /// Returns None if any UMI cannot be encoded: it contains a byte that is not a base
+    /// (`ACGT`, either case), including `-`, or is longer than 32 bases.
     #[must_use]
     pub fn from_umis(umis: &[(usize, &str)]) -> Option<Self> {
         let mut tree = Self::new();
@@ -375,7 +376,8 @@ impl BkTree {
     /// Find all UMIs within the given Hamming distance of the query.
     ///
     /// Returns a vector of (index, distance) pairs for all matching UMIs.
-    /// Returns empty if query cannot be encoded (contains non-ACGT bases).
+    /// Returns empty if the query cannot be encoded: it contains a byte that is not a base
+    /// (`ACGT`, either case), including `-`, or is longer than 32 bases.
     #[must_use]
     pub fn find_within(&self, query: &str, max_distance: u32) -> Vec<(usize, u32)> {
         let Some(query_enc) = BitEnc::from_bytes(query.as_bytes()) else {
@@ -431,6 +433,29 @@ impl Default for BkTree {
     }
 }
 
+/// Counts the candidate indexes the sequential edit, adjacency and paired assigners actually
+/// build (an N-gram index, or for paired at k>1 a BK-tree), so tests can tell an indexed
+/// assignment from one that fell back to the scan: both produce the same molecule ids, so the
+/// output alone cannot. Per thread, and compiled only for tests.
+#[cfg(test)]
+pub(crate) mod index_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BUILDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Record one index build on this thread.
+    pub(crate) fn record() {
+        BUILDS.with(|builds| builds.set(builds.get() + 1));
+    }
+
+    /// The builds recorded on this thread since the last call, resetting the count.
+    pub(crate) fn take() -> usize {
+        BUILDS.with(|builds| builds.replace(0))
+    }
+}
+
 /// N-gram index for fast candidate filtering using the pigeonhole principle.
 ///
 /// For UMIs of length M and max mismatches k, if two UMIs differ by at most k positions,
@@ -452,8 +477,8 @@ impl Default for BkTree {
 /// For typical parameters (12bp UMIs, k=1), this gives O(1) expected query time
 /// due to hash table lookups, compared to O(log n) for BK-tree.
 pub struct NgramIndex {
-    /// Number of partitions (k+1)
-    num_partitions: usize,
+    /// Number of bases in every indexed UMI
+    umi_len: usize,
     /// Length of each partition in bases
     partition_len: usize,
     /// For each partition position: `partition_bits` → `Vec<(index, BitEnc)>`
@@ -466,8 +491,11 @@ impl NgramIndex {
     ///
     /// Returns None if:
     /// - The UMI list is empty
-    /// - Any UMI contains non-ACGT bases
+    /// - Any UMI contains a byte that is not a base (`ACGT`, either case), including `-`, or
+    ///   is longer than 32 bases
     /// - UMIs have inconsistent lengths
+    /// - The UMIs are too short to split into `max_mismatches + 1` non-empty partitions,
+    ///   or a partition would exceed 16 bases
     ///
     /// # Arguments
     ///
@@ -475,8 +503,33 @@ impl NgramIndex {
     /// * `max_mismatches` - Maximum allowed mismatches (determines partition count)
     #[must_use]
     pub fn new(umis: &[(usize, &str)], max_mismatches: u32) -> Option<Self> {
-        let first_umi = umis.first()?.1;
-        let umi_len = first_umi.len();
+        let encoded: Vec<(usize, BitEnc)> = umis
+            .iter()
+            .map(|&(idx, umi)| BitEnc::from_bytes(umi.as_bytes()).map(|enc| (idx, enc)))
+            .collect::<Option<_>>()?;
+        Self::from_encoded(&encoded, max_mismatches)
+    }
+
+    /// Build an N-gram index from already-encoded UMIs with their indices.
+    ///
+    /// The index compares encoded bases only. For UMIs that share one [`DashLayout`] (dashes at
+    /// the same positions) that equals their string Hamming distance, but not across layouts:
+    /// [`BitEnc::from_umi_str`] drops dashes, so `AC-GT` and `ACG-T` encode identically. Callers
+    /// must index, and query with, UMIs of one layout.
+    ///
+    /// Returns None if:
+    /// - The UMI list is empty
+    /// - UMIs have inconsistent base counts
+    /// - The UMIs are too short to split into `max_mismatches + 1` non-empty partitions,
+    ///   or a partition would exceed 16 bases
+    ///
+    /// # Arguments
+    ///
+    /// * `umis` - Slice of (index, encoded UMI) pairs
+    /// * `max_mismatches` - Maximum allowed mismatches (determines partition count)
+    #[must_use]
+    pub(crate) fn from_encoded(umis: &[(usize, BitEnc)], max_mismatches: u32) -> Option<Self> {
+        let umi_len = umis.first()?.1.len();
         let num_partitions = (max_mismatches + 1) as usize;
         let partition_len = umi_len / num_partitions;
 
@@ -489,9 +542,9 @@ impl NgramIndex {
         //
         // - `== 0` is live: a 1-base UMI splits into two 0-base pieces. The build
         //   declines and the caller stays on its linear scan.
-        // - `> 16` is not: `BitEnc::from_bytes` rejects anything over 32 bases, so
-        //   half of an encodable UMI is always at most 16. It guards the `pub`
-        //   constructor, whose `max_mismatches == 0` gives `partition_len == umi_len`.
+        // - `> 16` is not: a `BitEnc` holds at most 32 bases, so half of one is
+        //   always at most 16. It guards the `pub` `NgramIndex::new`, whose
+        //   `max_mismatches == 0` gives `partition_len == umi_len`.
         if partition_len == 0 || partition_len > 16 {
             return None;
         }
@@ -500,13 +553,11 @@ impl NgramIndex {
             .map(|_| AHashMap::with_hasher(crate::hashing::deterministic_state()))
             .collect();
 
-        for &(idx, umi) in umis {
+        for &(idx, full_enc) in umis {
             // Verify consistent length
-            if umi.len() != umi_len {
+            if full_enc.len() != umi_len {
                 return None;
             }
-
-            let full_enc = BitEnc::from_bytes(umi.as_bytes())?;
 
             for (p, partition_map) in partitions.iter_mut().enumerate() {
                 let start_base = p * partition_len;
@@ -516,22 +567,42 @@ impl NgramIndex {
             }
         }
 
-        Some(Self { num_partitions, partition_len, partitions })
+        Some(Self { umi_len, partition_len, partitions })
     }
 
     /// Find all UMIs within the given Hamming distance of the query.
     ///
     /// Returns a vector of (index, distance) pairs for all matching UMIs.
-    /// Returns empty if query cannot be encoded or has wrong length.
+    /// Returns empty if the query cannot be encoded (as for [`Self::new`]) or its length differs
+    /// from the indexed UMIs'.
+    ///
+    /// The query is encoded as [`Self::new`] encodes, so a dashed query always returns empty.
+    /// In particular, a dashed query cannot search an index built by `from_encoded` from dashed
+    /// UMIs (whose encodings drop the dashes), though a dash-free query with the same base count
+    /// is compared on its bases; such an index is queried in-crate with `find_within_encoded`.
+    /// The paired strategy relies on this method and
+    /// [`Self::new`] rejecting `-`: its indexed search is forward-Hamming only, so dashed
+    /// paired forms must stay on its reverse-aware scan.
     #[must_use]
     pub fn find_within(&self, query: &str, max_distance: u32) -> Vec<(usize, u32)> {
         let Some(query_enc) = BitEnc::from_bytes(query.as_bytes()) else {
             return Vec::new();
         };
+        self.find_within_encoded(&query_enc, max_distance)
+    }
 
-        // Verify query length matches index
-        let expected_len = self.num_partitions * self.partition_len;
-        if query.len() < expected_len {
+    /// Find all indexed UMIs within the given Hamming distance of an encoded query.
+    ///
+    /// Returns a vector of (index, distance) pairs for all matching UMIs, or empty if the
+    /// query's base count differs from the indexed UMIs'. As for [`Self::from_encoded`], the
+    /// distance is over bases only, so the query must share the indexed UMIs' dash layout.
+    #[must_use]
+    pub(crate) fn find_within_encoded(
+        &self,
+        query: &BitEnc,
+        max_distance: u32,
+    ) -> Vec<(usize, u32)> {
+        if query.len() != self.umi_len {
             return Vec::new();
         }
 
@@ -541,13 +612,13 @@ impl NgramIndex {
         // Check each partition - pigeonhole guarantees at least one will match
         for (p, partition_map) in self.partitions.iter().enumerate() {
             let start_base = p * self.partition_len;
-            let query_partition = query_enc.extract_bits(start_base, self.partition_len);
+            let query_partition = query.extract_bits(start_base, self.partition_len);
 
             if let Some(candidates) = partition_map.get(&query_partition) {
                 for &(idx, ref full_enc) in candidates {
                     // Deduplicate candidates found via multiple partitions
                     if seen.insert(idx) {
-                        let dist = query_enc.hamming_distance(full_enc);
+                        let dist = query.hamming_distance(full_enc);
                         if dist <= max_distance {
                             results.push((idx, dist));
                         }
@@ -1309,10 +1380,10 @@ impl SimpleErrorUmiAssigner {
     /// [`PairedUmiAssigner::uses_index`].)
     ///
     /// Eligibility is necessary but not sufficient. The index is only *reached* once a
-    /// position exceeds `MERGE_DEFER_POINT` distinct UMIs, and [`NgramIndex::new`] then
-    /// declines an empty group, a UMI containing non-ACGT bases, inconsistent UMI
-    /// lengths, or a UMI too short to split into `max_mismatches + 1` pieces — after
-    /// which the paused set-merge resumes.
+    /// position exceeds `MERGE_DEFER_POINT` distinct UMIs, and `NgramIndex::from_encoded`
+    /// then declines UMIs too short to split into `max_mismatches + 1` pieces — after
+    /// which the paused set-merge resumes. Dashed UMIs are indexed on their bases (see
+    /// `components_via_index`); non-encodable UMIs never reach the index.
     #[must_use]
     pub fn uses_index(&self, num_umis: usize) -> bool {
         self.index_threshold.admits(num_umis) && Self::indexes_at_edit_distance(self.max_mismatches)
@@ -1361,34 +1432,43 @@ impl SimpleErrorUmiAssigner {
     /// Build the components for a group diverse enough to index, if the index
     /// can be built at all.
     ///
-    /// An N-gram index supplies each UMI's exact neighbours -- `find_within`
+    /// An N-gram index supplies each UMI's exact neighbours -- `find_within_encoded`
     /// verifies each candidate's Hamming distance before returning it -- and
     /// union-find assembles them. The index is built over `distinct` and queried
     /// with `distinct`: indexing a subset while querying the whole set would
     /// under-merge.
     ///
-    /// Returns `None` when `NgramIndex::new` declines input it cannot encode.
-    /// One such UMI aborts the whole build, so the caller must have a fallback
-    /// that stays sane at the scale the index was reached for; it resumes the
-    /// paused incremental merge, exactly as below the crossover. The notable
-    /// case is dashed UMIs (`AAAA-CCCC`): the caller's `encode_single_umi`
-    /// filter *admits* them (it skips `-`) but the index's
-    /// `BitEnc::from_bytes` rejects them.
-    fn components_via_index(&self, distinct: &[&Umi]) -> Option<Vec<BTreeSet<Umi>>> {
-        let umis: Vec<(usize, &str)> =
-            distinct.iter().enumerate().map(|(i, umi)| (i, umi.as_str())).collect();
-        let index = NgramIndex::new(&umis, self.max_mismatches)?;
+    /// `distinct` pairs each distinct UMI with its encoding from [`encode_single_umi`],
+    /// which drops dashes, and the index compares only those bases. That is exact because
+    /// `assign` reaches here only for a pool with one dash layout (a mixed pool is split by
+    /// [`assign_per_layout`] first): every UMI has its dashes at the same positions, so
+    /// its string Hamming distance to another equals the distance between their bases.
+    ///
+    /// Returns `None` when [`NgramIndex::from_encoded`] declines, which for one dash
+    /// layout happens only for UMIs of at most one base (too short to partition, and too
+    /// few to pass `MERGE_DEFER_POINT`); the caller then resumes the paused incremental
+    /// merge, exactly as below the crossover.
+    fn components_via_index(&self, distinct: &[(&Umi, BitEnc)]) -> Option<Vec<BTreeSet<Umi>>> {
+        debug_assert!(
+            has_uniform_dash_layout(distinct.iter().map(|(umi, enc)| (umi.as_bytes(), enc.len()))),
+            "the edit index compares bases only, so it must only see one dash layout"
+        );
+        let encoded: Vec<(usize, BitEnc)> =
+            distinct.iter().enumerate().map(|(i, &(_, enc))| (i, enc)).collect();
+        let index = NgramIndex::from_encoded(&encoded, self.max_mismatches)?;
+        #[cfg(test)]
+        index_probe::record();
 
         let mut components = UnionFind::new(distinct.len());
-        for (i, umi) in distinct.iter().enumerate() {
-            for (j, _dist) in index.find_within(umi, self.max_mismatches) {
+        for (i, (_, enc)) in distinct.iter().enumerate() {
+            for (j, _dist) in index.find_within_encoded(enc, self.max_mismatches) {
                 components.union(i, j);
             }
         }
 
         let mut by_root: AHashMap<usize, BTreeSet<Umi>> =
             AHashMap::with_hasher(crate::hashing::deterministic_state());
-        for (i, umi) in distinct.iter().enumerate() {
+        for (i, (umi, _)) in distinct.iter().enumerate() {
             by_root.entry(components.find(i)).or_default().insert((*umi).clone());
         }
         Some(by_root.into_values().collect())
@@ -1483,7 +1563,7 @@ impl UmiAssigner for SimpleErrorUmiAssigner {
         // (which the CLI validates `--index-threshold always` against) reports exactly
         // what this branch does.
         let can_index = Self::indexes_at_edit_distance(self.max_mismatches);
-        let mut distinct: Vec<&Umi> = Vec::new();
+        let mut distinct: Vec<(&Umi, BitEnc)> = Vec::new();
         let mut seen: std::collections::HashSet<&str> =
             std::collections::HashSet::with_capacity(upper_umis.len());
         let mut umi_sets: Vec<BTreeSet<Umi>> = Vec::new();
@@ -1497,9 +1577,9 @@ impl UmiAssigner for SimpleErrorUmiAssigner {
             // silently group with it, diverging from the parallel path (which encodes with
             // BitEnc and cannot see "ACGN" at all). See the cross-assigner parity note in the
             // parallel_assigner tests module.
-            if encodings[idx].is_none() {
+            let Some(encoding) = encodings[idx] else {
                 continue;
-            }
+            };
 
             // Skip duplicate UMIs - they're already in a set
             if !seen.insert(umi.as_str()) {
@@ -1507,7 +1587,7 @@ impl UmiAssigner for SimpleErrorUmiAssigner {
             }
 
             if can_index {
-                distinct.push(umi);
+                distinct.push((umi, encoding));
 
                 if !deferred && distinct.len() > MERGE_DEFER_POINT {
                     // Enough diversity that this *might* end up indexed. Stop
@@ -1544,13 +1624,14 @@ impl UmiAssigner for SimpleErrorUmiAssigner {
             if let Some(components) = indexed {
                 umi_sets = components;
             } else {
-                // Below the crossover, or the index declined the input (a single
-                // unencodable UMI aborts its whole build). Either way, resume the
+                // Below the crossover, or the index declined the input (UMIs too
+                // short to partition, which in one dash layout cannot outnumber
+                // `MERGE_DEFER_POINT`, so in practice never). Either way, resume the
                 // merge for the UMIs set aside while counting. The set-merge is
                 // incremental and order-independent, so this costs exactly what
                 // it would have cost had it never paused -- no work is repeated,
                 // and in particular the already-merged prefix is not rebuilt.
-                for umi in &distinct[MERGE_DEFER_POINT..] {
+                for (umi, _) in &distinct[MERGE_DEFER_POINT..] {
                     Self::merge_umi_into_sets(umi, self.max_mismatches, &mut umi_sets);
                 }
             }
@@ -1698,10 +1779,12 @@ impl AdjacencyUmiAssigner {
     /// ([`SimpleErrorUmiAssigner::uses_index`]); the paired strategy is the only one
     /// without it — see [`PairedUmiAssigner::uses_index`].
     ///
-    /// Eligibility is necessary but not sufficient: [`NgramIndex::new`] declines an
-    /// empty group, a UMI containing non-ACGT bases, or inconsistent UMI lengths, and
-    /// the caller then falls back to the linear scan. So `true` means "the threshold
-    /// and edit-distance conditions permit indexing", not "an index was built".
+    /// Eligibility is necessary but not sufficient: `NgramIndex::from_encoded` declines
+    /// UMIs too short to split into `max_mismatches + 1` pieces, and the caller then falls
+    /// back to the linear scan. So `true` means "the threshold and edit-distance conditions
+    /// permit indexing", not "an index was built". Dashed UMIs are indexed on their bases,
+    /// which is exact because each pool reaching the index has one dash layout;
+    /// non-encodable UMIs never reach the index.
     #[must_use]
     pub fn uses_index(&self, num_umis: usize) -> bool {
         self.index_admits(num_umis) && Self::indexes_at_edit_distance(self.max_mismatches)
@@ -1775,11 +1858,40 @@ impl AdjacencyUmiAssigner {
         result
     }
 
+    /// The N-gram index for [`Self::build_adjacency_graph_bitenc`], or `None` when the group
+    /// is not [eligible](Self::uses_index) or [`NgramIndex::from_encoded`] declines it.
+    ///
+    /// It is built from the encodings already in `umi_counts`, which drop dashes, and compares
+    /// bases only. That is exact, and agrees with the `BitEnc` scan it replaces, because
+    /// `assign` reaches here only for a pool with one dash layout (a mixed pool is split by
+    /// [`assign_per_layout`] first), so the dashes sit at the same positions in every UMI.
+    ///
+    /// Precondition: `umi_counts` encodes UMIs of one dash layout. The caller must uphold it;
+    /// `assign` does so with its `has_uniform_dash_layout` guard.
+    fn ngram_index_bitenc(
+        &self,
+        umi_counts: &[(BitEnc, usize, usize)], // (encoded, count, first_raw_index)
+    ) -> Option<NgramIndex> {
+        if !self.uses_index(umi_counts.len()) {
+            return None;
+        }
+        let encoded: Vec<(usize, BitEnc)> =
+            umi_counts.iter().enumerate().map(|(i, &(enc, _, _))| (i, enc)).collect();
+        let index = NgramIndex::from_encoded(&encoded, self.max_mismatches)?;
+        #[cfg(test)]
+        index_probe::record();
+        Some(index)
+    }
+
     /// Build adjacency graph using `BitEnc` for efficient matching.
+    ///
+    /// Precondition: `umi_counts` encodes UMIs of one dash layout, because the `BitEnc`s drop
+    /// dashes and are compared on bases only (see [`Self::ngram_index_bitenc`]). `assign`
+    /// upholds it with its `has_uniform_dash_layout` guard, splitting a mixed pool with
+    /// [`assign_per_layout`] first.
     fn build_adjacency_graph_bitenc(
         &self,
         umi_counts: &[(BitEnc, usize, usize)], // (encoded, count, first_raw_index)
-        raw_umis: &[Umi],
     ) -> (Vec<Node>, Vec<usize>) {
         // Build nodes
         let mut nodes: Vec<Node> = umi_counts
@@ -1815,18 +1927,7 @@ impl AdjacencyUmiAssigner {
         };
 
         // Try to build index for fast candidate search (if enough UMIs)
-        let ngram_index = if self.uses_index(nodes.len()) {
-            // For BitEnc-based matching, we need to use the original strings for NgramIndex
-            // since it internally converts to BitEnc
-            let umis: Vec<(usize, &str)> = umi_counts
-                .iter()
-                .enumerate()
-                .map(|(i, (_, _, raw_idx))| (i, raw_umis[*raw_idx].as_str()))
-                .collect();
-            NgramIndex::new(&umis, self.max_mismatches)
-        } else {
-            None
-        };
+        let ngram_index = self.ngram_index_bitenc(umi_counts);
 
         // For k>1, we could use BK-tree, but for now use linear scan with BitEnc
         // (BK-tree uses strings internally, so we'd need to refactor it too)
@@ -1858,8 +1959,7 @@ impl AdjacencyUmiAssigner {
                     // Find matching children using index or linear scan
                     let matching_indices: Vec<usize> = if let Some(ref index) = ngram_index {
                         // N-gram accelerated search
-                        let parent_str = &raw_umis[umi_counts[idx].2];
-                        let candidates = index.find_within(parent_str, self.max_mismatches);
+                        let candidates = index.find_within_encoded(parent_enc, self.max_mismatches);
                         candidates
                             .into_iter()
                             .filter_map(|(child_idx, _dist)| {
@@ -1990,6 +2090,10 @@ impl AdjacencyUmiAssigner {
         } else {
             (None, None)
         };
+        #[cfg(test)]
+        if ngram_index.is_some() || bktree.is_some() {
+            index_probe::record();
+        }
 
         // Build adjacency graph
         for root_idx in 0..nodes.len() {
@@ -2201,7 +2305,7 @@ impl UmiAssigner for AdjacencyUmiAssigner {
         }
 
         // Build adjacency graph using BitEnc-based matching
-        let (nodes, roots) = self.build_adjacency_graph_bitenc(&umi_counts, raw_umis);
+        let (nodes, roots) = self.build_adjacency_graph_bitenc(&umi_counts);
 
         #[cfg(feature = "profile-adjacency")]
         let t_after_graph = std::time::Instant::now();
@@ -2346,17 +2450,19 @@ impl PairedUmiAssigner {
     /// threshold applies. This reads the very gate `build_adjacency_graph` runs, not a copy
     /// of it.
     ///
-    /// Eligibility is necessary but not sufficient: [`NgramIndex::new`] and
-    /// [`BkTree::from_umis`] both decline UMIs they cannot encode (non-ACGT bases, and
-    /// for the N-gram index an empty group or inconsistent lengths), and the caller then
-    /// falls back to the linear scan. For the paired strategy that fallback is not an edge
-    /// case but the rule: a paired canonical form always carries the `-` separator between its
-    /// halves, and `-` is non-`ACGT`, so the index invariably declines it. So although this
-    /// returns `true` above the size threshold, the paired strategy in practice **always**
+    /// Eligibility is necessary but not sufficient: the paired strategy builds its index with
+    /// [`NgramIndex::new`] or [`BkTree::from_umis`], and both decline UMIs they cannot encode (a
+    /// byte that is not a base (`ACGT`, either case), including `-`, and for the N-gram index an
+    /// empty group or inconsistent lengths), and the caller then falls back to the linear scan.
+    /// For the paired strategy that fallback is not an edge case but the rule: a paired
+    /// canonical form always carries the `-` separator between its halves, so those
+    /// constructors invariably decline it. (The crate-internal `NgramIndex::from_encoded` does
+    /// index dashed forms, on their bases; the paired strategy must not use it.) So although
+    /// this returns `true` above the size threshold, the paired strategy in practice **always**
     /// runs its reverse-aware linear scan — see the
-    /// `test_paired_forms_are_never_indexed_because_of_the_dash` regression test. (That linear
-    /// scan is what keeps it reverse-aware: the indexed candidate search is forward-Hamming
-    /// only.)
+    /// `test_paired_forms_are_never_indexed_because_of_the_dash` and
+    /// `test_paired_assigner_never_builds_an_index` regression tests. (That linear scan is what
+    /// keeps it reverse-aware: the indexed candidate search is forward-Hamming only.)
     #[must_use]
     pub fn uses_index(&self, num_umis: usize) -> bool {
         self.adjacency.index_admits(num_umis)
@@ -3171,29 +3277,103 @@ mod tests {
         assert_eq!(NgramIndex::new(&umis, max_mismatches).map(|_| ()), expected);
     }
 
+    /// `NgramIndex::from_encoded` declines what it cannot partition or compare: an empty list,
+    /// mixed base counts, and UMIs too short to split into `max_mismatches + 1` pieces.
+    #[rstest]
+    #[case::empty(&[], 1, false)]
+    #[case::mixed_base_counts(&["ACGT", "ACG"], 1, false)]
+    #[case::too_short_to_partition(&["A", "C"], 1, false)]
+    #[case::dashes_dropped(&["AC-GT", "AC-GA"], 1, true)]
+    #[case::uniform(&["ACGT", "ACGA"], 1, true)]
+    fn test_ngram_index_from_encoded_declines(
+        #[case] umis: &[&str],
+        #[case] max_mismatches: u32,
+        #[case] builds: bool,
+    ) {
+        let encoded: Vec<(usize, BitEnc)> = umis
+            .iter()
+            .enumerate()
+            .map(|(i, umi)| (i, BitEnc::from_umi_str(umi).expect("encodable")))
+            .collect();
+        assert_eq!(NgramIndex::from_encoded(&encoded, max_mismatches).is_some(), builds);
+    }
+
+    /// Both query methods return exactly the indexed UMIs within the distance, and nothing for
+    /// a query whose base count differs from the indexed UMIs' (shorter or longer), rather
+    /// than comparing unequal lengths.
+    ///
+    /// `too_short_indivisible` indexes 7-base UMIs, which split at k=1 into two 3-base
+    /// partitions with a base left over. Its 6-base query is a prefix of `ACGTACG`, so it
+    /// covers both partitions and matches both of `ACGTACG`'s; only a guard on the full length
+    /// (not on the partitions' 6-base span) rejects it rather than comparing unequal lengths.
+    #[rstest]
+    #[case::exact(&["ACGTAC", "ACGTAG", "TTTTTT"], "ACGTAC", &[(0, 0), (1, 1)])]
+    #[case::one_off(&["ACGTAC", "ACGTAG", "TTTTTT"], "ACGTAG", &[(0, 1), (1, 0)])]
+    #[case::too_short(&["ACGTAC", "ACGTAG", "TTTTTT"], "ACGTA", &[])]
+    #[case::too_long(&["ACGTAC", "ACGTAG", "TTTTTT"], "ACGTACG", &[])]
+    #[case::too_short_indivisible(&["ACGTACG", "TTTTTTT"], "ACGTAC", &[])]
+    fn test_ngram_index_find_within_length_guard(
+        #[case] indexed: &[&str],
+        #[case] query: &str,
+        #[case] expected: &[(usize, u32)],
+    ) {
+        let umis: Vec<(usize, &str)> = indexed.iter().copied().enumerate().collect();
+        let index = NgramIndex::new(&umis, 1).expect("index builds");
+        let mut by_string = index.find_within(query, 1);
+        let mut by_encoding =
+            index.find_within_encoded(&BitEnc::from_bytes(query.as_bytes()).expect("ACGT"), 1);
+        by_string.sort_unstable();
+        by_encoding.sort_unstable();
+        assert_eq!(by_string, expected);
+        assert_eq!(by_encoding, expected);
+    }
+
     /// Paired canonical forms always carry the `-` separator between the two halves, and `-`
-    /// is a non-`ACGT` byte. Both indexes encode only `ACGT`, so they invariably decline
-    /// dash-delimited forms — which is why `PairedUmiAssigner`'s size-based index *eligibility*
-    /// (`uses_index`) is never actually realized: the paired strategy always falls back to its
-    /// reverse-aware linear scan regardless of pool size.
+    /// is not a base. The constructors the paired strategy uses, [`NgramIndex::new`] and
+    /// [`BkTree::from_umis`], encode only bases (`ACGT`, either case), so they invariably
+    /// decline dash-delimited forms. (`NgramIndex::from_encoded` does not: it indexes dashed
+    /// forms on their bases, which is why the paired assigner itself is also pinned, by
+    /// `test_paired_assigner_never_builds_an_index`.)
     ///
     /// This pins that invariant deliberately: the indexed candidate search
-    /// (`find_within`) is forward-Hamming only, so were the index ever taught to accept
+    /// (`find_within`) is forward-Hamming only, so were these constructors ever taught to accept
     /// dash-delimited forms (e.g. by stripping the dash for a perf win on large paired pools),
-    /// it would silently drop the reverse-orientation (`A-B` == `B-A`, GRP3-01) edges the
-    /// paired matcher draws. A change that makes this test fail must also make the indexed path
-    /// reverse-aware.
+    /// the paired strategy would silently drop the reverse-orientation (`A-B` == `B-A`, GRP3-01)
+    /// edges its matcher draws. A change that makes this test fail must also make the indexed
+    /// path reverse-aware.
     #[test]
     fn test_paired_forms_are_never_indexed_because_of_the_dash() {
         let umis = vec![(0usize, "ACGT-TGCA"), (1usize, "AAAA-CCCC"), (2usize, "TTTT-GGGG")];
         assert!(
             NgramIndex::new(&umis, 1).is_none(),
-            "NgramIndex must decline dash-delimited paired forms (`-` is non-ACGT)"
+            "NgramIndex::new must decline dash-delimited paired forms (`-` is not a base)"
         );
         assert!(
             BkTree::from_umis(&umis).is_none(),
-            "BkTree must decline dash-delimited paired forms (`-` is non-ACGT)"
+            "BkTree::from_umis must decline dash-delimited paired forms (`-` is not a base)"
         );
+    }
+
+    /// The paired assigner never builds an index, even for a pool that
+    /// [`IndexThreshold::Always`] admits, at k=1 (N-gram) or k>1 (BK-tree). Its indexed
+    /// candidate search is forward-Hamming only, so an index would drop the reverse-orientation
+    /// (`A-B` == `B-A`) edges; it stays on its reverse-aware scan because every paired form
+    /// carries a `-` that its index constructors decline. This pins the invariant at the
+    /// assigner, so routing the paired path through a dash-skipping encoding (as the edit and
+    /// adjacency assigners do with `NgramIndex::from_encoded`) fails here.
+    #[rstest]
+    #[case::edits_one(1)]
+    #[case::edits_two(2)]
+    fn test_paired_assigner_never_builds_an_index(#[case] max_mismatches: u32) {
+        let halves = umis_with_distinct(MERGE_DEFER_POINT * 2, 4, 0x9A1D);
+        let umis: Vec<Umi> =
+            halves.iter().zip(halves.iter().rev()).map(|(a, b)| format!("{a}-{b}")).collect();
+        let assigner =
+            PairedUmiAssigner::new_with_threads(max_mismatches, 1, IndexThreshold::Always);
+        assert!(assigner.uses_index(umis.len()), "the pool must be index-eligible");
+        index_probe::take();
+        assigner.assign(&umis).expect("assign should succeed");
+        assert_eq!(index_probe::take(), 0, "the paired assigner must not build an index");
     }
 
     /// Group `umis` into components by brute force, independent of the
@@ -3451,66 +3631,39 @@ mod tests {
         assert_eq!(indexed, scanned, "index/scan divergence at {max_mismatches} mismatch(es)");
     }
 
-    /// Dashed UMIs reach the index build and are declined by it
-    /// (`BitEnc::from_bytes` rejects `-`, while the caller's `encode_single_umi`
-    /// filter admits it), so the assigner must still produce fgbio's partition
-    /// via the resumed incremental merge. Sized past [`MERGE_DEFER_POINT`] so
-    /// the fallback is genuinely exercised.
+    /// A pool mixing a dashed and a plain dash layout, each past [`MERGE_DEFER_POINT`], is
+    /// assigned one layout at a time, and each layout is indexed on its bases (`index_probe`
+    /// records two builds). The partition must still be fgbio's.
     ///
-    /// Checked against `brute_force_components` rather than against the
-    /// [`IndexThreshold::Never`] scan: because the index *always* declines dashed
-    /// input, both thresholds now take the same resume-merge branch, so comparing
-    /// them would assert nothing. The independent oracle is what makes
-    /// this test load-bearing.
+    /// Checked against `brute_force_components`, an oracle independent of both the index and
+    /// the scan, rather than only against the [`IndexThreshold::Never`] scan.
     #[test]
-    fn test_edit_dashed_umis_fall_back_within_indexed_path() {
+    fn test_edit_dashed_and_plain_layouts_indexed_match_oracle() {
         let halves = umis_with_distinct(MERGE_DEFER_POINT * 2, 4, 0xDA54);
         let dashed: Vec<Umi> = halves.iter().map(|h| format!("{h}-{h}")).collect();
         // Dashed and plain together: both have 8 bases, so the length guard is
         // satisfied, and they are two dash layouts, so each is assigned on its own.
-        // The dashed bucket is still past the threshold, and `NgramIndex`'s
-        // `from_bytes` rejects its UMIs and declines.
-        let plain: Vec<Umi> = umis_with_distinct(MERGE_DEFER_POINT, 8, 0xBEEF);
+        let plain: Vec<Umi> = umis_with_distinct(MERGE_DEFER_POINT * 2, 8, 0xBEEF);
         let umis: Vec<Umi> = dashed.into_iter().chain(plain).collect();
 
+        index_probe::take();
         let ids = SimpleErrorUmiAssigner::new_with_index_threshold(1, 0)
             .assign(&umis)
             .expect("assign should succeed");
+        assert_eq!(index_probe::take(), 2, "each layout must be indexed");
         assert_eq!(partition_from_ids(&umis, &ids), brute_force_components(&umis, 1));
     }
 
-    /// One unencodable UMI aborts the whole index build, so a pool of dashed UMIs
-    /// (all in one dash layout) past [`EDIT_INDEX_THRESHOLD`] goes down the
-    /// fallback. That fallback resumes the paused merge from [`MERGE_DEFER_POINT`],
-    /// so it must neither drop the UMIs set aside while counting nor double-count
-    /// the ones already merged.
-    ///
-    /// Unlike `test_edit_dashed_umis_fall_back_within_indexed_path`, this uses
-    /// the *default* threshold: the index decision is made naturally, and the
-    /// paused merge is non-empty when the index declines. Every UMI is dashed
-    /// because a single stray dashed UMI would be a dash layout of its own,
-    /// assigned apart from the rest, and would no longer make the index decline.
+    /// A pool of dashed UMIs in one dash layout past [`EDIT_INDEX_THRESHOLD`] is indexed on its
+    /// bases at the *default* threshold, so the index decision is made naturally and the paused
+    /// merge it replaces is non-empty. Both the partition (against the fgbio oracle) and the
+    /// molecule ids (against the [`IndexThreshold::Never`] scan) must be unchanged by indexing.
     #[test]
-    fn test_edit_dashed_pool_falls_back_at_default_threshold() {
+    fn test_edit_dashed_pool_is_indexed_at_default_threshold() {
         // Comfortably past `EDIT_INDEX_THRESHOLD` so the index is reached at the
         // default threshold, with 1-mismatch neighbours so there is real merging
-        // to lose if the resume slice is wrong.
-        let plain = umis_with_distinct(EDIT_INDEX_THRESHOLD + 50, 8, 0x5D45);
-        let neighbours: Vec<Umi> = plain
-            .iter()
-            .map(|umi| {
-                let mut bytes = umi.clone().into_bytes();
-                bytes[0] = if bytes[0] == b'A' { b'C' } else { b'A' };
-                String::from_utf8(bytes).expect("ASCII")
-            })
-            .collect();
-        // One dash layout, `ACGT-ACGT`: `NgramIndex`'s `from_bytes` rejects the dash
-        // and the index declines.
-        let umis: Vec<Umi> = plain
-            .iter()
-            .chain(&neighbours)
-            .map(|umi| format!("{}-{}", &umi[..4], &umi[4..]))
-            .collect();
+        // to find.
+        let umis = dashed_pool(EDIT_INDEX_THRESHOLD + 50, &[4], 0x5D45);
 
         let distinct: std::collections::HashSet<&str> =
             umis.iter().map(std::string::String::as_str).collect();
@@ -3519,8 +3672,194 @@ mod tests {
             "case must reach EDIT_INDEX_THRESHOLD or the index is never attempted"
         );
 
+        index_probe::take();
         let ids = SimpleErrorUmiAssigner::new(1).assign(&umis).expect("assign should succeed");
+        assert_eq!(index_probe::take(), 1, "the default threshold must index this pool");
         assert_eq!(partition_from_ids(&umis, &ids), brute_force_components(&umis, 1));
+        let scanned = SimpleErrorUmiAssigner::new_with_index_threshold(1, IndexThreshold::Never)
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(ids, scanned, "indexing must not change molecule ids");
+    }
+
+    /// A pool of `distinct` 8-base UMIs (two copies each) plus a one-base neighbour of each, so
+    /// there is real merging for an index to find, with a dash inserted at each position in
+    /// `dashes` (indices into the dashed string, increasing).
+    fn dashed_pool(distinct: usize, dashes: &[usize], seed: u64) -> Vec<Umi> {
+        let plain = umis_with_distinct(distinct, 8, seed);
+        let neighbours: Vec<Umi> = plain
+            .iter()
+            .map(|umi| {
+                let mut bytes = umi.clone().into_bytes();
+                bytes[0] = if bytes[0] == b'A' { b'C' } else { b'A' };
+                String::from_utf8(bytes).expect("ASCII")
+            })
+            .collect();
+        plain
+            .iter()
+            .chain(&neighbours)
+            .map(|umi| {
+                let mut with_dashes = umi.clone();
+                for &at in dashes {
+                    with_dashes.insert(at, '-');
+                }
+                with_dashes
+            })
+            .collect()
+    }
+
+    /// A pool with one dash layout is indexed on its bases, exactly as a dash-free pool is:
+    /// the dashes sit at the same positions in every UMI, so they cannot change a distance.
+    /// The pool is past [`MERGE_DEFER_POINT`] so the edit assigner reaches its index, and
+    /// [`IndexThreshold::Always`] admits it for both strategies. `index_probe` tells an index
+    /// build from a fallback to the scan, which yields the same ids.
+    #[rstest]
+    #[case::no_dash(&[])]
+    #[case::middle_dash(&[4])]
+    #[case::leading_dash(&[0])]
+    #[case::trailing_dash(&[8])]
+    #[case::two_dashes(&[2, 7])]
+    #[case::adjacent_dashes(&[4, 5])]
+    fn test_single_dash_layout_pool_is_indexed(
+        #[case] dashes: &[usize],
+        #[values(crate::assigner::Strategy::Edit, crate::assigner::Strategy::Adjacency)]
+        strategy: crate::assigner::Strategy,
+    ) {
+        let umis = dashed_pool(MERGE_DEFER_POINT * 2, dashes, 0x1DE7);
+        let assigner = strategy.new_assigner_full(1, 1, IndexThreshold::Always);
+        index_probe::take();
+        assigner.assign(&umis).expect("assign should succeed");
+        assert_eq!(index_probe::take(), 1, "{strategy:?} dashes={dashes:?}");
+    }
+
+    /// A pool that mixes dash layouts is assigned one layout at a time, and each layout's
+    /// bucket is indexed on its own.
+    ///
+    /// The two layouts have the same length and base count (dash at 4 vs dash at 3), which
+    /// `BitEnc` cannot tell apart, so the ids must also equal the [`IndexThreshold::Never`]
+    /// scan's. For edit the partition must also be fgbio's: with the dash shifted by one, any
+    /// cross-layout pair is at least 2 apart in string Hamming distance, so the k=1 string
+    /// oracle keeps the layouts apart. (Adjacency is directional and count-gated, so its
+    /// partition is not the oracle's connected components; the scan parity covers it.)
+    #[rstest]
+    fn test_each_dash_layout_bucket_is_indexed(
+        #[values(crate::assigner::Strategy::Edit, crate::assigner::Strategy::Adjacency)]
+        strategy: crate::assigner::Strategy,
+    ) {
+        let umis: Vec<Umi> = dashed_pool(MERGE_DEFER_POINT * 2, &[4], 0xB0C1)
+            .into_iter()
+            .chain(dashed_pool(MERGE_DEFER_POINT * 2, &[3], 0xB0C2))
+            .collect();
+        let assigner = strategy.new_assigner_full(1, 1, IndexThreshold::Always);
+        index_probe::take();
+        let ids = assigner.assign(&umis).expect("assign should succeed");
+        assert_eq!(index_probe::take(), 2, "{strategy:?}");
+        let scanned = strategy
+            .new_assigner_full(1, 1, IndexThreshold::Never)
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(ids, scanned, "{strategy:?}: indexing must not change molecule ids");
+        if strategy == crate::assigner::Strategy::Edit {
+            assert_eq!(partition_from_ids(&umis, &ids), brute_force_components(&umis, 1));
+        }
+    }
+
+    /// Indexing a single-layout dashed pool must be invisible in the output: the
+    /// [`IndexThreshold::Always`] run (which indexes on bases) and the
+    /// [`IndexThreshold::Never`] run (which scans) must return identical molecule ids, not
+    /// just the same partition, for both edit and adjacency.
+    mod dashed_index_parity {
+        use super::{
+            AdjacencyUmiAssigner, IndexThreshold, MERGE_DEFER_POINT, SimpleErrorUmiAssigner, Umi,
+            UmiAssigner, encode_single_umi, index_probe,
+        };
+        use proptest::collection::vec;
+        use proptest::option;
+        use proptest::prelude::{ProptestConfig, any, prop_assert, prop_assert_eq, proptest};
+        use proptest::sample::Index;
+        use proptest::strategy::Strategy as _;
+        use std::collections::HashSet;
+
+        /// A pool with one dash layout: UMIs of 2 to 12 bases drawn from up to 150 centres,
+        /// some with one base changed (so there are neighbours to find), some lower-cased,
+        /// some with an `N` (non-encodable), and the same one to three dashes (possibly
+        /// adjacent, leading or trailing) inserted into every UMI.
+        fn single_layout_dashed_pool() -> impl proptest::strategy::Strategy<Value = Vec<Umi>> {
+            (2usize..=12)
+                .prop_flat_map(|bases| {
+                    (
+                        vec(0..=bases, 1..=3),
+                        vec(vec(0usize..4, bases), 1..150),
+                        vec(
+                            (any::<Index>(), option::of((any::<Index>(), 0usize..4)), 0u8..20),
+                            1..400,
+                        ),
+                    )
+                })
+                .prop_map(|(mut cuts, centres, reads)| {
+                    cuts.sort_unstable();
+                    reads
+                        .into_iter()
+                        .map(|(centre, edit, flavour)| {
+                            let mut umi: Vec<u8> = centres[centre.index(centres.len())]
+                                .iter()
+                                .map(|&base| b"ACGT"[base])
+                                .collect();
+                            if let Some((at, base)) = edit {
+                                let at = at.index(umi.len());
+                                umi[at] = b"ACGT"[base];
+                            }
+                            match flavour {
+                                0 => umi.make_ascii_lowercase(),
+                                1 => umi[0] = b'N',
+                                _ => {}
+                            }
+                            // `cuts` are positions among the bases; inserting from the last
+                            // keeps the earlier ones valid.
+                            for &cut in cuts.iter().rev() {
+                                umi.insert(cut, b'-');
+                            }
+                            String::from_utf8(umi).expect("ASCII")
+                        })
+                        .collect()
+                })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(300))]
+            #[test]
+            fn prop_dashed_index_matches_scan(umis in single_layout_dashed_pool()) {
+                let distinct: HashSet<String> = umis
+                    .iter()
+                    .map(|umi| umi.to_uppercase())
+                    .filter(|umi| encode_single_umi(umi).is_some())
+                    .collect();
+
+                index_probe::take();
+                let indexed = SimpleErrorUmiAssigner::new_with_index_threshold(1, IndexThreshold::Always)
+                    .assign(&umis)
+                    .expect("assign should succeed");
+                // Edit reaches its index only past `MERGE_DEFER_POINT` distinct UMIs.
+                prop_assert_eq!(index_probe::take(), usize::from(distinct.len() > MERGE_DEFER_POINT));
+                let scanned = SimpleErrorUmiAssigner::new_with_index_threshold(1, IndexThreshold::Never)
+                    .assign(&umis)
+                    .expect("assign should succeed");
+                prop_assert_eq!(&indexed, &scanned, "edit umis={:?}", umis);
+
+                let indexed = AdjacencyUmiAssigner::new(1, 1, IndexThreshold::Always)
+                    .assign(&umis)
+                    .expect("assign should succeed");
+                // Adjacency builds the graph, and so the index, for two or more distinct UMIs.
+                let builds = index_probe::take();
+                prop_assert!(builds == usize::from(distinct.len() > 1), "builds={builds}");
+                for threads in [1, 4] {
+                    let scanned = AdjacencyUmiAssigner::new(1, threads, IndexThreshold::Never)
+                        .assign(&umis)
+                        .expect("assign should succeed");
+                    prop_assert_eq!(&indexed, &scanned, "adjacency threads={} umis={:?}", threads, umis);
+                }
+            }
+        }
     }
 
     /// A UMI of four bases and 61 dashes: 65 bytes, too long for a [`DashLayout`], so every
@@ -5742,8 +6081,10 @@ mod tests {
 
     /// The paired strategy is index-*eligible* at every `--edits` value (N-gram for k=1,
     /// BK-tree for k>1; only the `--index-threshold` minimum applies) — this pins that
-    /// `uses_index` size gate. Eligibility is never actually realized for paired UMIs, whose
-    /// dash declines the index (see `test_paired_forms_are_never_indexed_because_of_the_dash`).
+    /// `uses_index` size gate. Eligibility is never actually realized for paired UMIs: the
+    /// constructors the paired strategy uses, `NgramIndex::new` and `BkTree::from_umis`, decline
+    /// their dash (see `test_paired_forms_are_never_indexed_because_of_the_dash` and
+    /// `test_paired_assigner_never_builds_an_index`).
     #[rstest]
     #[case::edits_one_below_threshold(1, 99, false)]
     #[case::edits_one_at_threshold(1, 100, true)]

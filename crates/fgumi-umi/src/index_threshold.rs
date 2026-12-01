@@ -80,11 +80,12 @@ impl IndexThreshold {
     /// position groups: twist-umi, agilent-hs2, idt-cfdna, SRR6109255, qiaseq-umi,
     /// schmitt-abl1, synthetic-pipeline-xlarge) the mean position holds 1.0-2.5 distinct UMIs
     /// and only 45 groups in total land in the band, 38 of them in the one amplicon dataset.
-    /// Every group in the corpus that passes the defer point at all carries a *dual* UMI,
-    /// whose `-` is not `BitEnc`-encodable, so the index build is declined and the set-merge
-    /// resumes regardless of this setting; the sole simplex corpus (qiaseq-umi) never exceeds
-    /// 18 distinct UMIs at a position and so never reaches the index either. High-depth
-    /// simplex input would exercise this — nothing here does.
+    /// Every group in the corpus that passes the defer point at all carries a *dual* UMI
+    /// (`ACGT-ACGT`). Each dash layout in such a group is indexed on its bases like a dash-free
+    /// group (a group that mixes layouts is split per layout first), so this setting governs it
+    /// the same way; the sole simplex corpus
+    /// (qiaseq-umi) never exceeds 18 distinct UMIs at a position and so never reaches the
+    /// index.
     ///
     /// Whichever way it is decided, no molecule id moves: the index only filters candidates,
     /// each of which is still distance-checked in full.
