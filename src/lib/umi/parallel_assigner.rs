@@ -2054,7 +2054,7 @@ mod tests {
         &["AAAA", "CCCC"], &["GGGG", "TTTT"]
     )]
     #[case::adjacency_sequential(
-        || Box::new(AdjacencyUmiAssigner::new(1, 1, 100)) as Box<dyn UmiAssigner>,
+        || Box::new(AdjacencyUmiAssigner::new(1, 100)) as Box<dyn UmiAssigner>,
         &["AAAA", "CCCC"], &["GGGG", "TTTT"]
     )]
     #[case::adjacency_parallel(
@@ -2218,7 +2218,7 @@ mod tests {
             .map(String::from)
             .collect();
 
-        let sequential = crate::umi::AdjacencyUmiAssigner::new(1, 1, 100)
+        let sequential = crate::umi::AdjacencyUmiAssigner::new(1, 100)
             .assign(&umis)
             .expect("assign should succeed");
         let parallel =
@@ -2263,7 +2263,7 @@ mod tests {
             .flat_map(|(umi, count)| std::iter::repeat_n((*umi).to_string(), *count))
             .collect();
 
-        let sequential = crate::umi::AdjacencyUmiAssigner::new(edits, 1, 100)
+        let sequential = crate::umi::AdjacencyUmiAssigner::new(edits, 100)
             .assign(&umis)
             .expect("assign should succeed");
         let parallel =
@@ -2408,22 +2408,22 @@ mod tests {
     )]
     // --- Adjacency strategy ---
     #[case::adjacency_valid_grouping(
-        || Box::new(AdjacencyUmiAssigner::new(1, 1, 100)) as Box<dyn UmiAssigner>,
+        || Box::new(AdjacencyUmiAssigner::new(1, 100)) as Box<dyn UmiAssigner>,
         || Box::new(ParallelAdjacencyAssigner::new(1, 2)) as Box<dyn UmiAssigner>,
         &["AAAA", "AAAA", "AAAT"]
     )]
     #[case::adjacency_single_invalid(
-        || Box::new(AdjacencyUmiAssigner::new(1, 1, 100)) as Box<dyn UmiAssigner>,
+        || Box::new(AdjacencyUmiAssigner::new(1, 100)) as Box<dyn UmiAssigner>,
         || Box::new(ParallelAdjacencyAssigner::new(1, 2)) as Box<dyn UmiAssigner>,
         &["AAAA", "NNN"]
     )]
     #[case::adjacency_duplicate_invalid_fast_path(
-        || Box::new(AdjacencyUmiAssigner::new(1, 1, 100)) as Box<dyn UmiAssigner>,
+        || Box::new(AdjacencyUmiAssigner::new(1, 100)) as Box<dyn UmiAssigner>,
         || Box::new(ParallelAdjacencyAssigner::new(1, 2)) as Box<dyn UmiAssigner>,
         &["AAAA", "AAAA", "NNN", "NNN"]
     )]
     #[case::adjacency_duplicate_invalid_normal_path(
-        || Box::new(AdjacencyUmiAssigner::new(1, 1, 100)) as Box<dyn UmiAssigner>,
+        || Box::new(AdjacencyUmiAssigner::new(1, 100)) as Box<dyn UmiAssigner>,
         || Box::new(ParallelAdjacencyAssigner::new(1, 2)) as Box<dyn UmiAssigner>,
         &["AAAA", "GGGG", "NNN", "NNN"]
     )]
@@ -3853,7 +3853,7 @@ mod tests {
                 prop_assert!(agrees(got, &edit), "sequential edit k={k} umis={umis:?} expected={edit:?}");
                 let adjacency = expected_adjacency(&umis, k);
                 for threshold in [fgumi_umi::IndexThreshold::Never, fgumi_umi::IndexThreshold::Always] {
-                    let got = AdjacencyUmiAssigner::new(k, 1, threshold).assign(&umis);
+                    let got = AdjacencyUmiAssigner::new(k, threshold).assign(&umis);
                     prop_assert!(
                         agrees(got, &adjacency),
                         "sequential adjacency {threshold:?} k={k} umis={umis:?} expected={adjacency:?}"

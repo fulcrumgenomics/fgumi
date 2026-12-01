@@ -3104,7 +3104,7 @@ mod tests {
 
     #[test]
     fn test_umi_for_read_identity_uppercase() {
-        let assigner = Strategy::Identity.new_assigner_full(0, 1, 100);
+        let assigner = Strategy::Identity.new_assigner_full(0, 100);
         let result =
             umi_for_read("ACGTACGT", true, assigner.as_ref()).expect("valid UMI should not fail");
         assert_eq!(result, "ACGTACGT");
@@ -3112,7 +3112,7 @@ mod tests {
 
     #[test]
     fn test_umi_for_read_identity_lowercase_gets_uppercased() {
-        let assigner = Strategy::Identity.new_assigner_full(0, 1, 100);
+        let assigner = Strategy::Identity.new_assigner_full(0, 100);
         let result = umi_for_read("acgtacgt", true, assigner.as_ref())
             .expect("valid lowercase UMI should not fail");
         assert_eq!(result, "ACGTACGT");
@@ -3120,7 +3120,7 @@ mod tests {
 
     #[test]
     fn test_umi_for_read_paired_r1_earlier() {
-        let assigner = Strategy::Paired.new_assigner_full(1, 1, 100);
+        let assigner = Strategy::Paired.new_assigner_full(1, 100);
         // With max_mismatches=1, prefix_len=2, so lower_prefix="aa", higher_prefix="bb"
         let result = umi_for_read("ACGT-TGCA", true, assigner.as_ref())
             .expect("valid paired UMI should not fail");
@@ -3130,7 +3130,7 @@ mod tests {
 
     #[test]
     fn test_umi_for_read_paired_r2_earlier() {
-        let assigner = Strategy::Paired.new_assigner_full(1, 1, 100);
+        let assigner = Strategy::Paired.new_assigner_full(1, 100);
         // With max_mismatches=1, prefix_len=2, so lower_prefix="aa", higher_prefix="bb"
         let result = umi_for_read("ACGT-TGCA", false, assigner.as_ref())
             .expect("valid paired UMI should not fail");
@@ -3140,7 +3140,7 @@ mod tests {
 
     #[test]
     fn test_umi_for_read_paired_missing_dash_error() {
-        let assigner = Strategy::Paired.new_assigner_full(1, 1, 100);
+        let assigner = Strategy::Paired.new_assigner_full(1, 100);
         let result = umi_for_read("ACGTACGT", true, assigner.as_ref());
         assert!(result.is_err());
         assert!(
@@ -3350,7 +3350,7 @@ mod tests {
             template_with_strand_of_origin(b"a01", false, b"ACGTACGT"),
             template_with_strand_of_origin(b"a02", false, b"ACGTACGA"),
         ];
-        let assigner = Strategy::Identity.new_assigner_full(0, 1, 100);
+        let assigner = Strategy::Identity.new_assigner_full(0, 100);
         assign_umi_groups(&mut templates, assigner.as_ref(), SamTag::RX, Some(6), false)
             .expect("UMIs at least 6 bases long must group");
         assert_ne!(templates[0].mi.to_vec_index(), templates[1].mi.to_vec_index());
@@ -3374,7 +3374,7 @@ mod tests {
             template_with_strand_of_origin(b"a01", false, umi_a),
             template_with_strand_of_origin(b"a02", false, umi_b),
         ];
-        let assigner = strategy.new_assigner_full(1, 1, 100);
+        let assigner = strategy.new_assigner_full(1, 100);
         assign_umi_groups(&mut templates, assigner.as_ref(), SamTag::RX, Some(8), false)
             .expect("dashed UMIs must truncate to a common base length");
         assert_eq!(templates[0].mi, templates[1].mi, "same bases must be one molecule");
@@ -3399,7 +3399,7 @@ mod tests {
             .enumerate()
             .map(|(i, umi)| template_with_strand_of_origin(format!("a{i}").as_bytes(), false, umi))
             .collect();
-        let assigner = strategy.new_assigner_full(edits, 1, 100);
+        let assigner = strategy.new_assigner_full(edits, 100);
         assign_umi_groups(&mut templates, assigner.as_ref(), SamTag::RX, Some(4), false)
             .expect("UMIs at least 4 bases long must group");
         let distinct: std::collections::HashSet<_> = templates.iter().map(|t| t.mi).collect();
@@ -3427,7 +3427,7 @@ mod tests {
             template_with_strand_of_origin(b"a01", false, umi_a),
             template_with_strand_of_origin(b"a02", false, umi_b),
         ];
-        let assigner = strategy.new_assigner_full(1, 1, 100);
+        let assigner = strategy.new_assigner_full(1, 100);
         let err = assign_umi_groups(&mut templates, assigner.as_ref(), SamTag::RX, None, false)
             .expect_err("mixed UMI lengths must be an error");
         assert_eq!(err.to_string(), expected);
@@ -3444,7 +3444,7 @@ mod tests {
             template_with_strand_of_origin(b"a02", false, b"ACGTACGTA"),
             template_with_strand_of_origin(b"a03", false, b"ACGTACGT-C"),
         ];
-        let assigner = strategy.new_assigner_full(1, 1, 100);
+        let assigner = strategy.new_assigner_full(1, 100);
         assign_umi_groups(&mut templates, assigner.as_ref(), SamTag::RX, None, false)
             .expect("equal base counts must group");
         assert_eq!(templates[0].mi, templates[2].mi, "one edit within a layout");

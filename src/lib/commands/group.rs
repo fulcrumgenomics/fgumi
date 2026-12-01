@@ -206,7 +206,7 @@ pub(crate) fn create_umi_assigner(
             Strategy::Paired => Box::new(ParallelPairedAssigner::new(effective_edits, num_threads)),
         }
     } else {
-        strategy.new_assigner_full(effective_edits, 1, index_threshold)
+        strategy.new_assigner_full(effective_edits, index_threshold)
     }
 }
 
