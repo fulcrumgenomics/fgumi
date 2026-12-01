@@ -25,6 +25,9 @@ struct Inner {
     pool: OnceLock<Option<rayon::ThreadPool>>,
     #[cfg(test)]
     fail_build: bool,
+    /// Build attempts, for tests that check a failed build is not retried.
+    #[cfg(test)]
+    builds: std::sync::atomic::AtomicUsize,
 }
 
 impl AssignerPool {
@@ -37,6 +40,8 @@ impl AssignerPool {
                 pool: OnceLock::new(),
                 #[cfg(test)]
                 fail_build: false,
+                #[cfg(test)]
+                builds: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
@@ -44,7 +49,14 @@ impl AssignerPool {
     /// Test-only handle whose pool build always fails.
     #[cfg(test)]
     pub(crate) fn failing(threads: usize) -> Self {
-        Self { inner: Arc::new(Inner { threads, pool: OnceLock::new(), fail_build: true }) }
+        Self {
+            inner: Arc::new(Inner {
+                threads,
+                pool: OnceLock::new(),
+                fail_build: true,
+                builds: std::sync::atomic::AtomicUsize::new(0),
+            }),
+        }
     }
 
     /// The configured thread count. For tests and benchmarks.
@@ -64,7 +76,6 @@ impl AssignerPool {
 
     /// Returns the pool, building it on first call. `None` when `threads <= 1`
     /// (never builds) or when the build failed (logged once).
-    #[cfg_attr(not(test), expect(dead_code, reason = "first caller lands in a later commit"))]
     pub(crate) fn get(&self) -> Option<&rayon::ThreadPool> {
         if self.inner.threads <= 1 {
             return None;
@@ -89,6 +100,8 @@ impl AssignerPool {
         let builder = rayon::ThreadPoolBuilder::new()
             .num_threads(self.inner.threads)
             .thread_name(|i| format!("fgumi-umi-assign-{i}"));
+        #[cfg(test)]
+        self.inner.builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
         if self.inner.fail_build {
             return builder
@@ -154,5 +167,6 @@ mod tests {
         // The failure is cached: a second call does not retry the build.
         assert!(pool.get().is_none());
         assert!(pool.is_built());
+        assert_eq!(pool.inner.builds.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }
