@@ -47,6 +47,14 @@
 //! - `FGUMI_BENCH_SEQ_MAX=N`: run a sweep shape's `sequential` arm only up to `N`
 //!   templates, replacing each shape's own cap (paired is quadratic).
 //!
+//! - `FGUMI_BENCH_PAIRS=1`: instead of timing the sweep, print one
+//!   `pairs <shape> <n> U=<distinct> N=<neighbours> P=<pairs>` line per adjacency sweep shape
+//!   and size (sizes from `FGUMI_BENCH_SIZES` when set), where `P` is the number of
+//!   `(parent, candidate)` pairs the count-gated adjacency scan visits and `N` the
+//!   neighbours per UMI at the shape's edit distance: the inputs the adjacency k>=2
+//!   neighbour-hash gate was fitted on. Nothing is timed; run it with the
+//!   `umi_assigner_sweep` filter so the other groups are skipped too.
+//!
 //! Every input prints one `<label>: <n> templates -> <d> distinct UMIs` line, because
 //! assignment cost follows distinct UMIs, not templates. The deep-pool shapes add the share
 //! of distinct UMIs seen once (`, <s>% singletons`).
@@ -457,6 +465,9 @@ const SWEEP_ENV: &str = "FGUMI_BENCH_SWEEP";
 const SIZES_ENV: &str = "FGUMI_BENCH_SIZES";
 /// Template count above which a sweep shape's `sequential` arm is skipped.
 const SEQ_MAX_ENV: &str = "FGUMI_BENCH_SEQ_MAX";
+/// Set to anything but empty or `0` to print the adjacency scan's pair counts instead of
+/// timing the sweep.
+const PAIRS_ENV: &str = "FGUMI_BENCH_PAIRS";
 
 /// Parses a comma-separated list of positive integers from `name`, or `None` if unset.
 ///
@@ -487,6 +498,61 @@ fn sweep_threads() -> Vec<usize> {
 
 fn sweep_enabled() -> bool {
     std::env::var(SWEEP_ENV).is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+fn pairs_enabled() -> bool {
+    std::env::var(PAIRS_ENV).is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Sequences at Hamming distance `1..=edits` from one of `len` bases:
+/// `sum_{d=1..=edits} C(len, d) * 3^d`, the probes neighbour-hash makes per UMI.
+fn neighbours_per_umi(len: usize, edits: u32) -> u128 {
+    let mut total = 0_u128;
+    let mut binom = 1_u128;
+    for d in 1..=(edits as usize).min(len) {
+        binom = binom * (len - d + 1) as u128 / d as u128;
+        total += binom * 3_u128.pow(d as u32);
+    }
+    total
+}
+
+/// The `(parent, candidate)` pairs the count-gated adjacency scan visits on `umis`: every
+/// distinct UMI is dequeued once, and from a parent of count `c` the scan walks every UMI
+/// whose count is at most `c / 2 + 1`. Computed here from the sorted counts, independently
+/// of the assigner's own `scan_pairs`.
+fn adjacency_scan_pairs(umis: &[Umi]) -> u128 {
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for umi in umis {
+        *counts.entry(umi.as_str()).or_default() += 1;
+    }
+    let mut ascending: Vec<usize> = counts.into_values().collect();
+    ascending.sort_unstable();
+    ascending
+        .iter()
+        .map(|&count| {
+            let bound = count / 2 + 1;
+            ascending.partition_point(|&other| other <= bound) as u128
+        })
+        .sum()
+}
+
+/// The `FGUMI_BENCH_PAIRS` mode: one `pairs` line per adjacency sweep shape and size.
+fn print_adjacency_pairs(sizes_override: Option<&[usize]>) {
+    for shape in SWEEP_SHAPES {
+        if !matches!(shape.strategy, SweepStrategy::Adjacency) {
+            continue;
+        }
+        for &n in sizes_override.unwrap_or(shape.sizes) {
+            let umis = shape.make_umis(n);
+            println!(
+                "pairs {} {n} U={} N={} P={}",
+                shape.name,
+                distinct_umis(&umis),
+                neighbours_per_umi(shape.umi_len, shape.edits),
+                adjacency_scan_pairs(&umis)
+            );
+        }
+    }
 }
 
 /// The strategy a sweep shape exercises.
@@ -854,6 +920,10 @@ fn distinct_umis(umis: &[Umi]) -> usize {
 }
 
 fn bench_sweep(c: &mut Criterion) {
+    if pairs_enabled() {
+        print_adjacency_pairs(env_usize_list(SIZES_ENV).as_deref());
+        return;
+    }
     if !sweep_enabled() {
         return;
     }

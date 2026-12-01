@@ -213,9 +213,11 @@
 //! look each one up, in O(u * N(m, k)) time, when `--index-threshold` is numeric and a cost
 //! gate says it is cheaper (see `NeighbourHash::chooses`): at one mismatch only in place of
 //! the N-gram index, once the index's expected candidates per UMI outweigh the
-//! enumeration; at two or more (Edit only) once `N(m, k)` is a small enough fraction of `u`
-//! and the pool is not so dense that the set-merge stops early. It yields the same molecule
-//! ids as the other paths.
+//! enumeration; at two or more, for Edit once `N(m, k)` is a small enough fraction of `u`,
+//! and for Adjacency once its count-gated scan would visit enough more pairs than
+//! neighbour-hash makes probes; for both, only while the pool is not so dense that its
+//! edges swamp the enumeration (the density guard). It yields the same molecule ids as the
+//! other paths.
 //!
 //! **Multi-threading**: edge discovery is single-threaded unless a shared [`AssignerPool`](crate::AssignerPool)
 //! is attached.
@@ -369,6 +371,92 @@ pub(crate) const NH_DENSITY_GUARD: u128 = 3;
 /// k=2 (`N^2 >= 3 * 4^L`, or at L7 k=2 a guard edge of 58 below the cost edge of 420).
 pub(crate) const NH_EDGE_COST: u128 = 32;
 
+/// The `Adjacency` strategy's k>=2 neighbour-hash cost, in scan pairs per probe: chosen when
+/// `ADJ_NH_PAIR_COST * N * U < P` (with the density guard, [`NH_DENSITY_GUARD`] and
+/// [`NH_EDGE_COST`]), where `P` is [`scan_pairs_from_index`], the `(parent, candidate)` pairs the
+/// count-gated scan visits, and `U * N` the probes neighbour-hash makes. Unlike `U`, `P`
+/// follows the count distribution: from ~0.02 `N * U` on a pool with few low-count UMIs to
+/// ~58 on a large singleton-heavy one.
+///
+/// Fitted on the adjacency k=2 rows of EC2 c6a.8xlarge `umi_assigner_threshold` runs 1 to 3
+/// (2026-11-30 to 12-01; `run1/results/crossover.txt`, `run2-sweep/results/table.txt`,
+/// `run3/results/table.txt`), with `P` from the bench's `FGUMI_BENCH_PAIRS` mode. The L12
+/// k=2 rows where neighbour-hash lost by more than 8% all have `P / (N * U)` at most 4.33
+/// (standard pool, 5,439 distinct, 1.36x the scan); the wins the gate must take have at
+/// least 5.79 (standard 7,268 distinct, 0.72x; singleton-heavy 5,540, 0.65x; the run 2 deep
+/// pool at 8,361 to 11,185, 0.47 to 0.57x). 5 sits between; no power of two does. It admits
+/// the run 2 deep row at 4,101 distinct (5.29, 1.07x, within noise). The density guard keeps
+/// L8 k=2 off above 3,237 distinct, where every losing L8 row has a high `P / (N * U)` (6.0
+/// to 22.3, up to 3.0x the scan) because neighbour-hash's cost per probe grows with its edges
+/// there; it forgoes the one winning L8 row (38,134 distinct, 0.83x). k=3 adjacency is
+/// unmeasured.
+pub(crate) const ADJ_NH_PAIR_COST: u128 = 5;
+
+/// The k>=2 cost term of [`NeighbourHash::chooses`], specific to the strategy's quadratic
+/// competitor. The density guard ([`NH_DENSITY_GUARD`], [`NH_EDGE_COST`]) applies to both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MultiMismatchCost {
+    /// `Edit`'s set-merge: neighbour-hash when `N * den < num * U` ([`EDIT_NH_K2_COST`],
+    /// [`EDIT_NH_K3_COST`]).
+    Edit { num: u128, den: u128 },
+    /// `Adjacency`'s count-gated scan visiting this many pairs ([`scan_pairs_from_index`]):
+    /// neighbour-hash when `ADJ_NH_PAIR_COST * N * U < pairs` ([`ADJ_NH_PAIR_COST`]).
+    ScanPairs(u128),
+}
+
+impl MultiMismatchCost {
+    /// `Edit`'s cost from an `(numerator, denominator)` constant.
+    const fn edit((num, den): (u128, u128)) -> Self {
+        Self::Edit { num, den }
+    }
+}
+
+/// The count-gated scan's lookup table over counts sorted descending: one `(count, first
+/// index)` entry per distinct count, in order.
+fn count_index(counts_desc: impl IntoIterator<Item = usize>) -> Vec<(usize, usize)> {
+    let mut index: Vec<(usize, usize)> = Vec::new();
+    for (idx, count) in counts_desc.into_iter().enumerate() {
+        if index.last().is_none_or(|&(last, _)| last != count) {
+            index.push((count, idx));
+        }
+    }
+    index
+}
+
+/// Where the count-gated scan starts for a parent whose children may have at most
+/// `max_child_count` reads: the first index (of `len` nodes, counts descending) whose count
+/// is at most `max_child_count`, or `len` when there is none.
+fn scan_start(count_index: &[(usize, usize)], len: usize, max_child_count: usize) -> usize {
+    let ci_pos = count_index.partition_point(|(count, _)| *count > max_child_count);
+    count_index.get(ci_pos).map_or(len, |&(_, idx)| idx)
+}
+
+/// The `(parent, candidate)` index pairs the sequential `BitEnc` adjacency scan visits on
+/// nodes with these counts (sorted descending): every node is dequeued exactly once, whatever
+/// the BFS order, and from a node of count `c` the scan walks `[scan_start(c / 2 + 1), U)`. So
+/// this is the sum over nodes of `U - scan_start(count / 2 + 1)`. The scan's `!assigned`
+/// filter skips candidates inside that range without shortening it, so it does not enter.
+/// One partition point per distinct count.
+///
+/// Takes the position's [`count_index`] over its `len` nodes, which the scan builds anyway.
+fn scan_pairs_from_index(index: &[(usize, usize)], len: usize) -> u128 {
+    let mut tiers = index.iter().map(|&(_, idx)| idx).skip(1).chain(std::iter::once(len));
+    index
+        .iter()
+        .map(|&(count, first)| {
+            let tier = tiers.next().expect("one end per tier") - first;
+            let range = len - scan_start(index, len, count / 2 + 1);
+            tier as u128 * range as u128
+        })
+        .sum()
+}
+
+/// [`scan_pairs_from_index`] from the counts (sorted descending) alone.
+#[cfg(test)]
+pub(crate) fn scan_pairs(counts_desc: &[usize]) -> u128 {
+    scan_pairs_from_index(&count_index(counts_desc.iter().copied()), counts_desc.len())
+}
+
 /// When a sequential assigner discovers edges by neighbour-hash (enumerate each UMI's
 /// neighbours and look them up) rather than through the index or the pairwise scan.
 ///
@@ -414,12 +502,14 @@ impl NeighbourHash {
     /// - k=1: neighbour-hash replaces only the N-gram index, so it needs `uses_index` (the
     ///   strategy's own index gate, which for `Edit` includes [`EDIT_INDEX_THRESHOLD`]'s
     ///   floor) and `N * 4^(L/2) < NH_K1_INDEX_COST * 2 * U` ([`NH_K1_INDEX_COST`]).
-    /// - k>=2 with `multi_mismatch_cost = Some((num, den))` (`Edit`: [`EDIT_NH_K2_COST`] at k=2,
-    ///   [`EDIT_NH_K3_COST`] above): `N * den < num * U`, `N^2 < 3 * p` and
-    ///   `(32 * U * N^2) >> 2L < 3 * p - N^2` ([`NH_DENSITY_GUARD`], [`NH_EDGE_COST`]). The
+    /// - k>=2: the strategy's cost term, then the density guard. The cost term is
+    ///   `N * den < num * U` for [`MultiMismatchCost::Edit`] (`Edit`: [`EDIT_NH_K2_COST`] at
+    ///   k=2, [`EDIT_NH_K3_COST`] above) and `ADJ_NH_PAIR_COST * N * U < pairs` for
+    ///   [`MultiMismatchCost::ScanPairs`] (`Adjacency`: [`ADJ_NH_PAIR_COST`] against
+    ///   [`scan_pairs_from_index`]). The guard is `N^2 < 3 * p` and
+    ///   `(32 * U * N^2) >> 2L < 3 * p - N^2` ([`NH_DENSITY_GUARD`], [`NH_EDGE_COST`]); the
     ///   last is exactly `N^2 * (p + 32 * U) < 3 * p^2` (`a >> s < b` iff `a < b * 2^s`),
     ///   without forming `3 * p^2`, which overflows `u128` at L = 32.
-    /// - k>=2 with `None` (`Adjacency`): never.
     ///
     /// The arithmetic is exact integer arithmetic in `u128`; a saturated `N`, or a product or
     /// power that overflows, never reads as cheap.
@@ -430,7 +520,7 @@ impl NeighbourHash {
         distinct: usize,
         len: usize,
         uses_index: bool,
-        multi_mismatch_cost: Option<(u128, u128)>,
+        multi_mismatch_cost: MultiMismatchCost,
     ) -> bool {
         match self {
             Self::Always => true,
@@ -446,13 +536,13 @@ impl NeighbourHash {
 
 /// The cost terms of [`NeighbourHash::chooses`] (everything but the policy and the k=1
 /// `uses_index` condition), in exact `u128` arithmetic. False for a zero length, a saturated
-/// `neighbour_count`, any product or power that does not fit, and k>=2 without a
-/// `multi_mismatch_cost`.
+/// `neighbour_count`, and any product or power that does not fit. At k=1
+/// `multi_mismatch_cost` is not read.
 fn neighbour_hash_is_cheaper(
     max_mismatches: u32,
     distinct: usize,
     len: usize,
-    multi_mismatch_cost: Option<(u128, u128)>,
+    multi_mismatch_cost: MultiMismatchCost,
 ) -> bool {
     let n = neighbour_count(len, max_mismatches);
     if len == 0 || n == u64::MAX {
@@ -473,8 +563,11 @@ fn neighbour_hash_is_cheaper(
             (NH_K1_INDEX_COST * 2).checked_mul(u),
         );
     }
-    let Some((num, den)) = multi_mismatch_cost else {
-        return false;
+    let cost_term = match multi_mismatch_cost {
+        MultiMismatchCost::Edit { num, den } => less(n.checked_mul(den), num.checked_mul(u)),
+        MultiMismatchCost::ScanPairs(pairs) => {
+            less(ADJ_NH_PAIR_COST.checked_mul(n).and_then(|c| c.checked_mul(u)), Some(pairs))
+        }
     };
     let Some(p) = pow4(len) else {
         return false;
@@ -486,7 +579,7 @@ fn neighbour_hash_is_cheaper(
     let edges = nn
         .and_then(|nn| NH_EDGE_COST.checked_mul(u)?.checked_mul(nn))
         .and_then(|e| e.checked_shr(u32::try_from(2 * len).ok()?));
-    less(n.checked_mul(den), num.checked_mul(u))
+    cost_term
         && less(nn, three_p)
         && less(edges, three_p.zip(nn).and_then(|(t, nn)| t.checked_sub(nn)))
 }
@@ -1591,8 +1684,8 @@ impl SimpleErrorUmiAssigner {
     fn uses_neighbour_hash(&self, distinct: usize, len: usize) -> bool {
         // Read only at two or more mismatches; at one, `chooses` uses the k=1 index cost.
         let multi_mismatch_cost = match self.max_mismatches {
-            2 => EDIT_NH_K2_COST,
-            _ => EDIT_NH_K3_COST,
+            2 => MultiMismatchCost::edit(EDIT_NH_K2_COST),
+            _ => MultiMismatchCost::edit(EDIT_NH_K3_COST),
         };
         self.neighbour_hash.chooses(
             self.max_mismatches,
@@ -1600,7 +1693,7 @@ impl SimpleErrorUmiAssigner {
             distinct,
             len,
             self.uses_index(distinct),
-            Some(multi_mismatch_cost),
+            multi_mismatch_cost,
         )
     }
 
@@ -2081,27 +2174,26 @@ impl AdjacencyUmiAssigner {
 
     /// Whether a position of `distinct` UMIs of `len` bases (the `BitEnc` base count, not
     /// the string length, which includes dashes) discovers its edges by neighbour-hash:
-    /// [`NeighbourHash::chooses`] with [`Self::uses_index`] and no k>=2 cost, so under
-    /// [`NeighbourHash::Auto`] only at one mismatch, and never with an explicit
-    /// [`IndexThreshold::Always`] or [`IndexThreshold::Never`]. Taken, it pre-empts the
-    /// N-gram index.
+    /// [`NeighbourHash::chooses`] with [`Self::uses_index`] and, at two or more mismatches,
+    /// [`MultiMismatchCost::ScanPairs`] of `pairs`, the [`scan_pairs_from_index`] of the
+    /// position's counts (not read at one mismatch). Never with an explicit
+    /// [`IndexThreshold::Always`] or [`IndexThreshold::Never`] under [`NeighbourHash::Auto`].
+    /// Taken, it pre-empts the N-gram index.
     ///
-    /// At two or more mismatches `Auto` keeps the count-gated scan. That scan visits, for each
+    /// At two or more mismatches the competitor is the count-gated scan, which visits, for each
     /// node, every node whose count is at most `count / 2 + 1`, so its cost is set by the count
-    /// distribution, not by `U`: on the EC2 c6a.8xlarge runs (2026-11-30) the pairs it visits
-    /// ranged from 0.09 to 0.82 x `U^2` across three L12 pools, and fall towards zero on a pool
-    /// with no low-count UMIs, while neighbour-hash always costs `U * N` probes. No rule in
-    /// `U` alone is safe on every pool (gate v2's `20 * N < U` was 1.38x slower on the
-    /// low-singleton pool at 22,998 distinct). A gate on the scan's pair count is deferred to
-    /// the threshold work; [`NeighbourHash::Always`] still forces neighbour-hash.
-    fn uses_neighbour_hash(&self, distinct: usize, len: usize) -> bool {
+    /// distribution, not by `U`: no rule in `U` alone is safe on every pool (gate v2's
+    /// `20 * N < U` was 1.38x slower on the low-singleton pool at 22,998 distinct). So `Auto`
+    /// compares the scan's pairs with neighbour-hash's `U * N` probes
+    /// ([`ADJ_NH_PAIR_COST`]), behind the same density guard as `Edit`.
+    fn uses_neighbour_hash(&self, distinct: usize, len: usize, pairs: u128) -> bool {
         self.neighbour_hash.chooses(
             self.max_mismatches,
             self.index_threshold,
             distinct,
             len,
             self.uses_index(distinct),
-            None,
+            MultiMismatchCost::ScanPairs(pairs),
         )
     }
 
@@ -2260,16 +2352,7 @@ impl AdjacencyUmiAssigner {
             .collect();
 
         // Build count index lookup for optimization
-        let mut count_index: Vec<(usize, usize)> = Vec::new();
-        let mut last_count = nodes[0].count;
-        count_index.push((last_count, 0));
-
-        for (idx, node) in nodes.iter().enumerate().skip(1) {
-            if node.count != last_count {
-                count_index.push((node.count, idx));
-                last_count = node.count;
-            }
-        }
+        let count_index = count_index(nodes.iter().map(|node| node.count));
 
         // Counts descend, so no node can be anyone's child when the smallest count exceeds the
         // largest count's child cap. Then every node is a root, in index order (the order the
@@ -2286,10 +2369,20 @@ impl AdjacencyUmiAssigner {
         let mut roots = Vec::new();
         let mut queue = VecDeque::new();
 
+        // The scan's pair count is read only by `Auto`'s k>=2 gate, so k=1 and the forced
+        // policies do not compute it.
+        let pairs = if self.max_mismatches >= 2
+            && self.neighbour_hash == NeighbourHash::Auto
+            && self.neighbour_hash.possible(self.max_mismatches, self.index_threshold)
+        {
+            scan_pairs_from_index(&count_index, nodes.len())
+        } else {
+            0
+        };
         // Neighbour-hash discovery, when the cost gate picks it, pre-empts the N-gram
         // index, so it is not built.
         let neighbours = self
-            .uses_neighbour_hash(umi_counts.len(), umi_counts[0].0.len())
+            .uses_neighbour_hash(umi_counts.len(), umi_counts[0].0.len(), pairs)
             .then(|| self.neighbour_lists(umi_counts));
 
         // Try to build index for fast candidate search (if enough UMIs)
@@ -2313,12 +2406,9 @@ impl AdjacencyUmiAssigner {
 
                 let max_child_count = nodes[idx].count / 2 + 1;
 
-                // Find where to start searching (for count constraint).
-                // count_index is sorted by descending count; binary search for the
-                // first entry with count <= max_child_count.
-                let ci_pos = count_index.partition_point(|(count, _)| *count > max_child_count);
-                let search_from =
-                    if ci_pos < count_index.len() { count_index[ci_pos].1 } else { nodes.len() };
+                // Find where to start searching (for count constraint): the first node with
+                // count <= max_child_count, by binary search over count_index.
+                let search_from = scan_start(&count_index, nodes.len(), max_child_count);
 
                 if search_from < nodes.len() {
                     let parent_enc = &umi_counts[idx].0;
@@ -2408,16 +2498,7 @@ impl AdjacencyUmiAssigner {
             .collect();
 
         // Build count index lookup for optimization
-        let mut count_index: Vec<(usize, usize)> = Vec::new();
-        let mut last_count = nodes[0].count;
-        count_index.push((last_count, 0));
-
-        for (idx, node) in nodes.iter().enumerate().skip(1) {
-            if node.count != last_count {
-                count_index.push((node.count, idx));
-                last_count = node.count;
-            }
-        }
+        let count_index = count_index(nodes.iter().map(|node| node.count));
 
         let mut roots = Vec::new();
         let mut queue = VecDeque::new();
@@ -2461,11 +2542,7 @@ impl AdjacencyUmiAssigner {
                 let max_child_count = nodes[idx].count / 2 + 1;
 
                 // Find where to start searching (for count constraint).
-                // count_index is sorted by descending count; binary search for the
-                // first entry with count <= max_child_count.
-                let ci_pos = count_index.partition_point(|(count, _)| *count > max_child_count);
-                let search_from =
-                    if ci_pos < count_index.len() { count_index[ci_pos].1 } else { nodes.len() };
+                let search_from = scan_start(&count_index, nodes.len(), max_child_count);
 
                 if search_from < nodes.len() {
                     let parent_umi = &umi_counts[idx].0;
@@ -3882,9 +3959,9 @@ mod tests {
     /// with literal constants, independently of [`NeighbourHash::chooses`]:
     ///
     /// - k=1: the index would run (`index_in_use`) and `N * 4^(L/2) < 16 * U`;
-    /// - k>=2: with `multi_mismatch_cost = Some((num, den))`, `N * den < num * U` and the density
-    ///   guard `N^2 < 3 * p` and `N^2 * (p + 32 * U) < 3 * p^2` (`p = 4^L`, written
-    ///   unshifted here); with `None` (adjacency), never,
+    /// - k>=2: the cost term, `N * den < num * U` for `Edit { num, den }` or `5 * N * U < P`
+    ///   for `ScanPairs(P)`, and the density guard `N^2 < 3 * p` and
+    ///   `N^2 * (p + 32 * U) < 3 * p^2` (`p = 4^L`, written unshifted here),
     ///
     /// where `N = neighbour_count(len, k)` and `U = distinct`. Only for the small `len` the
     /// parity pools use, so nothing here overflows.
@@ -3893,7 +3970,7 @@ mod tests {
         k: u32,
         distinct: usize,
         index_in_use: bool,
-        multi_mismatch_cost: Option<(u128, u128)>,
+        multi_mismatch_cost: MultiMismatchCost,
     ) -> bool {
         let n = u128::from(neighbour_count(len, k));
         let u = distinct as u128;
@@ -3902,9 +3979,11 @@ mod tests {
             let half = 4_u128.pow(u32::try_from(len / 2).expect("small len"));
             index_in_use && n * half < 16 * u
         } else {
-            multi_mismatch_cost.is_some_and(|(num, den)| {
-                n * den < num * u && n * n < 3 * p && n * n * (p + 32 * u) < 3 * p * p
-            })
+            let cost_term = match multi_mismatch_cost {
+                MultiMismatchCost::Edit { num, den } => n * den < num * u,
+                MultiMismatchCost::ScanPairs(pairs) => 5 * n * u < pairs,
+            };
+            cost_term && n * n < 3 * p && n * n * (p + 32 * u) < 3 * p * p
         }
     }
 
@@ -4056,7 +4135,11 @@ mod tests {
                         k,
                         bucket.len(),
                         index_in_use,
-                        Some(if k == 2 { (1, 2) } else { (1, 1) }),
+                        if k == 2 {
+                            MultiMismatchCost::Edit { num: 1, den: 2 }
+                        } else {
+                            MultiMismatchCost::Edit { num: 1, den: 1 }
+                        },
                     )
             })
             .count();
@@ -4469,8 +4552,9 @@ mod tests {
     // About 3,000 distinct with the neighbours: `Auto` takes neighbour-hash
     // (24 * 4^4 = 6,144 < 16 * 3,000).
     #[case::l8_k1_above_gate(8, 1, 1500, NeighbourHashPool::Plain)]
-    // About 5,700 distinct with the neighbours at two mismatches: `Auto` keeps the scan, as
-    // at every k>=2 adjacency pool (gate v2 took neighbour-hash here).
+    // About 5,700 distinct with the neighbours at two mismatches: the expectation comes from
+    // the pair gate, whose density guard keeps L8 k=2 on the scan above 3,237 distinct (gate
+    // v2 took neighbour-hash here).
     #[case::l8_k2_large(8, 2, 3000, NeighbourHashPool::Plain)]
     // 396 distinct 9-character UMIs of 8 bases with the neighbours: between the gate on
     // the base count (24 * 4^4 = 6,144 < 16 * U from U = 385) and the gate on the string
@@ -4513,8 +4597,10 @@ mod tests {
                     .expect("bucket holds encodable UMIs")
                     .len();
                 let index_in_use = k == 1 && bucket.len() >= 100;
+                let pairs =
+                    MultiMismatchCost::ScanPairs(literal_scan_pairs(&bucket_counts(&umis, bucket)));
                 builds_graph(dashes, bucket)
-                    && parity_gate_expects_nh(bases, k, bucket.len(), index_in_use, None)
+                    && parity_gate_expects_nh(bases, k, bucket.len(), index_in_use, pairs)
             })
             .count();
 
@@ -4594,50 +4680,169 @@ mod tests {
     }
 
     /// The adjacency strategy's neighbour-hash gate under `Auto`, at the default index
-    /// threshold (100) unless stated. Expectations are hand computed from
-    /// `N = neighbour_count(L, k)`, not through the gate:
+    /// threshold (100) unless stated, for `pairs` scan pairs. Expectations are hand computed
+    /// from `N = neighbour_count(L, k)`, not through the gate:
     ///
-    /// - k=1: `uses_index(U)` and `N * 4^(L/2) < 8 * 2 * U`.
-    /// - k>=2: never under `Auto` (the count-gated scan's cost is not a function of `U`).
+    /// - k=1: `uses_index(U)` and `N * 4^(L/2) < 8 * 2 * U`; `pairs` is not read.
+    /// - k>=2: `5 * N * U < pairs` ([`ADJ_NH_PAIR_COST`]), then the density guard. With zero
+    ///   pairs it is never taken.
     #[rstest]
     // 24 * 4^4 = 6,144 < 16 * U  <=>  U > 384 (16 * 384 = 6,144; 16 * 385 = 6,160).
-    #[case::l8_k1_at_boundary(8, 1, 100, 384, false)]
-    #[case::l8_k1_above_boundary(8, 1, 100, 385, true)]
+    #[case::l8_k1_at_boundary(8, 1, 100, 384, 0, false)]
+    #[case::l8_k1_above_boundary(8, 1, 100, 385, 0, true)]
     // 18 * 4^3 = 1,152 < 16 * U  <=>  U > 72, so for L6 only `uses_index` (100) decides.
-    #[case::l6_k1_below_index(6, 1, 100, 99, false)]
-    #[case::l6_k1_at_index(6, 1, 100, 100, true)]
+    #[case::l6_k1_below_index(6, 1, 100, 99, 0, false)]
+    #[case::l6_k1_at_index(6, 1, 100, 100, 0, true)]
     // 36 * 4^6 = 147,456 < 16 * U  <=>  U > 9,216 (16 * 9,216 = 147,456; 16 * 9,217 = 147,472).
-    #[case::l12_k1_at_boundary(12, 1, 100, 9_216, false)]
-    #[case::l12_k1_above_boundary(12, 1, 100, 9_217, true)]
-    #[case::l12_k1_below_raised_threshold(12, 1, 10_000, 9_217, false)]
-    // k>=2 is never neighbour-hash under `Auto`, at any U: below and past what were the v2
+    #[case::l12_k1_at_boundary(12, 1, 100, 9_216, 0, false)]
+    #[case::l12_k1_above_boundary(12, 1, 100, 9_217, 0, true)]
+    #[case::l12_k1_below_raised_threshold(12, 1, 10_000, 9_217, 0, false)]
+    // k=1 ignores even the largest pair count.
+    #[case::l12_k1_ignores_pairs(12, 1, 100, 9_216, u128::MAX, false)]
+    // k>=2 with zero pairs is never neighbour-hash, at any U: below and past what were the v2
     // edges (L12 k2 12,600, L8 k2 5,520, L12 k3 131,400) and the edit edges.
-    #[case::l12_k2_small(12, 2, 100, 1_261, false)]
-    #[case::l12_k2_large(12, 2, 100, 1_000_000, false)]
-    #[case::l12_k2_ignores_index_threshold(12, 2, 1_000_000, 1_000_000, false)]
-    #[case::l8_k2_large(8, 2, 100, 5_521, false)]
-    #[case::l8_k3_dense(8, 3, 100, 1_000_000, false)]
-    #[case::l12_k3_large(12, 3, 100, 131_401, false)]
-    #[case::l12_k3_huge(12, 3, 100, usize::MAX, false)]
+    #[case::l12_k2_small(12, 2, 100, 1_261, 0, false)]
+    #[case::l12_k2_large(12, 2, 100, 1_000_000, 0, false)]
+    #[case::l12_k2_ignores_index_threshold(12, 2, 1_000_000, 1_000_000, 0, false)]
+    #[case::l8_k2_large(8, 2, 100, 5_521, 0, false)]
+    #[case::l8_k3_dense(8, 3, 100, 1_000_000, 0, false)]
+    #[case::l12_k3_large(12, 3, 100, 131_401, 0, false)]
+    #[case::l12_k3_huge(12, 3, 100, usize::MAX, 0, false)]
+    // The pair term at L12 k=2 (N = 630), U = 1,000: 5 * 630 * 1,000 = 3,150,000. The guard
+    // holds (630^2 * (4^12 + 32,000) < 3 * 4^24).
+    #[case::l12_k2_pairs_at_bound(12, 2, 100, 1_000, 3_150_000, false)]
+    #[case::l12_k2_pairs_above_bound(12, 2, 100, 1_000, 3_150_001, true)]
+    // The pair term holds by far, but the density guard rejects: L8 k=2 (N = 276) at 3,300
+    // distinct (276^2 * (4^8 + 32 * 3,300) > 3 * 4^16), and L8 k=3 (N = 1,788) at any U
+    // (1,788^2 >= 3 * 4^8).
+    #[case::l8_k2_density_guard(8, 2, 100, 3_300, u128::MAX, false)]
+    #[case::l8_k3_density_guard(8, 3, 100, 1_000, u128::MAX, false)]
     // Saturation and overflow never read as cheap.
-    #[case::saturated_count(1_000, 1_000, 100, usize::MAX, false)]
-    #[case::overflowing_power(1_000, 1, 0, usize::MAX, false)]
-    #[case::zero_len(0, 1, 100, 1_000_000, false)]
-    #[case::zero_edits(8, 0, 100, 1_000_000, false)]
+    #[case::saturated_count(1_000, 1_000, 100, usize::MAX, u128::MAX, false)]
+    #[case::overflowing_power(1_000, 1, 0, usize::MAX, 0, false)]
+    #[case::zero_len(0, 1, 100, 1_000_000, 0, false)]
+    #[case::zero_edits(8, 0, 100, 1_000_000, 0, false)]
     fn test_adjacency_uses_neighbour_hash_gate(
         #[case] len: usize,
         #[case] k: u32,
         #[case] index_threshold: usize,
         #[case] distinct: usize,
+        #[case] pairs: u128,
         #[case] expected: bool,
     ) {
         let assigner = |policy| {
             AdjacencyUmiAssigner::new(k, IndexThreshold::MinUmis(index_threshold))
                 .with_neighbour_hash(policy)
         };
-        assert_eq!(assigner(NeighbourHash::Auto).uses_neighbour_hash(distinct, len), expected);
-        assert!(assigner(NeighbourHash::Always).uses_neighbour_hash(distinct, len), "Always");
-        assert!(!assigner(NeighbourHash::Never).uses_neighbour_hash(distinct, len), "Never");
+        assert_eq!(
+            assigner(NeighbourHash::Auto).uses_neighbour_hash(distinct, len, pairs),
+            expected
+        );
+        assert!(
+            assigner(NeighbourHash::Always).uses_neighbour_hash(distinct, len, pairs),
+            "Always"
+        );
+        assert!(!assigner(NeighbourHash::Never).uses_neighbour_hash(distinct, len, pairs), "Never");
+    }
+
+    /// The reads per distinct upper-cased UMI of `bucket` in `umis`, sorted descending: the
+    /// counts the adjacency assigner orders that bucket's nodes by.
+    fn bucket_counts(umis: &[Umi], bucket: &HashSet<String>) -> Vec<usize> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for umi in umis.iter().map(|umi| umi.to_uppercase()) {
+            if bucket.contains(&umi) {
+                *counts.entry(umi).or_default() += 1;
+            }
+        }
+        let mut counts: Vec<usize> = counts.into_values().collect();
+        counts.sort_unstable_by(|a, b| b.cmp(a));
+        counts
+    }
+
+    /// The pairs the count-gated scan visits, by a literal walk: for each node, the scan starts
+    /// at the first node whose count is at most `count / 2 + 1` and runs to the end.
+    fn literal_scan_pairs(counts_desc: &[usize]) -> u128 {
+        let len = counts_desc.len();
+        let mut pairs = 0_u128;
+        for &count in counts_desc {
+            let bound = count / 2 + 1;
+            let start = (0..len).find(|&j| counts_desc[j] <= bound).unwrap_or(len);
+            pairs += (len - start) as u128;
+        }
+        pairs
+    }
+
+    /// [`scan_pairs`] on hand-computed count vectors (bound `count / 2 + 1`; each node adds
+    /// `U` minus the first index whose count is at most its bound).
+    #[rstest]
+    // Bound 1, start 0: 4 each.
+    #[case::all_singletons(&[1, 1, 1, 1], 16)]
+    // Bounds 5, 1, 1; starts 1, 1, 1: 2 + 2 + 2.
+    #[case::one_high(&[8, 1, 1], 6)]
+    // Bounds 3, 3, 2, 2; start 2 each: 2 x 4.
+    #[case::two_tiers(&[4, 4, 2, 2], 8)]
+    // Bounds 5, 3, 2, 1; starts 1, 2, 3, 3: 3 + 2 + 1 + 1.
+    #[case::descending_unique(&[9, 5, 3, 1], 7)]
+    #[case::empty(&[], 0)]
+    fn test_scan_pairs(#[case] counts: &[usize], #[case] expected: u128) {
+        assert_eq!(scan_pairs(counts), expected);
+    }
+
+    proptest! {
+        /// [`scan_pairs`] equals a literal per-node walk of the scan's ranges.
+        #[test]
+        fn test_scan_pairs_matches_simulated_scan(
+            mut counts in proptest::collection::vec(1_usize..40, 0..=64)
+        ) {
+            counts.sort_unstable_by(|a, b| b.cmp(a));
+            prop_assert_eq!(scan_pairs(&counts), literal_scan_pairs(&counts));
+        }
+    }
+
+    /// The adjacency k=2 pair gate at its boundary, through `assign`: a pool of `distinct`
+    /// L-base UMIs with two reads each, so every scan range is the whole pool and `P = U^2`,
+    /// and `Auto` takes neighbour-hash iff `U > 5 * N` and the density guard holds. At L8 k=2
+    /// (`N` = 276) that is `1,380 < U <= 3,237`; the guard alone rejects 3,300
+    /// (`276^2 * (4^8 + 32 * 3,300) > 3 * 4^16` while `5 * 276 * 3,300 < 3,300^2`). The ids
+    /// equal [`NeighbourHash::Never`]'s.
+    #[rstest]
+    #[case::l8_k2_at_bound(8, 2, 1_380, false)]
+    #[case::l8_k2_above_bound(8, 2, 1_381, true)]
+    #[case::l8_k2_density_guard(8, 2, 3_300, false)]
+    fn test_adjacency_pair_gate_boundary(
+        #[case] len: usize,
+        #[case] k: u32,
+        #[case] distinct: usize,
+        #[case] expected: bool,
+    ) {
+        let umis = umis_with_distinct(distinct, len, 0xBA1D ^ distinct as u64);
+        let expected_ids = AdjacencyUmiAssigner::new(k, DEFAULT_INDEX_THRESHOLD)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .assign(&umis)
+            .expect("assign should succeed");
+
+        neighbour_hash_probe::take();
+        let ids = AdjacencyUmiAssigner::new(k, DEFAULT_INDEX_THRESHOLD)
+            .with_neighbour_hash(NeighbourHash::Auto)
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(neighbour_hash_probe::take(), usize::from(expected), "Auto's discovery path");
+        assert_eq!(ids, expected_ids, "the path must not change molecule ids");
+    }
+
+    /// At one mismatch the k>=2 cost term is not read: the largest possible pair count gives
+    /// the same answer as zero pairs and as edit's cost, on both sides of the k=1 threshold
+    /// (L8 384, L12 9,216 distinct).
+    #[rstest]
+    #[case::l8_at_k1_threshold(8, 384)]
+    #[case::l8_above_k1_threshold(8, 385)]
+    #[case::l12_at_k1_threshold(12, 9_216)]
+    #[case::l12_above_k1_threshold(12, 9_217)]
+    fn test_neighbour_hash_k1_ignores_scan_pairs(#[case] len: usize, #[case] distinct: usize) {
+        let at = |cost| neighbour_hash_is_cheaper(1, distinct, len, cost);
+        let max_pairs = at(MultiMismatchCost::ScanPairs(u128::MAX));
+        assert_eq!(max_pairs, at(MultiMismatchCost::ScanPairs(0)));
+        assert_eq!(max_pairs, at(MultiMismatchCost::edit(EDIT_NH_K2_COST)));
     }
 
     /// Under [`NeighbourHash::Auto`], an explicit [`IndexThreshold::Always`] or
