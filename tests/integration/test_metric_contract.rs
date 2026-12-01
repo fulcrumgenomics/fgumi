@@ -57,6 +57,19 @@ const NOT_EMITTED_AS_A_FILE: &[(&str, &str)] = &[(
     "counter struct projected into the `consensus.stats` key/value rows (ConsensusKvMetric)",
 )];
 
+/// Serialized structs that are written as files but deliberately kept out of the published
+/// manifest, with the reason.
+const EMITTED_BUT_UNPUBLISHED: &[(&str, &str)] = &[
+    (
+        "AssignCallCensusRow",
+        "developer census behind the hidden `group --assign-census`; not a stable output",
+    ),
+    (
+        "PositionGroupCensusRow",
+        "developer census behind the hidden `group --assign-census`; not a stable output",
+    ),
+];
+
 // ---------------------------------------------------------------------------
 // Manifest construction
 // ---------------------------------------------------------------------------
@@ -326,7 +339,11 @@ fn committed_manifest_matches_structs() {
 #[test]
 fn every_serialized_struct_is_in_manifest_or_allowlisted() {
     let covered: BTreeSet<&str> = emitted_metric_files().iter().map(|(_, name, _)| *name).collect();
-    let allowlisted: BTreeSet<&str> = NOT_EMITTED_AS_A_FILE.iter().map(|(name, _)| *name).collect();
+    let allowlisted: BTreeSet<&str> = NOT_EMITTED_AS_A_FILE
+        .iter()
+        .chain(EMITTED_BUT_UNPUBLISHED)
+        .map(|(name, _)| *name)
+        .collect();
     let unaccounted: Vec<String> = workspace_sources()
         .iter()
         .flat_map(|path| {
@@ -342,7 +359,7 @@ fn every_serialized_struct_is_in_manifest_or_allowlisted() {
     assert!(
         unaccounted.is_empty(),
         "serialized structs missing from metric_columns.json (add to emitted_metric_files, \
-         or to NOT_EMITTED_AS_A_FILE with a reason):\n{}",
+         or to NOT_EMITTED_AS_A_FILE or EMITTED_BUT_UNPUBLISHED with a reason):\n{}",
         unaccounted.join("\n")
     );
 }

@@ -70,6 +70,7 @@ pub mod extract;
 pub mod fastq;
 pub mod filter;
 pub mod group;
+pub(crate) mod group_census;
 pub mod merge;
 pub mod realign;
 pub mod retag;

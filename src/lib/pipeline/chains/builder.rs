@@ -5425,6 +5425,7 @@ impl<'a> ChainBuilder<'a> {
             header_arc,
             library_index_arc,
             group.realign_window.then(|| Arc::new(self.header.clone())),
+            group.assign_census.is_some(),
         );
         let mi_assign_step = build_group_mi_assign_step(self.tuning.per_step_byte_limit);
 
@@ -5494,6 +5495,7 @@ impl<'a> ChainBuilder<'a> {
             family_size_histogram: group.family_size_histogram.clone(),
             grouping_metrics: group.grouping_metrics.clone(),
             metrics_prefix: group.metrics_prefix.clone(),
+            assign_census: group.assign_census.clone(),
             timer,
         }));
 

@@ -15,17 +15,48 @@
 //!
 //! Run with: `cargo bench --bench umi_assigner_threshold`
 //! Report:   `target/criterion/report/index.html`
+//!
+//! # Opt-in sweep
+//!
+//! The groups above answer "when does a per-group pool pay for itself". Whether
+//! intra-group threading pays at all needs more arms, which are off by default so a
+//! plain `cargo bench` keeps its runtime. Environment variables:
+//!
+//! - `FGUMI_BENCH_THREADS=1,2,4,8,16`: thread counts for the `parallel/t<N>` and
+//!   `parallel_reused/t<N>` sweep arms and the `umi_assigner/pool_overhead` group.
+//!   Unset, one count is used: the one every other group uses (available
+//!   parallelism clamped to 2..=8).
+//! - `FGUMI_BENCH_SWEEP=1`: run the `umi_assigner_sweep/<shape>` groups. Each UMI shape
+//!   (8-mer and 12-mer with one, two or three edits, 9+9 paired with the
+//!   orientation-prefixed keys `group` builds, identity) is measured at each size with
+//!   these arms:
+//!   - `sequential`: the assigner `group` uses by default.
+//!   - `parallel/t<N>`: construct + assign, as `--parallel-group-min-templates` does
+//!     per position group today.
+//!   - `parallel_reused/t<N>`: built once outside the timed loop, then `reset` +
+//!     assign per iteration: the shape a run-wide shared pool would give.
+//!     `parallel_reused/t1` always runs: it is the 1-thread neighbour-hash arm.
+//! - `FGUMI_BENCH_SIZES=1024,4096`: template counts for every sweep shape, replacing
+//!   each shape's own list (for example to reach a census maximum).
+//! - `FGUMI_BENCH_SEQ_MAX=N`: run a sweep shape's `sequential` arm only up to `N`
+//!   templates, replacing each shape's own cap (paired is quadratic).
+//!
+//! Every input prints one `<label>: <n> templates -> <d> distinct UMIs` line, because
+//! assignment cost follows distinct UMIs, not templates.
 
 #![allow(clippy::cast_possible_truncation)]
 
 use std::hint::black_box;
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{
+    BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
+};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use rayon::prelude::*;
 
 use fgumi_lib::umi::assigner::{
-    EDIT_INDEX_THRESHOLD, SimpleErrorUmiAssigner, Strategy, Umi, UmiAssigner,
+    EDIT_INDEX_THRESHOLD, PairedUmiAssigner, SimpleErrorUmiAssigner, Strategy, Umi, UmiAssigner,
 };
 use fgumi_lib::umi::parallel_assigner::{
     ParallelAdjacencyAssigner, ParallelEditAssigner, ParallelIdentityAssigner,
@@ -60,12 +91,18 @@ fn bench_threads() -> usize {
 /// reads per unique sequence and a small dose of single-base errors. This
 /// mimics the input the assigner sees inside one position group.
 fn make_umis(n_templates: usize) -> Vec<Umi> {
+    make_umis_of_len(n_templates, UMI_LEN)
+}
+
+/// [`make_umis`] for UMIs of `umi_len` bases. At `UMI_LEN` the output is identical to
+/// `make_umis`, so the sweep's 8-mer inputs are the inputs of the groups above.
+fn make_umis_of_len(n_templates: usize, umi_len: usize) -> Vec<Umi> {
     let mut rng = StdRng::seed_from_u64(SEED);
     let bases = [b'A', b'C', b'G', b'T'];
     let n_unique = n_templates.div_ceil(COPIES_PER_UMI).max(1);
 
     let unique: Vec<String> = (0..n_unique)
-        .map(|_| (0..UMI_LEN).map(|_| bases[rng.random_range(0..4)] as char).collect::<String>())
+        .map(|_| (0..umi_len).map(|_| bases[rng.random_range(0..4)] as char).collect::<String>())
         .collect();
 
     let mut umis = Vec::with_capacity(n_templates);
@@ -346,6 +383,325 @@ fn bench_constructor_only(c: &mut Criterion) {
     group.finish();
 }
 
+// ============================================================================
+// Opt-in sweep: thread counts, reused assigners, more UMI shapes
+// ============================================================================
+
+/// Thread counts for the sweep and pool-overhead arms (see the module docs).
+const THREADS_ENV: &str = "FGUMI_BENCH_THREADS";
+/// Set to anything but empty or `0` to run the `umi_assigner_sweep/*` groups.
+const SWEEP_ENV: &str = "FGUMI_BENCH_SWEEP";
+/// Template counts that replace every sweep shape's own list.
+const SIZES_ENV: &str = "FGUMI_BENCH_SIZES";
+/// Template count above which a sweep shape's `sequential` arm is skipped.
+const SEQ_MAX_ENV: &str = "FGUMI_BENCH_SEQ_MAX";
+
+/// Parses a comma-separated list of positive integers from `name`, or `None` if unset.
+///
+/// # Panics
+///
+/// Panics, naming the variable, on an empty list or a value that is not a positive
+/// integer: a typo must not silently fall back to the default matrix.
+fn env_usize_list(name: &str) -> Option<Vec<usize>> {
+    let raw = std::env::var(name).ok()?;
+    let values: Vec<usize> = raw
+        .split(',')
+        .map(|v| match v.trim().parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => panic!("{name}={raw}: expected a comma-separated list of positive integers"),
+        })
+        .collect();
+    Some(values)
+}
+
+/// Thread counts from `FGUMI_BENCH_THREADS`, sorted and deduplicated, or
+/// `[bench_threads()]` when unset.
+fn sweep_threads() -> Vec<usize> {
+    let mut threads = env_usize_list(THREADS_ENV).unwrap_or_else(|| vec![bench_threads()]);
+    threads.sort_unstable();
+    threads.dedup();
+    threads
+}
+
+fn sweep_enabled() -> bool {
+    std::env::var(SWEEP_ENV).is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+/// The strategy a sweep shape exercises.
+#[derive(Clone, Copy, Debug)]
+enum SweepStrategy {
+    Identity,
+    Edit,
+    Adjacency,
+    /// Paired, fed the orientation-prefixed keys `group` builds (`aa:X-bb:Y`).
+    Paired,
+}
+
+/// One UMI shape of the sweep: a strategy, a UMI length, an edit distance and the
+/// template counts to measure it at.
+struct SweepShape {
+    /// Group name suffix: `umi_assigner_sweep/<name>`.
+    name: &'static str,
+    strategy: SweepStrategy,
+    /// Bases per UMI; for paired, bases per half.
+    umi_len: usize,
+    edits: u32,
+    sizes: &'static [usize],
+    /// Largest template count the `sequential` arm runs at.
+    sequential_max: usize,
+}
+
+/// Sizes reach 262,144 templates where enumeration is cheap. Neighbours per UMI are
+/// `sum_i C(L,i) 3^i` for `i <= k`: 24 (8-mer, k=1), 36 (12-mer, k=1), 630 (12-mer,
+/// k=2), 6,570 (12-mer, k=3) and 54 (9+9 paired, k=1), so the k=2 and k=3 shapes stop
+/// earlier, and the k=3 shape places the enumeration-versus-index crossover. Sequential
+/// paired is quadratic in distinct UMIs, hence its lower cap.
+const SWEEP_SHAPES: &[SweepShape] = &[
+    SweepShape {
+        name: "edit_len8_k1",
+        strategy: SweepStrategy::Edit,
+        umi_len: 8,
+        edits: 1,
+        sizes: &[64, 256, 1024, 4096, 16384, 65536, 262_144],
+        sequential_max: usize::MAX,
+    },
+    SweepShape {
+        name: "adjacency_len8_k1",
+        strategy: SweepStrategy::Adjacency,
+        umi_len: 8,
+        edits: 1,
+        sizes: &[64, 256, 1024, 4096, 16384, 65536, 262_144],
+        sequential_max: usize::MAX,
+    },
+    SweepShape {
+        name: "edit_len12_k1",
+        strategy: SweepStrategy::Edit,
+        umi_len: 12,
+        edits: 1,
+        sizes: &[1024, 4096, 16384, 65536, 262_144],
+        sequential_max: usize::MAX,
+    },
+    SweepShape {
+        name: "adjacency_len12_k1",
+        strategy: SweepStrategy::Adjacency,
+        umi_len: 12,
+        edits: 1,
+        sizes: &[1024, 4096, 16384, 65536, 262_144],
+        sequential_max: usize::MAX,
+    },
+    SweepShape {
+        name: "edit_len12_k2",
+        strategy: SweepStrategy::Edit,
+        umi_len: 12,
+        edits: 2,
+        sizes: &[1024, 4096, 16384, 65536],
+        sequential_max: usize::MAX,
+    },
+    SweepShape {
+        name: "adjacency_len12_k2",
+        strategy: SweepStrategy::Adjacency,
+        umi_len: 12,
+        edits: 2,
+        sizes: &[1024, 4096, 16384, 65536],
+        sequential_max: usize::MAX,
+    },
+    SweepShape {
+        name: "edit_len12_k3",
+        strategy: SweepStrategy::Edit,
+        umi_len: 12,
+        edits: 3,
+        sizes: &[1024, 4096, 16384],
+        sequential_max: usize::MAX,
+    },
+    SweepShape {
+        name: "paired_len9x2_k1",
+        strategy: SweepStrategy::Paired,
+        umi_len: 9,
+        edits: 1,
+        sizes: &[256, 1024, 4096, 16384, 65536],
+        sequential_max: 16384,
+    },
+    SweepShape {
+        name: "identity_len8",
+        strategy: SweepStrategy::Identity,
+        umi_len: 8,
+        edits: 0,
+        sizes: &[1024, 16384, 65536],
+        sequential_max: usize::MAX,
+    },
+];
+
+impl SweepShape {
+    /// `n_templates` UMIs of this shape, as `group` would hand them to `assign`.
+    fn make_umis(&self, n_templates: usize) -> Vec<Umi> {
+        match self.strategy {
+            SweepStrategy::Paired => {
+                make_prefixed_paired_umis(n_templates, self.umi_len, self.edits)
+            }
+            _ => make_umis_of_len(n_templates, self.umi_len),
+        }
+    }
+
+    /// The assigner `group` builds for this shape by default.
+    fn sequential(&self) -> Box<dyn UmiAssigner> {
+        let strategy = match self.strategy {
+            SweepStrategy::Identity => Strategy::Identity,
+            SweepStrategy::Edit => Strategy::Edit,
+            SweepStrategy::Adjacency => Strategy::Adjacency,
+            SweepStrategy::Paired => Strategy::Paired,
+        };
+        strategy.new_assigner_full(self.edits, 1, INDEX_THRESHOLD)
+    }
+
+    /// The parallel assigner for this shape, with its own `threads`-thread pool.
+    fn parallel(&self, threads: usize) -> Box<dyn UmiAssigner> {
+        match self.strategy {
+            SweepStrategy::Identity => Box::new(ParallelIdentityAssigner::new(threads)),
+            SweepStrategy::Edit => Box::new(ParallelEditAssigner::new(self.edits, threads)),
+            SweepStrategy::Adjacency => {
+                Box::new(ParallelAdjacencyAssigner::new(self.edits, threads))
+            }
+            SweepStrategy::Paired => Box::new(ParallelPairedAssigner::new(self.edits, threads)),
+        }
+    }
+}
+
+/// Paired UMIs keyed the way `group` keys them for both paired assigners: each half
+/// carries the lower- or higher-read prefix (`aa:`/`bb:` at one edit), and half of the
+/// templates come from the opposite strand, so their halves arrive swapped
+/// (`bb:Y-aa:X`). Errors fall in either half. The unprefixed `make_paired_umis` input
+/// takes a different discovery branch in the parallel assigner, and its right halves are
+/// drawn per template, so it has no families.
+fn make_prefixed_paired_umis(n_templates: usize, half_len: usize, edits: u32) -> Vec<Umi> {
+    let prefixes = PairedUmiAssigner::new(edits);
+    let (lower, higher) = (prefixes.lower_read_umi_prefix(), prefixes.higher_read_umi_prefix());
+    let mut rng = StdRng::seed_from_u64(SEED ^ 0x5EED_D0E5);
+    make_umis_of_len(n_templates, 2 * half_len)
+        .into_iter()
+        .map(|joined| {
+            let (first, second) = joined.split_at(half_len);
+            if rng.random_range(0..2) == 0 {
+                format!("{lower}:{first}-{higher}:{second}")
+            } else {
+                format!("{higher}:{second}-{lower}:{first}")
+            }
+        })
+        .collect()
+}
+
+/// Number of distinct strings in `umis`, which is what assignment cost follows.
+fn distinct_umis(umis: &[Umi]) -> usize {
+    umis.iter().map(String::as_str).collect::<std::collections::HashSet<&str>>().len()
+}
+
+fn bench_sweep(c: &mut Criterion) {
+    if !sweep_enabled() {
+        return;
+    }
+    let threads = sweep_threads();
+    let mut reused_threads = threads.clone();
+    reused_threads.push(1);
+    reused_threads.sort_unstable();
+    reused_threads.dedup();
+    let sizes_override = env_usize_list(SIZES_ENV);
+    let sequential_max_override = env_usize_list(SEQ_MAX_ENV).map(|v| {
+        assert_eq!(v.len(), 1, "{SEQ_MAX_ENV} takes one template count");
+        v[0]
+    });
+
+    for shape in SWEEP_SHAPES {
+        let mut group = c.benchmark_group(format!("umi_assigner_sweep/{}", shape.name));
+        // Large inputs take up to seconds per iteration: flat sampling runs each of the
+        // 10 samples for the same iteration count instead of a 1..=10 ramp (55x).
+        group.sample_size(10);
+        group.sampling_mode(SamplingMode::Flat);
+        let sizes = sizes_override.as_deref().unwrap_or(shape.sizes);
+        let sequential_max = sequential_max_override.unwrap_or(shape.sequential_max);
+        for &n in sizes {
+            let umis = shape.make_umis(n);
+            println!("{}: {n} templates -> {} distinct UMIs", shape.name, distinct_umis(&umis));
+            group.throughput(Throughput::Elements(n as u64));
+
+            if n <= sequential_max {
+                group.bench_with_input(BenchmarkId::new("sequential", n), &umis, |b, umis| {
+                    b.iter(|| {
+                        let assigner = shape.sequential();
+                        black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
+                    });
+                });
+            }
+            for &t in &threads {
+                group.bench_with_input(
+                    BenchmarkId::new(format!("parallel/t{t}"), n),
+                    &umis,
+                    |b, umis| {
+                        b.iter(|| {
+                            let assigner = shape.parallel(t);
+                            black_box(
+                                assigner.assign(black_box(umis)).expect("assign should succeed"),
+                            )
+                        });
+                    },
+                );
+            }
+            for &t in &reused_threads {
+                let assigner = shape.parallel(t);
+                group.bench_with_input(
+                    BenchmarkId::new(format!("parallel_reused/t{t}"), n),
+                    &umis,
+                    |b, umis| {
+                        b.iter(|| {
+                            // `group` resets a reused assigner before every position group.
+                            assigner.reset();
+                            black_box(
+                                assigner.assign(black_box(umis)).expect("assign should succeed"),
+                            )
+                        });
+                    },
+                );
+            }
+        }
+        group.finish();
+    }
+}
+
+/// The fixed cost of a pool, split into its parts: building and tearing one down
+/// (`build_drop`), dispatching one job into a live pool from outside it and waiting for
+/// it (`install_noop`), and the same plus a `par_iter` over 14 items, the distinct UMIs
+/// of a 64-template group, that collects one `Vec` per item as edge discovery does
+/// (`install_par_iter_14`). The two `install` arms keep the pool alive between
+/// iterations, as a run-wide shared pool would.
+fn bench_pool_overhead(c: &mut Criterion) {
+    let mut group = c.benchmark_group("umi_assigner/pool_overhead");
+    let items: Vec<usize> = (0..14).collect();
+    for t in sweep_threads() {
+        let build = || {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(t)
+                .build()
+                .expect("Failed to build rayon thread pool")
+        };
+        group.bench_function(format!("build_drop/t{t}"), |b| {
+            b.iter(|| black_box(build()));
+        });
+        let pool = build();
+        group.bench_function(format!("install_noop/t{t}"), |b| {
+            b.iter(|| pool.install(|| black_box(0_usize)));
+        });
+        group.bench_function(format!("install_par_iter_14/t{t}"), |b| {
+            b.iter(|| {
+                pool.install(|| {
+                    black_box(&items)
+                        .par_iter()
+                        .flat_map(|&i| vec![(i, i + 1)])
+                        .collect::<Vec<(usize, usize)>>()
+                })
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_constructor_only,
@@ -355,5 +711,7 @@ criterion_group!(
     bench_dashed_single_layout,
     bench_dashed_mixed_layouts,
     bench_paired,
+    bench_pool_overhead,
+    bench_sweep,
 );
 criterion_main!(benches);
