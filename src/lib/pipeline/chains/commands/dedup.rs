@@ -253,6 +253,8 @@ pub(crate) fn build_process_step(
     no_umi: bool,
     passthrough: DedupPassthrough,
     accumulators: Arc<PerThreadAccumulator<CollectedDedupMetrics>>,
+    // The run's one `--threads`-sized pool, shared by every batch's assigner.
+    assigner_pool: fgumi_umi::AssignerPool,
 ) -> ProcessOrdered<
     BatchedRawPositionGroups,
     BatchedProcessedDedupGroups,
@@ -267,7 +269,11 @@ pub(crate) fn build_process_step(
         move |item: BatchedRawPositionGroups| -> std::io::Result<BatchedProcessedDedupGroups> {
             let BatchedRawPositionGroups { batch_serial, groups } = item;
             let mut processed_batch: Vec<ProcessedDedupGroup> = Vec::with_capacity(groups.len());
-            let assigner = effective_strategy.new_assigner_full(effective_edits, index_threshold);
+            let assigner = effective_strategy.new_assigner_with_pool(
+                effective_edits,
+                index_threshold,
+                assigner_pool.clone(),
+            );
             for group in groups {
                 assigner.reset();
                 let processed = process_position_group(

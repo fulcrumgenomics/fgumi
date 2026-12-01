@@ -17,6 +17,7 @@ pub mod cutover;
 pub mod fastq;
 pub mod merge_fixtures;
 pub mod rscript;
+pub mod umi_routing;
 
 pub use aligner::*;
 pub use assertions::*;
@@ -25,6 +26,7 @@ pub use cli::*;
 pub use copy_umi_fixtures::*;
 pub use cutover::*;
 pub use fastq::*;
+pub use umi_routing::*;
 
 /// Writes `contents` to `dir/name` and returns the path.
 ///

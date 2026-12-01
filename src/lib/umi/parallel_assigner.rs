@@ -10,6 +10,12 @@
 //! - **Paired Strategy**: Extends adjacency for duplex sequencing with strand assignment
 //!
 //! These produce identical results to the sequential implementations in `assigner.rs`.
+//!
+//! Only [`ParallelPairedAssigner`] is reached from a command (`fgumi group --strategy paired`
+//! with `--allow-unmapped` or `--parallel-group-min-templates`). The identity, edit and
+//! adjacency assigners here are kept for benchmarks and parity tests; `group` and `dedup` run
+//! those strategies' sequential assigners, which spread large k>=2 neighbour enumeration over
+//! the run's shared `fgumi_umi::AssignerPool` instead.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1503,6 +1509,22 @@ mod tests {
         let result2 = assigner2.assign(&umis).expect("assign should succeed");
 
         assert_same_groupings(&result1, &result2);
+    }
+
+    /// `ParallelIdentityAssigner` must hand out the same molecule ids as the
+    /// sequential `IdentityUmiAssigner`, not just the same partition: `group`
+    /// writes those ids into MI tags, so a flagged identity run would otherwise
+    /// renumber its molecules.
+    #[rstest]
+    #[case::plain(&["CCCC", "AAAA", "TTTT", "GGGG", "AAAA", "CCCC"])]
+    #[case::dashed(&["AC-GT", "TT-AA", "AC-GT", "GG-CC", "TT-AA"])]
+    #[case::mixed_case(&["acgt", "TTTT", "ACGT", "tttt", "GgCc", "ggcc"])]
+    #[case::invalid_mixed(&["ACNT", "acnt", "AC.T", "ACGT", "AC.T", "NNNN"])]
+    fn test_parallel_identity_ids_match_sequential(#[case] umis: &[&str]) {
+        let umis: Vec<Umi> = umis.iter().map(|s| (*s).to_string()).collect();
+        let sequential = IdentityUmiAssigner::new().assign(&umis).expect("sequential assign");
+        let parallel = ParallelIdentityAssigner::new(2).assign(&umis).expect("parallel assign");
+        assert_eq!(parallel, sequential, "umis={umis:?}");
     }
 
     #[test]
