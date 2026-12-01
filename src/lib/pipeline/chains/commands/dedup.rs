@@ -267,8 +267,7 @@ pub(crate) fn build_process_step(
         move |item: BatchedRawPositionGroups| -> std::io::Result<BatchedProcessedDedupGroups> {
             let BatchedRawPositionGroups { batch_serial, groups } = item;
             let mut processed_batch: Vec<ProcessedDedupGroup> = Vec::with_capacity(groups.len());
-            let assigner =
-                effective_strategy.new_assigner_full(effective_edits, 1, index_threshold);
+            let assigner = effective_strategy.new_assigner_full(effective_edits, index_threshold);
             for group in groups {
                 assigner.reset();
                 let processed = process_position_group(

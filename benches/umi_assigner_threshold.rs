@@ -215,7 +215,7 @@ fn bench_identity(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("sequential", n), &umis, |b, umis| {
             b.iter(|| {
-                let assigner = Strategy::Identity.new_assigner_full(0, 1, INDEX_THRESHOLD);
+                let assigner = Strategy::Identity.new_assigner_full(0, INDEX_THRESHOLD);
                 black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
             });
         });
@@ -303,7 +303,7 @@ fn bench_adjacency(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("sequential", n), &umis, |b, umis| {
             b.iter(|| {
-                let assigner = Strategy::Adjacency.new_assigner_full(1, 1, INDEX_THRESHOLD);
+                let assigner = Strategy::Adjacency.new_assigner_full(1, INDEX_THRESHOLD);
                 black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
             });
         });
@@ -338,7 +338,7 @@ fn bench_dashed(c: &mut Criterion, name: &str, dash_at: fn(usize) -> usize) {
                 &umis,
                 |b, umis| {
                     b.iter(|| {
-                        let assigner = strategy.new_assigner_full(1, 1, INDEX_THRESHOLD);
+                        let assigner = strategy.new_assigner_full(1, INDEX_THRESHOLD);
                         black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
                     });
                 },
@@ -380,7 +380,7 @@ fn bench_paired(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("sequential", n), &umis, |b, umis| {
             b.iter(|| {
-                let assigner = Strategy::Paired.new_assigner_full(1, 1, INDEX_THRESHOLD);
+                let assigner = Strategy::Paired.new_assigner_full(1, INDEX_THRESHOLD);
                 black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
             });
         });
@@ -404,7 +404,7 @@ fn bench_constructor_only(c: &mut Criterion) {
 
     group.bench_function("sequential_identity", |b| {
         b.iter(|| {
-            black_box(Strategy::Identity.new_assigner_full(0, 1, INDEX_THRESHOLD));
+            black_box(Strategy::Identity.new_assigner_full(0, INDEX_THRESHOLD));
         });
     });
     group.bench_function("parallel_identity", |b| {
@@ -414,7 +414,7 @@ fn bench_constructor_only(c: &mut Criterion) {
     });
     group.bench_function("sequential_edit", |b| {
         b.iter(|| {
-            black_box(Strategy::Edit.new_assigner_full(1, 1, INDEX_THRESHOLD));
+            black_box(Strategy::Edit.new_assigner_full(1, INDEX_THRESHOLD));
         });
     });
     group.bench_function("parallel_edit", |b| {
@@ -424,7 +424,7 @@ fn bench_constructor_only(c: &mut Criterion) {
     });
     group.bench_function("sequential_adjacency", |b| {
         b.iter(|| {
-            black_box(Strategy::Adjacency.new_assigner_full(1, 1, INDEX_THRESHOLD));
+            black_box(Strategy::Adjacency.new_assigner_full(1, INDEX_THRESHOLD));
         });
     });
     group.bench_function("parallel_adjacency", |b| {
@@ -434,7 +434,7 @@ fn bench_constructor_only(c: &mut Criterion) {
     });
     group.bench_function("sequential_paired", |b| {
         b.iter(|| {
-            black_box(Strategy::Paired.new_assigner_full(1, 1, INDEX_THRESHOLD));
+            black_box(Strategy::Paired.new_assigner_full(1, INDEX_THRESHOLD));
         });
     });
     group.bench_function("parallel_paired", |b| {
@@ -775,7 +775,7 @@ impl SweepShape {
             SweepStrategy::Adjacency => Strategy::Adjacency,
             SweepStrategy::Paired => Strategy::Paired,
         };
-        strategy.new_assigner_full(self.edits, 1, INDEX_THRESHOLD)
+        strategy.new_assigner_full(self.edits, INDEX_THRESHOLD)
     }
 
     /// Whether this shape has a neighbour-hash arm (edit and adjacency only).
@@ -797,8 +797,7 @@ impl SweepShape {
                 .with_neighbour_hash(policy),
             )),
             SweepStrategy::Adjacency => Some(Box::new(
-                AdjacencyUmiAssigner::new(self.edits, 1, index_threshold)
-                    .with_neighbour_hash(policy),
+                AdjacencyUmiAssigner::new(self.edits, index_threshold).with_neighbour_hash(policy),
             )),
             SweepStrategy::Identity | SweepStrategy::Paired => None,
         }

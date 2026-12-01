@@ -83,8 +83,7 @@
 //! molecules that happen to have similar UMIs.
 //!
 //! **Complexity**: O(u^2 * m) worst case, O(u log u + u * k * m) typical case where
-//! k << u is the average number of candidates within count threshold. Multi-threaded
-//! implementation available for better performance.
+//! k << u is the average number of candidates within count threshold.
 //!
 //! **When to use**: High-depth sequencing (>10x per molecule), moderate to high error
 //! rates, or when conservative grouping is critical (e.g., variant calling).
@@ -218,8 +217,8 @@
 //! and the pool is not so dense that the set-merge stops early. It yields the same molecule
 //! ids as the other paths.
 //!
-//! **Multi-threading**: Adjacency and Paired strategies support multi-threading via
-//! `new_assigner_with_threads()`, which parallelizes the candidate matching step.
+//! **Multi-threading**: edge discovery is single-threaded unless a shared [`AssignerPool`](crate::AssignerPool)
+//! is attached.
 //!
 //! ## Choosing a Strategy
 //!
@@ -253,8 +252,6 @@
 
 use ahash::AHashMap;
 use anyhow::{Result, bail, ensure};
-use rayon::ThreadPoolBuilder;
-use rayon::prelude::*;
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -961,22 +958,7 @@ impl Strategy {
     /// Panics if `edits` is non-zero when using the Identity strategy.
     #[must_use]
     pub fn new_assigner(&self, edits: u32) -> Box<dyn UmiAssigner> {
-        self.new_assigner_full(edits, 1, IndexThreshold::default())
-    }
-
-    /// Create a new UMI assigner with thread count specified
-    ///
-    /// # Arguments
-    ///
-    /// * `edits` - Maximum number of mismatches allowed between UMIs
-    /// * `threads` - Number of threads to use (only applies to Adjacency and Paired strategies)
-    ///
-    /// # Returns
-    ///
-    /// A boxed trait object implementing the `UmiAssigner` trait
-    #[must_use]
-    pub fn new_assigner_with_threads(&self, edits: u32, threads: usize) -> Box<dyn UmiAssigner> {
-        self.new_assigner_full(edits, threads, IndexThreshold::default())
+        self.new_assigner_full(edits, IndexThreshold::default())
     }
 
     /// Create a new UMI assigner with all parameters specified
@@ -984,7 +966,6 @@ impl Strategy {
     /// # Arguments
     ///
     /// * `edits` - Maximum number of mismatches allowed between UMIs
-    /// * `threads` - Number of threads to use (only applies to Adjacency and Paired strategies)
     /// * `index_threshold` - When a position group is matched through an index rather
     ///   than by comparing every pair; see [`SimpleErrorUmiAssigner::uses_index`],
     ///   [`AdjacencyUmiAssigner::uses_index`] and [`PairedUmiAssigner::uses_index`] for
@@ -1001,7 +982,6 @@ impl Strategy {
     pub fn new_assigner_full<T: Into<IndexThreshold>>(
         &self,
         edits: u32,
-        threads: usize,
         index_threshold: T,
     ) -> Box<dyn UmiAssigner> {
         let index_threshold = index_threshold.into();
@@ -1018,11 +998,9 @@ impl Strategy {
                 edits,
                 index_threshold.floored_at(EDIT_INDEX_THRESHOLD),
             )),
-            Strategy::Adjacency => {
-                Box::new(AdjacencyUmiAssigner::new(edits, threads, index_threshold))
-            }
+            Strategy::Adjacency => Box::new(AdjacencyUmiAssigner::new(edits, index_threshold)),
             Strategy::Paired => {
-                Box::new(PairedUmiAssigner::new_with_threads(edits, threads, index_threshold))
+                Box::new(PairedUmiAssigner::new_with_index_threshold(edits, index_threshold))
             }
         }
     }
@@ -2056,16 +2034,13 @@ struct Node {
 ///
 /// # Multi-threading
 ///
-/// When threads > 1, the matching step is parallelized using rayon for better performance
-/// with high UMI counts at the same genomic position, unless the position's edges are
-/// discovered by neighbour-hash, which pre-empts the threaded scan.
+/// Edge discovery is single-threaded unless a shared [`AssignerPool`](crate::AssignerPool) is attached.
 ///
 /// # Thread Safety
 ///
 /// Uses atomic counter for ID generation, making it safe to use across threads.
 pub struct AdjacencyUmiAssigner {
     max_mismatches: u32,
-    threads: usize,
     index_threshold: IndexThreshold,
     neighbour_hash: NeighbourHash,
     counter: AtomicU64,
@@ -2077,7 +2052,6 @@ impl AdjacencyUmiAssigner {
     /// # Arguments
     ///
     /// * `max_mismatches` - Maximum number of mismatches allowed for UMIs to be adjacent
-    /// * `threads` - Number of threads to use for matching (default: 1)
     /// * `index_threshold` - When a position group is matched through the N-gram index
     ///   rather than by a linear scan; see [`AdjacencyUmiAssigner::uses_index`]. Under the
     ///   default [`NeighbourHash::Auto`], an explicit [`IndexThreshold::Always`] or
@@ -2087,14 +2061,9 @@ impl AdjacencyUmiAssigner {
     ///
     /// A new `AdjacencyUmiAssigner` instance
     #[must_use]
-    pub fn new<T: Into<IndexThreshold>>(
-        max_mismatches: u32,
-        threads: usize,
-        index_threshold: T,
-    ) -> Self {
+    pub fn new<T: Into<IndexThreshold>>(max_mismatches: u32, index_threshold: T) -> Self {
         Self {
             max_mismatches,
-            threads,
             index_threshold: index_threshold.into(),
             neighbour_hash: NeighbourHash::default(),
             counter: AtomicU64::new(0),
@@ -2114,8 +2083,8 @@ impl AdjacencyUmiAssigner {
     /// the string length, which includes dashes) discovers its edges by neighbour-hash:
     /// [`NeighbourHash::chooses`] with [`Self::uses_index`] and no k>=2 cost, so under
     /// [`NeighbourHash::Auto`] only at one mismatch, and never with an explicit
-    /// [`IndexThreshold::Always`] or [`IndexThreshold::Never`]. Taken, it pre-empts both the
-    /// N-gram index and the threaded scan.
+    /// [`IndexThreshold::Always`] or [`IndexThreshold::Never`]. Taken, it pre-empts the
+    /// N-gram index.
     ///
     /// At two or more mismatches `Auto` keeps the count-gated scan. That scan visits, for each
     /// node, every node whose count is at most `count / 2 + 1`, so its cost is set by the count
@@ -2280,7 +2249,6 @@ impl AdjacencyUmiAssigner {
     /// dashes and are compared on bases only (see [`Self::ngram_index_bitenc`]). `assign`
     /// upholds it with its `has_uniform_dash_layout` guard, splitting a mixed pool with
     /// [`assign_per_layout`] first.
-    #[expect(clippy::too_many_lines, reason = "one BFS over four candidate sources")]
     fn build_adjacency_graph_bitenc(
         &self,
         umi_counts: &[(BitEnc, usize, usize)], // (encoded, count, first_raw_index)
@@ -2318,23 +2286,11 @@ impl AdjacencyUmiAssigner {
         let mut roots = Vec::new();
         let mut queue = VecDeque::new();
 
-        // Neighbour-hash discovery, when the cost gate picks it, pre-empts both the N-gram
-        // index and the threaded scan, so neither is built.
+        // Neighbour-hash discovery, when the cost gate picks it, pre-empts the N-gram
+        // index, so it is not built.
         let neighbours = self
             .uses_neighbour_hash(umi_counts.len(), umi_counts[0].0.len())
             .then(|| self.neighbour_lists(umi_counts));
-
-        // Create thread pool once for parallel matching (if threads > 1)
-        let pool = if neighbours.is_none() && self.threads > 1 {
-            Some(
-                ThreadPoolBuilder::new()
-                    .num_threads(self.threads)
-                    .build()
-                    .expect("Failed to create thread pool"),
-            )
-        } else {
-            None
-        };
 
         // Try to build index for fast candidate search (if enough UMIs)
         let ngram_index =
@@ -2395,21 +2351,6 @@ impl AdjacencyUmiAssigner {
                                 }
                             })
                             .collect()
-                    } else if let Some(ref pool) = pool {
-                        // Parallel linear search using BitEnc hamming distance
-                        let start_idx = search_from;
-                        let max_mm = self.max_mismatches;
-                        pool.install(|| {
-                            (start_idx..nodes.len())
-                                .into_par_iter()
-                                .filter(|&child_idx| {
-                                    !nodes[child_idx].assigned
-                                        && nodes[child_idx].count <= max_child_count
-                                        && parent_enc.hamming_distance(&umi_counts[child_idx].0)
-                                            <= max_mm
-                                })
-                                .collect()
-                        })
                     } else {
                         // Sequential linear search using BitEnc hamming distance
                         let start_idx = search_from;
@@ -2452,7 +2393,6 @@ impl AdjacencyUmiAssigner {
     /// # Returns
     ///
     /// Tuple of (nodes, roots) where nodes is the built graph and roots are the root indices
-    #[expect(clippy::too_many_lines, reason = "complex graph-building algorithm with profiling")]
     fn build_adjacency_graph<F>(
         &self,
         umi_counts: &[(Umi, usize, Option<usize>)],
@@ -2481,18 +2421,6 @@ impl AdjacencyUmiAssigner {
 
         let mut roots = Vec::new();
         let mut queue = VecDeque::new();
-
-        // Create thread pool once for parallel matching (if threads > 1)
-        let pool = if self.threads > 1 {
-            Some(
-                ThreadPoolBuilder::new()
-                    .num_threads(self.threads)
-                    .build()
-                    .expect("Failed to create thread pool"),
-            )
-        } else {
-            None
-        };
 
         // Try to build index for fast candidate search (if enough UMIs).
         // Unlike `build_adjacency_graph_bitenc`, this path indexes at every edit
@@ -2575,20 +2503,6 @@ impl AdjacencyUmiAssigner {
                                 }
                             })
                             .collect()
-                    } else if let Some(ref pool) = pool {
-                        // Parallel linear search using the custom pool
-                        let start_idx = search_from;
-                        pool.install(|| {
-                            (start_idx..nodes.len())
-                                .into_par_iter()
-                                .filter(|&child_idx| {
-                                    // Check cheap conditions first (assigned, count) before expensive matcher
-                                    !nodes[child_idx].assigned
-                                        && nodes[child_idx].count <= max_child_count
-                                        && matcher(parent_umi, &umi_counts[child_idx].0)
-                                })
-                                .collect()
-                        })
                     } else {
                         // Sequential linear search
                         let start_idx = search_from;
@@ -2834,15 +2748,14 @@ impl PairedUmiAssigner {
     /// A new `PairedUmiAssigner` instance
     #[must_use]
     pub fn new(max_mismatches: u32) -> Self {
-        Self::new_with_threads(max_mismatches, 1, DEFAULT_INDEX_THRESHOLD)
+        Self::new_with_index_threshold(max_mismatches, DEFAULT_INDEX_THRESHOLD)
     }
 
-    /// Create a new paired UMI assigner with specified thread count
+    /// Create a new paired UMI assigner with an explicit index threshold
     ///
     /// # Arguments
     ///
     /// * `max_mismatches` - Maximum number of mismatches allowed for UMIs to be adjacent
-    /// * `threads` - Number of threads to use for matching
     /// * `index_threshold` - When a position group is matched through an index rather
     ///   than by a linear scan; see [`PairedUmiAssigner::uses_index`]
     ///
@@ -2850,14 +2763,13 @@ impl PairedUmiAssigner {
     ///
     /// A new `PairedUmiAssigner` instance
     #[must_use]
-    pub fn new_with_threads<T: Into<IndexThreshold>>(
+    pub fn new_with_index_threshold<T: Into<IndexThreshold>>(
         max_mismatches: u32,
-        threads: usize,
         index_threshold: T,
     ) -> Self {
         let prefix_len = max_mismatches as usize + 1;
         Self {
-            adjacency: AdjacencyUmiAssigner::new(max_mismatches, threads, index_threshold),
+            adjacency: AdjacencyUmiAssigner::new(max_mismatches, index_threshold),
             lower_prefix: "a".repeat(prefix_len),
             higher_prefix: "b".repeat(prefix_len),
         }
@@ -3519,7 +3431,7 @@ mod tests {
         #[case] umis: Vec<Umi>,
         #[case] expected: &str,
     ) {
-        let assigner = strategy.new_assigner_full(1, 1, 100);
+        let assigner = strategy.new_assigner_full(1, 100);
         let err = assigner.assign(&umis).expect_err("differing UMI lengths must be an error");
         assert_eq!(err.to_string(), expected);
     }
@@ -3562,7 +3474,7 @@ mod tests {
         #[case] umis: Vec<Umi>,
     ) {
         // Must not fail on the mixed valid/invalid, differing-length input.
-        let assigner = strategy.new_assigner_full(1, 1, 100);
+        let assigner = strategy.new_assigner_full(1, 100);
         let ids = assigner.assign(&umis).expect("assign should succeed");
         assert_eq!(ids.len(), umis.len());
         // The two identical valid UMIs share a molecule; the invalid UMI gets its own.
@@ -3611,7 +3523,7 @@ mod tests {
         #[case] edits: u32,
         #[case] umis: Vec<Umi>,
     ) {
-        let assigner = strategy.new_assigner_full(edits, 1, 100);
+        let assigner = strategy.new_assigner_full(edits, 100);
         let first = assigner.assign(&umis).expect("assign should succeed");
         // Advance the internal counter with an extra batch (no reset here).
         let _ = assigner.assign(&umis).expect("assign should succeed");
@@ -3792,7 +3704,7 @@ mod tests {
         let umis: Vec<Umi> =
             halves.iter().zip(halves.iter().rev()).map(|(a, b)| format!("{a}-{b}")).collect();
         let assigner =
-            PairedUmiAssigner::new_with_threads(max_mismatches, 1, IndexThreshold::Always);
+            PairedUmiAssigner::new_with_index_threshold(max_mismatches, IndexThreshold::Always);
         assert!(assigner.uses_index(umis.len()), "the pool must be index-eligible");
         index_probe::take();
         assigner.assign(&umis).expect("assign should succeed");
@@ -4302,7 +4214,7 @@ mod tests {
         let umis = umis_with_distinct(distinct, 6, 0xF100 ^ distinct as u64);
         neighbour_hash_probe::take();
         super::Strategy::Edit
-            .new_assigner_full(1, 1, DEFAULT_INDEX_THRESHOLD)
+            .new_assigner_full(1, DEFAULT_INDEX_THRESHOLD)
             .assign(&umis)
             .expect("assign should succeed");
         assert_eq!(neighbour_hash_probe::take(), expected_neighbour_hash);
@@ -4528,8 +4440,8 @@ mod tests {
         (admits, rejects)
     }
 
-    /// Adjacency's neighbour-hash discovery and its existing paths (the N-gram index, the
-    /// threaded scan and the sequential scan) give identical molecule ids, on the pools of
+    /// Adjacency's neighbour-hash discovery and its existing paths (the N-gram index and the
+    /// sequential scan) give identical molecule ids, on the pools of
     /// [`test_edit_neighbour_hash_matches_existing_paths`] with a one-base neighbour added for
     /// every distinct UMI and geometric counts, so the count gate both admits and rejects edges.
     ///
@@ -4608,31 +4520,18 @@ mod tests {
 
         neighbour_hash_probe::take();
         index_probe::take();
-        let hashed = AdjacencyUmiAssigner::new(k, 1, IndexThreshold::Always)
+        let hashed = AdjacencyUmiAssigner::new(k, IndexThreshold::Always)
             .with_neighbour_hash(NeighbourHash::Always)
             .assign(&umis)
             .expect("assign should succeed");
         assert_eq!(neighbour_hash_probe::take(), graph_buckets, "Always must take neighbour-hash");
         assert_eq!(index_probe::take(), 0, "neighbour-hash must not build the index");
 
-        // Four threads would build the rayon pool for the scan; this run relies on the
-        // `neighbours.is_none() && self.threads > 1` guard, i.e. neighbour-hash pre-empts it.
-        let threaded = AdjacencyUmiAssigner::new(k, 4, IndexThreshold::Never)
-            .with_neighbour_hash(NeighbourHash::Always)
-            .assign(&umis)
-            .expect("assign should succeed");
-        assert_eq!(neighbour_hash_probe::take(), graph_buckets, "threads must not pre-empt it");
-
-        // The threaded-scan baseline is skipped on the large case: it is slow in debug builds,
-        // and its equivalence to the one-thread scan is pinned elsewhere (`dashed_index_parity`).
-        let mut baselines = vec![(1, IndexThreshold::Always), (1, IndexThreshold::Never)];
-        if distinct < 1000 {
-            baselines.push((4, IndexThreshold::Never));
-        }
+        let baselines = [IndexThreshold::Always, IndexThreshold::Never];
         let mut existing = Vec::new();
-        for (threads, threshold) in baselines {
+        for threshold in baselines {
             existing.push(
-                AdjacencyUmiAssigner::new(k, threads, threshold)
+                AdjacencyUmiAssigner::new(k, threshold)
                     .with_neighbour_hash(NeighbourHash::Never)
                     .assign(&umis)
                     .expect("assign should succeed"),
@@ -4640,7 +4539,7 @@ mod tests {
             assert_eq!(neighbour_hash_probe::take(), 0, "Never must not take neighbour-hash");
         }
 
-        let auto = AdjacencyUmiAssigner::new(k, 1, DEFAULT_INDEX_THRESHOLD)
+        let auto = AdjacencyUmiAssigner::new(k, DEFAULT_INDEX_THRESHOLD)
             .with_neighbour_hash(NeighbourHash::Auto)
             .assign(&umis)
             .expect("assign should succeed");
@@ -4649,7 +4548,6 @@ mod tests {
         for (i, other) in existing.iter().enumerate() {
             assert_eq!(&hashed, other, "neighbour-hash must not change molecule ids (path {i})");
         }
-        assert_eq!(threaded, hashed, "threads must not change neighbour-hash ids");
         assert_eq!(auto, hashed, "Auto must not change molecule ids");
     }
 
@@ -4677,14 +4575,14 @@ mod tests {
 
         neighbour_hash_probe::take();
         index_probe::take();
-        let hashed = AdjacencyUmiAssigner::new(1, 1, IndexThreshold::Always)
+        let hashed = AdjacencyUmiAssigner::new(1, IndexThreshold::Always)
             .with_neighbour_hash(NeighbourHash::Always)
             .assign(&umis)
             .expect("assign should succeed");
         assert_eq!(neighbour_hash_probe::take(), expected_neighbour_hash);
         assert_eq!(index_probe::take(), 0, "neither path may build the index");
 
-        let scanned = AdjacencyUmiAssigner::new(1, 1, IndexThreshold::Never)
+        let scanned = AdjacencyUmiAssigner::new(1, IndexThreshold::Never)
             .with_neighbour_hash(NeighbourHash::Never)
             .assign(&umis)
             .expect("assign should succeed");
@@ -4734,7 +4632,7 @@ mod tests {
         #[case] expected: bool,
     ) {
         let assigner = |policy| {
-            AdjacencyUmiAssigner::new(k, 1, IndexThreshold::MinUmis(index_threshold))
+            AdjacencyUmiAssigner::new(k, IndexThreshold::MinUmis(index_threshold))
                 .with_neighbour_hash(policy)
         };
         assert_eq!(assigner(NeighbourHash::Auto).uses_neighbour_hash(distinct, len), expected);
@@ -4757,14 +4655,14 @@ mod tests {
         #[case] expected_index: usize,
     ) {
         let umis = umis_with_distinct(2_500, 8, 0xD1);
-        let expected = AdjacencyUmiAssigner::new(1, 1, IndexThreshold::Never)
+        let expected = AdjacencyUmiAssigner::new(1, IndexThreshold::Never)
             .with_neighbour_hash(NeighbourHash::Never)
             .assign(&umis)
             .expect("assign should succeed");
 
         neighbour_hash_probe::take();
         index_probe::take();
-        let ids = AdjacencyUmiAssigner::new(1, 1, threshold)
+        let ids = AdjacencyUmiAssigner::new(1, threshold)
             .with_neighbour_hash(NeighbourHash::Auto)
             .assign(&umis)
             .expect("assign should succeed");
@@ -4789,7 +4687,7 @@ mod tests {
                 k in 0u32..=3,
             ) {
                 neighbour_hash_probe::take();
-                let hashed = AdjacencyUmiAssigner::new(k, 1, DEFAULT_INDEX_THRESHOLD)
+                let hashed = AdjacencyUmiAssigner::new(k, DEFAULT_INDEX_THRESHOLD)
                     .with_neighbour_hash(NeighbourHash::Always)
                     .assign(&umis)
                     .expect("assign should succeed");
@@ -4799,7 +4697,7 @@ mod tests {
                 let any_child = adjacency_layout_counts(&umis).values().all(adjacency_can_have_child);
                 let runs = neighbour_hash_probe::take();
                 prop_assert!((runs >= 1) == any_child, "runs={} any_child={}", runs, any_child);
-                let existing = AdjacencyUmiAssigner::new(k, 1, DEFAULT_INDEX_THRESHOLD)
+                let existing = AdjacencyUmiAssigner::new(k, DEFAULT_INDEX_THRESHOLD)
                     .with_neighbour_hash(NeighbourHash::Never)
                     .assign(&umis)
                     .expect("assign should succeed");
@@ -4965,9 +4863,9 @@ mod tests {
         assert_eq!(ids, scanned, "indexing must not change molecule ids");
     }
 
-    /// A one-mismatch, single-threaded `strategy` assigner at `threshold` that discovers
-    /// edges through the index or the scan only: neighbour-hash is pinned off, or it could
-    /// pre-empt the index these tests are probing.
+    /// A one-mismatch `strategy` assigner at `threshold` that discovers edges through the
+    /// index or the scan only: neighbour-hash is pinned off, or it could pre-empt the index
+    /// these tests are probing.
     fn index_only_assigner(
         strategy: crate::assigner::Strategy,
         threshold: IndexThreshold,
@@ -4978,10 +4876,9 @@ mod tests {
                     .with_neighbour_hash(NeighbourHash::Never),
             ),
             crate::assigner::Strategy::Adjacency => Box::new(
-                AdjacencyUmiAssigner::new(1, 1, threshold)
-                    .with_neighbour_hash(NeighbourHash::Never),
+                AdjacencyUmiAssigner::new(1, threshold).with_neighbour_hash(NeighbourHash::Never),
             ),
-            _ => strategy.new_assigner_full(1, 1, threshold),
+            _ => strategy.new_assigner_full(1, threshold),
         }
     }
 
@@ -5151,7 +5048,7 @@ mod tests {
                     .expect("assign should succeed");
                 prop_assert_eq!(&indexed, &scanned, "edit umis={:?}", umis);
 
-                let indexed = AdjacencyUmiAssigner::new(1, 1, IndexThreshold::Always)
+                let indexed = AdjacencyUmiAssigner::new(1, IndexThreshold::Always)
                     .with_neighbour_hash(NeighbourHash::Never)
                     .assign(&umis)
                     .expect("assign should succeed");
@@ -5167,13 +5064,11 @@ mod tests {
                     builds == usize::from(distinct.len() > 1 && any_child),
                     "builds={builds}"
                 );
-                for threads in [1, 4] {
-                    let scanned = AdjacencyUmiAssigner::new(1, threads, IndexThreshold::Never)
-                        .with_neighbour_hash(NeighbourHash::Never)
-                        .assign(&umis)
-                        .expect("assign should succeed");
-                    prop_assert_eq!(&indexed, &scanned, "adjacency threads={} umis={:?}", threads, umis);
-                }
+                let scanned = AdjacencyUmiAssigner::new(1, IndexThreshold::Never)
+                    .with_neighbour_hash(NeighbourHash::Never)
+                    .assign(&umis)
+                    .expect("assign should succeed");
+                prop_assert_eq!(&indexed, &scanned, "adjacency umis={:?}", umis);
             }
         }
     }
@@ -5225,7 +5120,7 @@ mod tests {
                 Box::new(SimpleErrorUmiAssigner::new_with_index_threshold(edits, threshold))
             }
             crate::assigner::Strategy::Adjacency => {
-                Box::new(AdjacencyUmiAssigner::new(edits, 1, threshold))
+                Box::new(AdjacencyUmiAssigner::new(edits, threshold))
             }
             crate::assigner::Strategy::Identity | crate::assigner::Strategy::Paired => {
                 unreachable!("edit and adjacency only")
@@ -5340,7 +5235,7 @@ mod tests {
         #[values(IndexThreshold::Never, IndexThreshold::Always)] threshold: IndexThreshold,
     ) {
         let umis: Vec<Umi> = umis.iter().map(|umi| (*umi).to_string()).collect();
-        assert_groups(AdjacencyUmiAssigner::new(edits, 1, threshold).assign(&umis), expected);
+        assert_groups(AdjacencyUmiAssigner::new(edits, threshold).assign(&umis), expected);
     }
 
     // ==================== assign_per_layout ====================
@@ -5588,7 +5483,7 @@ mod tests {
 
     #[test]
     fn test_adjacency_with_zero_edits() {
-        let assigner = AdjacencyUmiAssigner::new(0, 1, DEFAULT_INDEX_THRESHOLD);
+        let assigner = AdjacencyUmiAssigner::new(0, DEFAULT_INDEX_THRESHOLD);
         let umis = vec!["AAAAAA".to_string(), "AAAAAA".to_string(), "AAAAAT".to_string()];
         let assignments = assigner.assign(&umis).expect("assign should succeed");
         let groups = group_assignments(&umis, &assignments, false);
@@ -5613,7 +5508,7 @@ mod tests {
         #[case] child_count: usize,
         #[case] merged: bool,
     ) {
-        let assigner = AdjacencyUmiAssigner::new(1, 1, DEFAULT_INDEX_THRESHOLD);
+        let assigner = AdjacencyUmiAssigner::new(1, DEFAULT_INDEX_THRESHOLD);
         let mut umis = vec!["AAAAAA".to_string(); parent_count];
         umis.extend(std::iter::repeat_n("AAAAAT".to_string(), child_count));
         let assignments = assigner.assign(&umis).expect("assign should succeed");
@@ -5639,7 +5534,7 @@ mod tests {
     /// - Result: AAAA, ACAA, CCAA in same group; GGGG separate
     #[test]
     fn test_adjacency_backward_capture() {
-        let assigner = AdjacencyUmiAssigner::new(1, 1, DEFAULT_INDEX_THRESHOLD);
+        let assigner = AdjacencyUmiAssigner::new(1, DEFAULT_INDEX_THRESHOLD);
 
         // Construct input with counts: AAAA(100), CCAA(1), GGGG(2), ACAA(2)
         // Note: CCAA count=1 so it satisfies count constraint: 1 <= ACAA_count/2+1 = 2
@@ -6349,7 +6244,7 @@ mod tests {
         #[test]
         fn prop_adjacency_zero_edits_like_identity(umis in prop::collection::vec("[ACGT]{8}", 1..10)) {
             let identity_assigner = IdentityUmiAssigner::new();
-            let adjacency_assigner = AdjacencyUmiAssigner::new(0, 1, DEFAULT_INDEX_THRESHOLD);
+            let adjacency_assigner = AdjacencyUmiAssigner::new(0, DEFAULT_INDEX_THRESHOLD);
 
             let identity_assignments = identity_assigner.assign(&umis).expect("assign should succeed");
             let adjacency_assignments = adjacency_assigner.assign(&umis).expect("assign should succeed");
@@ -6555,7 +6450,7 @@ mod tests {
     #[test]
     fn test_adjacency_assigner_deterministic() {
         // Verify that adjacency assigner produces consistent groupings on repeated runs
-        let assigner = AdjacencyUmiAssigner::new(1, 1, DEFAULT_INDEX_THRESHOLD);
+        let assigner = AdjacencyUmiAssigner::new(1, DEFAULT_INDEX_THRESHOLD);
         let umis = vec![
             "GGGGGG".to_string(),
             "GGGGGC".to_string(),
@@ -6591,7 +6486,7 @@ mod tests {
         // Both AAAAAA and AAAGAC are within 1 edit of AAAAAC (can capture it)
         // AAAGAC is 2 edits from AAAAAA (positions 3 and 5), so they won't be grouped together
         // With deterministic sorting, AAAAAA (lexicographically first) should capture AAAAAC
-        let assigner = AdjacencyUmiAssigner::new(1, 1, DEFAULT_INDEX_THRESHOLD);
+        let assigner = AdjacencyUmiAssigner::new(1, DEFAULT_INDEX_THRESHOLD);
         let umis = vec![
             "AAAAAA".to_string(),
             "AAAAAA".to_string(),
@@ -6621,7 +6516,7 @@ mod tests {
             "AAAGAC".to_string(),
             "AAAAAC".to_string(),
         ];
-        let assignments2 = AdjacencyUmiAssigner::new(1, 1, DEFAULT_INDEX_THRESHOLD)
+        let assignments2 = AdjacencyUmiAssigner::new(1, DEFAULT_INDEX_THRESHOLD)
             .assign(&umis2)
             .expect("assign should succeed");
         assert!(
@@ -6645,7 +6540,7 @@ mod tests {
         // the grouping asserted here. Folding case in the assigner converges with fgbio's
         // user-facing output; it does not diverge from it. (Captured by driving fgbio's actual
         // `AdjacencyUmiAssigner` on the uppercased input.)
-        let assigner = AdjacencyUmiAssigner::new(1, 1, DEFAULT_INDEX_THRESHOLD);
+        let assigner = AdjacencyUmiAssigner::new(1, DEFAULT_INDEX_THRESHOLD);
         let umis = vec![
             "AAAaAA".to_string(),
             "AAAaAA".to_string(),
@@ -6686,13 +6581,13 @@ mod tests {
 
         // With index (threshold = 100, so 200 UMIs will trigger indexing)
         // Neighbour-hash pinned off on both sides, so it cannot pre-empt the index or the scan.
-        let indexed_assignments = AdjacencyUmiAssigner::new(1, 1, 100)
+        let indexed_assignments = AdjacencyUmiAssigner::new(1, 100)
             .with_neighbour_hash(NeighbourHash::Never)
             .assign(&umis)
             .expect("assign should succeed");
 
         // Without index (threshold = 1000, so 200 UMIs will use linear scan)
-        let linear_assignments = AdjacencyUmiAssigner::new(1, 1, 1000)
+        let linear_assignments = AdjacencyUmiAssigner::new(1, 1000)
             .with_neighbour_hash(NeighbourHash::Never)
             .assign(&umis)
             .expect("assign should succeed");
@@ -6713,7 +6608,7 @@ mod tests {
         umis.extend(vec!["TTTTTTTT".to_string(); 5]); // Distinct UMI
 
         let assignments =
-            AdjacencyUmiAssigner::new(1, 1, 0).assign(&umis).expect("assign should succeed");
+            AdjacencyUmiAssigner::new(1, 0).assign(&umis).expect("assign should succeed");
         let map = build_assignment_map(&umis, &assignments);
 
         // Should still produce correct results
@@ -6740,7 +6635,7 @@ mod tests {
         umis.extend(vec!["TTTTTT".to_string(); 5]); // Distinct UMI
 
         // Using Adjacency strategy with custom threshold
-        let assigner = UmiStrategy::Adjacency.new_assigner_full(1, 1, 100);
+        let assigner = UmiStrategy::Adjacency.new_assigner_full(1, 100);
         let assignments = assigner.assign(&umis).expect("assign should succeed");
         let map = build_assignment_map(&umis, &assignments);
 
@@ -6755,7 +6650,7 @@ mod tests {
 
     #[test]
     fn test_strategy_new_assigner_uses_default_threshold() {
-        // Verify that new_assigner and new_assigner_threaded use DEFAULT_INDEX_THRESHOLD
+        // Verify that new_assigner uses DEFAULT_INDEX_THRESHOLD
         use crate::assigner::Strategy as UmiStrategy;
 
         // Use simple UMIs to verify structural equality between assigners
@@ -6768,7 +6663,7 @@ mod tests {
         let assignments1 = assigner1.assign(&umis).expect("assign should succeed");
 
         // new_assigner_full with explicit DEFAULT_INDEX_THRESHOLD should produce same result
-        let assigner2 = UmiStrategy::Adjacency.new_assigner_full(1, 1, DEFAULT_INDEX_THRESHOLD);
+        let assigner2 = UmiStrategy::Adjacency.new_assigner_full(1, DEFAULT_INDEX_THRESHOLD);
         let assignments2 = assigner2.assign(&umis).expect("assign should succeed");
 
         assert!(
@@ -6785,7 +6680,7 @@ mod tests {
         umis.push("AAAC-CCCC".to_string()); // Child with 1 read (1 mismatch in first half)
         umis.extend(vec!["TTTT-GGGG".to_string(); 5]); // Distinct UMI
 
-        let assigner = PairedUmiAssigner::new_with_threads(1, 1, 100);
+        let assigner = PairedUmiAssigner::new_with_index_threshold(1, 100);
         let assignments = assigner.assign(&umis).expect("assign should succeed");
         let assignment_map = build_assignment_map(&umis, &assignments);
 
@@ -6822,13 +6717,13 @@ mod tests {
 
         // Run with indexing (threshold=100, we have 150 UMIs)
         // Neighbour-hash pinned off on both sides, so it cannot pre-empt the index or the scan.
-        let assignments_indexed = AdjacencyUmiAssigner::new(1, 1, 100)
+        let assignments_indexed = AdjacencyUmiAssigner::new(1, 100)
             .with_neighbour_hash(NeighbourHash::Never)
             .assign(&umis)
             .expect("assign should succeed");
 
         // Run without indexing (threshold > 150)
-        let assignments_linear = AdjacencyUmiAssigner::new(1, 1, 200)
+        let assignments_linear = AdjacencyUmiAssigner::new(1, 200)
             .with_neighbour_hash(NeighbourHash::Never)
             .assign(&umis)
             .expect("assign should succeed");
@@ -7377,7 +7272,7 @@ mod tests {
         #[case] num_umis: usize,
         #[case] expected: bool,
     ) {
-        let assigner = AdjacencyUmiAssigner::new(1, 1, index_threshold);
+        let assigner = AdjacencyUmiAssigner::new(1, index_threshold);
         assert_eq!(assigner.uses_index(num_umis), expected);
     }
 
@@ -7387,10 +7282,11 @@ mod tests {
     #[case::edits_one(1)]
     #[case::edits_two(2)]
     fn test_never_suppresses_the_index_at_every_edit_distance(#[case] max_mismatches: u32) {
-        let adjacency = AdjacencyUmiAssigner::new(max_mismatches, 1, IndexThreshold::Never);
+        let adjacency = AdjacencyUmiAssigner::new(max_mismatches, IndexThreshold::Never);
         assert!(!adjacency.uses_index(1_000_000));
 
-        let paired = PairedUmiAssigner::new_with_threads(max_mismatches, 1, IndexThreshold::Never);
+        let paired =
+            PairedUmiAssigner::new_with_index_threshold(max_mismatches, IndexThreshold::Never);
         assert!(!paired.uses_index(1_000_000));
     }
 
@@ -7408,7 +7304,7 @@ mod tests {
         #[case] max_mismatches: u32,
         #[case] expected: bool,
     ) {
-        let assigner = AdjacencyUmiAssigner::new(max_mismatches, 1, 100);
+        let assigner = AdjacencyUmiAssigner::new(max_mismatches, 100);
         assert_eq!(assigner.uses_index(1_000), expected);
     }
 
@@ -7428,8 +7324,10 @@ mod tests {
         #[case] num_umis: usize,
         #[case] expected: bool,
     ) {
-        let assigner =
-            PairedUmiAssigner::new_with_threads(max_mismatches, 1, IndexThreshold::MinUmis(100));
+        let assigner = PairedUmiAssigner::new_with_index_threshold(
+            max_mismatches,
+            IndexThreshold::MinUmis(100),
+        );
         assert_eq!(assigner.uses_index(num_umis), expected);
     }
 }
