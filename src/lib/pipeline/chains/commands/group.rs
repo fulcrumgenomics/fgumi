@@ -19,7 +19,7 @@ use anyhow::Result;
 use crate::assigner::Strategy;
 use crate::commands::group::{
     GroupMetricsAccumulator, ParallelMinTemplates, assign_umi_groups_impl, build_grouping_metrics,
-    create_umi_assigner, should_use_parallel, write_metrics_for_chain,
+    create_umi_assigner, has_parallel_assigner, should_use_parallel, write_metrics_for_chain,
 };
 use crate::grouper::{ProcessedPositionGroup, build_templates_from_records};
 use crate::logging::OperationTimer;
@@ -38,6 +38,7 @@ use crate::pipeline::steps::types::DecompressedBlock;
 use crate::template::Template;
 use crate::template_filter::{TemplateFilterConfig, filter_template};
 use fgumi_metrics::TemplateFilterCounts;
+use fgumi_umi::AssignerPool;
 use fgumi_umi::IndexThreshold;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -157,6 +158,8 @@ pub(crate) fn build_group_process_step(
     allow_unmapped: bool,
     parallel_group_min_templates: Option<ParallelMinTemplates>,
     num_threads: usize,
+    // The run's one `--threads`-sized pool, shared by every batch's assigner.
+    assigner_pool: AssignerPool,
     filter_config: TemplateFilterConfig,
     accumulators: Arc<PerThreadAccumulator<GroupMetricsAccumulator>>,
     consensus_metrics: Option<Arc<crate::inline_metrics_collector::ConsensusMetricsCaptures>>,
@@ -190,25 +193,32 @@ pub(crate) fn build_group_process_step(
             let BatchedRawPositionGroups { batch_serial, groups } = item;
             let mut processed_batch: Vec<ProcessedPositionGroup> = Vec::with_capacity(groups.len());
 
-            // Uniform cases build one assigner for the whole batch and reuse it
-            // across every group (preserving the per-batch reuse):
-            // `--allow-unmapped` always goes parallel, and the no-threshold
-            // default always stays sequential. The per-group
-            // `--parallel-group-min-templates` threshold must decide per group
+            // Every strategy but a flagged `Paired` builds one assigner for the
+            // whole batch, on the run's shared pool, and reuses it across every
+            // group. `--allow-unmapped` / `--parallel-group-min-templates` route
+            // only `Paired`: with `--allow-unmapped` it builds one (parallel)
+            // batch assigner, while the per-group threshold must decide per group
             // (template counts vary), so it builds inside the loop below. See
             // `should_use_parallel` / `create_umi_assigner` in `commands::group`.
-            let batch_assigner: Option<Box<dyn crate::assigner::UmiAssigner>> =
-                if allow_unmapped || parallel_group_min_templates.is_none() {
-                    Some(create_umi_assigner(
-                        strategy,
-                        effective_edits,
-                        index_threshold,
-                        num_threads,
-                        allow_unmapped,
-                    ))
-                } else {
-                    None
-                };
+            let paired_flagged = has_parallel_assigner(strategy)
+                && (allow_unmapped || parallel_group_min_templates.is_some());
+            let batch_assigner: Option<Box<dyn crate::assigner::UmiAssigner>> = if !paired_flagged {
+                Some(strategy.new_assigner_with_pool(
+                    effective_edits,
+                    index_threshold,
+                    assigner_pool.clone(),
+                ))
+            } else if allow_unmapped {
+                Some(create_umi_assigner(
+                    strategy,
+                    effective_edits,
+                    index_threshold,
+                    num_threads,
+                    true,
+                ))
+            } else {
+                None
+            };
 
             for group in groups {
                 let census_start = assign_census.then(std::time::Instant::now);
@@ -239,9 +249,9 @@ pub(crate) fn build_group_process_step(
                     continue;
                 }
 
-                // Pick the assigner for this group: reuse the batch-wide one for
-                // the uniform cases, or build a per-group one when the threshold
-                // flag is set (the decision depends on this group's size).
+                // Pick the assigner for this group: reuse the batch-wide one, or
+                // build a per-group one for `Paired` under the threshold flag (the
+                // decision depends on this group's size).
                 let per_group_assigner;
                 let assigner: &dyn crate::assigner::UmiAssigner =
                     if let Some(batch) = &batch_assigner {
