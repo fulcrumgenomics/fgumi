@@ -2179,6 +2179,19 @@ fn test_dedup_missing_tc_fails_on_invalid_umi_passthrough() {
     "AAA",
     "3, 4 (use --min-umi-length to truncate UMIs to a common length)"
 )]
+// The length is the number of bases, dashes excluded: 5 and 6.
+#[case::edit_dash_vs_base(
+    "edit",
+    "ACGT-A",
+    "ACGTAA",
+    "5, 6 (use --min-umi-length to truncate UMIs to a common length)"
+)]
+#[case::adjacency_dash_vs_base(
+    "adjacency",
+    "ACGT-A",
+    "ACGTAA",
+    "5, 6 (use --min-umi-length to truncate UMIs to a common length)"
+)]
 #[case::paired("paired", "ACT-ACT", "ACT-AC", "5, 6")]
 fn test_dedup_mixed_umi_lengths_fails(
     #[case] strategy: &str,
@@ -3933,7 +3946,8 @@ fn test_dedup_warns_about_umis_too_long_to_correct(#[values("1", "4")] threads: 
         &["--threads", threads, "--strategy", "adjacency", "--edits", "1"],
     );
     let expected = "5 templates had a UMI longer than 32 bases (each half, for the paired \
-                    strategy). UMIs that long cannot be error-corrected, so each was grouped \
+                    strategy) or, for edit and adjacency without --min-umi-length, over 64 \
+                    characters. UMIs that long cannot be error-corrected, so each was grouped \
                     only with identical UMIs.";
     let warnings: Vec<&str> =
         stderr.lines().filter(|line| line.contains("cannot be error-corrected")).collect();

@@ -80,14 +80,25 @@ The molecular IDs produced have structure: `{base}/{A|B}`. For example, UMI pair
 
 The `edit`, `adjacency`, and `paired` strategies use the `--edits` parameter to control matching of non-identical UMIs.
 
-These strategies match UMIs through a 2-bit encoding that holds 32 bases, so they cannot
-error-correct a longer UMI (for `paired`, a UMI with a half over 32 bases). Such a UMI is grouped
-only with identical UMIs, and for `paired` it is not matched with its opposite strand. `group` and
-`dedup` end the run with a warning that counts the templates that had one.
+The `edit` and `adjacency` strategies only compare UMIs whose dashes are in the same places. UMIs
+whose dash-delimited segments differ in length, such as `ACGT-ACGT` and `ACGTA-CGT`, or `ACGTACGT`
+and `ACGT-ACGT`, are never grouped together, whatever `--edits` is. This is the rule of
+[fulcrumgenomics/fgbio#1185](https://github.com/fulcrumgenomics/fgbio/pull/1185), which is not in a
+released fgbio yet. The UMIs at one position must still have the same number of bases, or the
+command exits with an error; `--min-umi-length` removes dashes and compares bases only.
 
-> **Note:** `fgumi group` and fgbio's `GroupReadsByUmi` produce identical groupings but generally
-> assign different integer `MI` values to the same molecules. This is a known, expected
-> divergence — the `MI` integer is only a label for an equivalence class. See
+These strategies match UMIs through a 2-bit encoding that holds 32 bases, so they cannot
+error-correct a longer UMI (for `paired`, a UMI with a half over 32 bases; for `edit` and
+`adjacency` without `--min-umi-length`, also a UMI over 64 characters, dashes included). Such a
+UMI is grouped only with identical UMIs, and for `paired` it is not matched with its opposite
+strand. `group` and `dedup` end the run with a warning that counts the templates that had one.
+
+> **Note:** `fgumi group` and fgbio's `GroupReadsByUmi` produce identical groupings (for UMIs
+> that share one dash layout and are within the encoding limits above, which fgbio does not have;
+> released fgbio, 4.1.1 and earlier, also compares UMIs whose dashes fall in different places)
+> but generally assign different integer `MI` values to the same
+> molecules. This is a known, expected divergence — the `MI` integer is only a label for an
+> equivalence class. See
 > [Migration from fgbio → MI Tag Values](migration-from-fgbio.md#mi-tag-values) for why, and use
 > `fgumi compare bams --mode grouping` (not a raw `MI` diff) to check equivalence.
 

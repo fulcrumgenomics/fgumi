@@ -18,6 +18,7 @@ pub mod read_name;
 
 use anyhow::{Result, bail};
 use fgumi_dna::bitenc::BitEnc;
+use fgumi_umi::dash_layout::{DashLayout, encode_single_umi};
 use std::collections::BTreeMap;
 
 /// Prefix of the error `group` and `dedup` report when UMI assignment fails for a
@@ -126,7 +127,10 @@ fn is_bases_and_dashes(s: &str) -> bool {
 
 /// Whether the strategy can match `umi` only exactly because it is too long to encode:
 /// [`BitEnc::from_umi_str`], which the assigners match through, rejects it although it holds
-/// only bases and `-`, i.e. it has over [`BitEnc::MAX_BASES`] bases. For the paired strategy
+/// only bases and `-`, i.e. it has over [`BitEnc::MAX_BASES`] bases, or (edit and adjacency)
+/// it is over 64 characters, too long for a [`DashLayout`]. The UMIs are checked after
+/// `--min-umi-length` has removed their dashes, so the 64-character limit applies only without
+/// that option. For the paired strategy
 /// (`paired`), each half is checked after its orientation prefix (`aa:`, up to the last `:`,
 /// as the paired assigners strip it) is removed. UMIs with any other character are not
 /// counted: they cannot be encoded at any length.
@@ -144,7 +148,9 @@ fn is_too_long_to_correct(umi: &str, paired: bool) -> bool {
                 && (too_long(left) || too_long(right))
         })
     } else {
-        is_bases_and_dashes(umi) && too_long(umi)
+        // Edit and adjacency also cannot encode a UMI over 64 characters (too long for a
+        // `DashLayout`), whatever its base count.
+        is_bases_and_dashes(umi) && encode_single_umi(umi).is_none()
     }
 }
 
@@ -185,9 +191,11 @@ fn too_long_to_correct_message(count: u64) -> Option<String> {
     };
     Some(format!(
         "{templates} had a UMI longer than {} bases (each half, for the \
-         paired strategy). UMIs that long cannot be error-corrected, so each was grouped only \
-         with identical UMIs.",
-        BitEnc::MAX_BASES
+         paired strategy) or, for edit and adjacency without --min-umi-length, over {} \
+         characters. UMIs that long cannot be error-corrected, so each was grouped only with \
+         identical UMIs.",
+        BitEnc::MAX_BASES,
+        DashLayout::MAX_LEN
     ))
 }
 
@@ -508,6 +516,12 @@ mod tests {
     // The prefix ends at the last `:`, as the paired assigners strip it: 33 bases follow it.
     #[case::paired_half_33_after_inner_colon(format!("aa:ACGT:{}-bb:GGGG", a(33)), true, true)]
     #[case::paired_half_33_other_with_n(format!("aa:{}-bb:ACGN", a(33)), true, false)]
+    // Edit and adjacency also cannot encode a UMI over 64 characters (too long for a
+    // `DashLayout`), even with few bases; the paired assigners encode each half's bases, so total
+    // length does not count.
+    #[case::single_65_chars_4_bases(format!("ACGT{}", "-".repeat(61)), false, true)]
+    #[case::single_64_chars_4_bases(format!("ACGT{}", "-".repeat(60)), false, false)]
+    #[case::paired_over_64_chars_total(format!("aa:{}-bb:{}", a(31), a(31)), true, false)]
     fn test_is_too_long_to_correct(
         #[case] umi: String,
         #[case] paired: bool,
@@ -575,12 +589,31 @@ mod tests {
         assert_eq!(assignment.ids[0], assignment.ids[1], "both truncate to the same 30 bases");
     }
 
+    /// The 64-character limit applies only while dashes are kept: `--min-umi-length` removes
+    /// them, so a 65-character dashed UMI with 4 bases is error-corrected and not counted.
+    #[rstest]
+    #[case::without_min_umi_length(None, 1, false)]
+    #[case::with_min_umi_length(Some(4), 0, true)]
+    fn test_assign_umis_64_character_limit_only_with_dashes(
+        #[case] min_umi_length: Option<usize>,
+        #[case] too_long: u64,
+        #[case] grouped: bool,
+        #[values(TestAssigner::Edit(1), TestAssigner::ParallelAdjacency(1))] assigner: TestAssigner,
+    ) {
+        let umis = vec![format!("ACGT{}", "-".repeat(61)), "ACGA".to_string()];
+        let assignment = assign_umis(assigner.build().as_ref(), umis, min_umi_length);
+        let assignment = assignment.expect("assignment should succeed");
+        assert_eq!(assignment.too_long_to_correct, too_long);
+        assert_eq!(assignment.ids[0] == assignment.ids[1], grouped);
+    }
+
     #[rstest]
     #[case::none(0, None)]
     #[case::one(1, Some("1 template had"))]
     #[case::many(3, Some("3 templates had"))]
     fn test_too_long_to_correct_message(#[case] count: u64, #[case] expected: Option<&str>) {
-        let tail = " a UMI longer than 32 bases (each half, for the paired strategy). UMIs that \
+        let tail = " a UMI longer than 32 bases (each half, for the paired strategy) or, for \
+                    edit and adjacency without --min-umi-length, over 64 characters. UMIs that \
                     long cannot be error-corrected, so each was grouped only with identical UMIs.";
         assert_eq!(
             too_long_to_correct_message(count),
