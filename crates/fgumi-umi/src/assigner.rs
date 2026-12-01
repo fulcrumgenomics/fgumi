@@ -269,7 +269,7 @@ use crate::neighbour_hash::index_build_probe;
 use crate::neighbour_hash::{
     NeighbourIndex, discover_edges, discover_edges_chunked, neighbour_count,
 };
-use crate::pool::AssignerPool;
+use crate::pool::{AssignerPool, NeighbourRetention};
 use rayon::iter::Either;
 
 /// Minimum distinct UMIs before the `Edit` strategy builds its N-gram index.
@@ -635,8 +635,16 @@ pub(crate) fn parallel_discovery_pays(max_mismatches: u32, distinct: usize, len:
             .is_none_or(|probes| probes >= PAR_MIN_PROBES)
 }
 
-/// The most neighbour entries an adjacency position retains from a pooled neighbour-hash
-/// discovery: 2^24 = 16,777,216, 128 MiB of `usize` (up to twice that in list capacity).
+/// The most distinct-UMI slots the edit assigner reserves up front for a position, whatever its
+/// read count: 4,096 slots, about 100 KiB. Past it the map grows as distinct UMIs arrive.
+const EDIT_SEEN_INITIAL_CAPACITY: usize = 4096;
+
+/// The most neighbour entries retained by a shared pool's one admitted adjacency position:
+/// 2^24 = 16,777,216, 128 MiB of `usize` on 64-bit targets. With the pinned toolchain's minimum
+/// capacity of four and doubling growth, each nonempty list holds at most four times its length:
+/// at most 512 MiB of list capacity in total, plus 24 bytes per distinct UMI for list headers.
+/// The lease spans discovery and BFS; concurrent positions use on-demand lookup. The neighbour
+/// index, graph and temporary discovery chunks are separate allocations, not part of this cap.
 ///
 /// Past it the position drops its lists and looks each node's neighbours up as the BFS reaches
 /// it (see `AdjacencyUmiAssigner::neighbours`): the same ids, at most `U * N` more probes, on
@@ -682,7 +690,11 @@ fn sampled_entries_exceed(
 /// How the adjacency BFS finds a node's neighbour-hash candidates, ascending either way.
 enum AdjacencyNeighbours {
     /// Discovered up front on the pool: each node's neighbours the count rule can admit.
-    Lists(Vec<Vec<usize>>),
+    Lists {
+        lists: Vec<Vec<usize>>,
+        /// Dropped after `lists`, so another position cannot retain while they are live.
+        _retention: NeighbourRetention,
+    },
     /// Looked up when the node is dequeued.
     Probe(NeighbourIndex),
 }
@@ -1358,7 +1370,9 @@ impl Strategy {
     /// discovery" on [`AdjacencyUmiAssigner`]); it then looks each node's neighbours up on the
     /// calling thread. For example, at k=2 a position of two reads per UMI covering all
     /// 262,144 combinations of nine of 18 bases passes all four conditions, but is predicted
-    /// to pass the cap.
+    /// to pass the cap. It also uses on-demand lookup when another position sharing this pool
+    /// already retains lists: only one position may retain them at a time, and its admission
+    /// is held through the graph walk (see `NH_MAX_RETAINED_NEIGHBOURS` for the memory bound).
     ///
     /// Otherwise discovery runs on the calling thread. The pool runs it in chunks of UMIs and
     /// yields the edges in the sequential order, so molecule ids are the same either way; only
@@ -2138,7 +2152,7 @@ impl SimpleErrorUmiAssigner {
     /// layout happens only for UMIs of at most one base (too short to partition, and too
     /// few to pass `MERGE_DEFER_POINT`); the caller then resumes the paused incremental
     /// merge, exactly as below the crossover.
-    fn components_via_index(&self, distinct: &[(&Umi, BitEnc)]) -> Option<Vec<BTreeSet<Umi>>> {
+    fn components_via_index(&self, distinct: &[(&Umi, BitEnc)]) -> Option<Vec<usize>> {
         debug_assert!(
             has_uniform_dash_layout(distinct.iter().map(|(umi, enc)| (umi.as_bytes(), enc.len()))),
             "the edit index compares bases only, so it must only see one dash layout"
@@ -2155,7 +2169,7 @@ impl SimpleErrorUmiAssigner {
                 .into_iter()
                 .map(move |(j, _)| (i, j))
         });
-        Some(Self::components_from_edges(distinct, edges))
+        Some(Self::components_from_edges(distinct.len(), edges))
     }
 
     /// Build the components by neighbour-hash: every pair within `max_mismatches` comes from
@@ -2165,7 +2179,7 @@ impl SimpleErrorUmiAssigner {
     /// `discover_edges` needs distinct UMIs of one length. `assign` reaches here only for one
     /// dash layout of distinct upper-cased UMIs, so their encodings are distinct and share a
     /// base count, and base distance equals string distance (see `components_via_index`).
-    fn components_via_neighbour_hash(&self, distinct: &[(&Umi, BitEnc)]) -> Vec<BTreeSet<Umi>> {
+    fn components_via_neighbour_hash(&self, distinct: &[(&Umi, BitEnc)]) -> Vec<usize> {
         debug_assert!(
             has_uniform_dash_layout(distinct.iter().map(|(umi, enc)| (umi.as_bytes(), enc.len()))),
             "neighbour-hash compares bases only, so it must only see one dash layout"
@@ -2180,29 +2194,59 @@ impl SimpleErrorUmiAssigner {
             encoded.first().map_or(0, BitEnc::len),
         );
         Self::components_from_edges(
-            distinct,
+            distinct.len(),
             discover_edges_on(pool, &encoded, self.max_mismatches, None),
         )
     }
 
-    /// The connected components of `distinct` under `edges` (pairs of indices into
-    /// `distinct`), assembled by union-find; each component holds its UMIs' strings. The
-    /// components come back in no particular order: `assign` numbers them by smallest UMI.
+    /// The connected components of `n` distinct UMIs under `edges` (pairs of indices in
+    /// `0..n`), assembled by union-find: element `i` is the root index of UMI `i`'s
+    /// component, so two UMIs share a component exactly when they share a root. Roots are
+    /// arbitrary members; [`Self::number_components`] numbers them by smallest UMI.
     fn components_from_edges(
-        distinct: &[(&Umi, BitEnc)],
+        n: usize,
         edges: impl IntoIterator<Item = (usize, usize)>,
-    ) -> Vec<BTreeSet<Umi>> {
-        let mut components = UnionFind::new(distinct.len());
+    ) -> Vec<usize> {
+        let mut components = UnionFind::new(n);
         for (i, j) in edges {
             components.union(i, j);
         }
+        (0..n).map(|i| components.find(i)).collect()
+    }
 
-        let mut by_root: AHashMap<usize, BTreeSet<Umi>> =
-            AHashMap::with_hasher(crate::hashing::deterministic_state());
-        for (i, (umi, _)) in distinct.iter().enumerate() {
-            by_root.entry(components.find(i)).or_default().insert((*umi).clone());
+    /// The molecule of each distinct UMI, given each one's component root (from
+    /// [`Self::components_from_edges`]).
+    ///
+    /// Components are numbered from [`Self::next_id`] in the string order of their smallest
+    /// UMI, exactly as `assign` numbers its string sets: walking the distinct UMIs in string
+    /// order, a component's first member met is its smallest. The strings are compared once,
+    /// in one sort of indices, rather than cloned into per-component sets.
+    fn number_components(&self, distinct: &[(&Umi, BitEnc)], roots: &[usize]) -> Vec<MoleculeId> {
+        debug_assert_eq!(distinct.len(), roots.len());
+        // Sort on each UMI's first eight bytes, big-endian and zero-padded, held inline so most
+        // comparisons touch no string; equal prefixes fall back to the whole string. UMIs hold
+        // no NUL byte, so the padded prefixes order exactly as the strings do, and distinct
+        // strings never tie, so an unstable sort gives the one string order.
+        let mut by_umi: Vec<(u64, usize)> = distinct
+            .iter()
+            .enumerate()
+            .map(|(i, (umi, _))| {
+                let mut prefix = [0_u8; 8];
+                let bytes = umi.as_bytes();
+                let n = bytes.len().min(8);
+                prefix[..n].copy_from_slice(&bytes[..n]);
+                (u64::from_be_bytes(prefix), i)
+            })
+            .collect();
+        by_umi.sort_unstable_by(|&(pa, a), &(pb, b)| {
+            pa.cmp(&pb).then_with(|| distinct[a].0.cmp(distinct[b].0))
+        });
+
+        let mut root_id: Vec<Option<MoleculeId>> = vec![None; distinct.len()];
+        for &(_, i) in &by_umi {
+            root_id[roots[i]].get_or_insert_with(|| MoleculeId::Single(self.next_id()));
         }
-        by_root.into_values().collect()
+        roots.iter().map(|&root| root_id[root].expect("every root is numbered")).collect()
     }
 
     /// Generate the next unique molecule ID
@@ -2304,8 +2348,16 @@ impl UmiAssigner for SimpleErrorUmiAssigner {
         let can_defer =
             Self::indexes_at_edit_distance(self.max_mismatches) || self.neighbour_hash_possible();
         let mut distinct: Vec<(&Umi, BitEnc)> = Vec::new();
-        let mut seen: std::collections::HashSet<&str> =
-            std::collections::HashSet::with_capacity(upper_umis.len());
+        // Each distinct valid UMI's index in first-seen order (its index in `distinct` when
+        // `can_defer`), so that a rebuilt group's components are numbered by index, not by
+        // string. Invalid UMIs are never keys. Only looked up, never iterated, so neither the
+        // hasher nor the capacity can change any id. The reservation is capped because reads
+        // can far outnumber distinct UMIs (a deep position of one UMI would otherwise reserve
+        // a bucket per read); the map grows as distinct UMIs arrive.
+        let mut seen: AHashMap<&str, u32> = AHashMap::with_capacity_and_hasher(
+            upper_umis.len().min(EDIT_SEEN_INITIAL_CAPACITY),
+            crate::hashing::deterministic_state(),
+        );
         let mut umi_sets: Vec<BTreeSet<Umi>> = Vec::new();
         let mut deferred = false;
 
@@ -2322,7 +2374,8 @@ impl UmiAssigner for SimpleErrorUmiAssigner {
             };
 
             // Skip duplicate UMIs - they're already in a set
-            if !seen.insert(umi.as_str()) {
+            let next = u32::try_from(seen.len()).expect("fewer than u32::MAX distinct UMIs");
+            if *seen.entry(umi.as_str()).or_insert(next) != next {
                 continue;
             }
 
@@ -2356,7 +2409,8 @@ impl UmiAssigner for SimpleErrorUmiAssigner {
             // paused merge covered at most `MERGE_DEFER_POINT` UMIs, so discarding it
             // and rebuilding every component is cheap relative to the position being
             // grouped. Neighbour-hash is preferred to the index. Either way the
-            // components are numbered below by their smallest UMI, so the ids do not
+            // components are numbered by their smallest UMI (by index in
+            // `number_components`, by string set below otherwise), so the ids do not
             // depend on which method found them.
             //
             // One dash layout means one base count, so the first UMI's is everyone's.
@@ -2369,20 +2423,29 @@ impl UmiAssigner for SimpleErrorUmiAssigner {
                 None
             };
 
-            if let Some(components) = rebuilt {
-                umi_sets = components;
-            } else {
-                // Neither neighbour-hash nor the index was chosen (below both
-                // gates), or the index declined the input (UMIs too short to
-                // partition, which in one dash layout cannot outnumber
-                // `MERGE_DEFER_POINT`, so in practice never). Either way, resume the
-                // merge for the UMIs set aside while counting. The set-merge is
-                // incremental and order-independent, so this costs exactly what
-                // it would have cost had it never paused -- no work is repeated,
-                // and in particular the already-merged prefix is not rebuilt.
-                for (umi, _) in &distinct[MERGE_DEFER_POINT..] {
-                    Self::merge_umi_into_sets(umi, self.max_mismatches, &mut umi_sets);
-                }
+            if let Some(roots) = rebuilt {
+                // Number the rebuilt components by index, then resolve each input position
+                // through its UMI's distinct index; `distinct` holds every distinct valid UMI
+                // here, in first-seen order, so `seen`'s index addresses it directly. An
+                // invalid UMI is not in `seen` and falls back to the invalid ids.
+                let ids = self.number_components(&distinct, &roots);
+                return Ok(assign_with_invalid_fallback(
+                    &upper_umis,
+                    |_, umi| seen.get(umi).map(|&d| ids[d as usize]),
+                    || MoleculeId::Single(self.next_id()),
+                ));
+            }
+
+            // Neither neighbour-hash nor the index was chosen (below both
+            // gates), or the index declined the input (UMIs too short to
+            // partition, which in one dash layout cannot outnumber
+            // `MERGE_DEFER_POINT`, so in practice never). Either way, resume the
+            // merge for the UMIs set aside while counting. The set-merge is
+            // incremental and order-independent, so this costs exactly what
+            // it would have cost had it never paused -- no work is repeated,
+            // and in particular the already-merged prefix is not rebuilt.
+            for (umi, _) in &distinct[MERGE_DEFER_POINT..] {
+                Self::merge_umi_into_sets(umi, self.max_mismatches, &mut umi_sets);
             }
         }
 
@@ -2479,10 +2542,14 @@ struct Node {
 /// [`Strategy::new_assigner_with_pool`] for when. Molecule ids are the same either way.
 ///
 /// A pooled discovery keeps each node's admissible neighbours for the BFS, at most 2^24
-/// entries per position; a sequential one, or a pooled one past that cap, looks each node's
-/// neighbours up when the BFS reaches it and keeps no edges. When a sample of nodes predicts
-/// the cap would be passed, the pooled discovery is skipped (and the pool not built) for that
-/// on-demand lookup from the start.
+/// entries across every position sharing the pool. Only one position may retain lists at a
+/// time; a competing position uses on-demand lookup without waiting. Its admission lasts until
+/// the BFS drops the lists. On 64-bit targets, their capacity is at most 512 MiB plus 24 bytes
+/// per distinct UMI in that position for list headers (see `NH_MAX_RETAINED_NEIGHBOURS`).
+/// A sequential discovery, or a pooled one past the entry cap, looks each node's neighbours up
+/// when the BFS reaches it and keeps no edges. When a sample of nodes predicts the cap would
+/// be passed, the pooled discovery is skipped (and the pool not built) for that on-demand
+/// lookup from the start.
 ///
 /// # Thread Safety
 ///
@@ -2634,7 +2701,8 @@ impl AdjacencyUmiAssigner {
     /// the edges arrive in the same `(i, j)` order at any thread count, so the cap trips at the
     /// same edge whatever the pool's size. When a sample predicts the cap would trip
     /// ([`sampled_entries_exceed`]), the discovery is skipped and the lookup is on demand from
-    /// the start.
+    /// the start. A shared retention permit admits only one position at a time and stays with
+    /// the returned lists through BFS; a busy pool uses on-demand lookup without waiting.
     ///
     /// Either way a node's candidates are its within-`max_mismatches` neighbours ascending,
     /// which the BFS filters as it would the scan's range, so molecule ids do not change.
@@ -2655,6 +2723,8 @@ impl AdjacencyUmiAssigner {
             && !self.predicts_retained_overflow(umi_counts, || {
                 index.insert(NeighbourIndex::new(&encoded, self.max_mismatches))
             })
+            && let Some(retention) =
+                self.discovery.pool.as_ref().and_then(AssignerPool::try_retain_neighbours)
             && let Some(pool) = self.discovery.pool_for(self.max_mismatches, encoded.len(), len)
             && let Some(lists) = self.retained_lists(
                 Some(pool),
@@ -2667,7 +2737,7 @@ impl AdjacencyUmiAssigner {
         {
             #[cfg(test)]
             neighbour_form_probe::record(true);
-            return AdjacencyNeighbours::Lists(lists);
+            return AdjacencyNeighbours::Lists { lists, _retention: retention };
         }
         #[cfg(test)]
         neighbour_form_probe::record(false);
@@ -2914,7 +2984,7 @@ impl AdjacencyUmiAssigner {
                         // admits sits at or after `search_from` (counts descend), so the
                         // count filter alone restricts to the scan's range.
                         let candidates = match neighbours {
-                            AdjacencyNeighbours::Lists(lists) => &lists[idx],
+                            AdjacencyNeighbours::Lists { lists, .. } => &lists[idx],
                             AdjacencyNeighbours::Probe(index) => {
                                 index.neighbours_of(parent_enc, &mut probed);
                                 &probed
@@ -4457,6 +4527,68 @@ mod tests {
         );
     }
 
+    /// A rebuilt group (neighbour-hash or the index, past `MERGE_DEFER_POINT`) numbers its
+    /// components by index into the distinct UMIs; the ids, and the order they are handed out
+    /// in, must equal the string-keyed set-merge's, including the ids minted afterwards for
+    /// invalid UMIs. The reference never defers: `IndexThreshold::Never` with
+    /// `NeighbourHash::Never` merges every UMI (at one mismatch it pauses and resumes).
+    #[rstest]
+    #[case::neighbour_hash_k1(1, IndexThreshold::Never, NeighbourHash::Always, false, (1, 0))]
+    #[case::neighbour_hash_k2(2, IndexThreshold::Never, NeighbourHash::Always, false, (1, 0))]
+    #[case::index_k1(1, IndexThreshold::Always, NeighbourHash::Never, false, (0, 1))]
+    #[case::neighbour_hash_k2_invalid_mixed_case(
+        2,
+        IndexThreshold::Never,
+        NeighbourHash::Always,
+        true,
+        (1, 0)
+    )]
+    #[case::index_k1_invalid_mixed_case(
+        1,
+        IndexThreshold::Always,
+        NeighbourHash::Never,
+        true,
+        (0, 1)
+    )]
+    fn test_edit_rebuilt_ids_match_merge_path(
+        #[case] edits: u32,
+        #[case] index_threshold: IndexThreshold,
+        #[case] policy: NeighbourHash,
+        #[case] invalid_and_mixed_case: bool,
+        #[case] expected_probes: (usize, usize),
+    ) {
+        let mut umis = umis_with_distinct(MERGE_DEFER_POINT * 5, 8, 0x1D5 ^ u64::from(edits));
+        if invalid_and_mixed_case {
+            // Lower-case every third UMI (its upper-case copy stays), then make every seventh
+            // non-encodable, in either case, so invalid strings collapse case-insensitively.
+            for umi in umis.iter_mut().step_by(3) {
+                umi.make_ascii_lowercase();
+            }
+            for (i, umi) in umis.iter_mut().enumerate().step_by(7) {
+                umi.replace_range(0..1, if i % 2 == 0 { "N" } else { "n" });
+            }
+        }
+
+        let reference =
+            SimpleErrorUmiAssigner::new_with_index_threshold(edits, IndexThreshold::Never)
+                .with_neighbour_hash(NeighbourHash::Never)
+                .assign(&umis)
+                .expect("assign should succeed");
+
+        neighbour_hash_probe::take();
+        index_probe::take();
+        let rebuilt = SimpleErrorUmiAssigner::new_with_index_threshold(edits, index_threshold)
+            .with_neighbour_hash(policy)
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(
+            (neighbour_hash_probe::take(), index_probe::take()),
+            expected_probes,
+            "the case must reach its rebuild path"
+        );
+        assert_eq!(rebuilt, reference);
+    }
+
     /// The neighbour-hash gate written out for the parity tests' expected probe counts,
     /// with literal constants, independently of [`NeighbourHash::chooses`]:
     ///
@@ -5333,40 +5465,112 @@ mod tests {
         }
     }
 
-    /// One pool shared by four threads assigning concurrently, each with its own assigner and
-    /// its own pool of UMIs: every result equals that pool's sequential result. A barrier
-    /// releases the threads together, so their first uses of the pool overlap.
+    /// Runs jobs together, retaining every result until all workers have finished.
+    fn concurrent_test_workers<I, F, T>(jobs: I) -> Vec<T>
+    where
+        I: IntoIterator<Item = F>,
+        F: FnOnce() -> T + Send,
+        T: Send,
+    {
+        std::thread::scope(|scope| {
+            // These senders must drop inside the scope on a spawn panic, before it joins workers.
+            let mut starts = Vec::new();
+            let handles: Vec<_> = jobs
+                .into_iter()
+                .map(|job| {
+                    let (start, started) = std::sync::mpsc::channel();
+                    starts.push(start);
+                    scope.spawn(move || started.recv().ok().map(|()| job()))
+                })
+                .collect();
+            for start in starts {
+                start.send(()).expect("worker should wait for the start gate");
+            }
+            // Completed threads own their results; collecting keeps them live through every join.
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                        .expect("all workers were started")
+                })
+                .collect()
+        })
+    }
+
+    /// Launch and discovery panics must fail rather than strand a sibling worker.
     #[rstest]
+    #[case::launch_second_worker(Some(1), None, 0)]
+    #[case::first_discovery(None, Some(0), 1)]
+    #[case::second_discovery(None, Some(1), 1)]
+    fn test_concurrent_test_workers_panics_do_not_hang(
+        adjacency_retention_counts: Vec<(BitEnc, usize, usize)>,
+        #[case] launch_panic: Option<usize>,
+        #[case] discovery_panic: Option<usize>,
+        #[case] expected_discoveries: usize,
+    ) {
+        let (finished, completion) = std::sync::mpsc::channel();
+        // Do not scope this watchdog thread: a regression must fail on timeout, not join a hang.
+        let worker = std::thread::spawn(move || {
+            let completed = std::sync::atomic::AtomicUsize::new(0);
+            let pool = AssignerPool::new(2);
+            let counts = &adjacency_retention_counts;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                concurrent_test_workers((0..2).map(|i| {
+                    // Unwind between successful spawns, just as a failing Scope::spawn does.
+                    assert_ne!(launch_panic, Some(i), "injected launch panic");
+                    let completed = &completed;
+                    let pool = pool.clone();
+                    move || {
+                        let assigner = AdjacencyUmiAssigner::new(2, DEFAULT_INDEX_THRESHOLD)
+                            .with_parallel_discovery(ParallelDiscovery::Always)
+                            .with_pool(pool);
+                        assert_ne!(discovery_panic, Some(i), "injected discovery panic");
+                        let neighbours = assigner.neighbours(counts);
+                        completed.fetch_add(1, Ordering::Relaxed);
+                        neighbours
+                    }
+                }))
+            }));
+            finished.send((result.is_err(), completed.load(Ordering::Relaxed))).unwrap();
+        });
+        let outcome = completion
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a launch or discovery panic stranded a worker");
+        worker.join().unwrap();
+        assert_eq!(outcome, (true, expected_discoveries));
+    }
+
+    /// One pool shared by four threads assigning concurrently, each with its own assigner and
+    /// its own pool of UMIs: every result equals that pool's sequential result. A start gate
+    /// releases the threads together. Adjacency may use on-demand lookup under retention
+    /// contention; at least one discovery is pooled, and edit pools all four.
+    #[rstest]
+    #[case::edit(crate::assigner::Strategy::Edit, 4..=4)]
+    #[case::adjacency(crate::assigner::Strategy::Adjacency, 1..=4)]
     fn test_shared_pool_concurrent_assign(
-        #[values(crate::assigner::Strategy::Edit, crate::assigner::Strategy::Adjacency)]
-        strategy: super::Strategy,
+        #[case] strategy: super::Strategy,
+        #[case] expected_parallel: std::ops::RangeInclusive<usize>,
     ) {
         const THREADS: usize = 4;
         let pool = AssignerPool::new(4);
         let inputs: Vec<Vec<Umi>> =
             (0..THREADS as u64).map(|i| umis_with_distinct(500, 12, 0x5EED ^ (i << 8))).collect();
-        let barrier = std::sync::Barrier::new(THREADS);
-        let results: Vec<(Vec<MoleculeId>, usize)> = std::thread::scope(|s| {
-            let handles: Vec<_> = inputs
-                .iter()
-                .map(|umis| {
-                    let pool = pool.clone();
-                    let barrier = &barrier;
-                    s.spawn(move || {
-                        let assigner =
-                            pooled_assigner(strategy, 2, Some(pool), ParallelDiscovery::Always);
-                        parallel_probe::take();
-                        barrier.wait();
-                        let ids = assigner.assign(umis).expect("assign should succeed");
-                        (ids, parallel_probe::take())
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().expect("thread panicked")).collect()
-        });
+        let results = concurrent_test_workers(inputs.iter().map(|umis| {
+            let pool = pool.clone();
+            move || {
+                let assigner = pooled_assigner(strategy, 2, Some(pool), ParallelDiscovery::Always);
+                parallel_probe::take();
+                let ids = assigner.assign(umis).expect("assign should succeed");
+                (ids, parallel_probe::take())
+            }
+        }));
         assert!(pool.is_built());
+        let parallel_runs = results.iter().map(|(_, parallel)| parallel).sum();
+        assert!(expected_parallel.contains(&parallel_runs), "pooled discoveries: {parallel_runs}");
         for (umis, (ids, parallel)) in inputs.iter().zip(results) {
-            assert_eq!(parallel, 1, "each assign runs one parallel discovery");
+            assert!(parallel <= 1, "each position runs at most one parallel discovery");
             assert_eq!(ids, sequential_ids(strategy, 2, umis));
         }
     }
@@ -5572,6 +5776,85 @@ mod tests {
         assert_eq!(ids, scan, "every form must give the scan's ids");
     }
 
+    /// Three linked UMIs and one separate root, used to compare retention and on-demand lookup.
+    #[rstest::fixture]
+    fn adjacency_retention_counts() -> Vec<(BitEnc, usize, usize)> {
+        ["AAAA", "AAAC", "AACC", "GGGG"]
+            .iter()
+            .enumerate()
+            .map(|(i, umi)| (BitEnc::from_umi_str(umi).unwrap(), 1, i))
+            .collect()
+    }
+
+    /// Concurrent positions sharing a pool keep only one live set of retained adjacency lists.
+    /// The lease must outlive discovery and be released when the BFS's neighbour data is dropped.
+    #[rstest]
+    #[case::two_threads(2)]
+    #[case::four_threads(4)]
+    fn test_adjacency_shared_pool_limits_live_retention(
+        adjacency_retention_counts: Vec<(BitEnc, usize, usize)>,
+        #[case] threads: usize,
+    ) {
+        let pool = AssignerPool::new(threads);
+        let counts = adjacency_retention_counts;
+        let neighbours = concurrent_test_workers((0..2).map(|_| {
+            let pool = pool.clone();
+            let counts = &counts;
+            move || {
+                let assigner = AdjacencyUmiAssigner::new(2, DEFAULT_INDEX_THRESHOLD)
+                    .with_parallel_discovery(ParallelDiscovery::Always)
+                    .with_pool(pool);
+                assigner.neighbours(counts)
+            }
+        }));
+        let retained = neighbours
+            .iter()
+            .filter(|neighbours| matches!(neighbours, AdjacencyNeighbours::Lists { .. }))
+            .count();
+        assert_eq!(retained, 1, "only one live position may retain adjacency lists");
+        drop(neighbours);
+        let assigner = AdjacencyUmiAssigner::new(2, DEFAULT_INDEX_THRESHOLD)
+            .with_parallel_discovery(ParallelDiscovery::Always)
+            .with_pool(pool);
+        assert!(matches!(assigner.neighbours(&counts), AdjacencyNeighbours::Lists { .. }));
+    }
+
+    /// A competing position uses complete on-demand candidates, and a discarded discovery
+    /// releases its admission so a subsequent position can retain its lists.
+    #[rstest]
+    #[case::live_lists(usize::MAX, true, (0, 1))]
+    #[case::discarded_lists(0, false, (1, 0))]
+    fn test_adjacency_retention_admission_preserves_ids(
+        adjacency_retention_counts: Vec<(BitEnc, usize, usize)>,
+        #[case] cap: usize,
+        #[case] holds_retention: bool,
+        #[case] expected_form: (usize, usize),
+    ) {
+        let pool = AssignerPool::new(2);
+        let counts = adjacency_retention_counts;
+        let holder = AdjacencyUmiAssigner::new(2, DEFAULT_INDEX_THRESHOLD)
+            .with_parallel_discovery(ParallelDiscovery::Always)
+            .with_retained_neighbour_cap(cap)
+            .without_retained_prediction()
+            .with_pool(pool.clone());
+        let neighbours = holder.neighbours(&counts);
+        assert_eq!(matches!(neighbours, AdjacencyNeighbours::Lists { .. }), holds_retention);
+        neighbour_form_probe::take();
+        let umis: Vec<_> = ["AAAA", "AAAC", "AACC", "GGGG"].map(String::from).into();
+        let assigner = AdjacencyUmiAssigner::new(2, DEFAULT_INDEX_THRESHOLD)
+            .with_neighbour_hash(NeighbourHash::Always)
+            .with_parallel_discovery(ParallelDiscovery::Always)
+            .with_pool(pool.clone());
+        let ids = assigner.assign(&umis).unwrap();
+        assert_eq!(ids, sequential_ids(super::Strategy::Adjacency, 2, &umis));
+        assert_eq!(neighbour_form_probe::take(), expected_form);
+        drop(neighbours);
+        let assigner = AdjacencyUmiAssigner::new(2, DEFAULT_INDEX_THRESHOLD)
+            .with_parallel_discovery(ParallelDiscovery::Always)
+            .with_pool(pool);
+        assert!(matches!(assigner.neighbours(&counts), AdjacencyNeighbours::Lists { .. }));
+    }
+
     /// A pool whose build fails falls back to sequential discovery: same ids, no parallel run.
     /// The retained handle shows the assigner did try to build the pool, and the neighbour-hash
     /// probe that discovery still ran by neighbour-hash.
@@ -5591,6 +5874,7 @@ mod tests {
         assert_eq!(neighbour_hash_probe::take(), 1, "discovery runs by neighbour-hash");
         assert_eq!(parallel_probe::take(), 0, "a failed build must not run in parallel");
         assert_eq!(ids, sequential_ids(strategy, 2, &umis));
+        assert!(pool.try_retain_neighbours().is_some(), "a failed build must return admission");
     }
 
     /// The adjacency strategy's neighbour-hash gate under `Auto`, at the default index
