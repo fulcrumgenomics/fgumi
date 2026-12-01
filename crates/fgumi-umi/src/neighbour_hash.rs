@@ -4,6 +4,8 @@
 //! Hamming distance `k` and probes a hash map of the observed UMIs. This costs
 //! `n * neighbour_count(len, k)` probes rather than `n^2` distance computations.
 
+use std::borrow::Cow;
+
 use ahash::AHashMap;
 use fgumi_dna::BitEnc;
 use rayon::prelude::*;
@@ -108,6 +110,8 @@ fn edges_for(
 /// and 0.85. The map is only ever read with `get`, never iterated, so its capacity cannot
 /// change any edge.
 fn build_index(umis: &[BitEnc]) -> AHashMap<BitEnc, usize> {
+    #[cfg(test)]
+    index_build_probe::record();
     let mut index = AHashMap::with_capacity_and_hasher(
         umis.len().saturating_mul(2),
         crate::hashing::deterministic_state(),
@@ -117,6 +121,69 @@ fn build_index(umis: &[BitEnc]) -> AHashMap<BitEnc, usize> {
     }
     debug_assert_eq!(index.len(), umis.len(), "neighbour-hash needs distinct UMIs");
     index
+}
+
+/// The observed UMIs, indexed for one UMI's neighbour lookup at a time: the on-demand form of
+/// [`discover_edges`], for a caller that needs each UMI's neighbours once and should not hold
+/// every edge at once.
+pub(crate) struct NeighbourIndex {
+    index: AHashMap<BitEnc, usize>,
+    max_mismatches: u32,
+}
+
+impl NeighbourIndex {
+    /// Index `umis`, which must be distinct and of one length (checked in debug builds), as for
+    /// [`discover_edges`].
+    pub(crate) fn new(umis: &[BitEnc], max_mismatches: u32) -> Self {
+        debug_assert_one_length(umis);
+        Self { index: build_index(umis), max_mismatches }
+    }
+
+    /// Replace `out` with the indices of every indexed UMI within `1..=max_mismatches` of `umi`,
+    /// ascending. Distance 0 is never reported, so an indexed `umi` is not its own neighbour;
+    /// each index appears once, because distinct sequences map to distinct indices.
+    pub(crate) fn neighbours_of(&self, umi: &BitEnc, out: &mut Vec<usize>) {
+        out.clear();
+        for_each_neighbour(umi, self.max_mismatches, |nb| {
+            if let Some(&j) = self.index.get(&nb) {
+                out.push(j);
+            }
+        });
+        out.sort_unstable();
+    }
+
+    /// [`discover_edges_chunked`] over `umis`, the UMIs this index was built from, reusing the
+    /// index rather than building a second one: the identical sequence.
+    pub(crate) fn discover_edges_chunked<'a>(
+        &'a self,
+        pool: &'a rayon::ThreadPool,
+        umis: &'a [BitEnc],
+        chunk_umis: usize,
+    ) -> impl Iterator<Item = (usize, usize)> + 'a {
+        debug_assert_eq!(self.index.len(), umis.len(), "the index must be over `umis`");
+        chunked_edges(pool, umis, Cow::Borrowed(&self.index), self.max_mismatches, chunk_umis)
+    }
+}
+
+/// Counts [`build_index`] calls on the calling thread, so tests can check that a position
+/// builds its index once. Compiled only for tests.
+#[cfg(test)]
+pub(crate) mod index_build_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BUILDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Record one index build on this thread.
+    pub(crate) fn record() {
+        BUILDS.with(|builds| builds.set(builds.get() + 1));
+    }
+
+    /// The index builds recorded on this thread since the last call, resetting the count.
+    pub(crate) fn take() -> usize {
+        BUILDS.with(|builds| builds.replace(0))
+    }
 }
 
 /// Check, in debug builds, that every UMI has one length.
@@ -162,6 +229,56 @@ pub fn discover_edges_par(umis: &[BitEnc], max_mismatches: u32) -> Vec<(usize, u
         .enumerate()
         .flat_map_iter(|(i, u)| edges_for(i, umis.len(), u, &index, max_mismatches))
         .collect()
+}
+
+/// [`discover_edges`] run on `pool` one chunk of `chunk_umis` UMIs at a time: every pair of
+/// `umis` within `max_mismatches`, as `(i, j)` with `i < j`, in `(i, j)` order; the identical
+/// sequence.
+///
+/// Each chunk is the UMIs `i` in `[start, start + chunk_umis)`; its edges (every pair whose
+/// lower index lies in the chunk) are found in parallel on `pool` and collected in `i` order,
+/// then yielded before the next chunk is discovered. Chunks run in ascending `start`, so the
+/// concatenation is `discover_edges`' order. Only one chunk's edges are held at a time: at
+/// most `chunk_umis * neighbour_count(L, k)` pairs, since each probe finds at most one. The
+/// collect is unindexed, so while a chunk is assembled rayon holds its per-task `Vec`s beside
+/// the reserved result, about twice the chunk's edges at the peak. The index over every UMI
+/// is built once, on the calling thread; [`NeighbourIndex::discover_edges_chunked`] reuses an
+/// existing one instead.
+///
+/// `umis` must be distinct and of one length, as for [`discover_edges`]. A `chunk_umis` of 0
+/// is treated as 1.
+pub(crate) fn discover_edges_chunked<'a>(
+    pool: &'a rayon::ThreadPool,
+    umis: &'a [BitEnc],
+    max_mismatches: u32,
+    chunk_umis: usize,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    debug_assert_one_length(umis);
+    chunked_edges(pool, umis, Cow::Owned(build_index(umis)), max_mismatches, chunk_umis)
+}
+
+/// The body of [`discover_edges_chunked`] over `index`, the index of `umis`, owned or borrowed.
+fn chunked_edges<'a>(
+    pool: &'a rayon::ThreadPool,
+    umis: &'a [BitEnc],
+    index: Cow<'a, AHashMap<BitEnc, usize>>,
+    max_mismatches: u32,
+    chunk_umis: usize,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let chunk_umis = chunk_umis.max(1);
+    (0..umis.len()).step_by(chunk_umis).flat_map(move |start| {
+        let chunk = &umis[start..umis.len().min(start + chunk_umis)];
+        let index = index.as_ref();
+        pool.install(|| {
+            chunk
+                .par_iter()
+                .enumerate()
+                .flat_map_iter(|(offset, u)| {
+                    edges_for(start + offset, umis.len(), u, index, max_mismatches)
+                })
+                .collect::<Vec<_>>()
+        })
+    })
 }
 
 /// Every `(q, t)` where `targets[t]` is within Hamming distance `1..=max_mismatches` of
@@ -318,6 +435,19 @@ mod tests {
             umis.iter().map(|s| BitEnc::from_bytes(s.as_bytes()).unwrap()).collect();
         assert_eq!(discover_edges(&umis, k).collect::<Vec<_>>(), expected);
         assert_eq!(discover_edges_par(&umis, k), expected);
+        for chunk_umis in [0, 1, 2, umis.len().max(1)] {
+            let chunked: Vec<_> =
+                discover_edges_chunked(test_pool(), &umis, k, chunk_umis).collect();
+            assert_eq!(chunked, expected, "chunk_umis = {chunk_umis}");
+        }
+    }
+
+    /// One 4-thread pool shared by the chunked discovery tests.
+    fn test_pool() -> &'static rayon::ThreadPool {
+        static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new().num_threads(4).build().expect("pool builds")
+        })
     }
 
     #[rstest]
@@ -349,6 +479,28 @@ mod tests {
     }
 
     proptest! {
+        /// [`NeighbourIndex::neighbours_of`] gives every UMI exactly the ascending neighbours
+        /// [`discover_edges`] gives it, lower and higher.
+        #[test]
+        fn prop_neighbours_of_matches_discover_edges((umis, k) in pool()) {
+            let mut expected = vec![Vec::new(); umis.len()];
+            for (i, j) in discover_edges(&umis, k) {
+                expected[i].push(j);
+                expected[j].push(i);
+            }
+            for list in &mut expected {
+                list.sort_unstable();
+            }
+            let index = NeighbourIndex::new(&umis, k);
+            let mut got = vec![7];
+            for (i, umi) in umis.iter().enumerate() {
+                index.neighbours_of(umi, &mut got);
+                prop_assert_eq!(&got, &expected[i]);
+            }
+        }
+    }
+
+    proptest! {
         #[test]
         fn prop_discover_edges_matches_pairwise((umis, k) in pool()) {
             let mut expected = Vec::new();
@@ -365,6 +517,15 @@ mod tests {
         #[test]
         fn prop_par_matches_seq((umis, k) in pool()) {
             prop_assert_eq!(discover_edges_par(&umis, k), discover_edges(&umis, k).collect::<Vec<_>>());
+        }
+
+        /// Chunked pooled discovery yields `discover_edges`' exact sequence at any chunk size,
+        /// including chunks of one UMI and chunks larger than the input.
+        #[test]
+        fn prop_chunked_matches_seq((umis, k) in pool(), chunk_umis in 0usize..250) {
+            let chunked: Vec<_> =
+                discover_edges_chunked(test_pool(), &umis, k, chunk_umis).collect();
+            prop_assert_eq!(chunked, discover_edges(&umis, k).collect::<Vec<_>>());
         }
 
         #[test]
