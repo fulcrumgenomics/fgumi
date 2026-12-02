@@ -6,7 +6,8 @@
 /// template) to the pool, and how many molecules it makes.
 ///
 /// The thread-count identity tests size their input with this rather than by hand: it runs
-/// the real neighbour-hash gate and the `PAR_MIN_PROBES` routing gate on the exact UMI list
+/// the real neighbour-hash gate and the `PAR_MIN_PROBES` routing gate (and, for paired
+/// positions, `PAR_MIN_SCAN_PAIRS`) on the exact UMI list
 /// `group` and `dedup` hand the assigner, so a shape that stops reaching the pool fails the
 /// test's own assertion instead of passing vacuously. For `Strategy::Paired`, each `A-B` UMI
 /// is handed over as the orientation-prefixed key `group` builds for a read whose R1 is
