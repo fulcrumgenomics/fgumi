@@ -1600,7 +1600,7 @@ mod tests {
     /// position of 10,000 distinct UMIs at `--threads 4` and `--edits 1` (identity: 0): edit and
     /// adjacency get 12-base UMIs (the gate picks neighbour-hash above 9,216 distinct, and
     /// `10,000 * 36 = 360,000` probes reach 2^18), paired gets `6+6` keys, all singletons, so
-    /// the count-gated scan visits about `U^2 = 10^8` pairs, above `5 * 36 * U = 1.8 * 10^6`,
+    /// the count-gated scan visits about `U^2 = 10^8` pairs, above `1 * 36 * U = 3.6 * 10^5`,
     /// with the same 360,000 probes. So the run's pool is built for every strategy but
     /// identity, which never enumerates.
     #[rstest]

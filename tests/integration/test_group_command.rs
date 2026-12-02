@@ -1523,9 +1523,10 @@ fn create_unmapped_umi_bam(path: &std::path::Path, families: &[(String, usize)])
 /// it now builds the sequential one on the shared pool. With 2,000 centres (about 10,000
 /// distinct keys of 12 stripped bases, above the 7,282 that `36 * U >= 2^18` needs), the
 /// count-gated scan visits about `U * U_variants`, roughly 8 * 10^7 pairs, above the
-/// `5 * 36 * U` neighbour-hash cost, so the gate picks neighbour-hash and the probes reach the
-/// pool; `pool_routing` checks that on the real gates. A third paired run at `--threads 4` with
-/// `--index-threshold never` takes the reverse-aware scan instead (on the pool) and must match.
+/// `1 * 36 * U` neighbour-hash cost (`PAIRED_NH_PAIR_COST`), so the gate picks neighbour-hash
+/// and the probes reach the pool; `pool_routing` checks that on the real gates. A third paired
+/// run at `--threads 4` with `--index-threshold never` takes the reverse-aware scan instead (on
+/// the pool) and must match.
 #[rstest]
 #[case::edit_edits_2("edit", "2", 1_000, &[], true)]
 #[case::adjacency_edits_2("adjacency", "2", 1_000, &[], true)]
