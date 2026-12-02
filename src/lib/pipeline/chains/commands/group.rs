@@ -25,7 +25,7 @@ use crate::grouper::{ProcessedPositionGroup, RawPositionGroup, build_templates_f
 use crate::half_mapped::window::{Closest, EndIndex, GroupEnds};
 use crate::half_mapped::{
     EndReader, MappedEnd, StreamKey, attach, is_half_mapped, mapped_end, past, place_family,
-    split_off_placed, stream_key,
+    primary, split_off_placed, stream_key,
 };
 use crate::logging::OperationTimer;
 use crate::per_thread_accumulator::PerThreadAccumulator;
@@ -220,7 +220,8 @@ pub(crate) struct FilteredPositionGroup {
 
 #[derive(Debug)]
 pub(crate) enum PendingPositionGroup {
-    Processed(GroupKey, ProcessedPositionGroup),
+    /// A group of pairs, its key and an estimate of its memory.
+    Processed(GroupKey, ProcessedPositionGroup, usize),
     /// Its half-mapped templates may be copies of earlier fully mapped pairs, so its UMI groups
     /// have not been assigned.
     HalfMapped(FilteredPositionGroup),
@@ -235,7 +236,7 @@ pub(crate) struct BatchedPendingPositionGroups {
 impl HeapSize for BatchedPendingPositionGroups {
     fn heap_size(&self) -> usize {
         let group_size = |group: &PendingPositionGroup| match group {
-            PendingPositionGroup::Processed(_, group) => group.estimate_heap_size(),
+            PendingPositionGroup::Processed(_, _, bytes) => *bytes,
             PendingPositionGroup::HalfMapped(group) => {
                 group.templates.iter().map(MemoryEstimate::estimate_heap_size).sum()
             }
@@ -538,7 +539,8 @@ pub(crate) fn build_group_process_step(
                     continue;
                 }
                 let group = processor.process(group, batch_assigner.as_deref(), end_reader)?;
-                pending.push(PendingPositionGroup::Processed(key, group));
+                let bytes = group.estimate_heap_size();
+                pending.push(PendingPositionGroup::Processed(key, group, bytes));
             }
             Ok(BatchedPendingPositionGroups { batch_serial, groups: pending })
         },
@@ -604,6 +606,8 @@ enum HeldGroup {
 struct Held {
     seq: u64,
     key: GroupKey,
+    /// Where the group is in the input.
+    at: StreamKey,
     group: HeldGroup,
     /// The group is written once the input is past this.
     release: StreamKey,
@@ -705,7 +709,9 @@ impl JoinCopies {
     fn add_batch(&mut self, item: BatchedPendingPositionGroups) -> io::Result<()> {
         for group in item.groups {
             match group {
-                PendingPositionGroup::Processed(key, group) => self.add_pairs(key, group)?,
+                PendingPositionGroup::Processed(key, group, bytes) => {
+                    self.add_pairs(key, group, bytes)?;
+                }
                 PendingPositionGroup::HalfMapped(group) => self.add_copies(group)?,
             }
             self.resolve(false)?;
@@ -716,7 +722,12 @@ impl JoinCopies {
         Ok(())
     }
 
-    fn add_pairs(&mut self, key: GroupKey, mut group: ProcessedPositionGroup) -> io::Result<()> {
+    fn add_pairs(
+        &mut self,
+        key: GroupKey,
+        mut group: ProcessedPositionGroup,
+        bytes: usize,
+    ) -> io::Result<()> {
         self.close_late_buckets()?;
         assign_mi_offset(&mut self.next_mi, &mut group)?;
         self.stream = self.stream.max(stream_key(&key, false));
@@ -726,16 +737,16 @@ impl JoinCopies {
         let (ends, release) = if intra && !group.templates.is_empty() {
             let end = if upper { key.pos2 } else { key.pos1 };
             let ends = GroupEnds::new(key, upper);
-            for end in ends.joinable() {
+            if let Some(end) = ends.upper() {
                 self.index.insert(end, seq);
             }
             (Some(ends), past(key.ref_id1, end, CLIP_REACH))
         } else {
             (None, (0, false))
         };
-        let bytes = group.estimate_heap_size();
         let held = HeldGroup::Done(group);
-        self.push(Held { seq, key, group: held, release, ends, sizes: None, bytes });
+        let at = stream_key(&key, false);
+        self.push(Held { seq, key, at, group: held, release, ends, sizes: None, bytes });
         Ok(())
     }
 
@@ -776,11 +787,10 @@ impl JoinCopies {
             }
         }
         let outstanding = waiting.len() + alone.templates.len() + buckets.len();
-        let bytes = 0;
         let copies = Copies { group, waiting, outstanding, done: Vec::new() };
         let held = HeldGroup::Copies(copies);
-        let release = (0, false);
-        self.push(Held { seq, key, group: held, release, ends: None, sizes: None, bytes });
+        let (release, bytes) = ((0, false), 0);
+        self.push(Held { seq, key, at, group: held, release, ends: None, sizes: None, bytes });
         for (bucket, template) in buckets {
             if !self.buckets.contains_key(&bucket) {
                 self.late_buckets.push(bucket);
@@ -847,8 +857,14 @@ impl JoinCopies {
         if let Some(half) = reader.read_half(&template, &key) {
             let first = self.held.front().map_or(0, |held| held.seq);
             let edits = self.processor.effective_edits;
-            for seq in self.index.get(&end) {
-                let at = usize::try_from(seq - first).expect("a held group");
+            let (.., contig, pos, _) = end;
+            let lower = primary(contig, contig, pos);
+            let start = self.held.partition_point(|held| held.at.0 < lower);
+            let lowers = (start..self.held.len()).take_while(|&at| self.held[at].at.0 == lower);
+            let uppers =
+                self.index.get(&end).map(|seq| usize::try_from(seq - first).expect("held"));
+            let candidates: Vec<usize> = lowers.chain(uppers).collect();
+            for at in candidates {
                 let held = &mut self.held[at];
                 let (HeldGroup::Done(group), Some(ends)) = (&held.group, held.ends.as_mut()) else {
                     continue;
@@ -1110,10 +1126,8 @@ impl JoinCopies {
         let HeldGroup::Done(group) = held.group else {
             unreachable!("half-mapped templates are matched before they are written");
         };
-        if let Some(ends) = &held.ends {
-            for end in ends.joinable() {
-                self.index.remove(&end, held.seq);
-            }
+        if let Some(end) = held.ends.as_ref().and_then(GroupEnds::upper) {
+            self.index.remove(&end, held.seq);
         }
         self.held_bytes -= held.bytes;
         self.batch_templates += group.templates.len();

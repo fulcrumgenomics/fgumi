@@ -55,6 +55,18 @@ impl GroupEnds {
         Self { key, upper, ends: None }
     }
 
+    /// The upper end half-mapped templates may join the group at, if any.
+    pub(crate) fn upper(&self) -> Option<MappedEnd> {
+        let key = &self.key;
+        self.upper.then_some((
+            key.library_idx,
+            key.cell_hash,
+            key.ref_id2,
+            key.pos2,
+            key.strand2 != 0,
+        ))
+    }
+
     /// The ends half-mapped templates may join the group at.
     pub(crate) fn joinable(&self) -> impl Iterator<Item = MappedEnd> + '_ {
         let key = &self.key;
@@ -86,6 +98,7 @@ impl GroupEnds {
                 (key.ref_id1, key.pos1, key.strand1)
             };
             (contig, pos, strand != 0) == (half.contig, half.pos, half.side & 1 != 0)
+                && (key.library_idx, key.cell_hash) == half.lane
                 && (!second || self.upper)
         };
         let (first, second) = (at(false), at(true));
