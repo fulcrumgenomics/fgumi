@@ -1625,9 +1625,11 @@ correction or error-handling is performed on cell barcodes; they must be correct
 
 With --strategy edit, adjacency or paired at --edits 1 or more and --threads greater than 1, a
 large position group whose UMI neighbours are found by enumeration runs that search on one
-shared pool of --threads threads, built only when the first such group arrives. Groups that keep
-the N-gram index or the pairwise scan (for example dense pools of short UMIs; paired always
-uses the pairwise scan there) run on a single thread. --index-threshold never or always turns
+shared pool of --threads threads, built only when the first such group arrives. At --edits 1 a
+large edit or adjacency group that would otherwise use the single-threaded N-gram index
+enumerates instead, so that it can use the pool. Groups too small for the pool, and groups that
+keep the pairwise scan (for example dense pools of short UMIs; paired always uses the pairwise
+scan there), run on a single thread. --index-threshold never or always turns
 enumeration off, so the pool is never used (always is rejected for edit and adjacency at --edits
 2 or more). The pool adds up to --threads threads on top of the pipeline's own (at --threads 8,
 20 threads in all were measured, 8 of them the pool's). Output is identical at every

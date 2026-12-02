@@ -625,6 +625,36 @@ impl DiscoveryRouting {
         self.pool.as_ref().is_some_and(|pool| pool.threads() > 1)
             && self.policy.routes(max_mismatches, distinct, len)
     }
+
+    /// Whether a one-mismatch position that would use the N-gram index (`uses_index`) takes
+    /// neighbour-hash instead because its discovery runs on the pool: the index search is
+    /// single-threaded, so once [`Self::pool_for`] would send the discovery to a pool of two
+    /// or more threads, neighbour-hash is the parallel choice whatever the sequential cost
+    /// term says. Only under [`NeighbourHash::Auto`] with a numeric `--index-threshold`
+    /// ([`NeighbourHash::possible`]: an explicit `always` asks for the index); builds the pool
+    /// when it routes there.
+    ///
+    /// The sequential k=1 cost term ([`NH_K1_INDEX_COST`]) was fitted on uniformly random
+    /// UMIs of at most 16 bases, where the two methods run within about 25% of each other on
+    /// one thread. Real kits skew the index's partitions: on a 1.45M-distinct pool of 24-base
+    /// (`12-12`) UMIs one partition key held 4,724 UMIs and a lookup scanned about 50
+    /// candidates, so the index took 4.3 s against neighbour-hash's 0.8 s on one thread
+    /// (0.35 s on 8). Both give the same edges, so molecule ids do not change.
+    fn pooled_k1_prefers_neighbour_hash(
+        &self,
+        neighbour_hash: NeighbourHash,
+        index_threshold: IndexThreshold,
+        max_mismatches: u32,
+        uses_index: bool,
+        distinct: usize,
+        len: usize,
+    ) -> bool {
+        neighbour_hash == NeighbourHash::Auto
+            && neighbour_hash.possible(max_mismatches, index_threshold)
+            && max_mismatches == 1
+            && uses_index
+            && self.pool_for(max_mismatches, distinct, len).is_some()
+    }
 }
 
 /// Whether a neighbour-hash discovery of `distinct` UMIs of `len` bases at `max_mismatches` is
@@ -1404,7 +1434,9 @@ impl Strategy {
     /// discovery runs on the pool when all four hold:
     ///
     /// 1. one or more mismatches (`edits >= 1`);
-    /// 2. the sequential cost gate already chose neighbour-hash for the position (never with
+    /// 2. the position discovers by neighbour-hash: the sequential cost gate chose it, or, at
+    ///    one mismatch for edit and adjacency, the position would otherwise use the
+    ///    single-threaded N-gram index and conditions 3 and 4 hold (never with
     ///    [`IndexThreshold::Always`] or [`IndexThreshold::Never`], which turn neighbour-hash
     ///    off under the default [`NeighbourHash::Auto`]);
     /// 3. `U * neighbour_count(L, k) >= PAR_MIN_PROBES` (2^18 probes, provisional), for `U`
@@ -2086,13 +2118,21 @@ impl SimpleErrorUmiAssigner {
             2 => MultiMismatchCost::edit(EDIT_NH_K2_COST),
             _ => MultiMismatchCost::edit(EDIT_NH_K3_COST),
         };
+        let uses_index = self.uses_index(distinct);
         self.neighbour_hash.chooses(
             self.max_mismatches,
             self.index_threshold,
             distinct,
             len,
-            self.uses_index(distinct),
+            uses_index,
             multi_mismatch_cost,
+        ) || self.discovery.pooled_k1_prefers_neighbour_hash(
+            self.neighbour_hash,
+            self.index_threshold,
+            self.max_mismatches,
+            uses_index,
+            distinct,
+            len,
         )
     }
 
@@ -2724,13 +2764,21 @@ impl AdjacencyUmiAssigner {
     /// compares the scan's pairs with neighbour-hash's `U * N` probes
     /// ([`ADJ_NH_PAIR_COST`]), behind the same density guard as `Edit`.
     fn uses_neighbour_hash(&self, distinct: usize, len: usize, pairs: u128) -> bool {
+        let uses_index = self.uses_index(distinct);
         self.neighbour_hash.chooses(
             self.max_mismatches,
             self.index_threshold,
             distinct,
             len,
-            self.uses_index(distinct),
+            uses_index,
             MultiMismatchCost::ScanPairs(pairs),
+        ) || self.discovery.pooled_k1_prefers_neighbour_hash(
+            self.neighbour_hash,
+            self.index_threshold,
+            self.max_mismatches,
+            uses_index,
+            distinct,
+            len,
         )
     }
 
@@ -7097,6 +7145,151 @@ mod tests {
         assert_eq!(assigner(NeighbourHash::Auto).uses_neighbour_hash(distinct, len), expected);
         assert!(assigner(NeighbourHash::Always).uses_neighbour_hash(distinct, len), "Always");
         assert!(!assigner(NeighbourHash::Never).uses_neighbour_hash(distinct, len), "Never");
+    }
+
+    /// At one mismatch, a position the sequential k=1 cost term leaves on the N-gram index
+    /// takes neighbour-hash once its discovery would run on the pool: `U * 3L >= 2^18`
+    /// (`PAR_MIN_PROBES`) with a pool of two or more threads, under `Auto` only. The 24-base
+    /// cases need 3,641 distinct UMIs for the pool (72 neighbours each); the sequential term
+    /// alone would not pick neighbour-hash there below 75,497,473. Neither override reaches
+    /// k=2, a one-thread pool, a detached pool, `Never`, or a size below the index threshold.
+    #[rstest]
+    #[case::l24_large_pooled(24, 1, 1_454_142, Some(8), NeighbourHash::Auto, true)]
+    #[case::l24_at_pool_floor(24, 1, 3_641, Some(8), NeighbourHash::Auto, true)]
+    #[case::l24_below_pool_floor(24, 1, 3_640, Some(8), NeighbourHash::Auto, false)]
+    #[case::l24_one_thread_pool(24, 1, 1_454_142, Some(1), NeighbourHash::Auto, false)]
+    #[case::l24_no_pool(24, 1, 1_454_142, None, NeighbourHash::Auto, false)]
+    #[case::l24_never(24, 1, 1_454_142, Some(8), NeighbourHash::Never, false)]
+    #[case::l16_pooled(16, 1, 5_462, Some(8), NeighbourHash::Auto, true)]
+    #[case::l16_below_pool_floor(16, 1, 5_461, Some(8), NeighbourHash::Auto, false)]
+    fn test_pooled_k1_prefers_neighbour_hash(
+        #[case] len: usize,
+        #[case] k: u32,
+        #[case] distinct: usize,
+        #[case] threads: Option<usize>,
+        #[case] policy: NeighbourHash,
+        #[case] expected: bool,
+        #[values(crate::assigner::Strategy::Edit, crate::assigner::Strategy::Adjacency)]
+        strategy: crate::assigner::Strategy,
+    ) {
+        let pool = threads.map(AssignerPool::new);
+        let got = pooled_k1_uses_neighbour_hash(strategy, k, None, policy, pool, distinct, len);
+        assert_eq!(got, expected);
+    }
+
+    /// An explicit `--index-threshold always` asks for the N-gram index, so the pooled k=1
+    /// override leaves it there even at sizes and pools where a numeric threshold routes to
+    /// neighbour-hash (the `true` rows of [`test_pooled_k1_prefers_neighbour_hash`]).
+    #[rstest]
+    #[case::l24_large_pooled(24, 1_454_142, IndexThreshold::MinUmis(100), true)]
+    #[case::l24_large_always(24, 1_454_142, IndexThreshold::Always, false)]
+    #[case::l24_at_pool_floor_always(24, 3_641, IndexThreshold::Always, false)]
+    #[case::l16_pooled_always(16, 5_462, IndexThreshold::Always, false)]
+    fn test_pooled_k1_override_keeps_explicit_index(
+        #[case] len: usize,
+        #[case] distinct: usize,
+        #[case] index_threshold: IndexThreshold,
+        #[case] expected: bool,
+        #[values(crate::assigner::Strategy::Edit, crate::assigner::Strategy::Adjacency)]
+        strategy: crate::assigner::Strategy,
+    ) {
+        let pool = Some(AssignerPool::new(8));
+        let got = pooled_k1_uses_neighbour_hash(
+            strategy,
+            1,
+            Some(index_threshold),
+            NeighbourHash::Auto,
+            pool,
+            distinct,
+            len,
+        );
+        assert_eq!(got, expected);
+    }
+
+    /// Actual assignment honors an explicit index request even at the pooled-only k=1 floor.
+    /// Every distinct UMI differs in at least three bases, so its two copies have a literal
+    /// singleton-component ID in lexical order regardless of which discovery path runs.
+    #[rstest]
+    #[case::explicit_index(IndexThreshold::Always, (1, 0, 0, false))]
+    #[case::numeric_control(IndexThreshold::MinUmis(100), (0, 1, 1, true))]
+    fn test_pooled_k1_assign_keeps_explicit_index(
+        #[case] threshold: IndexThreshold,
+        #[case] expected: (usize, usize, usize, bool),
+        #[values(crate::assigner::Strategy::Edit, crate::assigner::Strategy::Adjacency)]
+        strategy: crate::assigner::Strategy,
+    ) {
+        let umis: Vec<Umi> = (0..3_641)
+            .flat_map(|i| {
+                let bases: String = (0..6)
+                    .rev()
+                    .flat_map(|digit| {
+                        std::iter::repeat_n(['A', 'C', 'G', 'T'][(i >> (2 * digit)) & 3], 3)
+                    })
+                    .chain("AAAAAA".chars())
+                    .collect();
+                [bases.clone(), bases]
+            })
+            .collect();
+        let pool = AssignerPool::new(2);
+        let assigner: Box<dyn UmiAssigner> = match strategy {
+            super::Strategy::Edit => Box::new(
+                SimpleErrorUmiAssigner::new_with_index_threshold(1, threshold)
+                    .with_pool(Some(pool.clone())),
+            ),
+            super::Strategy::Adjacency => {
+                Box::new(AdjacencyUmiAssigner::new(1, threshold).with_pool(Some(pool.clone())))
+            }
+            _ => unreachable!("edit and adjacency only"),
+        };
+        index_probe::take();
+        neighbour_hash_probe::take();
+        parallel_probe::take();
+        let ids = assigner.assign(&umis).expect("assignment should succeed");
+        assert_eq!(
+            (
+                index_probe::take(),
+                neighbour_hash_probe::take(),
+                parallel_probe::take(),
+                pool.is_built()
+            ),
+            expected,
+            "(N-gram builds, neighbour-hash runs, pooled runs, pool built)"
+        );
+        let expected_ids: Vec<_> =
+            (0..3_641).flat_map(|i| [MoleculeId::Single(i), MoleculeId::Single(i)]).collect();
+        assert_eq!(ids, expected_ids, "both copies of each isolated UMI share its exact ID");
+    }
+
+    /// Whether the edit or adjacency assigner built with these settings picks neighbour-hash.
+    /// `None` keeps each strategy's default index threshold.
+    fn pooled_k1_uses_neighbour_hash(
+        strategy: crate::assigner::Strategy,
+        k: u32,
+        index_threshold: Option<IndexThreshold>,
+        policy: NeighbourHash,
+        pool: Option<AssignerPool>,
+        distinct: usize,
+        len: usize,
+    ) -> bool {
+        match strategy {
+            crate::assigner::Strategy::Edit => SimpleErrorUmiAssigner::new_with_index_threshold(
+                k,
+                index_threshold.unwrap_or(EDIT_INDEX_THRESHOLD.into()),
+            )
+            .with_neighbour_hash(policy)
+            .with_pool(pool)
+            .uses_neighbour_hash(distinct, len),
+            crate::assigner::Strategy::Adjacency => AdjacencyUmiAssigner::new(
+                k,
+                index_threshold.unwrap_or(DEFAULT_INDEX_THRESHOLD.into()),
+            )
+            .with_neighbour_hash(policy)
+            .with_pool(pool)
+            .uses_neighbour_hash(distinct, len, 0),
+            crate::assigner::Strategy::Identity | crate::assigner::Strategy::Paired => {
+                unreachable!("edit and adjacency")
+            }
+        }
     }
 
     /// `Auto` is the default policy, and `Auto` declines a zero-length UMI and zero edits.

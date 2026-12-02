@@ -410,9 +410,11 @@ Example: --threads 8 spawns 8 pipeline threads (2 reader, 4 workers, 2 writer)
 
 With --strategy edit, adjacency or paired at --edits 1 or more and --threads greater than 1, a
 large position group whose UMI neighbours are found by enumeration runs that search on one
-shared pool of --threads threads, built only when the first such group arrives. Groups that keep
-the N-gram index or the pairwise scan (for example dense pools of short UMIs; paired always
-uses the pairwise scan there) run on a single thread. --index-threshold never or always turns
+shared pool of --threads threads, built only when the first such group arrives. At --edits 1 a
+large edit or adjacency group that would otherwise use the single-threaded N-gram index
+enumerates instead, so that it can use the pool. Groups too small for the pool, and groups that
+keep the pairwise scan (for example dense pools of short UMIs; paired always uses the pairwise
+scan there), run on a single thread. --index-threshold never or always turns
 enumeration off, so the pool is never used (always is rejected for edit and adjacency at --edits
 2 or more). The pool adds up to --threads threads on top of the pipeline's own (at --threads 8,
 20 threads in all were measured, 8 of them the pool's). Output is identical at every
@@ -509,10 +511,8 @@ pub struct GroupReadsByUmi {
     /// builds its sequential assigner, whose large neighbour discoveries run on the run's
     /// shared pool (see the command help), and its output is identical at every `--threads`
     /// value, so the MI numbering can differ from an earlier multi-threaded run with this
-    /// flag. Position groups that keep the N-gram index or the pairwise scan run
-    /// single-threaded (in one measurement, before large `--edits 1` groups used the pool,
-    /// `--strategy edit --edits 1 --allow-unmapped --threads 8` was about 23% slower than
-    /// earlier releases).
+    /// flag. Position groups too small for the pool, or that keep the pairwise scan, run
+    /// single-threaded.
     #[arg(long = "allow-unmapped", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub allow_unmapped: bool,
 
