@@ -215,22 +215,29 @@ impl EndReader {
 
     /// The ends of `template`, of the group keyed `key`, if both its primary reads are mapped: the
     /// UMI, whether it is the key's second position, and whether it is R2 (if matched by segment).
+    /// A read whose record is missing has the end of the key that its mate does not.
     fn pair_ends<'a>(
         self,
         template: &'a Template,
         key: &GroupKey,
     ) -> [Option<(EndUmi<'a>, bool, bool)>; 2] {
-        let (Some(r1), Some(r2)) = (template.r1(), template.r2()) else { return [None, None] };
-        if r1.is_unmapped() || r2.is_unmapped() || r1.is_mate_unmapped() || r2.is_mate_unmapped() {
+        let pair = |read: &RawRecord| !read.is_unmapped() && !read.is_mate_unmapped();
+        let (r1, r2) = (template.r1(), template.r2());
+        let Some((read, is_r1)) = r1.map(|r1| (r1, true)).or_else(|| r2.map(|r2| (r2, false)))
+        else {
+            return [None, None];
+        };
+        if !key.has_mate_position() || !pair(read) || r1.into_iter().chain(r2).any(|r| !pair(r)) {
             return [None, None];
         }
         let Some((r1_umi, r2_umi)) = self.end_umis(template) else { return [None, None] };
-        let r1_is_second = if key.strand1 == key.strand2 {
-            let r1_pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(r1);
-            (fgumi_raw_bam::ref_id(r1), r1_pos) != (key.ref_id1, key.pos1)
+        let is_second = if key.strand1 == key.strand2 {
+            let pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(read);
+            (fgumi_raw_bam::ref_id(read), pos) != (key.ref_id1, key.pos1)
         } else {
-            u8::from(r1.is_reverse()) != key.strand1
+            u8::from(read.is_reverse()) != key.strand1
         };
+        let r1_is_second = is_second == is_r1;
         [
             r1_umi.map(|umi| (umi, r1_is_second, false)),
             r2_umi.map(|umi| (umi, !r1_is_second, self.by_segment)),
