@@ -745,6 +745,54 @@ impl TemplateCoordinateTag {
         }
     }
 
+    /// The coordinate `fgumi group` gives the templates of a family of half-mapped pairs that copy
+    /// no fully mapped pair, written together at the 1-based alignment `start` of the family's
+    /// first template on `tid` and its strand: the second slot is on the same contig at
+    /// [`Self::UNKNOWN_POS`].
+    #[must_use]
+    pub const fn family(tid: i32, start: i32, reverse: bool) -> Self {
+        Self {
+            tid1: tid,
+            pos1: start,
+            neg1: reverse,
+            tid2: tid,
+            pos2: Self::UNKNOWN_POS,
+            neg2: false,
+        }
+    }
+
+    /// The contig, 1-based alignment start and strand of a family coordinate (see
+    /// [`Self::family`]), if this is one.
+    #[must_use]
+    pub const fn family_start(&self) -> Option<(i32, i32, bool)> {
+        if self.tid1 >= 0 && self.tid2 == self.tid1 && self.pos2 == Self::UNKNOWN_POS {
+            Some((self.tid1, self.pos1, self.neg1))
+        } else {
+            None
+        }
+    }
+
+    /// Decodes the family coordinate (see [`Self::family`]) in the `tc` tag of a record of a
+    /// half-mapped pair, if its contig and strand are those of the pair's mapped read.
+    #[must_use]
+    pub fn family_of_half_mapped(bam: &[u8]) -> Option<(i32, i32, bool)> {
+        use crate::fields::flags::{MATE_REVERSE, MATE_UNMAPPED, PAIRED, REVERSE, UNMAPPED};
+
+        let record = crate::RawRecordView::new(bam);
+        let flags = record.flags();
+        let is_unmapped = flags & UNMAPPED != 0;
+        if flags & PAIRED == 0 || is_unmapped == (flags & MATE_UNMAPPED != 0) {
+            return None;
+        }
+        let start = Self::from_aux_data(crate::aux_data_slice(bam))?.family_start()?;
+        let mapped = if is_unmapped {
+            (record.mate_ref_id(), flags & MATE_REVERSE != 0)
+        } else {
+            (record.ref_id(), flags & REVERSE != 0)
+        };
+        ((start.0, start.2) == mapped).then_some(start)
+    }
+
     /// Decodes the `tc` tag of a primary record of a half-mapped pair (one read mapped, its mate
     /// not) that `fgumi group` gave the molecule of a fully mapped pair: that molecule's coordinate.
     ///

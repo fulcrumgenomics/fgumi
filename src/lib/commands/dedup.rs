@@ -1787,7 +1787,9 @@ it a duplicate, as in Picard `MarkDuplicates`. Otherwise:
 
 Only pairs that pass the filters count. Half-mapped templates are deduplicated with the others of
 their end (library, cell, contig, unclipped 5' position and strand), whatever their alignment
-starts, and keep MIs of their own; the best of each family is then marked too if it is a copy. One that `fgumi group` put into a molecule, sorted with it by its `tc` tag, is a
+starts, and keep MIs of their own; the best of each family is then marked too if it is a copy. A
+family that spans several alignment starts is written together at the start of its first template,
+which its records carry in `tc`. One that `fgumi group` put into a molecule, sorted with it by its `tc` tag, is a
 duplicate of the closest duplicate set of that position instead. Copies count as duplicate orphans
 (and duplicate reads and templates) in --metrics. --no-half-mapped-copies turns this off.
 

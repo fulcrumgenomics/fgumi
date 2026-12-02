@@ -24,8 +24,8 @@ use crate::commands::group::{
 use crate::grouper::{ProcessedPositionGroup, RawPositionGroup, build_templates_from_records};
 use crate::half_mapped::window::{Closest, EndIndex, GroupEnds};
 use crate::half_mapped::{
-    EndReader, MappedEnd, StreamKey, attach, is_half_mapped, mapped_end, past, split_off_placed,
-    stream_key,
+    EndReader, MappedEnd, StreamKey, attach, is_half_mapped, mapped_end, past, place_family,
+    split_off_placed, stream_key,
 };
 use crate::logging::OperationTimer;
 use crate::per_thread_accumulator::PerThreadAccumulator;
@@ -928,18 +928,39 @@ impl JoinCopies {
         self.next_mi = base.checked_add(count).ok_or_else(|| {
             io::Error::other("MoleculeId offset overflow: cumulative MI counter exceeded u64::MAX")
         })?;
+        let mut first: AHashMap<u64, (u64, bool)> = AHashMap::new();
+        for (template, &seq) in templates.iter().zip(&groups) {
+            if let Some(id) = template.mi.id() {
+                let (known, apart) = first.entry(id).or_insert((seq, false));
+                *apart |= *known != seq;
+                *known = (*known).min(seq);
+            }
+        }
         let mut finished = Vec::new();
         for (mut template, seq) in templates.into_iter().zip(groups) {
+            let family = template.mi.id().and_then(|id| first.get(&id)).copied();
             template.mi = template.mi.with_offset(base);
-            let position = self.position(seq);
-            let HeldGroup::Copies(copies) = &mut self.held[position].group else {
+            let target = match family {
+                Some((target, true)) => {
+                    let key = self.held[self.position(target)].key;
+                    place_family(&mut template, &key);
+                    target
+                }
+                _ => seq,
+            };
+            let at = self.position(seq);
+            let HeldGroup::Copies(origin) = &mut self.held[at].group else {
+                unreachable!("a held group of half-mapped templates");
+            };
+            origin.outstanding -= 1;
+            if origin.outstanding == 0 {
+                finished.push(seq);
+            }
+            let at = self.position(target);
+            let HeldGroup::Copies(copies) = &mut self.held[at].group else {
                 unreachable!("a held group of half-mapped templates");
             };
             copies.done.push(template);
-            copies.outstanding -= 1;
-            if copies.outstanding == 0 {
-                finished.push(seq);
-            }
         }
         for seq in finished {
             self.finish_if_done(seq)?;

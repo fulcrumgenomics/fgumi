@@ -672,7 +672,9 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
             // its positions are used unconverted. A template with one mapped
             // primary is keyed `single`, as that primary is below (#1089).
             let mate_ref_id = fgumi_raw_bam::mate_ref_id(raw);
-            let key = if tc.has_one_primary() && mate_ref_id >= 0 {
+            let key = if let Some((tid, start, reverse)) = tc.family_start() {
+                GroupKey::single(tid, start, u8::from(reverse), library_idx, cell_hash, name_hash)
+            } else if tc.has_one_primary() && mate_ref_id >= 0 {
                 // Keyed by the primary's alignment start, where its unmapped mate is placed.
                 let start = fgumi_raw_bam::mate_pos(raw) + 1;
                 GroupKey::single(
@@ -743,6 +745,15 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
 
     let cell_hash =
         if let Some(cb) = aux_tags.cell { LibraryIndex::hash_cell_barcode(Some(cb)) } else { 0 };
+
+    // A half-mapped pair in a family written together is grouped at the family's start.
+    if let Some((tid, start, reverse)) =
+        fgumi_raw_bam::TemplateCoordinateTag::family_of_half_mapped(raw)
+    {
+        let key =
+            GroupKey::single(tid, start, u8::from(reverse), library_idx, cell_hash, name_hash);
+        return (key, umi);
+    }
 
     // A half-mapped pair in the molecule of a fully mapped pair is grouped with that pair.
     if let Some(tc) = fgumi_raw_bam::TemplateCoordinateTag::from_half_mapped(raw) {

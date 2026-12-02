@@ -380,6 +380,18 @@ pub(crate) fn past(contig: i32, pos: i32, reach: i32) -> StreamKey {
     (primary(contig, contig, pos.saturating_add(reach)), true)
 }
 
+/// Writes a half-mapped template whose family spans several alignment starts with the family's
+/// first group, keyed `key`, by giving all its records that group's start in `tc`, so that it
+/// sorts and groups there.
+pub(crate) fn place_family(template: &mut Template, key: &GroupKey) {
+    let tc = fgumi_raw_bam::TemplateCoordinateTag::family(key.ref_id1, key.pos1, key.strand1 != 0);
+    for record in template.records_mut() {
+        let record = record.as_mut_vec();
+        fgumi_raw_bam::remove_tag(record, fgumi_raw_bam::SamTag::TC);
+        fgumi_raw_bam::append_i32_array_tag(record, fgumi_raw_bam::SamTag::TC, &tc.to_values());
+    }
+}
+
 /// Whether exactly one primary read of a pair is mapped, as its own flags say.
 pub(crate) fn is_half_mapped(template: &Template) -> bool {
     let mapped = |read: Option<&RawRecord>| {

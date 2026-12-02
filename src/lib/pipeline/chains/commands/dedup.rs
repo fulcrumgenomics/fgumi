@@ -20,7 +20,7 @@ use crate::commands::dedup::{
 };
 use crate::half_mapped::pair_ends::{PairEndBuffer, PairEnds};
 use crate::half_mapped::{
-    EndReader, MappedEnd, StreamKey, is_half_mapped, mapped_end, past, stream_key,
+    EndReader, MappedEnd, StreamKey, is_half_mapped, mapped_end, past, place_family, stream_key,
 };
 use crate::logging::OperationTimer;
 use crate::per_thread_accumulator::PerThreadAccumulator;
@@ -565,10 +565,29 @@ impl DedupHalfMapped {
             )
         })?;
         let first = self.held.front().map_or(0, |held| held.batch.batch_serial);
+        let position = |serial: u64| usize::try_from(serial - first).expect("a held batch");
+        let mut families: AHashMap<u64, ((u64, usize), bool)> = AHashMap::new();
+        for (origin, template) in &items {
+            if let Some(id) = template.mi.id() {
+                let (known, apart) = families.entry(id).or_insert((*origin, false));
+                *apart |= known != origin;
+                *known = (*known).min(*origin);
+            }
+        }
         let mut counted = false;
         for ((serial, index), mut template) in items {
+            let family = template.mi.id().and_then(|id| families.get(&id)).copied();
             template.mi = template.mi.with_offset(base);
-            let held = &mut self.held[usize::try_from(serial - first).expect("a held batch")];
+            self.held[position(serial)].outstanding -= 1;
+            let (serial, index) = match family {
+                Some((target, true)) => {
+                    let key = self.held[position(target.0)].batch.groups[target.1].key;
+                    place_family(&mut template, &key);
+                    target
+                }
+                _ => (serial, index),
+            };
+            let held = &mut self.held[position(serial)];
             let group = &mut held.batch.groups[index];
             if !counted {
                 group.dedup_counts.merge(&counts);
@@ -578,7 +597,6 @@ impl DedupHalfMapped {
                 counted = true;
             }
             group.templates.push(template);
-            held.outstanding -= 1;
         }
         Ok(())
     }

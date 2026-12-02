@@ -553,6 +553,10 @@ fn half_mapped_key(
     let v = fgumi_raw_bam::RawRecordView::new(bam_bytes);
     let flag = v.flags();
     let is_unmapped = flag & flags::UNMAPPED != 0;
+    if let Some((tid, start, reverse)) = TemplateCoordinateTag::family_of_half_mapped(bam_bytes) {
+        let lanes = (cb_hash, library, mi, name_hash);
+        return start_key((tid, start.saturating_sub(1), reverse), lanes, is_unmapped);
+    }
     if let Some(tc) = TemplateCoordinateTag::from_half_mapped(bam_bytes) {
         let (pos1, pos2) = tc.zero_based_positions();
         return TemplateKey::new(
@@ -686,6 +690,11 @@ pub fn extract_template_key_inline(
             // one mapped primary has no upper lane: its primary is keyed
             // `is_upper = false` whichever segment it is, so this read is too.
             let is_upper = (flag & 0x80) != 0 && !tc.has_one_primary();
+            // A template in a family of half-mapped pairs sorts at the family's start.
+            if let Some((tid, start, reverse)) = tc.family_start() {
+                let lanes = (cb_hash, library, mi, name_hash);
+                return start_key((tid, start.saturating_sub(1), reverse), lanes, false);
+            }
             // A template with one mapped primary sorts at that primary's alignment start, where
             // its unmapped primary, this record's mate, is placed.
             if tc.has_one_primary() && mate_tid >= 0 {

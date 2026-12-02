@@ -62,8 +62,9 @@ molecule whose UMI is within `--edits` mismatches of its own:
 - The closest molecule wins: the fewest mismatches on the mapped end, then in all. A template as
   close to two molecules stays on its own, as does one with no such molecule. Its mapped read can
   then still support a structural variant. Templates left on their own are grouped with the
-  others of their end, whatever their alignment starts, so their families can span several
-  alignment starts, and the records of one such family are not all next to each other.
+  others of their end, whatever their alignment starts. A family that spans several alignment
+  starts is written together at the start of its first template, which each of its records carries
+  in its `tc` tag, so `fgumi sort` keeps the family together.
 - With `paired`, the strand suffix is that of the matched read if the template's mapped read is the
   same read (read 1 or read 2), else the other, so it can supply the strand that the molecule
   lacks. With the other strategies, the end must be read 1 in both or read

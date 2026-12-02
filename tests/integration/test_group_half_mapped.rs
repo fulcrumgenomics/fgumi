@@ -1407,3 +1407,51 @@ fn a_copy_after_a_later_and_then_an_earlier_molecule_is_an_error() {
         assert!(log.contains("Run `fgumi sort --order template-coordinate`"), "{reader:?}: {log}");
     }
 }
+
+/// A family of half-mapped templates with one unclipped end but several alignment starts is
+/// written together, its records next to each other, so that sorting it again keeps it together
+/// and calling consensus gives at most one consensus read per MI and segment.
+#[cfg(feature = "consensus")]
+#[test]
+fn a_family_across_alignment_starts_makes_one_consensus() {
+    let dir = TempDir::new().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let umi = "AAAA-CCCC";
+    let mut templates = vec![
+        template("a", Some(("chr1", 501, "10M", false)), None, umi),
+        template("c", Some(("chr1", 504, "3S7M", false)), None, umi),
+        template("d", Some(("chr1", 601, "10M", true)), None, umi),
+        template("e", Some(("chr1", 604, "3S7M", true)), None, umi),
+    ];
+    for i in 0..5u32 {
+        let pos = 502 + i % 2;
+        let between =
+            template(&format!("x{i}"), Some(("chr1", pos, "10M", false)), None, "GGGG-TTTT");
+        templates.push(between);
+    }
+    let grouped = file("grouped.bam");
+    run_command("group", &sort_sam(&dir, &sam_with(&templates)), &grouped, PAIRED);
+    let records = read_bam_output(&grouped).1;
+    assert_eq!(mi_of_template(&records, "a"), mi_of_template(&records, "c"));
+    assert_eq!(mi_of_template(&records, "d"), mi_of_template(&records, "e"));
+    molecules(&records);
+
+    assert_bam_sorted(&grouped, "template-coordinate", Some("mi"));
+    let sorted = file("sorted.bam");
+    sort(&grouped, &sorted, &[]);
+    assert_eq!(molecules(&read_bam_output(&sorted).1), molecules(&records));
+    for (reader, args) in
+        [("simplex", &["--min-reads", "1"][..]), ("duplex", &["--min-reads", "1,1,0"])]
+    {
+        let output = file(&format!("{reader}.bam"));
+        let all = [&[reader, "-i", p(&sorted), "-o", p(&output)][..], args].concat();
+        run(&all);
+        let consensus = read_bam_output(&output).1;
+        let mut seen: BTreeMap<(String, bool), usize> = BTreeMap::new();
+        for record in &consensus {
+            let mi = mi_of(record).expect("an MI").split('/').next().unwrap().to_string();
+            *seen.entry((mi, record.flags().is_last_segment())).or_insert(0) += 1;
+        }
+        assert!(seen.values().all(|&count| count == 1), "{reader}: {seen:?}");
+    }
+}
