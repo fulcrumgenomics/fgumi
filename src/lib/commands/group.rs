@@ -186,7 +186,7 @@ pub(crate) fn ignored_min_templates_warning(
 /// Decide whether a position group should use the parallel UMI assigner.
 ///
 /// Only `Strategy::Paired` has a parallel assigner here; every other strategy
-/// returns `false` and runs its sequential assigner (which spreads large k>=2
+/// returns `false` and runs its sequential assigner (which spreads large k>=1
 /// edge discovery over the run's shared `AssignerPool` itself).
 ///
 /// Used by the chain builder's group process step (see
@@ -501,11 +501,11 @@ threads; in fgumi --threads sizes the whole read/assign/write pipeline.
 
 Example: --threads 8 spawns 8 pipeline threads (2 reader, 4 workers, 2 writer)
 
-With --strategy edit or adjacency at --edits 2 or more and --threads greater than 1, a large
+With --strategy edit or adjacency at --edits 1 or more and --threads greater than 1, a large
 position group whose UMI neighbours are found by enumeration runs that search on one shared pool
-of --threads threads, built only when the first such group arrives. Groups that keep the
-pairwise scan or the index (for example dense pools of short UMIs) run on a single thread, as
-do all groups at --edits 1. --index-threshold never turns enumeration off, so the pool is never
+of --threads threads, built only when the first such group arrives. Groups that keep the N-gram
+index or the pairwise scan (for example dense pools of short UMIs) run on a single thread.
+--index-threshold never, or always at --edits 1, turns enumeration off, so the pool is never
 used (--index-threshold always is rejected at --edits 2 or more). The pool adds up to --threads
 threads on top of the pipeline's own (at --threads 8, 20 threads in all were measured, 8 of them
 the pool's). Output is identical at every --threads value.
@@ -599,12 +599,13 @@ pub struct GroupReadsByUmi {
     /// With `--threads` greater than 1 and `--strategy paired`, this flag also
     /// sends every position group to the parallel UMI assigner. Other strategies
     /// ignore it for assigner choice: unlike earlier releases, `edit`, `adjacency`
-    /// and `identity` no longer switch to a parallel assigner under it. At `--edits 2`
+    /// and `identity` no longer switch to a parallel assigner under it. At `--edits 1`
     /// or more, `edit` and `adjacency` run a large group's neighbour enumeration on the
-    /// shared pool when they choose enumeration for it; every other group (all of them at
-    /// `--edits 1`, and groups that keep the pairwise scan, such as dense pools of short
-    /// UMIs) runs single-threaded (in one measurement, `--strategy edit --edits 1
-    /// --allow-unmapped --threads 8` was about 23% slower than before). Their output is
+    /// shared pool when they choose enumeration for it; every other group (groups that keep
+    /// the N-gram index or the pairwise scan, such as dense pools of short UMIs) runs
+    /// single-threaded (in one measurement, before large `--edits 1` groups used the pool,
+    /// `--strategy edit --edits 1 --allow-unmapped --threads 8` was about 23% slower than
+    /// earlier releases). Their output is
     /// now identical at every `--threads` value, so their MI numbering can differ from an
     /// earlier multi-threaded run with this flag.
     #[arg(long = "allow-unmapped", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
@@ -1764,31 +1765,43 @@ mod tests {
     }
 
     /// The group and dedup chains hand their process steps the pool that
-    /// `stage_assigner_pool` made for the run, sized by `--threads`. One position of 1,000
-    /// distinct 8-base UMIs under `--strategy edit --edits 2` takes the pool route (the gate
-    /// picks neighbour-hash at `2 * 276 < U <= 3,237`, and `1,000 * 276 = 276,000` probes reach
-    /// 2^18; `fgumi-umi`'s `test_auto_routes_above_par_min_probes` pins that shape), so the
-    /// run's pool is built; at `--edits 1` the pool is never used. A step given any other
-    /// pool would leave the run's pool unbuilt.
+    /// `stage_assigner_pool` made for the run, sized by `--threads`. Each case is one position
+    /// of `distinct` distinct `len`-base UMIs under `--strategy edit` that takes the pool route:
+    ///
+    /// - `--edits 2`, 1,000 8-mers: the gate picks neighbour-hash at `2 * 276 < U <= 3,237`,
+    ///   and `1,000 * 276 = 276,000` probes reach 2^18 (`fgumi-umi`'s
+    ///   `test_auto_routes_above_par_min_probes` pins that shape).
+    /// - `--edits 1`, 10,000 12-mers: the gate picks neighbour-hash at
+    ///   `36 * 4^6 < 16 * U` (`U > 9,216`, and edit's index threshold of 200 is reached), and
+    ///   `10,000 * 36 = 360,000` probes reach 2^18.
+    ///
+    /// So the run's pool is built at `--threads 4`, and never at `--threads 1`. A step given
+    /// any other pool would leave the run's pool unbuilt.
     #[rstest]
-    #[case::group_routed("group", 2, true)]
-    #[case::group_edits_1("group", 1, false)]
-    #[case::dedup_routed("dedup", 2, true)]
-    #[case::dedup_edits_1("dedup", 1, false)]
+    #[case::group_edits_2("group", 2, 8, 1_000, 4, true)]
+    #[case::group_edits_1("group", 1, 12, 10_000, 4, true)]
+    #[case::group_one_thread("group", 1, 12, 10_000, 1, false)]
+    #[case::dedup_edits_2("dedup", 2, 8, 1_000, 4, true)]
+    #[case::dedup_edits_1("dedup", 1, 12, 10_000, 4, true)]
+    #[case::dedup_one_thread("dedup", 1, 12, 10_000, 1, false)]
     fn chain_steps_use_the_runs_assigner_pool(
         #[case] command: &str,
         #[case] edits: u32,
+        #[case] len: usize,
+        #[case] distinct: usize,
+        #[case] threads: usize,
         #[case] built: bool,
     ) -> Result<()> {
         use crate::pipeline::chains::builder::assigner_pool_probe;
         use clap::Parser as _;
 
         let mut records = Vec::new();
-        for i in 0..1_000_usize {
-            // Base-4 digits of `i * 40,503 mod 4^8`: a bijection, so the UMIs are distinct.
-            let code = (i * 40_503) % (1 << 16);
+        for i in 0..distinct {
+            // Base-4 digits of `i * 40,503 mod 4^len`: a bijection (the multiplier is odd), so
+            // the UMIs are distinct.
+            let code = (i * 40_503) % (1 << (2 * len));
             let umi: String =
-                (0..8).map(|digit| ['A', 'C', 'G', 'T'][(code >> (2 * digit)) & 3]).collect();
+                (0..len).map(|digit| ['A', 'C', 'G', 'T'][(code >> (2 * digit)) & 3]).collect();
             let (r1, r2) = build_test_pair(&format!("t{i:04}"), 0, 100, 300, 60, 60, &umi);
             records.push(r1);
             records.push(r2);
@@ -1805,12 +1818,13 @@ mod tests {
                     check_crc: false,
                     no_check_crc: false,
                 },
-                threading: ThreadingOptions::new(4),
+                threading: ThreadingOptions::new(threads),
                 ..test_group_cmd(Strategy::Edit, edits)
             }
             .execute("test")?;
         } else {
             let edits = edits.to_string();
+            let threads = threads.to_string();
             crate::commands::dedup::MarkDuplicates::try_parse_from([
                 "dedup",
                 "--input",
@@ -1822,12 +1836,12 @@ mod tests {
                 "--edits",
                 &edits,
                 "--threads",
-                "4",
+                &threads,
             ])?
             .execute("test")?;
         }
         let pool = assigner_pool_probe::take().expect("the chain makes one assigner pool");
-        assert_eq!(pool.threads(), 4, "the pool is sized by --threads");
+        assert_eq!(pool.threads(), threads, "the pool is sized by --threads");
         assert_eq!(pool.is_built(), built, "the steps route discovery to the run's pool");
         Ok(())
     }

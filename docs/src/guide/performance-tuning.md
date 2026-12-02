@@ -41,12 +41,13 @@ For memory-constrained environments, pass `--max-memory auto` to detect (cgroup-
 
 ### UMI Assignment Threads (`group` and `dedup`)
 
-With `--strategy edit` or `adjacency` at `--edits 2` or more and `--threads N` greater than 1,
+With `--strategy edit` or `adjacency` at `--edits 1` or more and `--threads N` greater than 1,
 `fgumi group` and `fgumi dedup` run the UMI neighbour enumeration of large position groups on
 one shared pool of N threads. Only groups that the assigner sends to enumeration take this route;
-groups that keep the pairwise scan or the index (for example dense pools of short UMIs) run on a
-single thread, and `--index-threshold never` turns enumeration off, so the pool is never used
-(`--index-threshold always` is rejected for these strategies at `--edits 2` or more).
+groups that keep the N-gram index or the pairwise scan (for example dense pools of short UMIs)
+run on a single thread. `--index-threshold never`, or `always` at `--edits 1`, turns enumeration
+off, so the pool is never used (`--index-threshold always` is rejected for these strategies at
+`--edits 2` or more).
 The pool is built only when the first such group arrives, and it runs beside the
 pipeline's own threads, so it adds up to N threads to the process (at `--threads 8`, 20 threads
 in all were measured, 8 of them the pool's). Size a cgroup or a scheduler slot for that, not for
@@ -65,11 +66,10 @@ These fallbacks change only speed, not molecule IDs or record order.
 parallel assigner, which builds a pool of N threads per assigner (see `fgumi group --help`).
 With `edit`, `adjacency` or `identity`, these two flags no longer select a parallel assigner.
 Those strategies now assign on a single thread every position group that does not take the
-pool route above: every group at `--edits 1`, every `identity` group, and every `edit` or
-`adjacency` group that keeps the pairwise scan or the index or is too small for the pool. In one
-measurement,
-`--strategy edit --edits 1 --allow-unmapped --threads 8` was about 23% slower than in earlier
-releases. Their output is now identical at every `--threads` value, so the MI
+pool route above: every `identity` group, and every `edit` or `adjacency` group that keeps the
+N-gram index or the pairwise scan or is too small for the pool. In one measurement, taken before
+large `--edits 1` groups used the pool, `--strategy edit --edits 1 --allow-unmapped --threads 8`
+was about 23% slower than in earlier releases. Their output is now identical at every `--threads` value, so the MI
 numbering can differ from an earlier multi-threaded run that used either flag.
 
 ## Memory Management
