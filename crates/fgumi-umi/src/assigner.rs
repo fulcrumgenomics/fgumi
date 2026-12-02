@@ -267,7 +267,8 @@ use crate::index_threshold::{DEFAULT_INDEX_THRESHOLD, IndexThreshold};
 #[cfg(test)]
 use crate::neighbour_hash::index_build_probe;
 use crate::neighbour_hash::{
-    NeighbourIndex, discover_edges, discover_edges_chunked, neighbour_count,
+    NeighbourIndex, discover_cross_edges, discover_cross_edges_par, discover_edges,
+    discover_edges_chunked, neighbour_count,
 };
 use crate::pool::{AssignerPool, NeighbourRetention};
 use rayon::iter::Either;
@@ -790,7 +791,51 @@ fn neighbour_hash_is_cheaper(
             less(ADJ_NH_PAIR_COST.checked_mul(n).and_then(|c| c.checked_mul(u)), Some(pairs))
         }
     };
-    let Some(p) = pow4(len) else {
+    cost_term && density_guard_holds(n, u, len)
+}
+
+/// The paired strategy's neighbour-hash cost terms, at every `max_mismatches >= 1` (its
+/// competitor is always the reverse-aware scan, never an index, so k=1 has no index-cost
+/// rule): `ADJ_NH_PAIR_COST * passes * N * U < pairs` ([`ADJ_NH_PAIR_COST`]), where `passes`
+/// is the neighbour-hash passes per UMI (1 forward, or 2 when the reverse encodings are
+/// probed too) and `pairs` the scan's [`scan_pairs_from_index`], then the density guard
+/// ([`NH_DENSITY_GUARD`], [`NH_EDGE_COST`]) on `N` and `U`, unless `passes * N * U` is at most
+/// [`NH_MAX_RETAINED_NEIGHBOURS`]. False at zero mismatches, for a zero length, a saturated
+/// `neighbour_count`, and any product that does not fit.
+///
+/// The guard was fitted against adjacency's `BitEnc` scan. The paired scan compares strings,
+/// so a dense pool of short UMIs it would send there costs far more: 50,000 distinct 4+4 forms
+/// at two mismatches (`N = 276`) take about 3.7 s on the scan and 0.2 s by neighbour-hash on one
+/// thread. When the probes fit under the retained cap, the discovery's entries are bounded
+/// whatever the density, so only the cost term decides.
+fn paired_neighbour_hash_is_cheaper(
+    max_mismatches: u32,
+    distinct: usize,
+    len: usize,
+    passes: u128,
+    pairs: u128,
+) -> bool {
+    let n = neighbour_count(len, max_mismatches);
+    if max_mismatches == 0 || len == 0 || n == u64::MAX {
+        return false;
+    }
+    let n = u128::from(n);
+    let Ok(u) = u128::try_from(distinct) else {
+        return false;
+    };
+    let probes = passes.checked_mul(n).and_then(|p| p.checked_mul(u));
+    let cost = probes.and_then(|p| ADJ_NH_PAIR_COST.checked_mul(p));
+    let bounded = probes.is_some_and(|p| p <= NH_MAX_RETAINED_NEIGHBOURS as u128);
+    cost.is_some_and(|cost| cost < pairs) && (bounded || density_guard_holds(n, u, len))
+}
+
+/// The k>=2 density guard of [`NeighbourHash::chooses`] for `n = neighbour_count(len, k)` and
+/// `u` distinct UMIs: `N^2 < 3 * p` and `N^2 * (p + 32 * U) < 3 * p^2`, `p = 4^len`
+/// ([`NH_DENSITY_GUARD`], [`NH_EDGE_COST`]). False when a power or product does not fit.
+fn density_guard_holds(n: u128, u: u128, len: usize) -> bool {
+    let less =
+        |lhs: Option<u128>, rhs: Option<u128>| matches!((lhs, rhs), (Some(l), Some(r)) if l < r);
+    let Some(p) = u32::try_from(len).ok().and_then(|exp| 4_u128.checked_pow(exp)) else {
         return false;
     };
     let nn = n.checked_mul(n);
@@ -800,9 +845,7 @@ fn neighbour_hash_is_cheaper(
     let edges = nn
         .and_then(|nn| NH_EDGE_COST.checked_mul(u)?.checked_mul(nn))
         .and_then(|e| e.checked_shr(u32::try_from(2 * len).ok()?));
-    cost_term
-        && less(nn, three_p)
-        && less(edges, three_p.zip(nn).and_then(|(t, nn)| t.checked_sub(nn)))
+    less(nn, three_p) && less(edges, three_p.zip(nn).and_then(|(t, nn)| t.checked_sub(nn)))
 }
 
 /// A node in the BK-tree.
@@ -1351,14 +1394,14 @@ impl Strategy {
     /// Create a new UMI assigner as [`Self::new_assigner_full`] does, sharing `pool` for parallel
     /// work.
     ///
-    /// The pool is currently used by `Edit` and `Adjacency` ([`SimpleErrorUmiAssigner::with_pool`],
-    /// [`AdjacencyUmiAssigner::with_pool`]); `Identity` and `Paired` ignore it. Molecule ids are
-    /// identical with or without it.
+    /// The pool is used by `Edit`, `Adjacency` and `Paired` ([`SimpleErrorUmiAssigner::with_pool`],
+    /// [`AdjacencyUmiAssigner::with_pool`], [`PairedUmiAssigner::with_pool`]); `Identity` ignores
+    /// it. Molecule ids are identical with or without it.
     ///
     /// # Parallel discovery
     ///
-    /// Under the default policies, an edit or adjacency position's neighbour-hash edge discovery
-    /// runs on the pool when all four hold:
+    /// Under the default policies, an edit, adjacency or paired position's neighbour-hash edge
+    /// discovery runs on the pool when all four hold:
     ///
     /// 1. one or more mismatches (`edits >= 1`);
     /// 2. the sequential cost gate already chose neighbour-hash for the position (never with
@@ -1396,7 +1439,7 @@ impl Strategy {
     }
 
     /// The assigner for [`Self::new_assigner_full`] and [`Self::new_assigner_with_pool`], with
-    /// `pool` attached to `Edit` and `Adjacency` when given.
+    /// `pool` attached to `Edit`, `Adjacency` and `Paired` when given.
     fn build_assigner(
         self,
         edits: u32,
@@ -1424,7 +1467,8 @@ impl Strategy {
                 Box::new(assigner.with_pool(pool))
             }
             Strategy::Paired => {
-                Box::new(PairedUmiAssigner::new_with_index_threshold(edits, index_threshold))
+                let assigner = PairedUmiAssigner::new_with_index_threshold(edits, index_threshold);
+                Box::new(assigner.with_pool(pool))
             }
         }
     }
@@ -3055,6 +3099,14 @@ impl AdjacencyUmiAssigner {
     ///   by descending count). The third element is unused here and carried only so callers do
     ///   not have to rebuild the vector to drop it.
     /// * `matcher` - Function that returns true if two UMIs should be considered adjacent
+    /// * `neighbours` - When given, every node's matching nodes: `neighbours[i]` must be
+    ///   exactly `{j != i : matcher(umi_counts[i], umi_counts[j])}`, ascending. Each BFS step
+    ///   then takes its children from that list (filtered by `!assigned` and the count gate)
+    ///   instead of the index or the scan, and no index is built. The children are the scan's,
+    ///   in the scan's order: every node the count gate admits sits at or after the scan's
+    ///   start (counts descend), and the parent itself is already assigned.
+    /// * `count_index` - The [`count_index`] of `umi_counts`' counts, which the caller has
+    ///   already built for its own cost gate.
     ///
     /// # Returns
     ///
@@ -3063,6 +3115,8 @@ impl AdjacencyUmiAssigner {
         &self,
         umi_counts: &[(Umi, usize, Option<usize>)],
         matcher: F,
+        neighbours: Option<&[Vec<usize>]>,
+        count_index: &[(usize, usize)],
     ) -> (Vec<Node>, Vec<usize>)
     where
         F: Fn(&str, &str) -> bool + Sync,
@@ -3073,9 +3127,6 @@ impl AdjacencyUmiAssigner {
             .map(|(_, count, _)| Node { count: *count, children: Vec::new(), assigned: false })
             .collect();
 
-        // Build count index lookup for optimization
-        let count_index = count_index(nodes.iter().map(|node| node.count));
-
         let mut roots = Vec::new();
         let mut queue = VecDeque::new();
 
@@ -3084,7 +3135,7 @@ impl AdjacencyUmiAssigner {
         // distance: N-gram for k=1 (most efficient), BK-tree for k>1. Only the
         // `index_threshold` minimum applies -- see `PairedUmiAssigner::uses_index`,
         // which reports this same `index_admits` gate.
-        let (ngram_index, bktree) = if self.index_admits(nodes.len()) {
+        let (ngram_index, bktree) = if neighbours.is_none() && self.index_admits(nodes.len()) {
             let umis: Vec<(usize, &str)> =
                 umi_counts.iter().enumerate().map(|(i, (umi, _, _))| (i, umi.as_str())).collect();
 
@@ -3118,13 +3169,23 @@ impl AdjacencyUmiAssigner {
                 let max_child_count = nodes[idx].count / 2 + 1;
 
                 // Find where to start searching (for count constraint).
-                let search_from = scan_start(&count_index, nodes.len(), max_child_count);
+                let search_from = scan_start(count_index, nodes.len(), max_child_count);
 
                 if search_from < nodes.len() {
                     let parent_umi = &umi_counts[idx].0;
 
-                    // Find matching children using index (N-gram or BK-tree) or linear scan
-                    let matching_indices: Vec<usize> = if let Some(ref index) = ngram_index {
+                    // Find matching children using the neighbour lists, an index (N-gram or
+                    // BK-tree) or the linear scan
+                    let matching_indices: Vec<usize> = if let Some(neighbours) = neighbours {
+                        neighbours[idx]
+                            .iter()
+                            .copied()
+                            .filter(|&child_idx| {
+                                !nodes[child_idx].assigned
+                                    && nodes[child_idx].count <= max_child_count
+                            })
+                            .collect()
+                    } else if let Some(ref index) = ngram_index {
                         // N-gram accelerated search: candidates already verified by distance
                         // No need to call matcher() again - find_within() already checked Hamming distance
                         let candidates = index.find_within(parent_umi, self.max_mismatches);
@@ -3374,6 +3435,21 @@ impl UmiAssigner for AdjacencyUmiAssigner {
 ///    - Assign /A suffix if closer to root, /B if closer to reverse
 /// 4. Map both A-B and B-A forms to appropriate strand IDs
 ///
+/// # Neighbour-hash discovery
+///
+/// Step 2 finds each BFS node's candidate children either by the reverse-aware linear scan
+/// (`matches_paired` against every node the count gate admits) or, when a position's canonical
+/// forms make `matches_paired` a plain Hamming relation on 2-bit encodings, from neighbour
+/// lists built by neighbour-hash. That holds for `group`'s orientation-prefixed keys
+/// (`aa:ACGT-bb:TTTT`, whose prefixes rule out every reverse match) and for unprefixed keys
+/// (whose reverse matches are found by probing each form's halves-swapped encoding), when the
+/// halves have equal length and the pair fits in 32 bases; see
+/// `PairedUmiAssigner::neighbour_hash_encodings`. Other pools keep the scan. Under the default
+/// [`NeighbourHash::Auto`] the cost gate picks neighbour-hash at one or more mismatches when it
+/// probes fewer than the scan's pairs (`PairedUmiAssigner::uses_neighbour_hash`); with a shared
+/// [`AssignerPool`] attached ([`Self::with_pool`]), a large discovery runs on that pool (see
+/// [`Strategy::new_assigner_with_pool`]). Molecule ids are identical on every path.
+///
 /// # Case sensitivity
 ///
 /// UMI counting, matching, and strand assignment are all case-insensitive: bases are folded
@@ -3446,14 +3522,235 @@ impl PairedUmiAssigner {
     /// canonical form always carries the `-` separator between its halves, so those
     /// constructors invariably decline it. (The crate-internal `NgramIndex::from_encoded` does
     /// index dashed forms, on their bases; the paired strategy must not use it.) So although
-    /// this returns `true` above the size threshold, the paired strategy in practice **always**
-    /// runs its reverse-aware linear scan — see the
-    /// `test_paired_forms_are_never_indexed_because_of_the_dash` and
-    /// `test_paired_assigner_never_builds_an_index` regression tests. (That linear scan is what
-    /// keeps it reverse-aware: the indexed candidate search is forward-Hamming only.)
+    /// this returns `true` above the size threshold, the paired strategy in practice **never**
+    /// builds an index: it runs its reverse-aware linear scan, or neighbour-hash discovery (which
+    /// is not an index, and finds reverse matches itself; see "Neighbour-hash discovery" on the
+    /// type) — see the `test_paired_forms_are_never_indexed_because_of_the_dash` and
+    /// `test_paired_assigner_never_builds_an_index` regression tests. (The indexed candidate
+    /// search is forward-Hamming only, so it would drop reverse matches.)
     #[must_use]
     pub fn uses_index(&self, num_umis: usize) -> bool {
         self.adjacency.index_admits(num_umis)
+    }
+
+    /// Set when candidates are discovered by neighbour-hash (default [`NeighbourHash::Auto`]).
+    /// Every policy yields identical molecule ids.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_neighbour_hash(mut self, policy: NeighbourHash) -> Self {
+        self.adjacency = self.adjacency.with_neighbour_hash(policy);
+        self
+    }
+
+    /// Share `pool` for parallel neighbour-hash discovery (see "Neighbour-hash discovery" on
+    /// the type); `None` detaches it. The pool is built only when a discovery is first sent to
+    /// it. Molecule ids are identical with or without it.
+    #[must_use]
+    pub fn with_pool(mut self, pool: impl Into<Option<AssignerPool>>) -> Self {
+        self.adjacency = self.adjacency.with_pool(pool);
+        self
+    }
+
+    /// Set when a neighbour-hash discovery runs on the attached pool (default
+    /// [`ParallelDiscovery::Auto`]). Every policy yields identical molecule ids.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_parallel_discovery(mut self, policy: ParallelDiscovery) -> Self {
+        self.adjacency = self.adjacency.with_parallel_discovery(policy);
+        self
+    }
+
+    /// Whether a position of `distinct` canonical forms of `len` prefix-stripped bases, whose
+    /// count-gated scan visits `pairs` pairs ([`scan_pairs_from_index`]), discovers its
+    /// candidates by neighbour-hash, given that its forms admit it (see
+    /// [`Self::neighbour_hash_encodings`]). `reverse` says whether the reverse encodings are
+    /// probed as well (the unprefixed pool), doubling the probes.
+    ///
+    /// `Always` and `Never` force the answer. Under `Auto`, neighbour-hash must be
+    /// [possible](NeighbourHash::possible) (one or more mismatches and a numeric
+    /// [`IndexThreshold::MinUmis`]) and cheaper than the scan by
+    /// `paired_neighbour_hash_is_cheaper`: `ADJ_NH_PAIR_COST * passes * N * U < pairs`, then
+    /// the density guard, at every mismatch count. The paired scan never yields to an index (its
+    /// index constructors decline the dash), so k=1 has no index-cost rule here.
+    fn uses_neighbour_hash(&self, distinct: usize, len: usize, reverse: bool, pairs: u128) -> bool {
+        let adjacency = &self.adjacency;
+        match adjacency.neighbour_hash {
+            NeighbourHash::Always => true,
+            NeighbourHash::Never => false,
+            NeighbourHash::Auto => {
+                adjacency
+                    .neighbour_hash
+                    .possible(adjacency.max_mismatches, adjacency.index_threshold)
+                    && paired_neighbour_hash_is_cheaper(
+                        adjacency.max_mismatches,
+                        distinct,
+                        len,
+                        if reverse { 2 } else { 1 },
+                        pairs,
+                    )
+            }
+        }
+    }
+
+    /// Split one half of a paired key into its orientation prefix (the text before the last
+    /// `:`, empty when unprefixed) and its UMI sequence. DNA never contains `:`.
+    fn split_orientation_prefix(half: &str) -> (&str, &str) {
+        half.rsplit_once(':').unwrap_or(("", half))
+    }
+
+    /// The `BitEnc` encodings neighbour-hash discovers `umi_counts`' candidates on, when the
+    /// relation `matches_paired` draws between their canonical keys is exactly a Hamming
+    /// relation on those encodings; `None` otherwise (the pool keeps the reverse-aware scan).
+    ///
+    /// Returns the forward encodings (each key's prefix-stripped bases, first half then
+    /// second) and, for an unprefixed pool, the reverse encodings (second half then first).
+    /// Two cases qualify, and in both every half has the same number of bases (halves are
+    /// symmetric within each key, and `assign` has already rejected differing totals), every
+    /// pair fits one `BitEnc` (at most 32 bases) and the encodings are distinct:
+    ///
+    /// 1. *Prefixed*: every key carries the same pair of orientation prefixes, of equal length
+    ///    and differing in more than `max_mismatches` positions, as `group` builds them
+    ///    ([`Self::lower_read_umi_prefix`]). Then the forward string distance is the bases'
+    ///    distance (the prefixes, `:` and `-` sit at fixed positions and agree), and a key's
+    ///    reverse spelling puts the other prefix against each prefix, so the reverse half of
+    ///    `matches_paired` never fires. No reverse encodings are returned.
+    /// 2. *Unprefixed*: no key has a `:`. The dash sits at one fixed position, so the forward
+    ///    string distance is the forward encodings' and `reverse(lhs)` against `rhs` is the
+    ///    reverse encoding of `lhs` against the forward encoding of `rhs`. Swapping the halves
+    ///    is one fixed permutation of positions applied to both sides, so the relation is
+    ///    symmetric.
+    ///
+    /// Anything else (asymmetric halves, a pair over 32 bases, a mix of prefixed and plain
+    /// keys, prefixes that differ between keys or could let a reverse match through) returns
+    /// `None`.
+    fn neighbour_hash_encodings(
+        &self,
+        umi_counts: &[(Umi, usize, Option<usize>)],
+    ) -> Option<(Vec<BitEnc>, Option<Vec<BitEnc>>)> {
+        let oriented = umi_counts.iter().any(|(umi, _, _)| umi.contains(':'));
+        let mut prefixes: Option<(&str, &str)> = None;
+        let mut forward = Vec::with_capacity(umi_counts.len());
+        let mut reverse = (!oriented).then(|| Vec::with_capacity(umi_counts.len()));
+        let mut bases = Vec::new();
+        for (umi, _, _) in umi_counts {
+            let (first, second) = umi.split_once('-')?;
+            let (first_prefix, first) = Self::split_orientation_prefix(first);
+            let (second_prefix, second) = Self::split_orientation_prefix(second);
+            if first.len() != second.len() {
+                return None;
+            }
+            if oriented {
+                match prefixes {
+                    None => {
+                        let blocks = first_prefix.len() == second_prefix.len()
+                            && first_prefix
+                                .bytes()
+                                .zip(second_prefix.bytes())
+                                .filter(|(a, b)| a != b)
+                                .count()
+                                > self.adjacency.max_mismatches as usize;
+                        if !blocks {
+                            return None;
+                        }
+                        prefixes = Some((first_prefix, second_prefix));
+                    }
+                    Some(pair) if pair != (first_prefix, second_prefix) => return None,
+                    Some(_) => {}
+                }
+            }
+            bases.clear();
+            bases.extend_from_slice(first.as_bytes());
+            bases.extend_from_slice(second.as_bytes());
+            forward.push(BitEnc::from_bytes(&bases)?);
+            if let Some(reverse) = reverse.as_mut() {
+                bases.clear();
+                bases.extend_from_slice(second.as_bytes());
+                bases.extend_from_slice(first.as_bytes());
+                reverse.push(BitEnc::from_bytes(&bases)?);
+            }
+        }
+        Some((forward, reverse))
+    }
+
+    /// Every canonical form's matching forms by neighbour-hash, from
+    /// [`Self::neighbour_hash_encodings`]: `neighbours[i]` is exactly
+    /// `{j != i : matches_paired(key_i, key_j)}`, ascending, as
+    /// `AdjacencyUmiAssigner::build_adjacency_graph` requires.
+    ///
+    /// The forward edges are those of `forward` within `max_mismatches`. With `reverse`, the
+    /// cross edges between each form's reverse encoding and every forward encoding are added
+    /// both ways (the relation is symmetric there), and each list is sorted and deduplicated.
+    /// The cross discovery skips distance 0 (a reverse encoding equal to a forward one), which
+    /// loses nothing: `reverse(key_i) == key_j` means both canonicalise to the same form, so
+    /// `j == i` (a palindrome such as `ACGT-ACGT`), and a self edge is not wanted. Cross edges
+    /// at distance 1 or more from a form to itself are dropped for the same reason.
+    ///
+    /// Discovery runs on the attached pool when [`DiscoveryRouting::pool_for`] routes it there
+    /// (`U` forms of `L` bases), else on the calling thread; the lists are the same either way.
+    fn neighbour_lists(&self, forward: &[BitEnc], reverse: Option<&[BitEnc]>) -> Vec<Vec<usize>> {
+        let max_mismatches = self.adjacency.max_mismatches;
+        let len = forward.first().map_or(0, BitEnc::len);
+        let pool = self.adjacency.discovery.pool_for(max_mismatches, forward.len(), len);
+        let mut neighbours = vec![Vec::new(); forward.len()];
+        for (i, j) in discover_edges_on(pool, forward, max_mismatches, None) {
+            neighbours[i].push(j);
+            neighbours[j].push(i);
+        }
+        if let Some(reverse) = reverse {
+            let cross = match pool {
+                Some(pool) => {
+                    pool.install(|| discover_cross_edges_par(forward, reverse, max_mismatches))
+                }
+                None => discover_cross_edges(forward, reverse, max_mismatches),
+            };
+            for (q, t) in cross {
+                if q != t {
+                    neighbours[q].push(t);
+                    neighbours[t].push(q);
+                }
+            }
+            for list in &mut neighbours {
+                list.sort_unstable();
+                list.dedup();
+            }
+        }
+        #[cfg(test)]
+        neighbour_hash_probe::record();
+        neighbours
+    }
+
+    /// The neighbour lists for `umi_counts` (sorted, encodable canonical forms of one base
+    /// length, with their `count_index`) when neighbour-hash discovers them, or `None` for the
+    /// reverse-aware scan: [`Self::uses_neighbour_hash`] must pick it and the forms must admit
+    /// it ([`Self::neighbour_hash_encodings`]).
+    ///
+    /// The gate needs only `U`, the base length, the scan's pairs and whether the pool is
+    /// prefixed (which decides whether the reverse encodings are probed), so it runs first and
+    /// the encodings are built only when it picks neighbour-hash.
+    fn neighbour_hash_lists(
+        &self,
+        umi_counts: &[(Umi, usize, Option<usize>)],
+        count_index: &[(usize, usize)],
+    ) -> Option<Vec<Vec<usize>>> {
+        let adjacency = &self.adjacency;
+        if !adjacency.neighbour_hash.possible(adjacency.max_mismatches, adjacency.index_threshold) {
+            return None;
+        }
+        // The retained forms share one base length (checked by `assign`); full encodability
+        // (one `BitEnc` per pair) is checked by `neighbour_hash_encodings` below.
+        let len = umi_counts.first().and_then(|&(_, _, len)| len)?;
+        let reverse = !umi_counts.iter().any(|(umi, _, _)| umi.contains(':'));
+        // The scan's pair count is read only by `Auto`'s gate.
+        let pairs = if adjacency.neighbour_hash == NeighbourHash::Auto {
+            scan_pairs_from_index(count_index, umi_counts.len())
+        } else {
+            0
+        };
+        if !self.uses_neighbour_hash(umi_counts.len(), len, reverse, pairs) {
+            return None;
+        }
+        let (forward, reverse) = self.neighbour_hash_encodings(umi_counts)?;
+        Some(self.neighbour_lists(&forward, reverse.as_deref()))
     }
 
     /// Get the prefix for lower-ordered reads in a pair
@@ -3854,10 +4151,19 @@ impl UmiAssigner for PairedUmiAssigner {
             ));
         }
 
+        // Candidate discovery: neighbour-hash when the forms admit it and the gate picks it,
+        // else the reverse-aware scan. Either gives every BFS step the same children in the
+        // same order, so only speed changes.
+        let count_index = count_index(umi_counts.iter().map(|&(_, count, _)| count));
+        let neighbours = self.neighbour_hash_lists(&umi_counts, &count_index);
+
         // Build adjacency graph using the shared helper with our paired matcher
-        let (nodes, roots) = self
-            .adjacency
-            .build_adjacency_graph(&umi_counts, |lhs, rhs| self.matches_paired(lhs, rhs));
+        let (nodes, roots) = self.adjacency.build_adjacency_graph(
+            &umi_counts,
+            |lhs, rhs| self.matches_paired(lhs, rhs),
+            neighbours.as_deref(),
+            &count_index,
+        );
 
         // Assign IDs with A/B variants - build a map from UMI string to MoleculeId
         // Use owned strings since we need to store reversed UMIs
@@ -4362,6 +4668,610 @@ mod tests {
         index_probe::take();
         assigner.assign(&umis).expect("assign should succeed");
         assert_eq!(index_probe::take(), 0, "the paired assigner must not build an index");
+    }
+
+    /// A paired pool of `templates` reads from `molecules` random molecules with halves of
+    /// `half_len` bases: each read takes one molecule in either orientation, and about a third
+    /// carry one changed base, so the pool has forward and reverse-orientation (GRP3-01)
+    /// one-mismatch families with skewed counts. With `prefix_len`, each key gets `group`'s
+    /// orientation prefixes (`a`/`b` repeated `prefix_len` times), the first half from the
+    /// earlier read on a random half of the reads.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "values are reduced modulo the pool size, far below 2^32"
+    )]
+    fn paired_family_pool(
+        half_len: usize,
+        molecules: usize,
+        templates: usize,
+        prefix_len: Option<usize>,
+        seed: u64,
+    ) -> Vec<Umi> {
+        let bases = [b'A', b'C', b'G', b'T'];
+        let mut state = seed | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mols: Vec<(Vec<u8>, Vec<u8>)> = (0..molecules)
+            .map(|_| {
+                let mut half =
+                    || -> Vec<u8> { (0..half_len).map(|_| bases[(next() % 4) as usize]).collect() };
+                (half(), half())
+            })
+            .collect();
+        (0..templates)
+            .map(|_| {
+                // Skew toward low molecule indices so families have a dominant parent.
+                let m = ((next() % molecules as u64) * (next() % molecules as u64)) as usize
+                    / molecules;
+                let (l, r) = &mols[m];
+                let (mut first, mut second) =
+                    if next() % 2 == 0 { (l.clone(), r.clone()) } else { (r.clone(), l.clone()) };
+                if next() % 3 == 0 {
+                    let pos = (next() % (2 * half_len as u64)) as usize;
+                    let half = if pos < half_len { &mut first } else { &mut second };
+                    let at = pos % half_len;
+                    let cur = bases.iter().position(|&b| b == half[at]).expect("base");
+                    half[at] = bases[(cur + 1) % 4];
+                }
+                let (first, second) = (
+                    String::from_utf8(first).expect("ASCII"),
+                    String::from_utf8(second).expect("ASCII"),
+                );
+                match prefix_len {
+                    None => format!("{first}-{second}"),
+                    Some(len) => {
+                        let (lower, higher) = ("a".repeat(len), "b".repeat(len));
+                        if next() % 2 == 0 {
+                            format!("{lower}:{first}-{higher}:{second}")
+                        } else {
+                            format!("{higher}:{first}-{lower}:{second}")
+                        }
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// `(umi, copies)` pairs as a flat list of reads.
+    fn reads_of(spec: &[(&str, usize)]) -> Vec<Umi> {
+        spec.iter().flat_map(|&(umi, n)| std::iter::repeat_n(umi.to_string(), n)).collect()
+    }
+
+    /// The paired pools of [`test_paired_nh_matches_scan`], by label.
+    fn paired_nh_case(label: &str) -> Vec<Umi> {
+        match label {
+            "prefixed_k1" => paired_family_pool(9, 40, 200, Some(2), 0xA11),
+            "prefixed_k2" => paired_family_pool(9, 40, 200, Some(3), 0xA12),
+            "unprefixed_symmetric_k1" => paired_family_pool(9, 40, 200, None, 0xA13),
+            // `GAAA-CCCC` canonicalises to `CCCC-GAAA`, four or more mismatches from
+            // `AAAA-CCCC` forward but one from its reverse `CCCC-AAAA`.
+            "unprefixed_reverse_edge_grp3_01" => {
+                reads_of(&[("AAAA-CCCC", 10), ("GAAA-CCCC", 2), ("TTTT-GGGG", 3)])
+            }
+            // `ACGTACGTA-ACGTACGTA` is its own reverse; its neighbours reach it forward and
+            // through their reverse.
+            "palindrome" => reads_of(&[
+                ("ACGTACGTA-ACGTACGTA", 10),
+                ("ACGTACGTA-ACGTACGTT", 2),
+                ("ACGTACGTT-ACGTACGTA", 1),
+                ("TCGTACGTA-ACGTACGTA", 2),
+                ("GGGGGGGGG-CCCCCCCCC", 4),
+            ]),
+            "mixed_case" => reads_of(&[
+                ("ACGTACGTA-TTTTCCCCA", 6),
+                ("acgtacgta-ttttcccca", 4),
+                ("TTTTCCCCA-ACGTACGTT", 3),
+                ("ttttccccA-acgtacgta", 2),
+                ("GGGGAAAAC-CCCCAAAAG", 3),
+            ]),
+            "invalid_umis_mixed_in" => reads_of(&[
+                ("ACGT-TTTT", 10),
+                ("ACGN-TTTT", 3),
+                ("ACGA-TTTT", 2),
+                ("TTTT-ACGA", 1),
+                ("TTTT-NCGT", 1),
+                ("GGCC-AATT", 4),
+            ]),
+            "asymmetric_halves_takes_scan" => {
+                reads_of(&[("AC-GTA", 10), ("ACG-TA", 3), ("AC-GTT", 2), ("TA-ACG", 1)])
+            }
+            "mixed_prefixed_unprefixed_takes_scan" => reads_of(&[
+                ("aa:ACGT-bb:TTTT", 10),
+                ("aa:ACGA-bb:TTTT", 2),
+                ("ACGT-TTTT", 3),
+                ("TTTT-ACGA", 1),
+            ]),
+            // One-character prefixes at two mismatches: swapping the halves puts `b` against
+            // `a` twice, two mismatches, within k. `a:ACGT-b:TGCA` and `a:TGCA-b:ACGT` are both
+            // canonical and eight bases apart forward, but the reverse of the first equals the
+            // second except at the two prefix positions, so the scan links them and a
+            // forward-only neighbour-hash would not.
+            "non_blocking_prefixes_takes_scan" => {
+                reads_of(&[("a:ACGT-b:TGCA", 10), ("a:TGCA-b:ACGT", 2), ("a:GGGG-b:CCCC", 2)])
+            }
+            "over_32_bases_takes_scan" => paired_family_pool(17, 30, 200, None, 0xA14),
+            other => panic!("unknown case {other}"),
+        }
+    }
+
+    /// The paired assigner's neighbour-hash path (forced with [`NeighbourHash::Always`], with
+    /// no pool or a 2-thread pool every discovery is sent to) gives exactly the ids of its
+    /// reverse-aware scan ([`NeighbourHash::Never`]), `Vec` for `Vec`, strands included. The
+    /// `*_takes_scan` pools are ones whose forms do not make `matches_paired` a Hamming
+    /// relation on 2-bit encodings, so neighbour-hash must not run on them; it runs once on
+    /// every other pool, on the pool exactly when one is attached.
+    ///
+    /// `palindrome` also pins why the reverse cross discovery may skip distance 0: a form's
+    /// reverse equals another canonical form only when the two are the same form (here
+    /// `ACGTACGTA-ACGTACGTA`), so nothing is lost.
+    #[rstest]
+    #[case::prefixed_k1("prefixed_k1", 1, true)]
+    #[case::prefixed_k2("prefixed_k2", 2, true)]
+    #[case::unprefixed_symmetric_k1("unprefixed_symmetric_k1", 1, true)]
+    #[case::unprefixed_reverse_edge_grp3_01("unprefixed_reverse_edge_grp3_01", 1, true)]
+    #[case::palindrome("palindrome", 1, true)]
+    #[case::mixed_case("mixed_case", 1, true)]
+    #[case::invalid_umis_mixed_in("invalid_umis_mixed_in", 1, true)]
+    #[case::asymmetric_halves_takes_scan("asymmetric_halves_takes_scan", 1, false)]
+    #[case::mixed_prefixed_unprefixed_takes_scan("mixed_prefixed_unprefixed_takes_scan", 1, false)]
+    #[case::non_blocking_prefixes_takes_scan("non_blocking_prefixes_takes_scan", 2, false)]
+    #[case::over_32_bases_takes_scan("over_32_bases_takes_scan", 1, false)]
+    fn test_paired_nh_matches_scan(
+        #[case] label: &str,
+        #[case] k: u32,
+        #[case] expect_nh: bool,
+        #[values(None, Some(2))] threads: Option<usize>,
+    ) {
+        let umis = paired_nh_case(label);
+        let expected = PairedUmiAssigner::new(k)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .assign(&umis)
+            .expect("assign should succeed");
+        let pool = threads.map(AssignerPool::new);
+        neighbour_hash_probe::take();
+        parallel_probe::take();
+        let ids = PairedUmiAssigner::new(k)
+            .with_neighbour_hash(NeighbourHash::Always)
+            .with_parallel_discovery(ParallelDiscovery::Always)
+            .with_pool(pool.clone())
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(neighbour_hash_probe::take(), usize::from(expect_nh), "neighbour-hash runs");
+        assert_eq!(
+            parallel_probe::take(),
+            usize::from(expect_nh && pool.is_some()),
+            "parallel discoveries"
+        );
+        assert_eq!(ids, expected, "neighbour-hash must not change molecule ids");
+    }
+
+    /// At zero mismatches neighbour-hash finds no edges, forward or reverse, and the scan
+    /// links no two canonical forms either (a reverse match at distance 0 is the same form), so
+    /// [`NeighbourHash::Always`] still equals [`NeighbourHash::Never`].
+    #[rstest]
+    #[case::prefixed("prefixed_k1")]
+    #[case::unprefixed("unprefixed_symmetric_k1")]
+    #[case::palindrome("palindrome")]
+    fn test_paired_nh_matches_scan_at_zero_mismatches(#[case] label: &str) {
+        let umis = paired_nh_case(label);
+        let assign = |policy| {
+            PairedUmiAssigner::new(0)
+                .with_neighbour_hash(policy)
+                .assign(&umis)
+                .expect("assign should succeed")
+        };
+        assert_eq!(assign(NeighbourHash::Always), assign(NeighbourHash::Never));
+    }
+
+    /// The paired strategy's neighbour-hash gate under `Auto`, hand computed from
+    /// `N = neighbour_count(L, k)` (not through the gate): `5 * passes * N * U < pairs`
+    /// ([`ADJ_NH_PAIR_COST`]), with `passes` 2 when the reverse encodings are probed (the
+    /// unprefixed pool) and 1 otherwise, then the density guard unless `passes * N * U` fits the
+    /// retained cap ([`NH_MAX_RETAINED_NEIGHBOURS`]). k=1 uses the same pair term
+    /// (the paired scan never yields to an index). Zero pairs, zero mismatches and an explicit
+    /// [`IndexThreshold::Always`] or [`IndexThreshold::Never`] never take it; `Always` and
+    /// `Never` force it.
+    #[rstest]
+    // L18 (9 + 9) k=1: N = 54; 5 * 54 * 1,000 = 270,000.
+    #[case::l18_k1_at_bound(1, 1_000, 18, false, 270_000, IndexThreshold::MinUmis(100), false)]
+    #[case::l18_k1_above_bound(1, 1_000, 18, false, 270_001, IndexThreshold::MinUmis(100), true)]
+    // Doubled probes for the reverse pass: 540,000.
+    #[case::l18_k1_reverse_at_bound(
+        1,
+        1_000,
+        18,
+        true,
+        540_000,
+        IndexThreshold::MinUmis(100),
+        false
+    )]
+    #[case::l18_k1_reverse_above_bound(
+        1,
+        1_000,
+        18,
+        true,
+        540_001,
+        IndexThreshold::MinUmis(100),
+        true
+    )]
+    #[case::l18_k1_reverse_single_bound(
+        1,
+        1_000,
+        18,
+        true,
+        270_001,
+        IndexThreshold::MinUmis(100),
+        false
+    )]
+    // L12 k=2: N = 630; 5 * 630 * 1,000 = 3,150,000 (6,300,000 doubled).
+    #[case::l12_k2_at_bound(2, 1_000, 12, false, 3_150_000, IndexThreshold::MinUmis(100), false)]
+    #[case::l12_k2_above_bound(2, 1_000, 12, false, 3_150_001, IndexThreshold::MinUmis(100), true)]
+    #[case::l12_k2_reverse_above_bound(
+        2,
+        1_000,
+        12,
+        true,
+        6_300_001,
+        IndexThreshold::MinUmis(100),
+        true
+    )]
+    // L8 k=2 (N = 276): the density guard rejects every size here, but probes within the
+    // retained cap (2^24 = 16,777,216) bypass it. 60,787 forms probe 16,777,212, 60,788 probe
+    // 16,777,488; with the reverse pass (552 per form), 30,393 probe 16,776,936 and 30,394
+    // probe 16,777,488.
+    #[case::l8_k2_dense_within_cap(
+        2,
+        60_787,
+        8,
+        false,
+        u128::MAX,
+        IndexThreshold::MinUmis(100),
+        true
+    )]
+    #[case::l8_k2_density_guard(
+        2,
+        60_788,
+        8,
+        false,
+        u128::MAX,
+        IndexThreshold::MinUmis(100),
+        false
+    )]
+    #[case::l8_k2_dense_reverse_within_cap(
+        2,
+        30_393,
+        8,
+        true,
+        u128::MAX,
+        IndexThreshold::MinUmis(100),
+        true
+    )]
+    #[case::l8_k2_density_guard_reverse(
+        2,
+        30_394,
+        8,
+        true,
+        u128::MAX,
+        IndexThreshold::MinUmis(100),
+        false
+    )]
+    #[case::zero_pairs(1, 1_000, 18, false, 0, IndexThreshold::MinUmis(100), false)]
+    #[case::zero_mismatches(0, 1_000, 18, false, u128::MAX, IndexThreshold::MinUmis(100), false)]
+    #[case::index_threshold_always(1, 1_000, 18, false, u128::MAX, IndexThreshold::Always, false)]
+    #[case::index_threshold_never(1, 1_000, 18, false, u128::MAX, IndexThreshold::Never, false)]
+    // The index threshold's size minimum does not apply: neighbour-hash is not the index.
+    #[case::below_index_minimum(1, 10, 18, false, u128::MAX, IndexThreshold::MinUmis(100), true)]
+    fn test_paired_auto_gate(
+        #[case] k: u32,
+        #[case] distinct: usize,
+        #[case] len: usize,
+        #[case] reverse: bool,
+        #[case] pairs: u128,
+        #[case] threshold: IndexThreshold,
+        #[case] expected: bool,
+    ) {
+        let assigner = |policy| {
+            PairedUmiAssigner::new_with_index_threshold(k, threshold).with_neighbour_hash(policy)
+        };
+        assert_eq!(
+            assigner(NeighbourHash::Auto).uses_neighbour_hash(distinct, len, reverse, pairs),
+            expected
+        );
+        assert!(
+            assigner(NeighbourHash::Always).uses_neighbour_hash(distinct, len, reverse, pairs),
+            "Always"
+        );
+        assert!(
+            !assigner(NeighbourHash::Never).uses_neighbour_hash(distinct, len, reverse, pairs),
+            "Never"
+        );
+    }
+
+    /// Through `assign` with every policy at its default: a prefixed pool the gate admits runs
+    /// neighbour-hash, the same pool under an explicit [`IndexThreshold::Never`] keeps the scan,
+    /// and both give the scan's ids.
+    #[rstest]
+    #[case::min_umis(IndexThreshold::MinUmis(DEFAULT_INDEX_THRESHOLD), 1)]
+    #[case::never(IndexThreshold::Never, 0)]
+    fn test_paired_auto_takes_neighbour_hash_on_a_large_pool(
+        #[case] threshold: IndexThreshold,
+        #[case] expected_nh: usize,
+    ) {
+        // 3,000 singleton-heavy distinct L18 forms: P is about U^2 = 9e6 > 5 * 54 * U = 8.1e5.
+        let umis = paired_family_pool(9, 3_000, 6_000, Some(2), 0xA15);
+        let expected = PairedUmiAssigner::new(1)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .assign(&umis)
+            .expect("assign should succeed");
+        neighbour_hash_probe::take();
+        let ids = PairedUmiAssigner::new_with_index_threshold(1, threshold)
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(neighbour_hash_probe::take(), expected_nh, "neighbour-hash runs");
+        assert_eq!(ids, expected);
+    }
+
+    /// `Strategy::Paired` attaches the shared pool: with every policy at its default, the cost
+    /// gate takes neighbour-hash on a large prefixed pool, and [`ParallelDiscovery::Auto`]
+    /// sends that discovery to the pool because its probes reach [`PAR_MIN_PROBES`] (thousands
+    /// of distinct L18 forms at 54 probes each, past 262,144).
+    #[test]
+    fn test_paired_strategy_attaches_the_pool() {
+        let umis = paired_family_pool(9, 20_000, 12_000, Some(2), 0xA16);
+        let pool = AssignerPool::new(2);
+        let assigner = super::Strategy::Paired.new_assigner_with_pool(
+            1,
+            DEFAULT_INDEX_THRESHOLD,
+            pool.clone(),
+        );
+        let expected = PairedUmiAssigner::new(1)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .assign(&umis)
+            .expect("assign should succeed");
+        neighbour_hash_probe::take();
+        parallel_probe::take();
+        let ids = assigner.assign(&umis).expect("assign should succeed");
+        assert_eq!(neighbour_hash_probe::take(), 1, "neighbour-hash runs");
+        assert_eq!(parallel_probe::take(), 1, "the discovery runs on the pool");
+        assert!(pool.is_built());
+        assert_eq!(ids, expected);
+    }
+
+    /// Paired pool generators, ported from the parallel paired assigner's parity proptests,
+    /// and the property that the sequential paired assigner's neighbour-hash path gives exactly
+    /// the ids of its reverse-aware scan on them.
+    mod paired_parity_proptest {
+        use super::*;
+        use proptest::prelude::*;
+
+        const BASES: [char; 4] = ['A', 'C', 'G', 'T'];
+
+        /// Build the UMI pool from random molecules and per-read (molecule, orientation,
+        /// optional single-base mutation) descriptors. Halves are as long as the molecule's.
+        pub(crate) fn build_pool(
+            molecules: &[(Vec<u8>, Vec<u8>)],
+            reads: &[(usize, bool, Option<usize>)],
+        ) -> Vec<String> {
+            let half = |v: &[u8]| -> String { v.iter().map(|&b| BASES[b as usize]).collect() };
+            let mols: Vec<(String, String)> =
+                molecules.iter().map(|(l, r)| (half(l), half(r))).collect();
+            reads
+                .iter()
+                .map(|&(mi, reversed, mutate)| {
+                    let (l, r) = &mols[mi % mols.len()];
+                    let mut chars: Vec<char> = if reversed {
+                        format!("{r}-{l}").chars().collect()
+                    } else {
+                        format!("{l}-{r}").chars().collect()
+                    };
+                    if let Some(pos) = mutate {
+                        // Map a base index 0..8 to a string index, skipping the dash at 4.
+                        let idx = if pos < 4 { pos } else { pos + 1 };
+                        if let Some(cur) = chars.get(idx).copied()
+                            && cur != '-'
+                        {
+                            let ci = BASES.iter().position(|&c| c == cur).unwrap_or(0);
+                            chars[idx] = BASES[(ci + 1) % 4];
+                        }
+                    }
+                    chars.into_iter().collect()
+                })
+                .collect()
+        }
+
+        /// Add `group`'s orientation prefixes to each key of an unprefixed pool. `r1_earlier[i]`
+        /// says whether key `i`'s first half came from the genomically earlier read. Prefix
+        /// length is `max_mismatches + 1`, as `group` builds it.
+        pub(crate) fn prefix_pool(
+            umis: &[String],
+            r1_earlier: &[bool],
+            max_mismatches: u32,
+        ) -> Vec<String> {
+            let len = max_mismatches as usize + 1;
+            let (lower, higher) = ("a".repeat(len), "b".repeat(len));
+            umis.iter()
+                .enumerate()
+                .map(|(i, umi)| {
+                    let (first, second) = umi.split_once('-').expect("paired UMI");
+                    let (p1, p2) = if r1_earlier[i % r1_earlier.len()] {
+                        (&lower, &higher)
+                    } else {
+                        (&higher, &lower)
+                    };
+                    format!("{p1}:{first}-{p2}:{second}")
+                })
+                .collect()
+        }
+
+        /// Build an ASYMMETRIC-halves pool: every UMI shares `total_bases` bases but the split
+        /// point varies per molecule (`AC-GTA` / `ACG-TA`).
+        pub(crate) fn build_pool_asymmetric(
+            total_bases: usize,
+            molecules: &[(Vec<u8>, u8)],
+            reads: &[(usize, bool, Option<usize>)],
+        ) -> Vec<String> {
+            let mols: Vec<(String, String)> = molecules
+                .iter()
+                .map(|(bases, split)| {
+                    let seq: String =
+                        (0..total_bases).map(|i| BASES[bases[i % bases.len()] as usize]).collect();
+                    let s = 1 + (*split as usize % (total_bases - 1));
+                    (seq[..s].to_string(), seq[s..].to_string())
+                })
+                .collect();
+            reads
+                .iter()
+                .map(|&(mi, reversed, mutate)| {
+                    let (l, r) = &mols[mi % mols.len()];
+                    let mut chars: Vec<char> = if reversed {
+                        format!("{r}-{l}").chars().collect()
+                    } else {
+                        format!("{l}-{r}").chars().collect()
+                    };
+                    if let Some(ord) = mutate {
+                        let base_positions: Vec<usize> =
+                            (0..chars.len()).filter(|&i| chars[i] != '-').collect();
+                        let idx = base_positions[ord % base_positions.len()];
+                        let ci = BASES.iter().position(|&c| c == chars[idx]).unwrap_or(0);
+                        chars[idx] = BASES[(ci + 1) % 4];
+                    }
+                    chars.into_iter().collect()
+                })
+                .collect()
+        }
+
+        /// Build a pool of SYMMETRIC paired UMIs whose halves are `half_len` bases each (over
+        /// 32 bases in total once `half_len` exceeds 16). A read may change one base.
+        pub(crate) fn build_pool_long(
+            half_len: usize,
+            molecules: &[(Vec<u8>, Vec<u8>)],
+            reads: &[(usize, bool, Option<usize>)],
+        ) -> Vec<String> {
+            let half = |v: &[u8]| -> String {
+                (0..half_len).map(|i| BASES[v[i % v.len()] as usize]).collect()
+            };
+            let mols: Vec<(String, String)> =
+                molecules.iter().map(|(l, r)| (half(l), half(r))).collect();
+            reads
+                .iter()
+                .map(|&(mi, reversed, mutate)| {
+                    let (l, r) = &mols[mi % mols.len()];
+                    let mut chars: Vec<char> = if reversed {
+                        format!("{r}-{l}").chars().collect()
+                    } else {
+                        format!("{l}-{r}").chars().collect()
+                    };
+                    if let Some(ord) = mutate {
+                        let base = ord % (2 * half_len);
+                        let idx = if base < half_len { base } else { base + 1 };
+                        let ci = BASES.iter().position(|&c| c == chars[idx]).unwrap_or(0);
+                        chars[idx] = BASES[(ci + 1) % 4];
+                    }
+                    chars.into_iter().collect()
+                })
+                .collect()
+        }
+
+        /// `NeighbourHash::Always` ids, with no pool and with a 2-thread pool every discovery
+        /// is sent to, each equal to `NeighbourHash::Never`'s.
+        fn assert_nh_matches_scan(umis: &[String], k: u32) -> Result<(), TestCaseError> {
+            let expected = PairedUmiAssigner::new(k)
+                .with_neighbour_hash(NeighbourHash::Never)
+                .assign(umis)
+                .expect("assign should succeed");
+            for pool in [None, Some(AssignerPool::new(2))] {
+                let ids = PairedUmiAssigner::new(k)
+                    .with_neighbour_hash(NeighbourHash::Always)
+                    .with_parallel_discovery(ParallelDiscovery::Always)
+                    .with_pool(pool.clone())
+                    .assign(umis)
+                    .expect("assign should succeed");
+                prop_assert_eq!(&ids, &expected, "k={} pool={} umis={:?}", k, pool.is_some(), umis);
+            }
+            Ok(())
+        }
+
+        fn molecules_4() -> impl proptest::strategy::Strategy<Value = Vec<(Vec<u8>, Vec<u8>)>> {
+            prop::collection::vec(
+                (prop::collection::vec(0u8..4, 4), prop::collection::vec(0u8..4, 4)),
+                1..=5,
+            )
+        }
+
+        fn reads(
+            mutate_max: usize,
+        ) -> impl proptest::strategy::Strategy<Value = Vec<(usize, bool, Option<usize>)>> {
+            prop::collection::vec(
+                (0usize..5, any::<bool>(), prop::option::of(0usize..mutate_max)),
+                1..=24,
+            )
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(300))]
+
+            /// Plain and `group`-prefixed symmetric pools.
+            #[test]
+            fn prop_paired_nh_matches_scan(
+                molecules in molecules_4(),
+                reads in reads(8),
+                r1_earlier in prop::collection::vec(any::<bool>(), 1..=24),
+                max_mismatches in 0u32..=2,
+                prefixed in any::<bool>(),
+            ) {
+                let pool = build_pool(&molecules, &reads);
+                let umis =
+                    if prefixed { prefix_pool(&pool, &r1_earlier, max_mismatches) } else { pool };
+                assert_nh_matches_scan(&umis, max_mismatches)?;
+            }
+
+            /// Asymmetric-halves pools, plain and prefixed (these keep the scan).
+            #[test]
+            fn prop_paired_nh_matches_scan_asymmetric(
+                total_bases in 3usize..=8,
+                molecules in prop::collection::vec(
+                    (prop::collection::vec(0u8..4, 1..=8), 0u8..=255),
+                    1..=5,
+                ),
+                reads in reads(8),
+                r1_earlier in prop::collection::vec(any::<bool>(), 1..=24),
+                max_mismatches in 0u32..=2,
+                prefixed in any::<bool>(),
+            ) {
+                let pool = build_pool_asymmetric(total_bases, &molecules, &reads);
+                let umis =
+                    if prefixed { prefix_pool(&pool, &r1_earlier, max_mismatches) } else { pool };
+                assert_nh_matches_scan(&umis, max_mismatches)?;
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(100))]
+
+            /// Long symmetric pools (halves of 12 to 32 bases, so pairs either side of 32
+            /// bases), plain and prefixed.
+            #[test]
+            fn prop_paired_nh_matches_scan_long(
+                half_len in 12usize..=32,
+                molecules in prop::collection::vec(
+                    (prop::collection::vec(0u8..4, 1..=8), prop::collection::vec(0u8..4, 1..=8)),
+                    1..=5,
+                ),
+                reads in reads(64),
+                r1_earlier in prop::collection::vec(any::<bool>(), 1..=24),
+                max_mismatches in 0u32..=2,
+                prefixed in any::<bool>(),
+            ) {
+                let pool = build_pool_long(half_len, &molecules, &reads);
+                let umis =
+                    if prefixed { prefix_pool(&pool, &r1_earlier, max_mismatches) } else { pool };
+                assert_nh_matches_scan(&umis, max_mismatches)?;
+            }
+        }
     }
 
     /// Group `umis` into components by brute force, independent of the
