@@ -2497,6 +2497,83 @@ impl DuplexConsensusCaller {
         let has_mapped_pair =
             a_records.iter().chain(&b_records).any(|r| crate::is_mapped_pair(r.flags()));
         match (ab_r1_consensus, ab_r2_consensus, ba_r1_consensus, ba_r2_consensus) {
+            // A molecule seen only as half-mapped pairs: each end is called on its own.
+            (ref r1_a, ref r2_a, ref r1_b, ref r2_b) if rescue => {
+                let call = |ab: &Option<VanillaConsensusRead>,
+                            ba: &Option<VanillaConsensusRead>| {
+                    let sources: Option<Vec<SourceRead>> =
+                        ab.as_ref().zip(ba.as_ref()).map(|(ab, ba)| {
+                            let reads = ab.source_reads.iter().chain(&ba.source_reads);
+                            reads.flatten().cloned().collect()
+                        });
+                    let sources = sources.as_deref().filter(|reads| !reads.is_empty());
+                    Self::duplex_consensus(ab.as_ref(), ba.as_ref(), sources).filter(|read| {
+                        Self::duplex_consensus_has_minimum_reads(
+                            read,
+                            min_total_reads,
+                            min_xy_reads,
+                            min_yx_reads,
+                        )
+                    })
+                };
+                let ends: Vec<_> = [
+                    (call(r1_a, r2_b), ReadType::R1, &filtered_ab_r1_raws, &filtered_ba_r2_raws),
+                    (call(r2_a, r1_b), ReadType::R2, &filtered_ab_r2_raws, &filtered_ba_r1_raws),
+                ]
+                .into_iter()
+                .filter_map(|(read, read_type, ab, ba)| read.map(|read| (read, read_type, ab, ba)))
+                .collect();
+                let fragment = ends.len() == 1;
+                for (read, read_type, ab_raws, ba_raws) in &ends {
+                    Self::duplex_read_in_slots_into(
+                        &mut builder,
+                        &mut read_name_buf,
+                        &mut output,
+                        read,
+                        true,
+                        if fragment { ReadType::Fragment } else { *read_type },
+                        &base_mi,
+                        ab_raws,
+                        ba_raws,
+                        produce_per_base_tags,
+                        read_name_prefix,
+                        read_group_id,
+                        *read_type == ReadType::R1,
+                        methylation_mode,
+                        cell_tag,
+                        cell_barcode.as_deref(),
+                    )?;
+                }
+                if !ends.is_empty() {
+                    if fragment {
+                        let uncalled: Vec<&RawRecord> = if ends[0].1 == ReadType::R1 {
+                            filtered_ab_r2_raws
+                                .iter()
+                                .chain(&filtered_ba_r1_raws)
+                                .copied()
+                                .collect()
+                        } else {
+                            filtered_ab_r1_raws
+                                .iter()
+                                .chain(&filtered_ba_r2_raws)
+                                .copied()
+                                .collect()
+                        };
+                        if !uncalled.is_empty() {
+                            stats.record_rejection(
+                                RejectionReason::InsufficientReads,
+                                uncalled.len(),
+                            );
+                            ss_caller.record_rejected_raw(uncalled);
+                        }
+                        stats.record_consensus();
+                    } else {
+                        stats.record_consensus_pair();
+                    }
+                    stats.record_half_mapped_rescue(fragment);
+                    return Ok((output, stats, DuplexGroupOutcome::Kept));
+                }
+            }
             (Some(ref r1_a), Some(ref r2_a), Some(ref r1_b), Some(ref r2_b)) => {
                 // Both strands have both R1 and R2 - create full duplex
                 debug!("MI {base_mi}: Calling duplex consensus from SS pairs");
@@ -2812,83 +2889,6 @@ impl DuplexConsensusCaller {
                         )?;
                     }
                     stats.record_consensus_pair();
-                    return Ok((output, stats, DuplexGroupOutcome::Kept));
-                }
-            }
-            // A molecule seen only as half-mapped pairs: each end is called on its own.
-            (ref r1_a, ref r2_a, ref r1_b, ref r2_b) if rescue => {
-                let call = |ab: &Option<VanillaConsensusRead>,
-                            ba: &Option<VanillaConsensusRead>| {
-                    let sources: Option<Vec<SourceRead>> =
-                        ab.as_ref().zip(ba.as_ref()).map(|(ab, ba)| {
-                            let reads = ab.source_reads.iter().chain(&ba.source_reads);
-                            reads.flatten().cloned().collect()
-                        });
-                    let sources = sources.as_deref().filter(|reads| !reads.is_empty());
-                    Self::duplex_consensus(ab.as_ref(), ba.as_ref(), sources).filter(|read| {
-                        Self::duplex_consensus_has_minimum_reads(
-                            read,
-                            min_total_reads,
-                            min_xy_reads,
-                            min_yx_reads,
-                        )
-                    })
-                };
-                let ends: Vec<_> = [
-                    (call(r1_a, r2_b), ReadType::R1, &filtered_ab_r1_raws, &filtered_ba_r2_raws),
-                    (call(r2_a, r1_b), ReadType::R2, &filtered_ab_r2_raws, &filtered_ba_r1_raws),
-                ]
-                .into_iter()
-                .filter_map(|(read, read_type, ab, ba)| read.map(|read| (read, read_type, ab, ba)))
-                .collect();
-                let fragment = ends.len() == 1;
-                for (read, read_type, ab_raws, ba_raws) in &ends {
-                    Self::duplex_read_in_slots_into(
-                        &mut builder,
-                        &mut read_name_buf,
-                        &mut output,
-                        read,
-                        true,
-                        if fragment { ReadType::Fragment } else { *read_type },
-                        &base_mi,
-                        ab_raws,
-                        ba_raws,
-                        produce_per_base_tags,
-                        read_name_prefix,
-                        read_group_id,
-                        *read_type == ReadType::R1,
-                        methylation_mode,
-                        cell_tag,
-                        cell_barcode.as_deref(),
-                    )?;
-                }
-                if !ends.is_empty() {
-                    if fragment {
-                        let uncalled: Vec<&RawRecord> = if ends[0].1 == ReadType::R1 {
-                            filtered_ab_r2_raws
-                                .iter()
-                                .chain(&filtered_ba_r1_raws)
-                                .copied()
-                                .collect()
-                        } else {
-                            filtered_ab_r1_raws
-                                .iter()
-                                .chain(&filtered_ba_r2_raws)
-                                .copied()
-                                .collect()
-                        };
-                        if !uncalled.is_empty() {
-                            stats.record_rejection(
-                                RejectionReason::InsufficientReads,
-                                uncalled.len(),
-                            );
-                            ss_caller.record_rejected_raw(uncalled);
-                        }
-                        stats.record_consensus();
-                    } else {
-                        stats.record_consensus_pair();
-                    }
-                    stats.record_half_mapped_rescue(fragment);
                     return Ok((output, stats, DuplexGroupOutcome::Kept));
                 }
             }
