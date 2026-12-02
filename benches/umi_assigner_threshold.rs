@@ -29,30 +29,39 @@
 //!   (8-mer and 12-mer with one, two or three edits; one edit at 6, 9, 10, 16, 20 and 24 bases;
 //!   the dense 8-mer k=2 and k=3 and 10-mer k=3 shapes the neighbour-hash density guard
 //!   targets; two deep-pool 12-mer k=2 adjacency shapes, singleton-heavy and low-singleton
-//!   (`make_deep_umis`); 9+9 paired with the orientation-prefixed keys `group` builds;
-//!   identity) is measured at each size with these arms:
+//!   (`make_deep_umis`); paired with the orientation-prefixed keys `group` builds at 9+9
+//!   bases with one and two edits and at 12+12 with one, 9+9 unprefixed `X-Y` keys with
+//!   half the templates swapped, and 10+7 asymmetric halves; identity) is measured at each
+//!   size with these arms:
 //!   - `sequential`: the assigner `group` builds with no pool, constructed per iteration.
-//!   - `sequential_nh_always` / `sequential_nh_never` (edit and adjacency shapes only):
+//!   - `sequential_nh_always` / `sequential_nh_never` (edit, adjacency and paired shapes):
 //!     the `sequential` assigner with neighbour-hash discovery forced on or off, to fit
 //!     the crossover between the two. Capped by `FGUMI_BENCH_SEQ_MAX` like `sequential`.
-//!   - `pooled_nh_always/t<N>` / `pooled_auto/t<N>` (edit and adjacency shapes with k>=2,
-//!     and the paired shape): configured once with a shared `AssignerPool::new(N)` and warmed
+//!   - `pooled_nh_always/t<N>` / `pooled_auto/t<N>` (edit, adjacency and paired shapes):
+//!     configured once with a shared `AssignerPool::new(N)` and warmed
 //!     with one `assign`, then `reset` + assign per iteration, as `group` reuses its assigner
 //!     across position groups. `pooled_nh_always` forces neighbour-hash and bypasses parallel
 //!     discovery's mismatch/probe thresholds, but pool availability and adjacency/paired
 //!     retention guards still apply. Its `t1` arm is the 1-thread neighbour-hash baseline;
 //!     `pooled_auto` uses the defaults, which is what production does.
+//!   - `pooled_nh_never/t<N>` (paired shapes only): neighbour-hash off and scan dispatch
+//!     thresholds bypassed, subject to pool availability and nonempty eligible rows.
+//!
+//!   The asymmetric paired shape has no `sequential_nh_always` or `pooled_nh_always`
+//!   arms: neighbour-hash declines asymmetric halves, so they would time the scan again.
 //! - `FGUMI_BENCH_SIZES=1024,4096`: template counts for every sweep shape, replacing
 //!   each shape's own list (for example to reach a census maximum).
 //! - `FGUMI_BENCH_SEQ_MAX=N`: run a sweep shape's `sequential` arm only up to `N`
 //!   templates, replacing each shape's own cap (paired is quadratic).
 //!
 //! - `FGUMI_BENCH_PAIRS=1`: instead of timing the sweep, print one
-//!   `pairs <shape> <n> U=<distinct> N=<neighbours> P=<pairs>` line per adjacency sweep shape
-//!   and size (sizes from `FGUMI_BENCH_SIZES` when set), where `P` is the number of
-//!   `(parent, candidate)` pairs the count-gated adjacency scan visits and `N` the
-//!   neighbours per UMI at the shape's edit distance: the inputs the adjacency k>=2
-//!   neighbour-hash gate was fitted on. Nothing is timed; run it with the
+//!   `pairs <shape> <n> U=<distinct> N=<neighbours> P=<pairs>` line per adjacency and paired
+//!   sweep shape and size (sizes from `FGUMI_BENCH_SIZES` when set), where `P` is the number
+//!   of `(parent, candidate)` pairs the count-gated scan visits and `N` the neighbour-hash
+//!   probes per UMI at the shape's edit distance: the inputs the adjacency k>=2 and paired
+//!   neighbour-hash gates are fitted on. For paired, `U` and `P` are over the canonical
+//!   forms and `N` is at both halves' bases, doubled for the unprefixed shape, whose
+//!   neighbour-hash also probes the reverse encodings. Nothing is timed; run it with the
 //!   `umi_assigner_sweep` filter so the other groups are skipped too.
 //!
 //! Every input prints one `<label>: <n> templates -> <d> distinct UMIs` line, because
@@ -466,20 +475,34 @@ fn adjacency_scan_pairs(umis: &[Umi]) -> u128 {
         .sum()
 }
 
-/// The `FGUMI_BENCH_PAIRS` mode: one `pairs` line per adjacency sweep shape and size.
-fn print_adjacency_pairs(sizes_override: Option<&[usize]>) {
+/// A paired key's canonical form, as `PairedUmiAssigner` counts it: the lexically lower
+/// of `A-B` and `B-A` (prefixes included).
+fn canonical_paired(umi: &str) -> String {
+    let (first, second) = umi.split_once('-').expect("paired keys have one dash");
+    if first <= second { umi.to_string() } else { format!("{second}-{first}") }
+}
+
+/// The `FGUMI_BENCH_PAIRS` mode: one `pairs` line per adjacency and paired sweep shape and
+/// size. For paired, `U` counts canonical forms (`A-B` and `B-A` as one), `P` is the
+/// reverse-aware scan's pairs over them, and `N` is [`SweepShape::probes_per_umi`].
+fn print_scan_pairs(sizes_override: Option<&[usize]>) {
     for shape in SWEEP_SHAPES {
-        if !matches!(shape.strategy, SweepStrategy::Adjacency) {
-            continue;
-        }
+        let paired = match shape.strategy {
+            SweepStrategy::Adjacency => false,
+            SweepStrategy::Paired => true,
+            SweepStrategy::Identity | SweepStrategy::Edit => continue,
+        };
         for &n in sizes_override.unwrap_or(shape.sizes) {
             let umis = shape.make_umis(n);
+            // The paired scan runs the same count-gated walk over the canonical forms' counts
+            // (`scan_pairs_from_index` in `crates/fgumi-umi/src/assigner.rs`).
+            let keys =
+                if paired { umis.iter().map(|umi| canonical_paired(umi)).collect() } else { umis };
+            let (distinct, pairs) = (distinct_umis(&keys), adjacency_scan_pairs(&keys));
             println!(
-                "pairs {} {n} U={} N={} P={}",
+                "pairs {} {n} U={distinct} N={} P={pairs}",
                 shape.name,
-                distinct_umis(&umis),
-                neighbours_per_umi(shape.umi_len, shape.edits),
-                adjacency_scan_pairs(&umis)
+                shape.probes_per_umi(),
             );
         }
     }
@@ -507,7 +530,7 @@ struct SweepShape {
     sizes: &'static [usize],
     /// Largest template count the `sequential` arm runs at.
     sequential_max: usize,
-    /// How the shape's UMIs are drawn (paired shapes ignore it).
+    /// How the shape's UMIs are drawn.
     pool: SweepPool,
 }
 
@@ -515,11 +538,19 @@ struct SweepShape {
 #[derive(Clone, Copy, Debug)]
 enum SweepPool {
     /// [`make_umis_of_len`]: ~`COPIES_PER_UMI` templates per true UMI, 10% of templates
-    /// with one substituted base.
+    /// with one substituted base. For paired shapes, the orientation-prefixed keys `group`
+    /// builds, with `umi_len` bases per half ([`make_paired_keys`]).
     Standard,
     /// [`make_deep_umis`]: ~`DEEP_COPIES_PER_UMI` templates per true UMI, with per-base
-    /// errors at this rate in parts per million.
+    /// errors at this rate in parts per million. Not for paired shapes.
     Deep { error_per_million: u32 },
+    /// Paired only: plain `X-Y` keys with no orientation prefix, half of the templates
+    /// swapped (`Y-X`), `umi_len` bases per half. Neighbour-hash probes the reverse
+    /// encodings too.
+    PairedUnprefixed,
+    /// Paired only: prefixed keys whose first half has `first` bases and second half
+    /// `umi_len`. Neighbour-hash declines asymmetric halves, so these keep the scan.
+    PairedAsymmetric { first: usize },
 }
 
 /// Sizes reach 262,144 templates where enumeration is cheap. Neighbours per UMI are
@@ -529,7 +560,9 @@ enum SweepPool {
 /// lengths enumerate 18 (6-mer), 27 (9-mer), 30 (10-mer), 48 (16-mer), 60 (20-mer) and 72
 /// (24-mer, a `12-12` paired kit read as one UMI by edit and adjacency); the dense shapes
 /// 276 (8-mer, k=2), 1,788 (8-mer, k=3) and 3,675 (10-mer, k=3), whose `N^2 / 4^L` is 1.2,
-/// 49 and 13. Sequential paired is quadratic in distinct UMIs, hence its lower cap.
+/// 49 and 13. Paired enumerates at both halves' bases: 54 (9+9, k=1), 1,431 (9+9, k=2),
+/// 72 (12+12, k=1) and 51 (10+7, k=1, though neighbour-hash declines asymmetric halves).
+/// Sequential paired is quadratic in distinct UMIs, hence its lower cap.
 const SWEEP_SHAPES: &[SweepShape] = &[
     SweepShape {
         name: "edit_len8_k1",
@@ -773,6 +806,45 @@ const SWEEP_SHAPES: &[SweepShape] = &[
         sequential_max: 16384,
         pool: SweepPool::Standard,
     },
+    // Paired variants for the paired routing gates: two edits, 12+12 bases, plain keys
+    // (neighbour-hash probes the reverse encodings too), and asymmetric halves (no
+    // neighbour-hash, so only the scan, sequential and pooled).
+    SweepShape {
+        name: "paired_len9x2_k2",
+        strategy: SweepStrategy::Paired,
+        umi_len: 9,
+        edits: 2,
+        sizes: &[256, 1024, 4096, 16384, 65536],
+        sequential_max: 16384,
+        pool: SweepPool::Standard,
+    },
+    SweepShape {
+        name: "paired_len12x2_k1",
+        strategy: SweepStrategy::Paired,
+        umi_len: 12,
+        edits: 1,
+        sizes: &[256, 1024, 4096, 16384, 65536],
+        sequential_max: 16384,
+        pool: SweepPool::Standard,
+    },
+    SweepShape {
+        name: "paired_len9x2_k1_unprefixed",
+        strategy: SweepStrategy::Paired,
+        umi_len: 9,
+        edits: 1,
+        sizes: &[256, 1024, 4096, 16384, 65536],
+        sequential_max: 16384,
+        pool: SweepPool::PairedUnprefixed,
+    },
+    SweepShape {
+        name: "paired_len10x7_k1_asym",
+        strategy: SweepStrategy::Paired,
+        umi_len: 7,
+        edits: 1,
+        sizes: &[256, 1024, 4096, 16384, 65536],
+        sequential_max: 16384,
+        pool: SweepPool::PairedAsymmetric { first: 10 },
+    },
     SweepShape {
         name: "identity_len8",
         strategy: SweepStrategy::Identity,
@@ -787,17 +859,49 @@ const SWEEP_SHAPES: &[SweepShape] = &[
 impl SweepShape {
     /// `n_templates` UMIs of this shape, as `group` would hand them to `assign`.
     fn make_umis(&self, n_templates: usize) -> Vec<Umi> {
-        match self.strategy {
-            SweepStrategy::Paired => {
-                make_prefixed_paired_umis(n_templates, self.umi_len, self.edits)
+        let (len, k) = (self.umi_len, self.edits);
+        match (self.strategy, self.pool) {
+            (SweepStrategy::Paired, SweepPool::Standard) => {
+                make_paired_keys(n_templates, len, len, k, true)
             }
-            _ => match self.pool {
-                SweepPool::Standard => make_umis_of_len(n_templates, self.umi_len),
-                SweepPool::Deep { error_per_million } => {
-                    make_deep_umis(n_templates, self.umi_len, error_per_million)
-                }
-            },
+            (SweepStrategy::Paired, SweepPool::PairedUnprefixed) => {
+                make_paired_keys(n_templates, len, len, k, false)
+            }
+            (SweepStrategy::Paired, SweepPool::PairedAsymmetric { first }) => {
+                make_paired_keys(n_templates, first, len, k, true)
+            }
+            (SweepStrategy::Paired, SweepPool::Deep { .. }) => {
+                panic!("{}: deep pools are not drawn for paired shapes", self.name)
+            }
+            (_, SweepPool::Standard) => make_umis_of_len(n_templates, len),
+            (_, SweepPool::Deep { error_per_million }) => {
+                make_deep_umis(n_templates, len, error_per_million)
+            }
+            (_, SweepPool::PairedUnprefixed | SweepPool::PairedAsymmetric { .. }) => {
+                panic!("{}: paired pools are for paired shapes only", self.name)
+            }
         }
+    }
+
+    /// Bases per paired key (both halves, prefixes stripped): the `BitEnc` length
+    /// neighbour-hash enumerates at. `umi_len` for the other strategies.
+    fn key_bases(&self) -> usize {
+        match (self.strategy, self.pool) {
+            (SweepStrategy::Paired, SweepPool::PairedAsymmetric { first }) => first + self.umi_len,
+            (SweepStrategy::Paired, _) => 2 * self.umi_len,
+            _ => self.umi_len,
+        }
+    }
+
+    /// Neighbour-hash probes per UMI: the neighbours at [`Self::key_bases`] and the shape's
+    /// edit distance, doubled for unprefixed paired keys, whose reverse encodings are probed
+    /// as well (`PairedUmiAssigner::uses_neighbour_hash`'s `reverse`).
+    fn probes_per_umi(&self) -> u128 {
+        let passes = match (self.strategy, self.pool) {
+            (SweepStrategy::Paired, SweepPool::PairedUnprefixed) => 2,
+            _ => 1,
+        };
+        passes * neighbours_per_umi(self.key_bases(), self.edits)
     }
 
     /// The assigner `group` builds for this shape by default.
@@ -811,14 +915,22 @@ impl SweepShape {
         strategy.new_assigner_full(self.edits, INDEX_THRESHOLD)
     }
 
-    /// Whether this shape has a neighbour-hash arm (edit and adjacency only).
-    fn supports_nh(&self) -> bool {
-        matches!(self.strategy, SweepStrategy::Edit | SweepStrategy::Adjacency)
+    /// Whether this shape has arms with neighbour-hash forced to `policy`: edit, adjacency
+    /// and paired, except `Always` on asymmetric paired keys (see the module docs).
+    fn supports_nh(&self, policy: NeighbourHash) -> bool {
+        match self.strategy {
+            SweepStrategy::Edit | SweepStrategy::Adjacency => true,
+            SweepStrategy::Paired => {
+                !(policy == NeighbourHash::Always
+                    && matches!(self.pool, SweepPool::PairedAsymmetric { .. }))
+            }
+            SweepStrategy::Identity => false,
+        }
     }
 
     /// The sequential assigner `group` builds for this shape, with neighbour-hash
-    /// discovery forced to `policy`. `None` for shapes without that knob (paired,
-    /// identity). Built exactly as `Strategy::new_assigner_full` builds `sequential`.
+    /// discovery forced to `policy`. `None` for identity, which has no such knob. Built
+    /// exactly as `Strategy::new_assigner_full` builds `sequential`.
     fn sequential_nh(&self, policy: NeighbourHash) -> Option<Box<dyn UmiAssigner>> {
         let index_threshold = IndexThreshold::from(INDEX_THRESHOLD);
         match self.strategy {
@@ -832,23 +944,23 @@ impl SweepShape {
             SweepStrategy::Adjacency => Some(Box::new(
                 AdjacencyUmiAssigner::new(self.edits, index_threshold).with_neighbour_hash(policy),
             )),
-            SweepStrategy::Identity | SweepStrategy::Paired => None,
+            SweepStrategy::Paired => Some(Box::new(
+                PairedUmiAssigner::new_with_index_threshold(self.edits, index_threshold)
+                    .with_neighbour_hash(policy),
+            )),
+            SweepStrategy::Identity => None,
         }
     }
 
-    /// The sequential assigner built as in [`Self::sequential_nh`] (for paired, as
-    /// [`Self::sequential`] builds it), routed onto the shared `pool` under `policy`, with
-    /// neighbour-hash discovery forced to `nh` when given and otherwise left at its default.
-    /// `None` for shapes without these arms: identity, and edit or adjacency below two edits.
+    /// The sequential assigner built as in [`Self::sequential_nh`], routed onto the shared
+    /// `pool` under `policy`, with neighbour-hash discovery forced to `nh` when given and
+    /// otherwise left at its default. `None` for identity.
     fn pooled(
         &self,
         pool: &AssignerPool,
         policy: ParallelDiscovery,
         nh: Option<NeighbourHash>,
     ) -> Option<Box<dyn UmiAssigner>> {
-        if self.edits < 2 && !matches!(self.strategy, SweepStrategy::Paired) {
-            return None;
-        }
         let index_threshold = IndexThreshold::from(INDEX_THRESHOLD);
         match self.strategy {
             SweepStrategy::Edit => {
@@ -892,18 +1004,31 @@ impl SweepShape {
 /// come from the opposite strand, so their halves arrive swapped (`bb:Y-aa:X`). Errors
 /// fall in either half. The unprefixed `make_paired_umis` input draws its right halves per
 /// template, so it has no families.
-fn make_prefixed_paired_umis(n_templates: usize, half_len: usize, edits: u32) -> Vec<Umi> {
-    let prefixes = PairedUmiAssigner::new(edits);
-    let (lower, higher) = (prefixes.lower_read_umi_prefix(), prefixes.higher_read_umi_prefix());
+///
+/// The first half has `first_len` bases and the second `second_len`; `prefixed: false`
+/// drops the prefixes (`X-Y`, or `Y-X` for a swapped template). Each template is a
+/// [`make_umis_of_len`] UMI of `first_len + second_len` bases split in two, so every
+/// variant shares the standard pool's families, and the swap draws use one seed.
+fn make_paired_keys(
+    n_templates: usize,
+    first_len: usize,
+    second_len: usize,
+    edits: u32,
+    prefixed: bool,
+) -> Vec<Umi> {
+    let keyer = PairedUmiAssigner::new(edits);
+    let (lower, higher) = (keyer.lower_read_umi_prefix(), keyer.higher_read_umi_prefix());
     let mut rng = StdRng::seed_from_u64(SEED ^ 0x5EED_D0E5);
-    make_umis_of_len(n_templates, 2 * half_len)
+    make_umis_of_len(n_templates, first_len + second_len)
         .into_iter()
         .map(|joined| {
-            let (first, second) = joined.split_at(half_len);
-            if rng.random_range(0..2) == 0 {
-                format!("{lower}:{first}-{higher}:{second}")
-            } else {
-                format!("{higher}:{second}-{lower}:{first}")
+            let (first, second) = joined.split_at(first_len);
+            let swapped = rng.random_range(0..2) != 0;
+            match (prefixed, swapped) {
+                (true, false) => format!("{lower}:{first}-{higher}:{second}"),
+                (true, true) => format!("{higher}:{second}-{lower}:{first}"),
+                (false, false) => format!("{first}-{second}"),
+                (false, true) => format!("{second}-{first}"),
             }
         })
         .collect()
@@ -923,9 +1048,10 @@ fn distinct_umis(umis: &[Umi]) -> usize {
     umis.iter().map(String::as_str).collect::<std::collections::HashSet<&str>>().len()
 }
 
-/// The `pooled_nh_always/t<N>` and `pooled_auto/t<N>` arms for one shape and size, each on
-/// a shared pool handle with a warm-up assignment outside the timed loop. The pool builds only
-/// if discovery passes routing and retention guards; a one-thread handle never builds it.
+/// The `pooled_nh_always/t<N>`, `pooled_nh_never/t<N>` (paired only) and `pooled_auto/t<N>`
+/// arms for one shape and size, each on a shared pool handle with a warm-up assignment outside
+/// the timed loop. Work must pass routing guards before the pool builds; a one-thread handle
+/// never builds it.
 fn bench_pooled_arms(
     group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
     shape: &SweepShape,
@@ -935,10 +1061,23 @@ fn bench_pooled_arms(
 ) {
     for &t in threads {
         let pool = AssignerPool::new(t);
-        for (arm, policy, nh) in [
-            ("pooled_nh_always", ParallelDiscovery::Always, Some(NeighbourHash::Always)),
-            ("pooled_auto", ParallelDiscovery::Auto, None),
+        // `pooled_nh_never` is paired only: the reverse-aware scan on the pool. Edit and
+        // adjacency route only neighbour-hash discovery to the pool, so their scan arm
+        // would time the sequential scan.
+        let paired = matches!(shape.strategy, SweepStrategy::Paired);
+        for (arm, policy, nh, paired_only) in [
+            ("pooled_nh_always", ParallelDiscovery::Always, Some(NeighbourHash::Always), false),
+            ("pooled_nh_never", ParallelDiscovery::Always, Some(NeighbourHash::Never), true),
+            ("pooled_auto", ParallelDiscovery::Auto, None, false),
         ] {
+            if paired_only && !paired {
+                continue;
+            }
+            if let Some(nh) = nh
+                && !shape.supports_nh(nh)
+            {
+                continue;
+            }
             let Some(assigner) = shape.pooled(&pool, policy, nh) else {
                 continue;
             };
@@ -948,7 +1087,7 @@ fn bench_pooled_arms(
             // inputs too small to discover by neighbour-hash at all (edit below its merge
             // deferral, adjacency with no admissible child, paired at one form), so this is a
             // size effect: report it rather than abort the sweep.
-            if t > 1 && arm == "pooled_nh_always" && !pool.is_built() {
+            if t > 1 && nh == Some(NeighbourHash::Always) && !pool.is_built() {
                 eprintln!(
                     "{}: {arm}/t{t} at {n}: pool not used: input below the strategy's \
                      neighbour-hash floor",
@@ -967,7 +1106,7 @@ fn bench_pooled_arms(
 
 fn bench_sweep(c: &mut Criterion) {
     if pairs_enabled() {
-        print_adjacency_pairs(env_usize_list(SIZES_ENV).as_deref());
+        print_scan_pairs(env_usize_list(SIZES_ENV).as_deref());
         return;
     }
     if !sweep_enabled() {
@@ -1016,7 +1155,7 @@ fn bench_sweep(c: &mut Criterion) {
                     ("sequential_nh_always", NeighbourHash::Always),
                     ("sequential_nh_never", NeighbourHash::Never),
                 ] {
-                    if !shape.supports_nh() {
+                    if !shape.supports_nh(policy) {
                         continue;
                     }
                     group.bench_with_input(BenchmarkId::new(arm, n), &umis, |b, umis| {
