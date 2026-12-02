@@ -48,6 +48,7 @@
 //! - `merge_raw()`: Core function that transfers metadata between templates using raw bytes
 use crate::commands::command::Command;
 use crate::logging::OperationTimer;
+use crate::pipeline::steps::align::split_pair_into_singles;
 use crate::reference::find_dict_path;
 use crate::sam::{SamTag, check_sort};
 use crate::template::{Template, TemplateIterator};
@@ -899,6 +900,15 @@ pub(crate) fn merge_raw_with(
     Ok(())
 }
 
+/// Whether `unmapped` is a pair of which `mapped` is one read aligned unpaired, as bwa `mem -p`
+/// writes a pair split at a chunk boundary; such a pair is merged as two unpaired reads.
+fn is_split_pair(unmapped: &Template, mapped: &Template) -> bool {
+    use fgumi_raw_bam::flags::PAIRED;
+    unmapped.records().len() == 2
+        && unmapped.records().iter().all(|r| r.flags() & PAIRED != 0)
+        && mapped.records().iter().all(|r| r.flags() & PAIRED == 0)
+}
+
 /// Transfers the QC-fail flag from an unmapped read to one of its mapped records
 /// (Step 4). Shared by the tag-copy path and the no-tags-to-copy fast path.
 ///
@@ -1268,8 +1278,16 @@ impl Zipper {
         // allocation is reused across all templates on this serial thread.
         let mut aux_scratch: Vec<u8> = Vec::new();
 
-        for unmapped_result in unmapped_iter {
-            let unmapped_template = unmapped_result?;
+        let mut unmapped_iter = unmapped_iter;
+        let mut second_half: Option<Template> = None;
+        loop {
+            let mut unmapped_template = match second_half.take() {
+                Some(template) => template,
+                None => match unmapped_iter.next() {
+                    Some(result) => result?,
+                    None => break,
+                },
+            };
 
             if mapped_peek.is_none() {
                 mapped_peek = mapped_iter.next().transpose()?;
@@ -1277,6 +1295,11 @@ impl Zipper {
 
             if let Some(ref mut mapped_template) = mapped_peek {
                 if mapped_template.name() == unmapped_template.name() {
+                    if is_split_pair(&unmapped_template, mapped_template) {
+                        let (first, second) = split_pair_into_singles(unmapped_template)?;
+                        unmapped_template = first;
+                        second_half = Some(second);
+                    }
                     merge_raw_with(
                         &unmapped_template,
                         mapped_template,
@@ -1508,7 +1531,7 @@ impl Command for Zipper {
         // reader threads, so a slow consumer never backpressures the input pipe.
         let total_records = if self.threads <= 1 {
             let unmapped_iter = TemplateIterator::new(unmapped_raw_reader);
-            let mapped_iter = TemplateIterator::new(mapped_reader);
+            let mapped_iter = TemplateIterator::new(mapped_reader).splitting_mid_pairs();
             self.process_raw(unmapped_iter, mapped_iter, &output_header, &tags, &rules)?
         } else {
             let (unmapped_tx, unmapped_rx) =
@@ -1525,7 +1548,7 @@ impl Command for Zipper {
             let (mapped_tx, mapped_rx) =
                 std::sync::mpsc::sync_channel::<Result<Template>>(self.buffer);
             std::thread::spawn(move || {
-                for template in TemplateIterator::new(mapped_reader) {
+                for template in TemplateIterator::new(mapped_reader).splitting_mid_pairs() {
                     if mapped_tx.send(template).is_err() {
                         break;
                     }
@@ -1640,6 +1663,12 @@ pub(crate) mod merge_step {
 
         fn is_exhausted(&self) -> bool {
             self.cursor >= self.templates.len()
+        }
+
+        /// Makes `template` the current template again, in the slot just taken.
+        fn put_back(&mut self, template: Template) {
+            self.cursor -= 1;
+            self.templates[self.cursor] = template;
         }
     }
 
@@ -2255,8 +2284,14 @@ pub(crate) mod merge_step {
                 let outcome = match pb_name {
                     Some(ref n) if n == &pa_name => {
                         // Match → pair.
-                        let unmapped = self.pending_a.as_mut().unwrap().take_current().unwrap();
+                        let pending_a = self.pending_a.as_mut().unwrap();
+                        let mut unmapped = pending_a.take_current().unwrap();
                         let mapped = self.pending_b.as_mut().unwrap().take_current().unwrap();
+                        if super::is_split_pair(&unmapped, &mapped) {
+                            let (first, second) = super::split_pair_into_singles(unmapped)?;
+                            pending_a.put_back(second);
+                            unmapped = first;
+                        }
                         self.emit_pair(unmapped, mapped, ctx)
                     }
                     Some(_) => {

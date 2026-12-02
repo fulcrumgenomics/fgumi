@@ -544,3 +544,89 @@ fn test_zipper_keep_aligner_qc_fail(
     ];
     assert_eq!(observed, expected);
 }
+
+/// An unpaired read and pairs in one input, one pair aligned by `bwa mem -p` as two unpaired
+/// reads because a chunk boundary fell between its reads, are merged on both execution paths:
+/// the split pair as two unpaired reads, as `runall` merges it, and the others as aligned.
+#[rstest::rstest]
+fn test_zipper_merges_a_pair_the_aligner_split_into_unpaired_reads(
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let (unmapped_bam, mapped_sam, output_bam) =
+        (dir.path().join("u.bam"), dir.path().join("m.sam"), dir.path().join("out.bam"));
+    let reference = create_test_reference(dir.path());
+
+    let record = |name: &[u8], flag: u16, pos: Option<i32>| {
+        let mut b = SamBuilder::new();
+        b.read_name(name).sequence(b"ACGTACGT").qualities(&[30; 8]).flags(flag);
+        match pos {
+            Some(pos) => {
+                b.ref_id(0).pos(pos).mapq(60).cigar_ops(&[8 << 4]);
+            }
+            None => {
+                b.add_string_tag(SamTag::RX, name);
+            }
+        }
+        b.build()
+    };
+    let (r1, r2) = (flags::PAIRED | flags::FIRST_SEGMENT, flags::PAIRED | flags::LAST_SEGMENT);
+    let unmapped = flags::UNMAPPED;
+    create_unmapped_bam(
+        &unmapped_bam,
+        &[
+            record(b"frag", unmapped, None),
+            record(b"split", r1 | unmapped | flags::MATE_UNMAPPED, None),
+            record(b"split", r2 | unmapped | flags::MATE_UNMAPPED, None),
+            record(b"pair", r1 | unmapped | flags::MATE_UNMAPPED, None),
+            record(b"pair", r2 | unmapped | flags::MATE_UNMAPPED, None),
+        ],
+    );
+    create_mapped_sam(
+        &mapped_sam,
+        &create_minimal_header("chr1", 10000),
+        &[
+            record(b"frag", 0, Some(99)),
+            record(b"split", 0, Some(99)),
+            record(b"split", flags::REVERSE, Some(299)),
+            record(b"pair", r1 | flags::MATE_REVERSE, Some(99)),
+            record(b"pair", r2 | flags::REVERSE, Some(299)),
+        ],
+    );
+
+    let cmd = Zipper::try_parse_from([
+        "zipper",
+        "--input",
+        mapped_sam.to_str().unwrap(),
+        "--unmapped",
+        unmapped_bam.to_str().unwrap(),
+        "--reference",
+        reference.to_str().unwrap(),
+        "--output",
+        output_bam.to_str().unwrap(),
+        "--threads",
+        threads,
+    ])
+    .expect("failed to parse zipper args");
+    cmd.execute("fgumi zipper").expect("zipper merges a pair split into unpaired reads");
+
+    let mut reader = bam::io::Reader::new(fs::File::open(&output_bam).unwrap());
+    let header = reader.read_header().unwrap();
+    let records: Vec<RecordBuf> = reader.record_bufs(&header).map(|r| r.unwrap()).collect();
+    let observed: Vec<_> = records
+        .iter()
+        .map(|r| {
+            let rx = r.data().get(&Tag::from(SamTag::RX)).is_some();
+            (r.name().unwrap().to_string(), r.flags().bits() & !flags::PROPER_PAIR, rx)
+        })
+        .collect();
+    let expected = [
+        ("frag", 0, true),
+        ("split", 0, true),
+        ("split", flags::REVERSE, true),
+        ("pair", r1 | flags::MATE_REVERSE, true),
+        ("pair", r2 | flags::REVERSE, true),
+    ]
+    .map(|(name, flags, rx)| (name.to_string(), flags, rx));
+    assert_eq!(observed, expected);
+}

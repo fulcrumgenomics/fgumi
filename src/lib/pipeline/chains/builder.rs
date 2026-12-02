@@ -1719,7 +1719,13 @@ impl<'a> ChainBuilder<'a> {
                     ),
                 };
                 self.chain_tail_kind = closed_tail;
-                let mapped_tail = self.append_queryname_grouper(mapped_decoded);
+                let mapped_tail = self.pipeline.append_step(
+                    crate::pipeline::steps::group::assemble::AssembleTemplates::new(
+                        self.tuning.per_step_byte_limit,
+                    )
+                    .splitting_mid_pairs(),
+                    mapped_decoded,
+                );
 
                 // Store both tails. current_tail = unmapped; paired_tail = mapped.
                 // add_zipper will consume both via PipelineBuilder::append_step2.

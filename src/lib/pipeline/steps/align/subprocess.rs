@@ -100,7 +100,7 @@ use crate::pipeline::steps::align::{
     validate_sq_consistency,
 };
 use crate::pipeline::steps::types::BamTemplateBatch;
-use crate::template::Template;
+use crate::template::{Template, mid_pair_split_point};
 
 /// Number of aligner stderr lines retained for failure diagnostics.
 const ALIGNER_STDERR_RING_SIZE: usize = 50;
@@ -1274,24 +1274,6 @@ impl AlignedGroup {
         match self {
             Self::Template(t) | Self::MidPairSplit(t, _) => t.name(),
         }
-    }
-}
-
-/// Where a same-queryname record group splits if it is bwa's mid-pair split:
-/// no record is flagged paired and there are exactly two primaries, in which
-/// case the second read's records start at the second primary. `None` for any
-/// other group.
-fn mid_pair_split_point(records: &[fgumi_raw_bam::RawRecord]) -> Option<usize> {
-    use fgumi_raw_bam::flags::{PAIRED, SECONDARY, SUPPLEMENTARY};
-    if records.iter().any(|r| r.flags() & PAIRED != 0) {
-        return None;
-    }
-    let mut primaries =
-        records.iter().enumerate().filter(|(_, r)| r.flags() & (SECONDARY | SUPPLEMENTARY) == 0);
-    let (first, second) = (primaries.next(), primaries.next());
-    match (first, second, primaries.next()) {
-        (Some(_), Some((split_at, _)), None) => Some(split_at),
-        _ => None,
     }
 }
 

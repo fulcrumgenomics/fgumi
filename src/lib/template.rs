@@ -1230,6 +1230,24 @@ fn compute_insert_size_raw(rec1: &[u8], rec2: &[u8]) -> i32 {
     compute_insert_size_from_ends(insert_size_end(rec1), insert_size_end(rec2))
 }
 
+/// Where a same-queryname record group splits if it is bwa's mid-pair split:
+/// no record is flagged paired and there are exactly two primaries, in which
+/// case the second read's records start at the second primary. `None` for any
+/// other group.
+pub(crate) fn mid_pair_split_point(records: &[fgumi_raw_bam::RawRecord]) -> Option<usize> {
+    use fgumi_raw_bam::flags::{PAIRED, SECONDARY, SUPPLEMENTARY};
+    if records.iter().any(|r| r.flags() & PAIRED != 0) {
+        return None;
+    }
+    let mut primaries =
+        records.iter().enumerate().filter(|(_, r)| r.flags() & (SECONDARY | SUPPLEMENTARY) == 0);
+    let (first, second) = (primaries.next(), primaries.next());
+    match (first, second, primaries.next()) {
+        (Some(_), Some((split_at, _)), None) => Some(split_at),
+        _ => None,
+    }
+}
+
 // ============================================================================
 // TemplateIterator
 // ============================================================================
@@ -1252,6 +1270,10 @@ where
     pending: Option<RawRecord>,
     /// Whether the underlying reader has been exhausted
     exhausted: bool,
+    /// Whether a group that [`mid_pair_split_point`] splits is yielded as two templates.
+    split_mid_pairs: bool,
+    /// The second template of a split group, yielded next.
+    queued: Option<Template>,
 }
 
 impl<R: std::io::Read> TemplateIterator<R> {
@@ -1260,7 +1282,21 @@ impl<R: std::io::Read> TemplateIterator<R> {
     /// The reader must already have had its header consumed (e.g., via
     /// [`fgumi_bam_io::create_raw_bam_reader`]).
     pub fn new(reader: fgumi_raw_bam::RawBamReader<R>) -> Self {
-        TemplateIterator { reader, pending: None, exhausted: false }
+        TemplateIterator {
+            reader,
+            pending: None,
+            exhausted: false,
+            split_mid_pairs: false,
+            queued: None,
+        }
+    }
+
+    /// Yields a pair that an aligner split into two unpaired reads with the pair's name (bwa
+    /// `mem -p` at a chunk boundary) as two single-read templates rather than failing on it.
+    #[must_use]
+    pub fn splitting_mid_pairs(mut self) -> Self {
+        self.split_mid_pairs = true;
+        self
     }
 }
 
@@ -1268,6 +1304,9 @@ impl<R: std::io::Read> Iterator for TemplateIterator<R> {
     type Item = Result<Template>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(template) = self.queued.take() {
+            return Some(Ok(template));
+        }
         if self.exhausted && self.pending.is_none() {
             return None;
         }
@@ -1313,6 +1352,13 @@ impl<R: std::io::Read> Iterator for TemplateIterator<R> {
             return None;
         }
 
+        if let Some(split_at) = mid_pair_split_point(&batch).filter(|_| self.split_mid_pairs) {
+            let second = batch.split_off(split_at);
+            match Template::from_records(second) {
+                Ok(template) => self.queued = Some(template),
+                Err(e) => return Some(Err(e)),
+            }
+        }
         Some(Template::from_records(batch))
     }
 }
