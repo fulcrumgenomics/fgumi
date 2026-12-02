@@ -188,3 +188,25 @@ fn codec_drops_unmapped_reads_of_a_molecule_with_pairs() {
     assert_eq!(expected.1.len(), 1, "the mapped read of the half-mapped pair");
     assert_eq!(called("true"), expected);
 }
+
+/// A molecule whose one-end call from both strands falls short of `--min-reads` is rejected
+/// whole, as it is with no half-mapped pairs, less the unmapped read it drops.
+#[test]
+fn a_one_end_call_below_the_minimum_is_rejected() {
+    let dir = TempDir::new().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let (input, output, rejects) = (file("in.sam"), file("out.bam"), file("rejects.bam"));
+    let pairs = [
+        pair("full1", "A", "AAAA-CCCC", Ends::Both),
+        pair("full2", "A", "AAAA-CCCC", Ends::Both),
+        pair("half", "B", "CCCC-AAAA", Ends::Lower),
+    ];
+    fs::write(&input, HEADER.to_string() + &pairs.concat()).unwrap();
+    for (min_reads, called) in [("3,2,0", false), ("2,2,0", true)] {
+        let args = ["duplex", "-i", p(&input), "-o", p(&output), "--rejects", p(&rejects)];
+        let args = [&args[..], &["--min-reads", min_reads, "--allow-unmapped=true"]].concat();
+        run_args_and_capture_logs(&args.iter().map(OsStr::new).collect::<Vec<_>>());
+        assert_eq!(read_bam_output(&output).1.len(), if called { 2 } else { 0 }, "{min_reads}");
+        assert_eq!(read_bam_output(&rejects).1.len(), if called { 0 } else { 5 }, "{min_reads}");
+    }
+}
