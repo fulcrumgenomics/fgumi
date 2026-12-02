@@ -566,7 +566,8 @@ impl NeighbourHash {
 /// single-thread neighbour-hash, against 20-65 us to dispatch onto a rayon pool
 /// (`umi_assigner_threshold`'s `install_par_iter_14` arm). Fitted on EC2 c6a.8xlarge (`x86_64`,
 /// 16 cores) and c7g.8xlarge (Graviton3, 32 cores) on 2026-12-02, at k=1 and at k>=2, from
-/// the `pooled_nh_always` arm against the default sequential assigner:
+/// the `pooled_nh_always` arm: at k=1 against the default sequential assigner, at k>=2
+/// against the same arm on one thread (`pooled_nh_always/t1`):
 ///
 /// - k=1 (edit and adjacency, L6-L24, 64 to 4M templates): every row at or above 2^18
 ///   probes ran faster on an 8-thread pool (`t8`) than the default sequential assigner, by at
@@ -581,7 +582,8 @@ impl NeighbourHash {
 ///
 /// The same threshold applies at every mismatch count from one up. It sits above break-even
 /// on purpose: in production the pool competes with the pipeline's own threads. The paired
-/// reverse-aware scan has its own threshold, [`PAR_MIN_SCAN_PAIRS`].
+/// reverse-aware scan has its own threshold, [`PAR_MIN_SCAN_PAIRS`], which also sends a paired
+/// neighbour-hash discovery below this one to the pool when it replaces a pooled scan.
 pub(crate) const PAR_MIN_PROBES: u64 = 1 << 18;
 
 /// The fewest count-gated scan pairs ([`scan_pairs_from_index`]) at which `Auto` splits the
@@ -608,12 +610,13 @@ pub(crate) const PAR_MIN_SCAN_PAIRS: u128 = 1 << 18;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ParallelDiscovery {
     /// Run on the pool at one or more mismatches once a position's probes reach
-    /// [`PAR_MIN_PROBES`] (see [`parallel_discovery_pays`]); the paired reverse-aware scan
-    /// runs on the pool once its pairs reach [`PAR_MIN_SCAN_PAIRS`].
+    /// [`PAR_MIN_PROBES`] (see [`parallel_discovery_pays`]); a paired position runs on the pool
+    /// once its reverse-aware scan's pairs reach [`PAR_MIN_SCAN_PAIRS`], whether it keeps the
+    /// scan or takes neighbour-hash.
     #[default]
     Auto,
-    /// Run on the pool whenever neighbour-hash discovery runs, at any mismatch count and size.
-    /// For tests and benchmarks only.
+    /// Run on the pool whenever neighbour-hash discovery or the paired reverse-aware scan
+    /// runs, at any mismatch count and size. For tests and benchmarks only.
     Always,
     /// Never run on the pool.
     Never,
@@ -1702,6 +1705,11 @@ impl Strategy {
     /// to pass the cap. Adjacency and paired lists share one retention admission held through
     /// the graph walk; concurrent enumerations use on-demand lookup without waiting (see
     /// `NH_MAX_RETAINED_NEIGHBOURS` for the aggregate memory bound).
+    ///
+    /// A paired position whose reverse-aware scan visits at least `PAR_MIN_SCAN_PAIRS` (2^18)
+    /// pairs runs on the pool under condition 4 alone, whether it keeps the scan (its BFS rows
+    /// of at least `PAR_MIN_SCAN_ROW` nodes are split over the pool) or the gate takes
+    /// neighbour-hash instead (even below condition 3).
     ///
     /// Otherwise discovery runs on the calling thread. The pool runs it in chunks of UMIs and
     /// yields the edges in the sequential order, so molecule ids are the same either way; only
@@ -4062,11 +4070,11 @@ impl PairedUmiAssigner {
     /// dropped for the same reason.
     ///
     /// On the calling thread, each node's matches are looked up when it is dequeued, holding no
-    /// lists, as for adjacency (`AdjacencyUmiAssigner::neighbours`). When
-    /// [`DiscoveryRouting::pool_for`] routes discovery to the pool (`U` forms of `L` bases), it
-    /// runs up front there and each node keeps only the matches the count rule can admit; past
-    /// the adjacency assigner's retained cap (counting entries before deduplication) every list
-    /// is dropped and the lookup is on demand instead. When a sample predicts the cap would trip
+    /// lists, as for adjacency (`AdjacencyUmiAssigner::neighbours`). When `pool` is `Some` (see
+    /// [`Self::neighbour_hash_pool`]) and builds, discovery runs up front there and each node keeps only
+    /// the matches the count rule can admit; past the adjacency assigner's retained cap
+    /// (counting entries before deduplication) every list is dropped and the lookup is on
+    /// demand instead. When a sample predicts the cap would trip
     /// ([`Self::predicts_retained_overflow`]), the discovery is skipped and the lookup is on
     /// demand from the start. The same shared retention admission as adjacency is held through
     /// the graph walk; a busy admission uses on-demand lookup without waiting. The candidates
@@ -4076,25 +4084,22 @@ impl PairedUmiAssigner {
         umi_counts: &[(Umi, usize, Option<usize>)],
         forward: Vec<BitEnc>,
         reverse: Option<Vec<BitEnc>>,
+        pool: Option<&AssignerPool>,
     ) -> PairedNeighbours {
         #[cfg(test)]
         neighbour_hash_probe::record();
         let max_mismatches = self.adjacency.max_mismatches;
-        let len = forward.first().map_or(0, BitEnc::len);
-        let discovery = &self.adjacency.discovery;
         // Built once, when first needed: by the prediction's sample, the pooled discovery
         // (forward and cross both index `forward`), or the on-demand lookup. Each later step
         // reuses it, as for adjacency.
         let mut index = None;
-        // The pool is built (`pool_for`) only after the prediction keeps the discovery, as for
-        // adjacency.
-        if discovery.routes(max_mismatches, forward.len(), len)
+        // The pool is built only after the prediction keeps the discovery, as for adjacency.
+        if let Some(pool) = pool
             && !self.predicts_retained_overflow(umi_counts, &forward, reverse.as_deref(), || {
                 index.insert(NeighbourIndex::new(&forward, max_mismatches))
             })
-            && let Some(retention) =
-                discovery.pool.as_ref().and_then(AssignerPool::try_retain_neighbours)
-            && let Some(pool) = discovery.pool_for(max_mismatches, forward.len(), len)
+            && let Some(retention) = pool.try_retain_neighbours()
+            && let Some(pool) = pool.get()
             && let Some(lists) = self.retained_lists(
                 Some(pool),
                 umi_counts,
@@ -4228,17 +4233,43 @@ impl PairedUmiAssigner {
         // (one `BitEnc` per pair) is checked by `neighbour_hash_encodings` below.
         let len = umi_counts.first().and_then(|&(_, _, len)| len)?;
         let reverse = !umi_counts.iter().any(|(umi, _, _)| umi.contains(':'));
-        // The scan's pair count is read only by `Auto`'s gate.
-        let pairs = if adjacency.neighbour_hash == NeighbourHash::Auto {
-            scan_pairs_from_index(count_index, umi_counts.len())
-        } else {
-            0
-        };
+        // The scan's pair count, read by `Auto`'s gate and by the pool routing.
+        let pairs = scan_pairs_from_index(count_index, umi_counts.len());
         if !self.uses_neighbour_hash(umi_counts.len(), len, reverse, pairs) {
             return None;
         }
         let (forward, reverse) = self.neighbour_hash_encodings(umi_counts)?;
-        Some(self.neighbours(umi_counts, forward, reverse))
+        let pool = self.neighbour_hash_pool(umi_counts.len(), len, pairs);
+        Some(self.neighbours(umi_counts, forward, reverse, pool))
+    }
+
+    /// The pool a paired neighbour-hash discovery of `distinct` forms of `len` bases is sent to,
+    /// given the reverse-aware scan's `pairs`, without building it: the attached pool when
+    /// [`DiscoveryRouting::routes`] holds, or, under [`ParallelDiscovery::Auto`], when the scan
+    /// it replaces would have run there ([`Self::pooled_scan`]: `pairs >= PAR_MIN_SCAN_PAIRS`)
+    /// even though `U * N < PAR_MIN_PROBES`. `None` (the calling thread) otherwise, and always
+    /// under `Never` or without a pool of two or more threads.
+    ///
+    /// Without the second rule, the gate taking neighbour-hash would move such a position from
+    /// the pooled scan to a sequential neighbour-hash: on EC2 (2026-12-02) the unprefixed L18
+    /// pool of 4,096 templates (923 distinct forms, `U * N` = 49,842 probes, `P` = 439,450,
+    /// `P / (2 * N * U)` = 4.41) ran 1.92 ms (c6a)
+    /// and 2.41 ms (c7g) sequentially against the pooled scan's 2.02 and 1.92 ms at 8 threads,
+    /// while pooled neighbour-hash ran 1.59 and 1.68 ms. The rule mirrors
+    /// [`DiscoveryRouting::pooled_k1_prefers_neighbour_hash`]; it picks a thread, not an
+    /// answer, so molecule ids do not change.
+    fn neighbour_hash_pool(
+        &self,
+        distinct: usize,
+        len: usize,
+        pairs: u128,
+    ) -> Option<&AssignerPool> {
+        let discovery = &self.adjacency.discovery;
+        let pool = discovery.pool.as_ref().filter(|pool| pool.threads() > 1)?;
+        let replaces_pooled_scan =
+            discovery.policy == ParallelDiscovery::Auto && pairs >= PAR_MIN_SCAN_PAIRS;
+        (discovery.routes(self.adjacency.max_mismatches, distinct, len) || replaces_pooled_scan)
+            .then_some(pool)
     }
 
     /// The pool and the shortest row to scan on it, for a position whose forms neighbour-hash
@@ -5411,6 +5442,19 @@ mod tests {
         assert_eq!(ids, expected, "neighbour-hash must not change molecule ids");
     }
 
+    /// `distinct` unprefixed paired forms of two 6-base halves, each seen once. The halves start
+    /// with `A` and `T`, so no form is another's swapped spelling and every form stays distinct;
+    /// the other bases spell the form's index in base 4.
+    fn singleton_paired_forms(distinct: usize) -> Vec<Umi> {
+        (0..distinct)
+            .map(|i| {
+                let digits: String =
+                    (0..10).map(|d| ['A', 'C', 'G', 'T'][(i >> (2 * d)) & 3]).collect();
+                format!("A{}-T{}", &digits[..5], &digits[5..])
+            })
+            .collect()
+    }
+
     /// Under [`ParallelDiscovery::Auto`], the reverse-aware scan runs its rows on the attached
     /// pool exactly when the scan would visit at least [`PAR_MIN_SCAN_PAIRS`] pairs. `distinct`
     /// singleton forms (every count 1, so every parent scans all `U` nodes) visit `U^2` pairs:
@@ -5421,15 +5465,7 @@ mod tests {
     #[case::below(511, 0)]
     #[case::at(512, 1)]
     fn test_paired_pooled_scan_auto_threshold(#[case] distinct: usize, #[case] pooled: usize) {
-        // Halves start with `A` and `T`, so no form is another's swapped spelling and every
-        // form stays distinct; the other bases spell the form's index in base 4.
-        let umis: Vec<Umi> = (0..distinct)
-            .map(|i| {
-                let digits: String =
-                    (0..10).map(|d| ['A', 'C', 'G', 'T'][(i >> (2 * d)) & 3]).collect();
-                format!("A{}-T{}", &digits[..5], &digits[5..])
-            })
-            .collect();
+        let umis = singleton_paired_forms(distinct);
         assert_eq!(scan_pairs(&vec![1; distinct]) >= PAR_MIN_SCAN_PAIRS, pooled == 1);
         let expected = PairedUmiAssigner::new(1)
             .with_neighbour_hash(NeighbourHash::Never)
@@ -5817,6 +5853,53 @@ mod tests {
         assert_eq!(ids, sequential, "the pool must not change the ids");
     }
 
+    /// Under [`ParallelDiscovery::Auto`], a paired position the gate sends to neighbour-hash runs
+    /// it on the pool when the scan it replaces would have run there (`pairs >=
+    /// PAR_MIN_SCAN_PAIRS`), though its probes are far below [`PAR_MIN_PROBES`]. `distinct`
+    /// unprefixed singleton forms of 12 bases visit `U^2` pairs against `2 * 36 * U` probes, so
+    /// the gate takes neighbour-hash at both sizes (`U * N` = 18,432 at 512); 512 forms reach
+    /// `2^18` pairs, 511 do not. A one-thread pool or [`ParallelDiscovery::Never`] stays on the
+    /// calling thread. `expected` is `(neighbour-hash runs, pooled forward passes, pooled
+    /// reverse passes)`; the ids equal the calling-thread scan's on every path.
+    #[rstest]
+    #[case::below(511, 2, ParallelDiscovery::Auto, (1, 0, 0))]
+    #[case::at(512, 2, ParallelDiscovery::Auto, (1, 1, 1))]
+    #[case::at_one_thread(512, 1, ParallelDiscovery::Auto, (1, 0, 0))]
+    #[case::at_never(512, 2, ParallelDiscovery::Never, (1, 0, 0))]
+    fn test_paired_neighbour_hash_takes_the_pool_of_the_scan_it_replaces(
+        #[case] distinct: usize,
+        #[case] threads: usize,
+        #[case] policy: ParallelDiscovery,
+        #[case] expected: (usize, usize, usize),
+    ) {
+        let umis = singleton_paired_forms(distinct);
+        let probes = 36 * u64::try_from(distinct).expect("fits");
+        assert!(probes < PAR_MIN_PROBES, "below the probe threshold");
+        assert!(paired_neighbour_hash_is_cheaper(
+            1,
+            distinct,
+            12,
+            2,
+            scan_pairs(&vec![1; distinct])
+        ));
+        let scan = PairedUmiAssigner::new(1)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .assign(&umis)
+            .expect("assign should succeed");
+        neighbour_hash_probe::take();
+        parallel_probe::take();
+        parallel_probe::take_cross();
+        let ids = PairedUmiAssigner::new(1)
+            .with_parallel_discovery(policy)
+            .with_pool(AssignerPool::new(threads))
+            .assign(&umis)
+            .expect("assign should succeed");
+        let observed =
+            (neighbour_hash_probe::take(), parallel_probe::take(), parallel_probe::take_cross());
+        assert_eq!(observed, expected, "(neighbour-hash runs, pooled passes, pooled reverse)");
+        assert_eq!(ids, scan, "the pool must not change molecule ids");
+    }
+
     /// At zero mismatches no two canonical forms are linked (a reverse match at distance 0 is
     /// the same form), so discovery is skipped under every policy and
     /// [`NeighbourHash::Always`] equals [`NeighbourHash::Never`]; each distinct form is its own
@@ -6003,7 +6086,8 @@ mod tests {
         #[case] threshold: IndexThreshold,
         #[case] expected_nh: usize,
     ) {
-        // 3,000 singleton-heavy distinct L18 forms: P is about U^2 = 9e6 > 5 * 54 * U = 8.1e5.
+        // 3,000 singleton-heavy distinct L18 forms: P is about U^2 = 9e6 > 54 * U = 1.62e5
+        // (`PAIRED_NH_PAIR_COST` = 1).
         let umis = paired_family_pool(9, 3_000, 6_000, Some(2), 0xA15);
         let expected = PairedUmiAssigner::new(1)
             .with_neighbour_hash(NeighbourHash::Never)
