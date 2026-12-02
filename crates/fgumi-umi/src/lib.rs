@@ -11,6 +11,7 @@ pub mod assigner;
 pub mod dash_layout;
 pub(crate) mod hashing;
 pub mod index_threshold;
+pub mod neighbour_hash;
 
 // Re-export commonly used items
 pub use assigner::{
