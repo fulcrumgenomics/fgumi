@@ -10,6 +10,7 @@ use fgumi_raw_bam::RawRecord;
 
 use crate::template::Template;
 
+pub(crate) mod order;
 pub(crate) mod pair_ends;
 
 /// Longest UMI that fits in a [`UmiCode`]; longer UMIs are kept as text.

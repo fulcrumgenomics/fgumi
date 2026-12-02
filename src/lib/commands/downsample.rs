@@ -7,6 +7,7 @@
 //!
 //! Requires input BAM to be in template-coordinate order (from group).
 
+use crate::half_mapped::order::{CopyOrder, check_copies};
 use crate::logging::OperationTimer;
 use crate::sam::{SamTag, is_template_coordinate_sorted};
 use anyhow::{Result, bail};
@@ -264,7 +265,11 @@ impl Command for Downsample {
 
         info!("Processing reads...");
 
-        let mut family_iter = FamilyIterator::new(raw_record_iter(reader), self.per_strand);
+        let mut family_iter = FamilyIterator::new(
+            raw_record_iter(reader),
+            self.per_strand,
+            CopyOrder::new(&header, Some(SamTag::CB)),
+        );
 
         while let Some(family_result) = family_iter.next_family()? {
             let (mi, family) = family_result;
@@ -407,14 +412,17 @@ where
     /// (default), group by the molecule base MI so a duplex molecule's `<base>/A`
     /// and `<base>/B` strands fall into one family. See `Downsample::per_strand`.
     per_strand: bool,
+    /// The last record of the family before.
+    previous: Option<RawRecord>,
+    order: CopyOrder,
 }
 
 impl<I> FamilyIterator<I>
 where
     I: Iterator<Item = Result<RawRecord>>,
 {
-    fn new(records: I, per_strand: bool) -> Self {
-        Self { records: records.peekable(), per_strand }
+    fn new(records: I, per_strand: bool, order: CopyOrder) -> Self {
+        Self { records: records.peekable(), per_strand, previous: None, order }
     }
 
     /// Get the next family of records sharing the same family key.
@@ -456,6 +464,8 @@ where
             }
         }
 
+        check_copies(&self.order, &key, &family, self.previous.as_ref())?;
+        self.previous = family.last().cloned();
         Ok(Some((key, family)))
     }
 }
@@ -688,7 +698,7 @@ mod tests {
             Ok(create_test_record("r3", "100")),
         ];
 
-        let mut iter = FamilyIterator::new(records.into_iter(), false);
+        let mut iter = FamilyIterator::new(records.into_iter(), false, CopyOrder::default());
 
         let family1 =
             iter.next_family().expect("next_family should succeed").expect("expected a family");
@@ -710,7 +720,7 @@ mod tests {
             Ok(create_test_record("r6", "300")),
         ];
 
-        let mut iter = FamilyIterator::new(records.into_iter(), false);
+        let mut iter = FamilyIterator::new(records.into_iter(), false, CopyOrder::default());
 
         let family1 =
             iter.next_family().expect("next_family should succeed").expect("expected family 1");
@@ -734,7 +744,7 @@ mod tests {
     #[test]
     fn test_family_iterator_empty() {
         let records: Vec<Result<RawRecord>> = vec![];
-        let mut iter = FamilyIterator::new(records.into_iter(), false);
+        let mut iter = FamilyIterator::new(records.into_iter(), false, CopyOrder::default());
 
         let family = iter.next_family().expect("next_family should succeed");
         assert!(family.is_none());
@@ -907,7 +917,7 @@ mod tests {
         };
 
         // Default (per_strand = false): 7/A + 7/B collapse into ONE family keyed "7".
-        let mut iter = FamilyIterator::new(records().into_iter(), false);
+        let mut iter = FamilyIterator::new(records().into_iter(), false, CopyOrder::default());
         let fam1 = iter.next_family().unwrap().expect("family 1");
         assert_eq!(fam1.0, "7");
         assert_eq!(fam1.1.len(), 3); // both strands of molecule 7
@@ -917,7 +927,7 @@ mod tests {
         assert!(iter.next_family().unwrap().is_none());
 
         // --per-strand (true): 7/A and 7/B are separate families.
-        let mut iter = FamilyIterator::new(records().into_iter(), true);
+        let mut iter = FamilyIterator::new(records().into_iter(), true, CopyOrder::default());
         let f1 = iter.next_family().unwrap().expect("family 7/A");
         assert_eq!((f1.0.as_str(), f1.1.len()), ("7/A", 2));
         let f2 = iter.next_family().unwrap().expect("family 7/B");
