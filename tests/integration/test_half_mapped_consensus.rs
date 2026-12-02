@@ -57,13 +57,42 @@ fn pair(name: &str, strand: &str, umi: &str, ends: Ends) -> String {
     sam
 }
 
+/// Calls `command` on `pairs` alone, with `--threads 4`, and through `runall` (which does not
+/// take `--allow-unmapped=true`), checks that all agree, and returns the consensus reads.
 fn call(command: &str, pairs: &[String], args: &[&str]) -> Vec<RecordBuf> {
     let dir = TempDir::new().unwrap();
-    let (input, output) = (dir.path().join("in.sam"), dir.path().join("out.bam"));
+    let input = dir.path().join("in.sam");
     fs::write(&input, HEADER.to_string() + &pairs.concat()).unwrap();
-    let args = [&[command, "-i", p(&input), "-o", p(&output)], args].concat();
-    run_args_and_capture_logs(&args.iter().map(OsStr::new).collect::<Vec<_>>());
-    read_bam_output(&output).1
+    let run = |name: &str, args: &[&str]| {
+        let output = dir.path().join(name);
+        let args = [args, &["-i", p(&input), "-o", p(&output)]].concat();
+        run_args_and_capture_logs(&args.iter().map(OsStr::new).collect::<Vec<_>>());
+        read_bam_output(&output).1
+    };
+    let records = run("out.bam", &[&[command], args].concat());
+    let threaded = run("threads.bam", &[&[command, "--threads", "4"], args].concat());
+    assert_eq!(threaded, records, "--threads 4");
+    if !args.contains(&"--allow-unmapped=true") {
+        let stage = [
+            "runall",
+            "--start-from",
+            "consensus",
+            "--stop-after",
+            "consensus",
+            "--consensus",
+            command,
+        ];
+        let options: Vec<String> = args
+            .iter()
+            .filter(|arg| !arg.starts_with("--allow-unmapped"))
+            .map(|arg| {
+                arg.strip_prefix("--").map_or((*arg).to_string(), |o| format!("--{command}::{o}"))
+            })
+            .collect();
+        let options: Vec<&str> = options.iter().map(String::as_str).collect();
+        assert_eq!(run("runall.bam", &[&stage[..], &options].concat()), records, "runall");
+    }
+    records
 }
 
 fn depth(record: &RecordBuf, tag: SamTag) -> i64 {
@@ -90,14 +119,18 @@ fn unmapped_reads_add_nothing_to_a_pair(
 
 /// The consensus UMI does not use the UMI segment of a read that did not map.
 #[rstest]
-fn the_consensus_umi_is_that_of_the_pairs(#[values("simplex", "duplex")] command: &str) {
-    let pairs = [
-        pair("full", "A", "AAAA-CCCC", Ends::Both),
-        pair("half1", "A", "AAAA-GTGT", Ends::Lower),
-        pair("half2", "A", "AAAA-TATA", Ends::Lower),
-    ];
+fn the_consensus_umi_is_that_of_the_pairs(#[values("simplex", "duplex", "codec")] command: &str) {
+    let pairs: Vec<String> = if command == "codec" {
+        let halves = (0..3).map(|i| codec_pair(&format!("half{i}"), "AAAA-GTGT", true));
+        [codec_pair("full", "AAAA-CCCC", false)].into_iter().chain(halves).collect()
+    } else {
+        let halves = (0..3).map(|i| pair(&format!("half{i}"), "A", "AAAA-GTGT", Ends::Lower));
+        [pair("full", "A", "AAAA-CCCC", Ends::Both)].into_iter().chain(halves).collect()
+    };
     let min_reads = if command == "duplex" { "1,1,0" } else { "1" };
-    for record in call(command, &pairs, &["--min-reads", min_reads]) {
+    let records = call(command, &pairs, &["--min-reads", min_reads]);
+    assert!(!records.is_empty());
+    for record in records {
         match record.data().get(&SamTag::RX.to_noodles_tag()) {
             Some(Value::String(umi)) => assert_eq!(umi.to_string(), "AAAA-CCCC"),
             other => panic!("no UMI: {other:?}"),
@@ -151,8 +184,8 @@ fn half_mapped_pairs_give_one_end_duplex_support(
 }
 
 /// R1 and R2 of a codec pair in molecule 0, overlapping at 501, or only R1 mapped if `half`.
-fn codec_pair(name: &str, half: bool) -> String {
-    let tail = "IIIIIIIIII\tRG:Z:A\tRX:Z:AAAA-CCCC\tMI:Z:0";
+fn codec_pair(name: &str, umi: &str, half: bool) -> String {
+    let tail = format!("IIIIIIIIII\tRG:Z:A\tRX:Z:{umi}\tMI:Z:0");
     if half {
         format!(
             "{name}\t73\tchr1\t501\t60\t10M\t=\t501\t0\tACGTACGTAC\t{tail}\n\
@@ -173,7 +206,11 @@ fn codec_drops_unmapped_reads_of_a_molecule_with_pairs() {
     let dir = TempDir::new().unwrap();
     let file = |name: &str| dir.path().join(name);
     let input = file("in.sam");
-    let pairs = [codec_pair("full1", false), codec_pair("full2", false), codec_pair("half", true)];
+    let pairs = [
+        codec_pair("full1", "AAAA-CCCC", false),
+        codec_pair("full2", "AAAA-CCCC", false),
+        codec_pair("half", "AAAA-CCCC", true),
+    ];
     fs::write(&input, HEADER.to_string() + &pairs.concat()).unwrap();
     let called = |allow_unmapped: &str| {
         let (output, rejects) = (file("out.bam"), file("rejects.bam"));
@@ -209,4 +246,63 @@ fn a_one_end_call_below_the_minimum_is_rejected() {
         assert_eq!(read_bam_output(&output).1.len(), if called { 2 } else { 0 }, "{min_reads}");
         assert_eq!(read_bam_output(&rejects).1.len(), if called { 0 } else { 5 }, "{min_reads}");
     }
+}
+
+/// The unmapped reads `--allow-unmapped` admits and then drops from a molecule with a mapped pair
+/// are left out of the statistics, metrics and rejects, as without the flag.
+#[rstest]
+fn dropped_unmapped_reads_are_not_counted(
+    #[values("simplex", "duplex", "codec")] command: &str,
+    #[values(None, Some("4"))] threads: Option<&str>,
+) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("in.sam");
+    let pairs = if command == "codec" {
+        vec![
+            codec_pair("full1", "AAAA-CCCC", false),
+            codec_pair("full2", "AAAA-CCCC", false),
+            codec_pair("half", "AAAA-CCCC", true),
+        ]
+    } else {
+        vec![
+            pair("full1", "A", "AAAA-CCCC", Ends::Both),
+            pair("full2", "A", "AAAA-CCCC", Ends::Both),
+            pair("half1", "A", "AAAA-CCCC", Ends::Lower),
+            pair("half2", "A", "AAAA-CCCC", Ends::Upper),
+        ]
+    };
+    fs::write(&input, HEADER.to_string() + &pairs.concat()).unwrap();
+    let outputs = |allow_unmapped: &str| {
+        let out = dir.path().join(allow_unmapped);
+        fs::create_dir(&out).unwrap();
+        let path = |name: &str| out.join(name);
+        let (output, rejects, stats, metrics) =
+            (path("out.bam"), path("rejects.bam"), path("stats.tsv"), path("metrics"));
+        let unmapped = format!("--allow-unmapped={allow_unmapped}");
+        let mut args = vec![command, "-i", p(&input), "-o", p(&output), "--rejects", p(&rejects)];
+        args.extend([
+            "--stats",
+            p(&stats),
+            "--metrics",
+            p(&metrics),
+            "--min-reads",
+            "1",
+            &unmapped,
+        ]);
+        if let Some(threads) = threads {
+            args.extend(["--threads", threads]);
+        }
+        run_args_and_capture_logs(&args.iter().map(OsStr::new).collect::<Vec<_>>());
+        let mut files: Vec<_> = fs::read_dir(&out)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|file| file.extension() != Some(OsStr::new("bam")))
+            .map(|file| (file.file_name().unwrap().to_owned(), fs::read_to_string(&file).unwrap()))
+            .collect();
+        files.sort();
+        (read_bam_output(&output).1, read_bam_output(&rejects).1, files)
+    };
+    let expected = outputs("false");
+    assert!(expected.2.len() > 1, "stats and metrics files: {:?}", expected.2);
+    assert_eq!(outputs("true"), expected);
 }

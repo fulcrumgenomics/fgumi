@@ -423,16 +423,18 @@ pub fn consensus_pregroup_keep_flags(flags: u16, allow_unmapped: bool) -> bool {
     flags & flags::UNMAPPED == 0
 }
 
-/// Removes the unmapped reads of a molecule that has a fully mapped pair.
+/// Removes the unmapped reads of a molecule that has a mapped pair (see
+/// [`fgumi_consensus::is_mapped_pair`]).
 ///
-/// They are the other ends of half-mapped copies of that pair, admitted by `--allow-unmapped`.
-/// Where no mapped read of the molecule has the same segment and strand, they would otherwise be
-/// consensus called with no alignment supporting them.
+/// They are the other ends of half-mapped pairs, and the reads of fully unmapped pairs, admitted
+/// by `--allow-unmapped`. Where no mapped read of the molecule has the same segment and strand,
+/// they would otherwise be consensus called with no alignment supporting them. Like the reads the
+/// pre-group filter drops, they are not counted as input and are not written to `--rejects`.
+/// A molecule with no mapped pair keeps all its reads.
 pub(crate) fn drop_unmapped_ends(records: &mut Vec<fgumi_raw_bam::RawRecord>) {
-    let is_pair = |record: &fgumi_raw_bam::RawRecord| {
-        record.is_paired() && !record.is_unmapped() && !record.is_mate_unmapped()
-    };
-    if records.iter().any(|record| record.is_unmapped()) && records.iter().any(is_pair) {
+    if records.iter().any(fgumi_raw_bam::RawRecord::is_unmapped)
+        && records.iter().any(|record| fgumi_consensus::is_mapped_pair(record.flags()))
+    {
         records.retain(|record| !record.is_unmapped());
     }
 }
@@ -3961,6 +3963,46 @@ mod tests {
         #[case] keep: bool,
     ) {
         assert_eq!(consensus_pregroup_keep_flags(flags_bits, allow_unmapped), keep);
+    }
+
+    const MAPPED_PAIR: u16 = fgumi_raw_bam::flags::PAIRED;
+    const MATE_UNMAPPED: u16 = fgumi_raw_bam::flags::PAIRED | fgumi_raw_bam::flags::MATE_UNMAPPED;
+    const UNMAPPED_MATE_MAPPED: u16 = fgumi_raw_bam::flags::PAIRED | fgumi_raw_bam::flags::UNMAPPED;
+    const UNMAPPED_PAIR: u16 = MATE_UNMAPPED | fgumi_raw_bam::flags::UNMAPPED;
+    const FRAGMENT: u16 = 0;
+    const UNMAPPED_FRAGMENT: u16 = fgumi_raw_bam::flags::UNMAPPED;
+
+    #[rstest]
+    #[case::half_mapped_pair_beside_a_mapped_pair(
+        &[MAPPED_PAIR, MAPPED_PAIR, MATE_UNMAPPED, UNMAPPED_MATE_MAPPED],
+        &[MAPPED_PAIR, MAPPED_PAIR, MATE_UNMAPPED]
+    )]
+    #[case::unmapped_pair_beside_a_mapped_pair(
+        &[MAPPED_PAIR, UNMAPPED_PAIR, MAPPED_PAIR, UNMAPPED_PAIR],
+        &[MAPPED_PAIR, MAPPED_PAIR]
+    )]
+    #[case::unmapped_fragment_beside_a_mapped_pair(
+        &[MAPPED_PAIR, MAPPED_PAIR, UNMAPPED_FRAGMENT],
+        &[MAPPED_PAIR, MAPPED_PAIR]
+    )]
+    #[case::fragments_alone(
+        &[FRAGMENT, UNMAPPED_FRAGMENT],
+        &[FRAGMENT, UNMAPPED_FRAGMENT]
+    )]
+    #[case::unmapped_pairs_alone(&[UNMAPPED_PAIR, UNMAPPED_PAIR], &[UNMAPPED_PAIR, UNMAPPED_PAIR])]
+    #[case::half_mapped_pairs_alone(
+        &[MATE_UNMAPPED, UNMAPPED_MATE_MAPPED, UNMAPPED_PAIR],
+        &[MATE_UNMAPPED, UNMAPPED_MATE_MAPPED, UNMAPPED_PAIR]
+    )]
+    #[case::mapped_pairs_alone(&[MAPPED_PAIR, MAPPED_PAIR], &[MAPPED_PAIR, MAPPED_PAIR])]
+    fn test_drop_unmapped_ends(#[case] flags: &[u16], #[case] kept: &[u16]) {
+        let mut records: Vec<fgumi_raw_bam::RawRecord> = flags
+            .iter()
+            .map(|&flag| fgumi_raw_bam::make_bam_bytes(0, 0, flag, b"r", &[], 0, 0, 0, &[]).into())
+            .collect();
+        drop_unmapped_ends(&mut records);
+        let flags: Vec<u16> = records.iter().map(fgumi_raw_bam::RawRecord::flags).collect();
+        assert_eq!(flags, kept);
     }
 
     #[rstest]
