@@ -753,3 +753,133 @@ fn runall_dedup_marks_copies(
     assert!(expected.iter().all(|name| name.starts_with("copy")));
     assert_eq!(marked(&read_bam_output(&fused).1), expected);
 }
+
+/// A fully mapped pair whose other record is absent from the input has both ends, the other from
+/// its `MC` tag.
+#[rstest]
+fn a_pair_without_its_mate_record_has_both_ends(
+    #[values(0, 1)] kept: usize,
+    #[values(true, false)] lower: bool,
+    #[values(PAIRED, NO_UMI)] args: &[&str],
+) {
+    let mut full = String::new();
+    Pair::full("AAAA-CCCC").write_sam(&mut full);
+    let half =
+        if lower { Pair::r1_only(LOWER, "AAAA-CCCC") } else { Pair::r2_only(UPPER, "AAAA-CCCC") };
+    let mut sam = sam_of(&[half]);
+    writeln!(sam, "{}", full.lines().nth(kept).unwrap()).unwrap();
+    assert_eq!(marked(&dedup(&sam, args)), BTreeSet::from(["half".to_string()]));
+}
+
+/// Reads a TSV as rows of column name to value.
+fn tsv_rows(path: &Path) -> Vec<BTreeMap<String, String>> {
+    let text = fs::read_to_string(path).unwrap();
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap().split('\t').collect();
+    lines
+        .map(|line| {
+            header.iter().zip(line.split('\t')).map(|(k, v)| ((*k).to_string(), v.to_string()))
+        })
+        .map(Iterator::collect)
+        .collect()
+}
+
+#[test]
+fn the_duplication_ladder_counts_copies() {
+    let dir = TempDir::new().unwrap();
+    let pairs = [
+        Pair::full("AAAA-CCCC"),
+        Pair::r1_only(LOWER, "AAAA-CCCC").named("copy"),
+        Pair::r1_only(LOWER, "GGGG-CCCC").named("other"),
+    ];
+    let input = sort_sam(&dir, &sam_of(&pairs));
+    let (output, ladder) = (dir.path().join("out.bam"), dir.path().join("ladder.txt"));
+    let args =
+        ["--strategy", "paired", "--duplication-ladder", p(&ladder), "--ladder-interval", "1"];
+    run_dedup(&input, &output, &args);
+    let rows = tsv_rows(&ladder);
+    let last = rows.last().expect("a ladder row");
+    assert_eq!(last["templates_seen"], "3");
+    assert!((last["duplicate_fraction"].parse::<f64>().unwrap() - 1.0 / 3.0).abs() < 1e-6);
+}
+
+/// Templates passed through untouched neither mark copies nor are marked as copies.
+#[rstest]
+#[case::unmapped("--include-unmapped")]
+#[case::invalid_umis("--include-invalid-umis")]
+fn copies_are_marked_among_templates_passed_through(#[case] flag: &str) {
+    let pairs = [
+        Pair::full("AAAA-CCCC"),
+        Pair::r1_only(LOWER, "AAAA-CCCC"),
+        Pair::new("unmapped", None, None, "AAAA-CCCC"),
+        Pair::r1_only(LOWER, "AANA-CCCC").named("invalid"),
+        Pair::new(
+            "invalid_pair",
+            Some(("chr2", 501, false)),
+            Some(("chr2", 701, true)),
+            "GGNG-TTTT",
+        ),
+        Pair::r2_only(("chr2", 701, true), "GGAG-TTTT").named("near_invalid"),
+    ];
+    let dir = TempDir::new().unwrap();
+    let input = sort_sam(&dir, &sam_of(&pairs));
+    let output = dir.path().join("out.bam");
+    run_dedup(&input, &output, &["--strategy", "paired", "--edits", "1", flag]);
+    let records = read_bam_output(&output).1;
+    let names: BTreeSet<String> = records.iter().map(name_of).collect();
+    assert_eq!(names.contains("unmapped"), flag == "--include-unmapped");
+    assert_eq!(names.contains("invalid"), flag == "--include-invalid-umis");
+    assert_eq!(marked(&records), BTreeSet::from(["half".to_string()]));
+}
+
+/// Pairs of several libraries and cells at the same positions, in one batch, mark only copies of
+/// their own library and cell.
+#[test]
+fn libraries_and_cells_at_one_position_mark_their_own_copies() {
+    let mut pairs = Vec::new();
+    for (i, (read_group, cell)) in
+        [("A", "AAAA"), ("A", "CCCC"), ("B", "AAAA"), ("B", "CCCC")].into_iter().enumerate()
+    {
+        let umi = ["AAAA-CCCC", "GGGG-TTTT"][i % 2];
+        let other = ["GGGG-TTTT", "AAAA-CCCC"][i % 2];
+        let full = Pair::full(umi).named(&format!("full{i}"));
+        let copy = Pair::r1_only(LOWER, umi).named(&format!("copy{i}"));
+        let other = Pair::r2_only(UPPER, other).named(&format!("other{i}"));
+        for pair in [full, copy, other] {
+            pairs.push(pair.read_group(read_group).cell(cell));
+        }
+    }
+    let marked = marked(&dedup(&sam_of(&pairs), PAIRED));
+    let expected: BTreeSet<String> = (0..4).map(|i| format!("copy{i}")).collect();
+    assert_eq!(marked, expected);
+}
+
+/// Copies before a long tail of unmapped templates are marked, and the memory held for the ends of
+/// fully mapped pairs is logged.
+#[test]
+fn copies_are_marked_before_a_long_unmapped_tail() {
+    let mut pairs = vec![Pair::full("AAAA-CCCC"), Pair::r1_only(LOWER, "AAAA-CCCC")];
+    pairs.extend((0..5_000).map(|i| Pair::new(&format!("u{i}"), None, None, "AAAA-CCCC")));
+    let dir = TempDir::new().unwrap();
+    let input = sort_sam(&dir, &sam_of(&pairs));
+    let output = dir.path().join("out.bam");
+    let args = ["--strategy", "paired", "--include-unmapped", "--threads", "4"];
+    let logs = run_and_capture_logs("dedup", &input, &output, &args);
+    let records = read_bam_output(&output).1;
+    assert_eq!(records.len(), 10_004);
+    assert_eq!(marked(&records), BTreeSet::from(["half".to_string()]));
+    assert!(logs.contains("Most memory held for the ends of fully mapped pairs"), "{logs}");
+}
+
+#[test]
+fn no_half_mapped_copies_leaves_copies_unmarked() {
+    let pairs = [Pair::full("AAAA-CCCC"), Pair::r1_only(LOWER, "AAAA-CCCC")];
+    assert!(is_marked(&pairs, PAIRED));
+    assert!(!is_marked(&pairs, &[PAIRED, &["--no-half-mapped-copies"]].concat()));
+
+    let dir = TempDir::new().unwrap();
+    let input = sort_sam(&dir, &sam_of(&pairs));
+    let output = dir.path().join("out.bam");
+    let logs = run_and_capture_logs("dedup", &input, &output, &["--no-half-mapped-copies"]);
+    assert!(!logs.contains("ends of fully mapped pairs"), "{logs}");
+}
