@@ -460,6 +460,24 @@ fn without_rescue_one_end_molecules_are_rejected_or_called_with_unmapped_mates(
     "1,1,0",
     &[(77, [1, 0]), (141, [1, 0])]
 )]
+#[case::other_strand_both_ends(
+    &[("B", Ends::Lower), ("B", Ends::Upper)],
+    "1,1,0",
+    &[(77, [0, 1]), (141, [0, 1])]
+)]
+#[case::one_strand_uneven_ends(
+    &[("A", Ends::Lower), ("A", Ends::Lower), ("A", Ends::Lower), ("A", Ends::Upper)],
+    "3,3,0",
+    &[(4, [3, 0])]
+)]
+#[case::both_strands_uneven_ends(
+    &[
+        ("A", Ends::Lower), ("A", Ends::Lower), ("A", Ends::Lower), ("A", Ends::Upper),
+        ("B", Ends::Lower), ("B", Ends::Lower), ("B", Ends::Lower), ("B", Ends::Upper),
+    ],
+    "6,3,3",
+    &[(4, [3, 3])]
+)]
 fn duplex_rescues_molecules_of_half_mapped_pairs(
     #[case] half: &[(&str, Ends)],
     #[case] min_reads: &str,
@@ -637,7 +655,47 @@ fn rescued_reads_survive_zipper_filter_and_sort(#[values("simplex", "duplex")] c
     for step in steps {
         run_args_and_capture_logs(&step.map_os());
     }
-    for path in [&zipped, &filtered, &sorted] {
+
+    let fastq = file("consensus.fq");
+    run_args_and_capture_logs(&["fastq", "-i", p(&consensus), "-o", p(&fastq)].map_os());
+    let fastq = fs::read_to_string(&fastq).unwrap();
+    let suffixes: Vec<_> = fastq
+        .lines()
+        .step_by(4)
+        .map(|name| name.rsplit_once('/').map_or("", |(_, suffix)| suffix))
+        .collect();
+    assert_eq!(suffixes.len(), 4, "{fastq}");
+    assert_eq!(suffixes.iter().filter(|s| matches!(**s, "1" | "2")).count(), 2, "{fastq}");
+
+    let mut checked = vec![zipped, filtered, sorted];
+    if cfg!(feature = "simulate") {
+        let replay = file("replay.bam");
+        sam_to_bam(&aligned, &replay);
+        let aligner = format!(
+            "{} simulate aligner --replay-bam {} {{ref}}",
+            env!("CARGO_BIN_EXE_fgumi"),
+            replay.display()
+        );
+        let runall = file("runall.bam");
+        let args = [
+            "runall",
+            "--start-from",
+            "align",
+            "--stop-after",
+            "zipper",
+            "--input",
+            p(&consensus),
+            "--ref",
+            p(&reference),
+            "--aligner::command",
+            &aligner,
+            "--output",
+            p(&runall),
+        ];
+        run_args_and_capture_logs(&args.map_os());
+        checked.push(runall);
+    }
+    for path in &checked {
         let mut records = read_bam_output(path).1;
         records.sort_by_key(|r| (r.name().unwrap().to_string(), r.flags().bits()));
         let observed: Vec<_> = records
@@ -662,6 +720,20 @@ fn rescued_reads_survive_zipper_filter_and_sort(#[values("simplex", "duplex")] c
     }
 }
 
+/// Writes the SAM file `sam` as the BAM file `bam`.
+fn sam_to_bam(sam: &std::path::Path, bam: &std::path::Path) {
+    use noodles::sam::alignment::io::Write as _;
+    let mut reader =
+        noodles::sam::io::Reader::new(std::io::BufReader::new(fs::File::open(sam).unwrap()));
+    let header = reader.read_header().unwrap();
+    let mut writer = noodles::bam::io::Writer::new(fs::File::create(bam).unwrap());
+    writer.write_header(&header).unwrap();
+    for record in reader.record_bufs(&header) {
+        writer.write_alignment_record(&header, &record.unwrap()).unwrap();
+    }
+    writer.try_finish().unwrap();
+}
+
 /// Converts command-line arguments for [`run_args_and_capture_logs`].
 trait MapOs {
     fn map_os(&self) -> Vec<&OsStr>;
@@ -676,5 +748,54 @@ impl MapOs for [&str] {
 impl MapOs for Vec<&str> {
     fn map_os(&self) -> Vec<&OsStr> {
         self.as_slice().map_os()
+    }
+}
+
+/// Every duplex molecule the rescue calls is counted, as a pair or as one unpaired read, and the
+/// reads of an end that falls short of `--min-reads` are rejected.
+#[rstest]
+#[case::one_strand_both_ends(&[("A", Ends::Lower), ("A", Ends::Upper)], "1,1,0", [1, 0, 0])]
+#[case::one_strand_uneven_ends(
+    &[("A", Ends::Lower), ("A", Ends::Lower), ("A", Ends::Lower), ("A", Ends::Upper)],
+    "3,3,0",
+    [1, 1, 1]
+)]
+#[case::both_strands_uneven_ends(
+    &[
+        ("A", Ends::Lower), ("A", Ends::Lower), ("A", Ends::Lower), ("A", Ends::Upper),
+        ("B", Ends::Lower), ("B", Ends::Lower), ("B", Ends::Lower), ("B", Ends::Upper),
+    ],
+    "6,3,3",
+    [1, 1, 2]
+)]
+fn duplex_rescues_are_counted(
+    #[case] half: &[(&str, Ends)],
+    #[case] min_reads: &str,
+    #[case] counts: [u64; 3],
+) {
+    let [rescued, fragments, rejected] = counts;
+    let dir = TempDir::new().unwrap();
+    let args = ["duplex", "--min-reads", min_reads, RESCUE];
+    let (records, rejects, stats) = call_with_stats(&halves(half), &args, dir.path());
+    assert_eq!(stat(&stats, "half_mapped_molecules_rescued"), Some(rescued));
+    assert_eq!(stat(&stats, "half_mapped_fragments_emitted"), Some(fragments));
+    assert_eq!(stat(&stats, "consensus_reads_emitted"), Some(records.len() as u64));
+    assert_eq!(stat(&stats, "raw_reads_rejected"), Some(rejected));
+    assert_eq!(rejects.len() as u64, rejected);
+}
+
+/// In methylation mode a rescued unpaired read carries the per-base methylation counts.
+#[rstest]
+fn rescued_reads_carry_methylation_counts(#[values("simplex", "duplex")] command: &str) {
+    let dir = TempDir::new().unwrap();
+    let reference = crate::helpers::bam_generator::create_test_reference(dir.path());
+    let pairs = halves(&[("A", Ends::Lower), ("A", Ends::Lower)]);
+    let min_reads = if command == "duplex" { "1,1,0" } else { "1" };
+    let args = [command, "--min-reads", min_reads, RESCUE, "--methylation-mode", "em-seq", "--ref"];
+    let (records, _, _) =
+        call_with_stats(&pairs, &[&args[..], &[p(&reference)]].concat(), dir.path());
+    assert_eq!(flags(&records), [4]);
+    for tag in [SamTag::CU, SamTag::CT] {
+        assert!(per_base(&records[0], tag).is_some(), "{tag:?}");
     }
 }
