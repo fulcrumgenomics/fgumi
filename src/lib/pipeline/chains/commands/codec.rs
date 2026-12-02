@@ -268,7 +268,7 @@ fn run_codec_consensus_batch(
     let mut total_input_records: u64 = 0;
     for MiGroup { mi, mut records } in groups {
         state.caller.clear();
-        crate::commands::common::drop_unmapped_ends(&mut records);
+        crate::commands::common::drop_unmapped_ends(&mut records, false);
         total_input_records += records.len() as u64;
 
         // Use the typed entry point so recoverable "duplex disagreement" errors

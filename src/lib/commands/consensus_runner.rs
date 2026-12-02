@@ -39,6 +39,8 @@ impl ConsensusStatsOps for ConsensusCallingStats {
         metrics.total_input_reads = self.total_reads as u64;
         metrics.consensus_reads = self.consensus_reads as u64;
         metrics.filtered_reads = self.filtered_reads as u64;
+        metrics.half_mapped_molecules_rescued = self.half_mapped_molecules_rescued as u64;
+        metrics.half_mapped_fragments_emitted = self.half_mapped_fragments as u64;
 
         // Convert rejection reasons to centralized reasons
         for (reason, count) in &self.rejection_reasons {

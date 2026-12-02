@@ -261,6 +261,12 @@ pub struct ConsensusCallingStats {
     pub filtered_reads: usize,
     /// Breakdown of rejection reasons
     pub rejection_reasons: HashMap<RejectionReason, usize>,
+    /// Molecules with no fully mapped pair called from the mapped reads of their half-mapped
+    /// pairs (see [`ConsensusCallingStats::record_half_mapped_rescue`]).
+    pub half_mapped_molecules_rescued: usize,
+    /// Unpaired consensus reads written for rescued molecules with reads at one end only; each is
+    /// also counted in `consensus_reads`.
+    pub half_mapped_fragments: usize,
 }
 
 impl ConsensusCallingStats {
@@ -272,6 +278,8 @@ impl ConsensusCallingStats {
             consensus_reads: 0,
             filtered_reads: 0,
             rejection_reasons: HashMap::new(),
+            half_mapped_molecules_rescued: 0,
+            half_mapped_fragments: 0,
         }
     }
 
@@ -294,6 +302,14 @@ impl ConsensusCallingStats {
         self.consensus_reads += 2;
     }
 
+    /// Records a molecule with no fully mapped pair that was called from the mapped reads of its
+    /// half-mapped pairs: as one unpaired consensus read if `fragment`, else as a pair. The
+    /// consensus reads themselves are recorded separately.
+    pub fn record_half_mapped_rescue(&mut self, fragment: bool) {
+        self.half_mapped_molecules_rescued += 1;
+        self.half_mapped_fragments += usize::from(fragment);
+    }
+
     /// Records that input reads were processed
     pub fn record_input(&mut self, count: usize) {
         self.total_reads += count;
@@ -304,6 +320,8 @@ impl ConsensusCallingStats {
         self.total_reads += other.total_reads;
         self.consensus_reads += other.consensus_reads;
         self.filtered_reads += other.filtered_reads;
+        self.half_mapped_molecules_rescued += other.half_mapped_molecules_rescued;
+        self.half_mapped_fragments += other.half_mapped_fragments;
         for (reason, count) in &other.rejection_reasons {
             *self.rejection_reasons.entry(*reason).or_insert(0) += count;
         }

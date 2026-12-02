@@ -175,6 +175,15 @@ pub struct ConsensusMetrics {
     /// Consensus bases at which the top and bottom strands disagreed (fgbio
     /// `duplex_disagreement_base_count`; codec)
     pub duplex_disagreement_base_count: u64,
+
+    /// Molecules with no fully mapped pair called from the mapped reads of their half-mapped
+    /// pairs (`--rescue-half-mapped`; simplex and duplex). fgumi-specific, so this row is
+    /// emitted only when non-zero.
+    pub half_mapped_molecules_rescued: u64,
+
+    /// Unpaired consensus reads written for rescued molecules with reads at one end only, also
+    /// counted in `consensus_reads` (`--rescue-half-mapped`). Emitted only when non-zero.
+    pub half_mapped_fragments_emitted: u64,
 }
 
 /// The consensus caller whose statistics are being rendered.
@@ -318,6 +327,8 @@ impl ConsensusMetrics {
             consensus_bases_emitted: 0,
             consensus_duplex_bases_emitted: 0,
             duplex_disagreement_base_count: 0,
+            half_mapped_molecules_rescued: 0,
+            half_mapped_fragments_emitted: 0,
         }
     }
 
@@ -493,6 +504,20 @@ impl ConsensusMetrics {
                     ));
                 }
             }
+        }
+
+        if self.half_mapped_molecules_rescued > 0 {
+            metrics.push(ConsensusKvMetric::new(
+                "half_mapped_molecules_rescued",
+                self.half_mapped_molecules_rescued.to_string(),
+                "Molecules with no fully mapped pair called from the mapped reads of their \
+                 half-mapped pairs",
+            ));
+            metrics.push(ConsensusKvMetric::new(
+                "half_mapped_fragments_emitted",
+                self.half_mapped_fragments_emitted.to_string(),
+                "Unpaired consensus reads emitted for rescued molecules with reads at one end only",
+            ));
         }
 
         // Final output metric
@@ -1019,6 +1044,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The half-mapped rescue rows are fgumi-specific: emitted only when a molecule was rescued,
+    /// just before `consensus_reads_emitted`.
+    #[test]
+    fn test_to_kv_metrics_half_mapped_rows_only_when_rescued() {
+        let mut metrics = ConsensusMetrics::new();
+        let keys = |metrics: &ConsensusMetrics| -> Vec<String> {
+            metrics.to_kv_metrics(ConsensusCallerKind::Duplex).into_iter().map(|m| m.key).collect()
+        };
+        assert!(!keys(&metrics).iter().any(|key| key.starts_with("half_mapped")));
+        metrics.half_mapped_molecules_rescued = 3;
+        metrics.half_mapped_fragments_emitted = 2;
+        let kv = metrics.to_kv_metrics(ConsensusCallerKind::Duplex);
+        let tail: Vec<_> =
+            kv.iter().rev().take(3).map(|m| (m.key.as_str(), m.value.as_str())).collect();
+        assert_eq!(
+            tail,
+            [
+                ("consensus_reads_emitted", "0"),
+                ("half_mapped_fragments_emitted", "2"),
+                ("half_mapped_molecules_rescued", "3")
+            ]
+        );
     }
 
     /// `duplex_disagreement_rate` divides by `consensus_duplex_bases_emitted`, which
