@@ -152,15 +152,25 @@ that consensus has no alignment behind it.
 - Where they cover one end, or only one end has enough reads for `--min-reads`, that end is
   written as a single unpaired consensus read: flag 4, no paired flags and no mate fields, with
   the usual consensus tags. Reads at the other end are rejected.
-- In `duplex`, each end is called from both strands where both have reads there and from one
-  strand otherwise, as `--min-reads` allows.
+- In `duplex`, each end is called on its own: from both strands where both have reads there and
+  from one strand otherwise, and checked against `--min-reads` alone, so an end that falls short
+  is rejected while the other is still written. An end called from one strand has that strand's
+  depths and errors in the `a*` tags, as for any other molecule, whichever strand it is. R1 is the
+  end that `/A` reads would call R1, also in a molecule seen only on `/B`. For the input check of
+  `--min-reads`, a strand's count is that of its R1s or its R2s, whichever is larger.
 - Molecules with a fully mapped pair are called exactly as without the flag.
 - The statistics gain the rows `half_mapped_molecules_rescued` (molecules called this way) and
   `half_mapped_fragments_emitted` (unpaired reads written, also counted in
   `consensus_reads_emitted`).
 
-The output then mixes pairs with unpaired reads. `fgumi fastq` writes an unpaired read as a single
-record, and `fgumi zipper`, `fgumi filter` and `fgumi sort` accept unpaired reads beside pairs.
+Use it when molecules covered only by half-mapped pairs are worth keeping, for example where one
+read of many pairs runs into sequence that is absent from the reference. The output then mixes
+pairs with unpaired reads. `fgumi fastq` writes an unpaired read as a single record, and
+`fgumi zipper`, `fgumi filter` and `fgumi sort` accept unpaired reads beside pairs. The aligner
+must accept mixed input, for example `bwa mem -p`. With such input `bwa mem -p` can split a pair
+across a chunk boundary and align its two reads as two unpaired reads; the `bwa` presets of
+`runall` merge these, but standalone `fgumi zipper` stops with an error on them.
+[Best Practices](best-practices.md) shows how to align pairs and unpaired reads separately.
 
 `codec` has no such option: a CODEC consensus is built from the overlap of each template's R1
 and R2, so a molecule with no fully mapped pair has nothing to call.
