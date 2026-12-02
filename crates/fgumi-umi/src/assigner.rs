@@ -5168,20 +5168,32 @@ mod tests {
         }
 
         /// `NeighbourHash::Always` ids, with no pool and with a 2-thread pool every discovery
-        /// is sent to, each equal to `NeighbourHash::Never`'s.
+        /// is sent to, each run twice, each equal to `NeighbourHash::Never`'s.
         fn assert_nh_matches_scan(umis: &[String], k: u32) -> Result<(), TestCaseError> {
             let expected = PairedUmiAssigner::new(k)
                 .with_neighbour_hash(NeighbourHash::Never)
                 .assign(umis)
                 .expect("assign should succeed");
             for pool in [None, Some(AssignerPool::new(2))] {
-                let ids = PairedUmiAssigner::new(k)
-                    .with_neighbour_hash(NeighbourHash::Always)
-                    .with_parallel_discovery(ParallelDiscovery::Always)
-                    .with_pool(pool.clone())
-                    .assign(umis)
-                    .expect("assign should succeed");
-                prop_assert_eq!(&ids, &expected, "k={} pool={} umis={:?}", k, pool.is_some(), umis);
+                // Two fresh assigners: each run builds its own hash maps, so this also probes
+                // run-to-run nondeterminism in edge order.
+                for run in 0..2 {
+                    let ids = PairedUmiAssigner::new(k)
+                        .with_neighbour_hash(NeighbourHash::Always)
+                        .with_parallel_discovery(ParallelDiscovery::Always)
+                        .with_pool(pool.clone())
+                        .assign(umis)
+                        .expect("assign should succeed");
+                    prop_assert_eq!(
+                        &ids,
+                        &expected,
+                        "k={} pool={} run={} umis={:?}",
+                        k,
+                        pool.is_some(),
+                        run,
+                        umis
+                    );
+                }
             }
             Ok(())
         }
@@ -5261,6 +5273,1280 @@ mod tests {
                 let umis =
                     if prefixed { prefix_pool(&pool, &r1_earlier, max_mismatches) } else { pool };
                 assert_nh_matches_scan(&umis, max_mismatches)?;
+            }
+        }
+    }
+
+    /// Ports of the parallel assigners' tests to the unified sequential assigners.
+    ///
+    /// Each scenario runs on up to three [`Path`]s: the reverse-aware or pairwise scan with no
+    /// pool ([`Path::Scan`]: [`NeighbourHash::Never`]), neighbour-hash forced onto a 2-thread
+    /// pool that every discovery is sent to ([`Path::Pooled`]: [`NeighbourHash::Always`] and
+    /// [`ParallelDiscovery::Always`]), and the production builder
+    /// ([`Path::Auto`]: [`Strategy::new_assigner_with_pool`]). Where the old test compared a
+    /// parallel assigner with a sequential one, the port requires `Pooled` and `Auto` to give
+    /// exactly the `Scan` ids, `Vec` for `Vec`.
+    mod pooled {
+        use super::*;
+        use crate::assigner::Strategy;
+
+        /// How a test assigner discovers its edges (see the module comment).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum Path {
+            Scan,
+            Pooled,
+            Auto,
+        }
+
+        /// The `strategy` assigner at `k` mismatches on `path`. `Identity` has no discovery, so
+        /// `Scan` and `Pooled` build the same assigner for it.
+        pub(super) fn assigner(path: Path, strategy: Strategy, k: u32) -> Box<dyn UmiAssigner> {
+            let pool = || AssignerPool::new(2);
+            match (path, strategy) {
+                (Path::Auto, _) => {
+                    strategy.new_assigner_with_pool(k, DEFAULT_INDEX_THRESHOLD, pool())
+                }
+                (_, Strategy::Identity) => Box::new(IdentityUmiAssigner::new()),
+                (Path::Scan, Strategy::Edit) => Box::new(
+                    SimpleErrorUmiAssigner::new(k).with_neighbour_hash(NeighbourHash::Never),
+                ),
+                (Path::Scan, Strategy::Adjacency) => Box::new(
+                    AdjacencyUmiAssigner::new(k, DEFAULT_INDEX_THRESHOLD)
+                        .with_neighbour_hash(NeighbourHash::Never),
+                ),
+                (Path::Scan, Strategy::Paired) => {
+                    Box::new(PairedUmiAssigner::new(k).with_neighbour_hash(NeighbourHash::Never))
+                }
+                (Path::Pooled, Strategy::Edit) => Box::new(
+                    SimpleErrorUmiAssigner::new(k)
+                        .with_neighbour_hash(NeighbourHash::Always)
+                        .with_parallel_discovery(ParallelDiscovery::Always)
+                        .with_pool(pool()),
+                ),
+                (Path::Pooled, Strategy::Adjacency) => Box::new(
+                    AdjacencyUmiAssigner::new(k, DEFAULT_INDEX_THRESHOLD)
+                        .with_neighbour_hash(NeighbourHash::Always)
+                        .with_parallel_discovery(ParallelDiscovery::Always)
+                        .with_pool(pool()),
+                ),
+                (Path::Pooled, Strategy::Paired) => Box::new(
+                    PairedUmiAssigner::new(k)
+                        .with_neighbour_hash(NeighbourHash::Always)
+                        .with_parallel_discovery(ParallelDiscovery::Always)
+                        .with_pool(pool()),
+                ),
+            }
+        }
+
+        /// `assigner(path, strategy, k).assign(umis)`, expected to succeed.
+        fn ids(path: Path, strategy: Strategy, k: u32, umis: &[Umi]) -> Vec<MoleculeId> {
+            assigner(path, strategy, k).assign(umis).expect("assign should succeed")
+        }
+
+        /// `assigner.assign(umis)` and the number of discoveries it ran on the pool
+        /// ([`parallel_probe`]).
+        fn assign_counting(
+            assigner: &dyn UmiAssigner,
+            umis: &[Umi],
+        ) -> (Result<Vec<MoleculeId>>, usize) {
+            parallel_probe::take();
+            let result = assigner.assign(umis);
+            (result, parallel_probe::take())
+        }
+
+        /// As [`ids`], also asserting that on [`Path::Pooled`] exactly `pooled` discoveries ran on
+        /// the pool: proof that the pooled path was exercised (or, for `0`, that the input is
+        /// too small to reach discovery, e.g. edit below [`MERGE_DEFER_POINT`] + 1 distinct
+        /// UMIs).
+        fn pooled_ids(
+            path: Path,
+            strategy: Strategy,
+            k: u32,
+            umis: &[Umi],
+            pooled: usize,
+        ) -> Vec<MoleculeId> {
+            let (result, runs) = assign_counting(assigner(path, strategy, k).as_ref(), umis);
+            if path == Path::Pooled {
+                assert_eq!(runs, pooled, "pooled discoveries");
+            }
+            result.expect("assign should succeed")
+        }
+
+        /// Groups of input indices that share a base molecule (ignoring the `/A` `/B` strand),
+        /// each sorted, groups sorted.
+        fn base_partition(ids: &[MoleculeId]) -> Vec<Vec<usize>> {
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            for (i, id) in ids.iter().enumerate() {
+                match groups
+                    .iter_mut()
+                    .find(|group| ids[group[0]].base_id_string() == id.base_id_string())
+                {
+                    Some(group) => group.push(i),
+                    None => groups.push(vec![i]),
+                }
+            }
+            groups.sort();
+            groups
+        }
+
+        /// Behaviour of the identity, edit and adjacency assigners on every path: the grouping of
+        /// input indices, and a second `assign` on the same assigner grouping identically (its
+        /// ids come from a later block, so only the partition is compared).
+        ///
+        /// `pooled` is how many discoveries [`Path::Pooled`] runs on the pool. These inputs are
+        /// small: identity never discovers, and edit runs discovery only past
+        /// [`MERGE_DEFER_POINT`] distinct UMIs, so both are `0` (their pooled discovery is
+        /// covered by the large cases of [`test_pooled_matches_scan`]); adjacency runs it once
+        /// per layout with two or more distinct UMIs.
+        #[rstest]
+        #[case::identity_basic(Strategy::Identity, 0, umi_vec(&["AAAA", "AAAA", "TTTT"]), vec![vec![0, 1], vec![2]], 0)]
+        #[case::identity_case_insensitive(Strategy::Identity, 0, umi_vec(&["ACGT", "acgt", "AcGt"]), vec![vec![0, 1, 2]], 0)]
+        #[case::identity_empty(Strategy::Identity, 0, vec![], vec![], 0)]
+        #[case::identity_single(Strategy::Identity, 0, umi_vec(&["ACGT"]), vec![vec![0]], 0)]
+        #[case::identity_many_duplicates(
+            Strategy::Identity,
+            0,
+            reads_of(&[("AAAAAA", 100), ("TTTTTT", 100), ("CCCCCC", 100)]),
+            vec![(0..100).collect(), (100..200).collect(), (200..300).collect()], 0)]
+        #[case::edit_basic(Strategy::Edit, 1, umi_vec(&["AAAA", "AAAT", "TTTT"]), vec![vec![0, 1], vec![2]], 0)]
+        // AAAA-AATT and AATT-TTTT are each two edits apart, so all three join at k=2.
+        #[case::edit_k2(Strategy::Edit, 2, umi_vec(&["AAAA", "AATT", "TTTT"]), vec![vec![0, 1, 2]], 0)]
+        // A chain: AAAA~AAAT~AATT, with AAAA and AATT two apart.
+        #[case::edit_transitive(Strategy::Edit, 1, umi_vec(&["AAAA", "AAAT", "AATT"]), vec![vec![0, 1, 2]], 0)]
+        #[case::edit_empty(Strategy::Edit, 1, vec![], vec![], 0)]
+        #[case::edit_single(Strategy::Edit, 1, umi_vec(&["ACGT"]), vec![vec![0]], 0)]
+        #[case::edit_identical(Strategy::Edit, 1, umi_vec(&["ACGT", "ACGT", "ACGT"]), vec![vec![0, 1, 2]], 0)]
+        // Regression: dashes once made every UMI invalid.
+        #[case::edit_dashed(
+            Strategy::Edit,
+            1,
+            umi_vec(&["ACGTACGT-TGCATGCA", "ACGTACGT-TGCATGCA", "ACGTACGT-TGCATGCT", "GGGGGGGG-CCCCCCCC"]),
+            vec![vec![0, 1, 2], vec![3]], 0)]
+        #[case::edit_case_insensitive(Strategy::Edit, 1, umi_vec(&["ACGT", "acgt", "AcGt"]), vec![vec![0, 1, 2]], 0)]
+        // fgbio's CLI uppercases before assigning, so ACGT and acgt are one molecule.
+        #[case::edit_mixed_case(Strategy::Edit, 1, umi_vec(&["ACGT", "acgt"]), vec![vec![0, 1]], 0)]
+        // ACGN cannot be encoded: it gets its own molecule rather than joining its 1-mismatch
+        // neighbour ACGT.
+        #[case::edit_invalid_own_molecule(Strategy::Edit, 1, umi_vec(&["ACGT", "ACGN", "ACGT"]), vec![vec![0, 2], vec![1]], 0)]
+        #[case::edit_two_chains(
+            Strategy::Edit,
+            1,
+            umi_vec(&["AAAAAA", "AAAAAT", "AAAATT", "TTTTTT", "TTTTTA", "GGGGGG"]),
+            vec![vec![0, 1, 2], vec![3, 4], vec![5]], 0)]
+        // AAAT (count 1) is captured by AAAA (count 2): 1 <= 2/2 + 1.
+        #[case::adjacency_basic(Strategy::Adjacency, 1, umi_vec(&["AAAA", "AAAA", "AAAT"]), vec![vec![0, 1, 2]], 1)]
+        // AAAT joins AAAA (1 <= 4/2 + 1); TTTT is four edits away.
+        #[case::adjacency_count_constraint(
+            Strategy::Adjacency,
+            1,
+            reads_of(&[("AAAA", 4), ("AAAT", 1), ("TTTT", 4)]),
+            vec![vec![0, 1, 2, 3, 4], vec![5, 6, 7, 8]], 1)]
+        // A(10) -> B(4) -> C(1): 4 <= 10/2 + 1 and 1 <= 4/2 + 1.
+        #[case::adjacency_cascade(
+            Strategy::Adjacency,
+            1,
+            reads_of(&[("AAAA", 10), ("AAAT", 4), ("AATT", 1)]),
+            vec![(0..15).collect()], 1)]
+        // AAAAAA and AAAGAC both have count 2 and are one edit from AAAAAC: the lexically
+        // smaller root, AAAAAA, captures it.
+        #[case::adjacency_tiebreak(
+            Strategy::Adjacency,
+            1,
+            umi_vec(&["AAAAAA", "AAAAAA", "AAAGAC", "AAAGAC", "AAAAAC"]),
+            vec![vec![0, 1, 4], vec![2, 3]], 1)]
+        // As `adjacency_tiebreak`, but the root is spelled AAAaAA: the tie-break is on the
+        // case-folded UMI (raw order would put AAAGAC first and let it capture AAAAAC).
+        #[case::adjacency_mixed_case(
+            Strategy::Adjacency,
+            1,
+            umi_vec(&["AAAaAA", "AAAaAA", "AAAGAC", "AAAGAC", "AAAAAC"]),
+            vec![vec![0, 1, 4], vec![2, 3]], 1)]
+        #[case::adjacency_dashed(
+            Strategy::Adjacency,
+            1,
+            umi_vec(&["ACGTACGT-TGCATGCA", "ACGTACGT-TGCATGCA", "ACGTACGT-TGCATGCT"]),
+            vec![vec![0, 1, 2]], 1)]
+        #[case::adjacency_empty(Strategy::Adjacency, 1, vec![], vec![], 0)]
+        #[case::adjacency_single(Strategy::Adjacency, 1, umi_vec(&["ACGT"]), vec![vec![0]], 0)]
+        fn test_pooled_groups(
+            #[case] strategy: Strategy,
+            #[case] k: u32,
+            #[case] umis: Vec<Umi>,
+            #[case] expected: Vec<Vec<usize>>,
+            #[case] pooled: usize,
+            #[values(Path::Scan, Path::Pooled, Path::Auto)] path: Path,
+        ) {
+            let assigner = assigner(path, strategy, k);
+            let (first, runs) = assign_counting(assigner.as_ref(), &umis);
+            let first = first.expect("assign should succeed");
+            if path == Path::Pooled {
+                assert_eq!(runs, pooled, "pooled discoveries");
+            }
+            assert_eq!(first.len(), umis.len());
+            assert!(first.iter().all(|id| *id != MoleculeId::None), "{first:?}");
+            assert_eq!(index_partition(&first), expected, "{path:?}: {first:?}");
+            let again = assigner.assign(&umis).expect("assign should succeed");
+            assert_eq!(index_partition(&again), expected, "{path:?} second assign: {again:?}");
+        }
+
+        /// 150 distinct 7-base molecules split 3/4 (asymmetric halves), each spelled `L-R` and
+        /// `R-L`: past the sequential assigner's index threshold (100) in canonical forms.
+        fn asymmetric_150() -> Vec<Umi> {
+            const BASES: [char; 4] = ['A', 'C', 'G', 'T'];
+            let mut umis = Vec::new();
+            for i in 0..150u32 {
+                let seq: String = (0..7).map(|p| BASES[((i >> (2 * p)) & 0b11) as usize]).collect();
+                let (l, r) = seq.split_at(3);
+                umis.push(format!("{l}-{r}"));
+                umis.push(format!("{r}-{l}"));
+            }
+            let forms: HashSet<String> =
+                umis.iter().map(|u| PairedUmiAssigner::new(1).canonicalize(u)).collect();
+            assert!(forms.len() >= 100, "need >= 100 canonical forms, got {}", forms.len());
+            umis
+        }
+
+        /// The pooled and production assigners give exactly the scan's ids (strands included
+        /// for paired), and a fresh pooled assigner gives them again.
+        ///
+        /// Invalid (non-encodable) UMIs are the sharp edge: each distinct one is its own
+        /// molecule, keyed by its uppercased string, never merged into a valid neighbour.
+        /// Paired keys appear plain and with `group`'s orientation prefixes (`aa:`/`bb:`).
+        ///
+        /// The last column is how many times [`Path::Pooled`] ran discovery on the pool. Edit
+        /// runs it only past [`MERGE_DEFER_POINT`] distinct UMIs per layout (once per such
+        /// layout), so its small cases are 0 and only the planted-family cases reach the pool.
+        /// Paired is 0 where the pool has at most one valid canonical form, or takes the scan
+        /// (asymmetric halves, prefixes that are not blocking, mixed prefixed and plain keys).
+        #[rstest]
+        #[case::identity_plain(Strategy::Identity, 0, umi_vec(&["CCCC", "AAAA", "TTTT", "GGGG", "AAAA", "CCCC"]), 0)]
+        #[case::identity_dashed(Strategy::Identity, 0, umi_vec(&["AC-GT", "TT-AA", "AC-GT", "GG-CC", "TT-AA"]), 0)]
+        #[case::identity_mixed_case(Strategy::Identity, 0, umi_vec(&["acgt", "TTTT", "ACGT", "tttt", "GgCc", "ggcc"]), 0)]
+        #[case::identity_invalid_mixed(Strategy::Identity, 0, umi_vec(&["ACNT", "acnt", "AC.T", "ACGT", "AC.T", "NNNN"]), 0)]
+        #[case::edit_mixed_case(Strategy::Edit, 1, umi_vec(&["ACGT", "acgt"]), 0)]
+        #[case::edit_valid_grouping(Strategy::Edit, 1, umi_vec(&["ACGT", "ACGT", "ACGA", "TTTT"]), 0)]
+        #[case::edit_duplicate_invalid(Strategy::Edit, 1, umi_vec(&["AAAA", "NNN", "NNN"]), 0)]
+        #[case::edit_distinct_invalid(Strategy::Edit, 1, umi_vec(&["AAAA", "NNNN", "XXXX"]), 0)]
+        #[case::edit_invalid_within_threshold(Strategy::Edit, 1, umi_vec(&["ACGT", "ACGN", "ACGT"]), 0)]
+        #[case::edit_two_chains(Strategy::Edit, 1, umi_vec(&["AAAAAA", "AAAAAT", "AAAATT", "TTTTTT", "TTTTTA", "GGGGGG"]), 0)]
+        #[case::edit_deterministic(
+            Strategy::Edit,
+            1,
+            umi_vec(&["AAAAAA", "AAAAAT", "AAAATT", "TTTTTT", "TTTTTA", "GGGGGG", "CCCCCC", "CCCCCG", "CCCCGG"]), 0)]
+        // Past MERGE_DEFER_POINT distinct UMIs, so edit defers merging and runs discovery on
+        // the pool; the smaller edit inputs above stay on the sequential merge.
+        #[case::edit_planted_families_k1(Strategy::Edit, 1, large_families(8, 150, 0x5EED), 1)]
+        #[case::edit_planted_families_k2(Strategy::Edit, 2, large_families(8, 150, 0x5EED), 1)]
+        #[case::edit_dashed_layout_issue_1034(Strategy::Edit, 1, dashed_pool(150, &[4], 0xDA5), 1)]
+        #[case::edit_mixed_layout_issue_1034(
+            Strategy::Edit,
+            1,
+            neighbour_hash_pool(NeighbourHashPool::MixedLayout, 5, 300, 0xDA5),
+            2
+        )]
+        #[case::adjacency_planted_families_k1(
+            Strategy::Adjacency,
+            1,
+            with_geometric_counts(&large_families(8, 150, 0x5EED), 0xC0), 1)]
+        #[case::adjacency_planted_families_k2(
+            Strategy::Adjacency,
+            2,
+            with_geometric_counts(&large_families(8, 150, 0x5EED), 0xC0), 1)]
+        #[case::adjacency_mixed_case(Strategy::Adjacency, 1, umi_vec(&["AAAaAA", "AAAaAA", "AAAGAC", "AAAGAC", "AAAAAC"]), 1)]
+        #[case::adjacency_valid_grouping(Strategy::Adjacency, 1, umi_vec(&["AAAA", "AAAA", "AAAT"]), 1)]
+        #[case::adjacency_single_invalid(Strategy::Adjacency, 1, umi_vec(&["AAAA", "NNN"]), 0)]
+        #[case::adjacency_duplicate_invalid_fast_path(Strategy::Adjacency, 1, umi_vec(&["AAAA", "AAAA", "NNN", "NNN"]), 0)]
+        #[case::adjacency_duplicate_invalid_normal_path(Strategy::Adjacency, 1, umi_vec(&["AAAA", "GGGG", "NNN", "NNN"]), 1)]
+        #[case::adjacency_deterministic(
+            Strategy::Adjacency,
+            1,
+            reads_of(&[("AAAAAA", 10), ("AAAAAT", 3), ("TTTTTT", 8), ("TTTTTA", 2)]), 1)]
+        // Several high-count UMIs compete for shared low-count neighbours, so the count gate
+        // admits some edges and rejects others.
+        #[case::adjacency_count_skewed_k1(Strategy::Adjacency, 1, count_skewed_pool(), 1)]
+        #[case::adjacency_count_skewed_k2(Strategy::Adjacency, 2, count_skewed_pool(), 1)]
+        #[case::paired_valid_grouping(Strategy::Paired, 1, umi_vec(&["ACT-ACT", "ACT-ACT", "ACT-TGA"]), 1)]
+        #[case::paired_duplicate_invalid(Strategy::Paired, 1, umi_vec(&["ACT-ACT", "NN-NN", "NN-NN"]), 0)]
+        // ACGN-TTTT is a same-length 1-mismatch neighbour of ACGT-TTTT but not encodable: it is
+        // its own molecule, on the one-valid-UMI fast path and on the graph path.
+        #[case::paired_invalid_neighbor_fast_path(Strategy::Paired, 1, umi_vec(&["ACGT-TTTT", "ACGN-TTTT"]), 0)]
+        #[case::paired_invalid_neighbor_graph_path(Strategy::Paired, 1, umi_vec(&["ACGT-TTTT", "GGGG-TTTT", "ACGN-TTTT"]), 1)]
+        // Two invalid UMIs that are reverses of each other stay distinct molecules.
+        #[case::paired_reversed_invalid(Strategy::Paired, 1, umi_vec(&["ACGT-ACGT", "ACGN-TTTT", "TTTT-ACGN"]), 0)]
+        #[case::paired_mixed_case(Strategy::Paired, 1, umi_vec(&["ACGT-TGCA", "acgt-tgca", "TGCA-ACGT"]), 0)]
+        // GRP3-01: one mismatch flips which half is smaller, so the canonical forms are far
+        // apart forward but one apart reversed.
+        #[case::paired_reverse_orientation_edge_grp3_01(Strategy::Paired, 1, umi_vec(&["CAAA-GTTT", "ATTT-CAAA"]), 1)]
+        #[case::paired_prefixed_identical_halves(Strategy::Paired, 1, umi_vec(&["aa:ACGT-bb:ACGT", "bb:ACGT-aa:ACGT", "aa:ACGT-bb:ACGT"]), 0)]
+        #[case::paired_prefixed_halves_sort_descending(Strategy::Paired, 1, umi_vec(&["aa:TTTT-bb:AAAA", "bb:AAAA-aa:TTTT"]), 0)]
+        #[case::paired_prefixed_adjacency_chain(
+            Strategy::Paired,
+            1,
+            umi_vec(&[
+                "aa:AAAA-bb:CCCC", "aa:AAAA-bb:CCCC", "aa:AAAA-bb:CCCC", "aa:AAAA-bb:CCCC",
+                "aa:AAAT-bb:CCCC", "aa:AAAT-bb:CCCC", "aa:AATT-bb:CCCC", "bb:CCCC-aa:AATT",
+            ]), 1)]
+        #[case::paired_prefixed_invalid_umis(Strategy::Paired, 1, umi_vec(&["aa:ACGT-bb:TTTT", "aa:ACGN-bb:TTTT", "bb:TTTT-aa:ACGN"]), 0)]
+        #[case::paired_prefixed_asymmetric_halves(Strategy::Paired, 1, umi_vec(&["aa:AC-bb:GTA", "bb:GTA-aa:AC", "aa:ACG-bb:TA"]), 0)]
+        #[case::paired_prefixed_mixed_case(Strategy::Paired, 1, umi_vec(&["aa:acgt-bb:TTTT", "bb:tttt-aa:ACGT"]), 0)]
+        // One-character prefixes at two edits: A:CCCC-B:AAAA is two mismatches (the prefixes)
+        // from the reverse of A:AAAA-B:CCCC, so it joins that molecule as the other strand.
+        #[case::paired_prefixes_within_threshold(
+            Strategy::Paired,
+            2,
+            umi_vec(&["A:AAAA-B:CCCC", "A:AAAA-B:CCCC", "A:AAAA-B:CCCC", "A:CCCC-B:AAAA"]), 0)]
+        // A pool mixing prefixed and plain keys (never produced by `group`).
+        #[case::paired_prefixed_and_plain(Strategy::Paired, 1, umi_vec(&["aa:ACGT-bb:TTTT", "aa:ACGT-bb:TTTT", "ACGT-TTTT", "TTTT-ACGT"]), 0)]
+        // #586: an asymmetric-halves pool past the index threshold, both orientations present.
+        #[case::paired_asymmetric_ge_index_threshold_issue_586(
+            Strategy::Paired,
+            1,
+            asymmetric_150(),
+            0
+        )]
+        fn test_pooled_matches_scan(
+            #[case] strategy: Strategy,
+            #[case] k: u32,
+            #[case] umis: Vec<Umi>,
+            #[case] pooled: usize,
+            #[values(Path::Pooled, Path::Auto)] path: Path,
+        ) {
+            let expected = ids(Path::Scan, strategy, k, &umis);
+            assert_eq!(expected.len(), umis.len());
+            for run in 0..2 {
+                assert_eq!(
+                    pooled_ids(path, strategy, k, &umis, pooled),
+                    expected,
+                    "{path:?} run={run} umis={umis:?}"
+                );
+            }
+        }
+
+        /// `distinct` random `len`-base UMIs (two copies each) plus a one-base neighbour of
+        /// each, so the pool is past [`MERGE_DEFER_POINT`] and every family has an edge.
+        fn large_families(len: usize, distinct: usize, seed: u64) -> Vec<Umi> {
+            let umis = umis_with_distinct(distinct, len, seed);
+            let mut out = with_one_base_neighbours(&umis);
+            out.extend(umis);
+            out
+        }
+
+        /// The count-skewed adjacency pool of `test_pooled_matches_scan`.
+        fn count_skewed_pool() -> Vec<Umi> {
+            reads_of(&[
+                ("AAAAAA", 20),
+                ("AAAACC", 16),
+                ("AAAGAA", 14),
+                ("AAAAAC", 9),
+                ("AAAAAG", 12),
+                ("AAAACA", 8),
+                ("AAAAAT", 11),
+                ("AAAACT", 9),
+                ("AAAACG", 10),
+            ])
+        }
+
+        /// #586: asymmetric halves (read-1 and read-2 UMIs of different lengths). Dropping the
+        /// `-` moves the split, so 2-bit encodings collide (`AC-GTA` / `ACG-TA`) or forge
+        /// reverse matches; the assigners compare the dash-delimited strings, as fgbio does, in
+        /// both orientations. The expected base-molecule groups are fgbio's. Asymmetric halves
+        /// take the scan on every path, so the pooled-discovery column is 0.
+        ///
+        /// - `mixed_half_length_collision`: `AC-GTT` is one from `AC-GTA` but not from `ACG-TA`.
+        /// - `noncollision`: the halves-swapped encoding of `A-AC` is one from `A-CT`, but the
+        ///   two are two mismatches apart in each orientation.
+        /// - `directional_reverse_edge`: `matches_paired` is not symmetric here; `T-TCTC`
+        ///   (count 2) is the parent and does not match `TC-TCT`.
+        /// - `dynamic_reparent_higher_index`: the BFS reaches `A-GC` first and absorbs `C-CG`
+        ///   through `C-GC`, a node of higher index than `C-CG`.
+        #[rstest]
+        #[case::mixed_half_length_collision(
+            1,
+            &["AC-GTT", "AC-GTT", "AC-GTT", "AC-GTT", "AC-GTA", "ACG-TA"],
+            vec![vec![0, 1, 2, 3, 4], vec![5]], 0)]
+        #[case::noncollision(1, &["A-AC", "A-AC", "A-CT"], vec![vec![0, 1], vec![2]], 0)]
+        #[case::directional_reverse_edge(2, &["TC-TCT", "TCTC-T", "TCTC-T"], vec![vec![0], vec![1, 2]], 0)]
+        #[case::dynamic_reparent_higher_index(
+            2,
+            &["CT-C", "C-CT", "CG-C", "C-GC", "GC-A", "GC-A"],
+            vec![vec![0, 1], vec![2, 3, 4, 5]], 0)]
+        fn test_paired_asymmetric_halves_issue_586(
+            #[case] k: u32,
+            #[case] umis: &[&str],
+            #[case] expected: Vec<Vec<usize>>,
+            #[case] pooled: usize,
+            #[values(Path::Pooled, Path::Auto)] path: Path,
+        ) {
+            let umis = umi_vec(umis);
+            let scan = ids(Path::Scan, Strategy::Paired, k, &umis);
+            assert_eq!(base_partition(&scan), expected, "scan: {scan:?}");
+            assert_eq!(pooled_ids(path, Strategy::Paired, k, &umis, pooled), scan, "{path:?}");
+        }
+
+        /// Assert `actual` matches a hand-derived fgbio oracle.
+        ///
+        /// `expected[i] = (group, strand)`, where `group` is an arbitrary label shared by every
+        /// read fgbio places in one *base* molecule and `strand` is fgbio's absolute duplex
+        /// suffix (`'A'` for `/A` / [`MoleculeId::PairedA`], `'B'` for `/B` /
+        /// [`MoleculeId::PairedB`]). This checks the base-molecule partition and each read's
+        /// absolute strand, but not the concrete numeric molecule id (a relabeling).
+        ///
+        /// The oracle values are derived by hand from fgbio's `PairedUmiAssigner`
+        /// (`GroupReadsByUmi.assignIdsToNodes`): the canonical (lexically-smaller-half-first)
+        /// spelling of a cluster's root maps to `/A` and its reverse to `/B`; a descendant takes
+        /// `/A` for the orientation closer to the root and `/B` for the other; and fgbio's `Map`
+        /// last-write-wins gives the palindrome quirks (a palindrome root canonical spelling
+        /// resolves to `/B`, a palindrome descendant to `/A`). The oracle is independent of every
+        /// fgumi path, so a defect they share cannot satisfy it.
+        fn assert_matches_fgbio_oracle(actual: &[MoleculeId], expected: &[(u32, char)]) {
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "length mismatch: actual={actual:?} expected={expected:?}"
+            );
+            for i in 0..actual.len() {
+                for j in 0..actual.len() {
+                    let actual_same = actual[i].base_id_string() == actual[j].base_id_string();
+                    let expected_same = expected[i].0 == expected[j].0;
+                    assert_eq!(
+                        actual_same, expected_same,
+                        "base-partition mismatch at ({i},{j}); actual={actual:?} expected={expected:?}"
+                    );
+                }
+            }
+            for (i, (id, &(_, strand))) in actual.iter().zip(expected).enumerate() {
+                let actual_strand = match id {
+                    MoleculeId::PairedA(_) => 'A',
+                    MoleculeId::PairedB(_) => 'B',
+                    other => panic!("read {i}: expected a paired strand, got {other:?}"),
+                };
+                assert_eq!(
+                    actual_strand, strand,
+                    "strand mismatch at read {i}; actual={actual:?} expected={expected:?}"
+                );
+            }
+        }
+
+        /// GRP3-01 fgbio oracle: the fgbio-derived base-molecule partition and absolute `/A`
+        /// `/B` strand for reverse-aware paired cases (see [`assert_matches_fgbio_oracle`]), on
+        /// every path. Covers reverse edges, palindrome roots and children, equal-count
+        /// tie-breaking, the child-count threshold boundary (inclusion and exclusion) and a
+        /// reverse-only edge at two mismatches.
+        #[rstest]
+        // Equal counts, so the root is the lexically-smaller canonical ATTT-CAAA (/A) and
+        // CAAA-GTTT its reversed descendant (/B).
+        #[case::reverse_edge_equal_count_tiebreak(&["CAAA-GTTT", "ATTT-CAAA"], &[(0, 'B'), (0, 'A')], 1, 1)]
+        // Palindrome root: last-write-wins lands it on /B; its descendant ACGT-ACGA, reached in
+        // the reverse spelling, takes /A.
+        #[case::palindrome_root(
+            &["ACGT-ACGT", "ACGT-ACGT", "ACGT-ACGA"],
+            &[(0, 'B'), (0, 'B'), (0, 'A')],
+            1, 1)]
+        // Palindrome descendant AAAA-AAAA under AAAA-AAAC lands on /A; the root's reverse
+        // spelling AAAC-AAAA is /B.
+        #[case::palindrome_child(
+            &["AAAA-AAAC", "AAAA-AAAC", "AAAC-AAAA", "AAAA-AAAA"],
+            &[(0, 'A'), (0, 'A'), (0, 'B'), (0, 'A')],
+            1, 1)]
+        // Child count 3 == 5/2 + 1: included.
+        #[case::threshold_boundary_included(
+            &[
+                "AAAA-CCCC", "AAAA-CCCC", "AAAA-CCCC", "AAAA-CCCC", "AAAA-CCCC",
+                "AAAA-CCCG", "AAAA-CCCG", "AAAA-CCCG",
+            ],
+            &[(0, 'A'), (0, 'A'), (0, 'A'), (0, 'A'), (0, 'A'), (0, 'A'), (0, 'A'), (0, 'A')],
+            1, 1)]
+        // Child count 4 > 5/2 + 1: its own molecule.
+        #[case::threshold_boundary_excluded(
+            &[
+                "AAAA-CCCC", "AAAA-CCCC", "AAAA-CCCC", "AAAA-CCCC", "AAAA-CCCC",
+                "AAAA-CCCG", "AAAA-CCCG", "AAAA-CCCG", "AAAA-CCCG",
+            ],
+            &[(0, 'A'), (0, 'A'), (0, 'A'), (0, 'A'), (0, 'A'), (1, 'A'), (1, 'A'), (1, 'A'), (1, 'A')],
+            1, 1)]
+        // Seven mismatches apart forward, but reverse(ATTT-CAAA) = CAAA-ATTT is two from
+        // CAAT-GTTT: merged at k=2, with CAAT-GTTT on /B.
+        #[case::reverse_only_distance_two(&["ATTT-CAAA", "CAAT-GTTT"], &[(0, 'A'), (0, 'B')], 2, 1)]
+        fn test_paired_matches_fgbio_oracle_grp3_01(
+            #[case] umis: &[&str],
+            #[case] expected: &[(u32, char)],
+            #[case] k: u32,
+            #[case] pooled: usize,
+            #[values(Path::Scan, Path::Pooled, Path::Auto)] path: Path,
+        ) {
+            let actual = pooled_ids(path, Strategy::Paired, k, &umi_vec(umis), pooled);
+            assert_matches_fgbio_oracle(&actual, expected);
+        }
+
+        /// Paired strands on every path: a molecule's two spellings share a base id on
+        /// opposite strands, the canonical (or, prefixed, the `aa:`-first) spelling on `/A`.
+        #[rstest]
+        #[case::basic(&["AAAA-CCCC", "CCCC-AAAA"], &[(0, 'A'), (0, 'B')], 0)]
+        // AAAT-CCCC is one error from AAAA-CCCC, in the same orientation.
+        #[case::with_errors(&["AAAA-CCCC", "AAAA-CCCC", "AAAT-CCCC"], &[(0, 'A'), (0, 'A'), (0, 'A')], 1)]
+        // Case is folded: both forward spellings are /A, the reverse /B.
+        #[case::mixed_case(&["ACGT-TGCA", "acgt-tgca", "TGCA-ACGT"], &[(0, 'A'), (0, 'A'), (0, 'B')], 0)]
+        // With prefixes the strand is the read orientation, also when both halves are equal.
+        #[case::prefixed_identical_halves(&["aa:ACGT-bb:ACGT", "bb:ACGT-aa:ACGT"], &[(0, 'A'), (0, 'B')], 0)]
+        fn test_paired_strands(
+            #[case] umis: &[&str],
+            #[case] expected: &[(u32, char)],
+            #[case] pooled: usize,
+            #[values(Path::Scan, Path::Pooled, Path::Auto)] path: Path,
+        ) {
+            let actual = pooled_ids(path, Strategy::Paired, 1, &umi_vec(umis), pooled);
+            assert_matches_fgbio_oracle(&actual, expected);
+        }
+
+        /// [`UmiAssigner::canonicalize`] on the paired assigner: case folded, then the
+        /// lexically smaller half first.
+        #[rstest]
+        #[case::already_canonical("AAAA-CCCC", "AAAA-CCCC")]
+        #[case::reversed("CCCC-AAAA", "AAAA-CCCC")]
+        #[case::reversed_t("TTTT-AAAA", "AAAA-TTTT")]
+        // Regression: mixed case was once reversed before being uppercased.
+        #[case::lower("aaaa-cccc", "AAAA-CCCC")]
+        #[case::lower_reversed("cccc-aaaa", "AAAA-CCCC")]
+        #[case::title_case("Tttt-Aaaa", "AAAA-TTTT")]
+        #[case::mixed_halves_lower_first("aaaa-CCCC", "AAAA-CCCC")]
+        #[case::mixed_halves_lower_second("AAAA-cccc", "AAAA-CCCC")]
+        fn test_paired_trait_canonicalize(
+            #[case] umi: &str,
+            #[case] expected: &str,
+            #[values(Path::Scan, Path::Pooled, Path::Auto)] path: Path,
+        ) {
+            assert_eq!(assigner(path, Strategy::Paired, 1).canonicalize(umi), expected);
+        }
+
+        /// The orientation prefixes `group` builds for the paired assigner are
+        /// `max_mismatches + 1` characters, with or without a pool.
+        #[rstest]
+        #[case::edits_0(0, "a", "b")]
+        #[case::edits_1(1, "aa", "bb")]
+        #[case::edits_3(3, "aaaa", "bbbb")]
+        fn test_paired_prefixes(#[case] k: u32, #[case] lower: &str, #[case] higher: &str) {
+            for assigner in [
+                PairedUmiAssigner::new(k),
+                PairedUmiAssigner::new(k).with_pool(AssignerPool::new(2)),
+            ] {
+                assert_eq!(assigner.lower_read_umi_prefix(), lower);
+                assert_eq!(assigner.higher_read_umi_prefix(), higher);
+            }
+        }
+
+        /// `reset()` returns a reused pooled assigner to its initial numbering: the chain
+        /// group/dedup loops reuse one assigner across position groups and rely on each group
+        /// emitting local ids `0..k`.
+        #[rstest]
+        #[case::identity(Strategy::Identity, 0, &["AAAA", "AAAA", "CCCC"], 0)]
+        #[case::edit(Strategy::Edit, 1, &["AAAA", "AAAT", "CCCC"], 0)]
+        #[case::adjacency(Strategy::Adjacency, 1, &["AAAA", "AAAT", "CCCC"], 1)]
+        #[case::paired(Strategy::Paired, 1, &["ACT-ACT", "ACT-ACT", "TGA-TGA"], 1)]
+        fn test_pooled_reset_restores_initial_molecule_numbering(
+            #[case] strategy: Strategy,
+            #[case] k: u32,
+            #[case] umis: &[&str],
+            #[case] pooled: usize,
+            #[values(Path::Pooled, Path::Auto)] path: Path,
+        ) {
+            let assigner = assigner(path, strategy, k);
+            let umis = umi_vec(umis);
+            let (first, runs) = assign_counting(assigner.as_ref(), &umis);
+            let first = first.expect("assign should succeed");
+            if path == Path::Pooled {
+                assert_eq!(runs, pooled, "pooled discoveries");
+            }
+            let _ = assigner.assign(&umis).expect("assign should succeed");
+            let reused = assigner.assign(&umis).expect("assign should succeed");
+            assert_ne!(reused, first, "a reused assign without reset must advance ids");
+            assigner.reset();
+            assert_eq!(assigner.assign(&umis).expect("assign should succeed"), first);
+        }
+
+        /// Differing UMI lengths are an error on every path, as in fgbio (GRP-01).
+        #[rstest]
+        #[case::edit(
+            Strategy::Edit,
+            &["AAAA", "AAA"],
+            "Multiple UMI lengths: 3, 4 (use --min-umi-length to truncate UMIs to a common length)"
+        )]
+        #[case::adjacency(
+            Strategy::Adjacency,
+            &["AAAA", "AAA"],
+            "Multiple UMI lengths: 3, 4 (use --min-umi-length to truncate UMIs to a common length)"
+        )]
+        #[case::paired(Strategy::Paired, &["ACT-ACT", "ACT-AC"], "Multiple UMI lengths: 5, 6")]
+        fn test_pooled_rejects_differing_umi_lengths(
+            #[case] strategy: Strategy,
+            #[case] umis: &[&str],
+            #[case] expected: &str,
+            #[values(Path::Scan, Path::Pooled, Path::Auto)] path: Path,
+        ) {
+            let (result, runs) =
+                assign_counting(assigner(path, strategy, 1).as_ref(), &umi_vec(umis));
+            let err = result.expect_err("differing UMI lengths must be an error");
+            assert_eq!(err.to_string(), expected);
+            assert_eq!(runs, 0, "the length guard runs before any discovery");
+        }
+
+        /// A non-encodable UMI whose length differs from the valid UMIs does not trip the
+        /// length guard: the valid UMIs group and the invalid one gets its own molecule
+        /// (fgumi's chosen divergence from fgbio, which rejects the whole family).
+        #[rstest]
+        #[case::edit(Strategy::Edit, &["AAAA", "AAAA", "NNN"], 0)]
+        #[case::paired(Strategy::Paired, &["ACT-ACT", "ACT-ACT", "NN-NN"], 0)]
+        fn test_pooled_excludes_invalid_umis_from_length_guard(
+            #[case] strategy: Strategy,
+            #[case] umis: &[&str],
+            #[case] pooled: usize,
+            #[values(Path::Scan, Path::Pooled, Path::Auto)] path: Path,
+        ) {
+            let ids = pooled_ids(path, strategy, 1, &umi_vec(umis), pooled);
+            assert_eq!(index_partition(&ids), vec![vec![0, 1], vec![2]], "{ids:?}");
+            assert_ne!(ids[2], MoleculeId::None);
+        }
+
+        /// fgbio `GroupReadsByUmiTest.scala:189` ("fail if supplied non-paired UMIs"): an error,
+        /// not a panic, on every path.
+        #[rstest]
+        fn test_pooled_paired_rejects_non_paired_umis(
+            #[values(Path::Scan, Path::Pooled, Path::Auto)] path: Path,
+        ) {
+            let umis = umi_vec(&["AAAAAAAA", "GGGGGGGG"]);
+            let (result, runs) =
+                assign_counting(assigner(path, Strategy::Paired, 1).as_ref(), &umis);
+            let err = result.expect_err("non-paired UMIs must be an error");
+            assert_eq!(err.to_string(), "UMI AAAAAAAA is not a paired UMI");
+            assert_eq!(runs, 0, "the UMIs are rejected before any discovery");
+        }
+
+        /// Successive `assign()` calls on one assigner hand out disjoint molecule ids: `group`
+        /// reuses one assigner across a position's pair-orientation subgroups and offsets MI
+        /// tags by `max(id) + 1`, so reused ids would merge unrelated templates.
+        #[rstest]
+        #[case::identity(Strategy::Identity, 0, &["AAAA", "CCCC"], &["GGGG", "TTTT"], 0)]
+        #[case::edit(Strategy::Edit, 1, &["AAAA", "CCCC"], &["GGGG", "TTTT"], 0)]
+        #[case::adjacency(Strategy::Adjacency, 1, &["AAAA", "CCCC"], &["GGGG", "TTTT"], 1)]
+        #[case::paired(Strategy::Paired, 1, &["AAAA-CCCC", "CCCC-AAAA"], &["GGGG-TTTT", "TTTT-GGGG"], 0)]
+        fn test_pooled_successive_assign_calls_use_disjoint_molecule_ids(
+            #[case] strategy: Strategy,
+            #[case] k: u32,
+            #[case] first_umis: &[&str],
+            #[case] second_umis: &[&str],
+            #[case] pooled: usize,
+            #[values(Path::Scan, Path::Pooled, Path::Auto)] path: Path,
+        ) {
+            let assigner = assigner(path, strategy, k);
+            let (first, first_runs) = assign_counting(assigner.as_ref(), &umi_vec(first_umis));
+            let (second, second_runs) = assign_counting(assigner.as_ref(), &umi_vec(second_umis));
+            let (first, second) = (first.expect("assign"), second.expect("assign"));
+            if path == Path::Pooled {
+                assert_eq!((first_runs, second_runs), (pooled, pooled), "pooled discoveries");
+            }
+            let first_ids: HashSet<u64> = first.iter().filter_map(MoleculeId::id).collect();
+            let second_ids: HashSet<u64> = second.iter().filter_map(MoleculeId::id).collect();
+            assert!(!first_ids.is_empty() && !second_ids.is_empty(), "{first:?} {second:?}");
+            assert!(first_ids.is_disjoint(&second_ids), "{first:?} {second:?}");
+        }
+
+        /// #1034: a pool mixing dash layouts is assigned one layout at a time, but molecules are
+        /// still numbered densely: a fresh assigner's first call uses exactly `0..4`, the next
+        /// `4..8`, and after `reset` numbering restarts at 0. The four molecules are
+        /// `{AC-GT, AC-GA}`, `{ACG-T}`, `{ACGT}` and the non-encodable `{ACGN}`.
+        #[rstest]
+        #[case::edit(Strategy::Edit, 0)]
+        #[case::adjacency(Strategy::Adjacency, 1)]
+        fn test_pooled_mixed_layout_ids_are_dense_and_disjoint_issue_1034(
+            #[case] strategy: Strategy,
+            #[case] pooled: usize,
+            #[values(Path::Scan, Path::Pooled, Path::Auto)] path: Path,
+        ) {
+            let umis = umi_vec(&["AC-GT", "ACG-T", "AC-GA", "ACGN", "ACGT"]);
+            let ids_of = |ids: &[MoleculeId]| -> BTreeSet<u64> {
+                ids.iter().filter_map(MoleculeId::id).collect()
+            };
+            let assigner = assigner(path, strategy, 1);
+            let (first, runs) = assign_counting(assigner.as_ref(), &umis);
+            let first = first.expect("assign should succeed");
+            if path == Path::Pooled {
+                assert_eq!(runs, pooled, "pooled discoveries");
+            }
+            assert_eq!(ids_of(&first), (0..4).collect::<BTreeSet<u64>>(), "{first:?}");
+            assert_eq!(first[0], first[2], "AC-GT and AC-GA are one edit apart in one layout");
+            let second = assigner.assign(&umis).expect("assign should succeed");
+            assert_eq!(ids_of(&second), (4..8).collect::<BTreeSet<u64>>(), "{second:?}");
+            assigner.reset();
+            let after_reset = assigner.assign(&umis).expect("assign should succeed");
+            assert_eq!(ids_of(&after_reset), (0..4).collect::<BTreeSet<u64>>(), "{after_reset:?}");
+        }
+
+        /// A paired key with halves of `left` and `right` bases (distinct, deterministic bases),
+        /// with `group`'s orientation prefixes (`aa:`/`bb:`) when `prefixed`. `mutate` changes the
+        /// first base of the left half, for a one-mismatch neighbour.
+        fn long_paired_umi(left: usize, right: usize, prefixed: bool, mutate: bool) -> Umi {
+            let mut l: String = "ACGT".chars().cycle().take(left).collect();
+            let r: String = "TTGCA".chars().cycle().take(right).collect();
+            if mutate {
+                l.replace_range(0..1, "G");
+            }
+            if prefixed { format!("aa:{l}-bb:{r}") } else { format!("{l}-{r}") }
+        }
+
+        /// #1033: paired UMIs whose halves each fit in 32 bases but whose total does not are
+        /// length-checked per pair on every path, so the mixed-length error does not depend on
+        /// the pool.
+        #[rstest]
+        #[case::halves_17_17_vs_17_16(&[(17, 17), (17, 16)], "Multiple UMI lengths: 33, 34")]
+        #[case::halves_16_16_vs_17_16(&[(16, 16), (17, 16)], "Multiple UMI lengths: 32, 33")]
+        #[case::halves_18_18_vs_16_16(&[(18, 18), (16, 16)], "Multiple UMI lengths: 32, 36")]
+        #[case::halves_32_32_vs_32_31(&[(32, 32), (32, 31)], "Multiple UMI lengths: 63, 64")]
+        fn test_paired_long_umis_mixed_lengths_issue_1033(
+            #[case] halves: &[(usize, usize)],
+            #[case] expected: &str,
+            #[values(false, true)] prefixed: bool,
+            #[values(Path::Scan, Path::Pooled, Path::Auto)] path: Path,
+        ) {
+            let umis: Vec<Umi> =
+                halves.iter().map(|&(l, r)| long_paired_umi(l, r, prefixed, false)).collect();
+            let (result, runs) =
+                assign_counting(assigner(path, Strategy::Paired, 1).as_ref(), &umis);
+            let err = result.expect_err("mixed lengths");
+            assert_eq!(err.to_string(), expected);
+            assert_eq!(runs, 0, "the length guard runs before any discovery");
+        }
+
+        /// #1033: same-length paired UMIs over 32 bases in total (each half at most 32) are
+        /// grouped with strands: a one-mismatch neighbour joins the molecule and the swapped
+        /// spelling is its other strand (`one_molecule`). A half over 32 bases cannot be encoded,
+        /// so each distinct such UMI is its own molecule. The pooled paths give the scan's ids;
+        /// pools over 32 bases take the scan, so the pooled-discovery column is 0.
+        #[rstest]
+        #[case::halves_17_17(17, 17, true, 0)]
+        #[case::halves_18_18(18, 18, true, 0)]
+        #[case::halves_32_32(32, 32, true, 0)]
+        #[case::asymmetric_20_13(20, 13, true, 0)]
+        #[case::half_over_32(33, 8, false, 0)]
+        fn test_paired_long_umis_group_issue_1033(
+            #[case] left: usize,
+            #[case] right: usize,
+            #[case] one_molecule: bool,
+            #[case] pooled: usize,
+            #[values(false, true)] prefixed: bool,
+            #[values(Path::Pooled, Path::Auto)] path: Path,
+        ) {
+            let swap = |umi: Umi| -> Umi {
+                let (a, b) = umi.split_once('-').expect("paired UMI");
+                format!("{b}-{a}")
+            };
+            let umis: Vec<Umi> = vec![
+                long_paired_umi(left, right, prefixed, false),
+                long_paired_umi(left, right, prefixed, false),
+                long_paired_umi(left, right, prefixed, false),
+                long_paired_umi(left, right, prefixed, true),
+                swap(long_paired_umi(left, right, prefixed, false)),
+            ];
+            let scan = ids(Path::Scan, Strategy::Paired, 1, &umis);
+            let paired_one_molecule = scan.iter().all(|id| !matches!(id, MoleculeId::Single(_)))
+                && scan.iter().filter_map(MoleculeId::id).collect::<HashSet<_>>().len() == 1;
+            assert_eq!(paired_one_molecule, one_molecule, "scan: {scan:?}");
+            assert_eq!(pooled_ids(path, Strategy::Paired, 1, &umis, pooled), scan, "{path:?}");
+        }
+    }
+
+    // ==================== Dashed UMIs: grouping within dash layouts (#1034) ====================
+    //
+    // Edit and adjacency compare a non-paired UMI only with UMIs that have the same dash layout:
+    // the same dash-delimited segment lengths, empty segments counted (fgbio #1185's rule, its
+    // `split("-", -1)`). Bases are never compared across a segment boundary. The encodable UMIs
+    // at one position must all have the same number of bases, or assignment fails (`Multiple
+    // UMI lengths`). The oracle below splits a pool by segment lengths and runs a naive port of fgbio's
+    // edit or adjacency assigner on each part; every edit/adjacency assigner, with or without a
+    // pool, must agree with it.
+    mod dash_parity {
+        use super::*;
+        use proptest::collection::vec;
+        use proptest::option;
+        use proptest::prelude::*;
+        use proptest::sample::{Index, select};
+        use proptest::strategy::Strategy as PropStrategy;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use crate::assigner::Strategy as UmiStrategy;
+
+        /// Groups of input indices that share a molecule, each sorted, groups sorted.
+        fn partition(ids: &[MoleculeId]) -> Vec<Vec<usize>> {
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            for (i, id) in ids.iter().enumerate() {
+                match groups.iter_mut().find(|group| ids[group[0]] == *id) {
+                    Some(group) => group.push(i),
+                    None => groups.push(vec![i]),
+                }
+            }
+            groups.sort();
+            groups
+        }
+
+        /// Whether fgumi groups this (upper-cased) UMI, rather than giving it its own molecule.
+        /// Written independently of production code: bases and dashes only, at most 32 bases,
+        /// at most 64 characters.
+        fn encodable(upper: &str) -> bool {
+            upper.len() <= 64 && BitEnc::from_umi_str(upper).is_some()
+        }
+
+        /// Union-find root of `i`, compressing the path.
+        fn find(root: &mut [usize], i: usize) -> usize {
+            if root[i] == i {
+                i
+            } else {
+                let r = find(root, root[i]);
+                root[i] = r;
+                r
+            }
+        }
+
+        fn string_hamming(a: &str, b: &str) -> usize {
+            a.bytes().zip(b.bytes()).filter(|(x, y)| x != y).count()
+        }
+
+        /// A naive port of fgbio's edit (or, with `adjacency`, adjacency) assigner over UMIs that
+        /// share one dash layout: one label per element of `umis`, equal labels meaning one
+        /// molecule.
+        fn naive_fgbio(umis: &[&str], k: usize, adjacency: bool) -> Vec<usize> {
+            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for &umi in umis {
+                *counts.entry(umi).or_default() += 1;
+            }
+            let distinct: Vec<&str> = counts.keys().copied().collect();
+            let mut label: BTreeMap<&str, usize> = BTreeMap::new();
+            if adjacency {
+                let mut order = distinct.clone();
+                order.sort_by(|a, b| counts[b].cmp(&counts[a]).then_with(|| a.cmp(b)));
+                let mut next = 0;
+                for &root in &order {
+                    if label.contains_key(root) {
+                        continue;
+                    }
+                    label.insert(root, next);
+                    let mut queue = std::collections::VecDeque::from([root]);
+                    while let Some(parent) = queue.pop_front() {
+                        let max_child = counts[parent] / 2 + 1;
+                        for &child in &order {
+                            if !label.contains_key(child)
+                                && counts[child] <= max_child
+                                && string_hamming(parent, child) <= k
+                            {
+                                label.insert(child, next);
+                                queue.push_back(child);
+                            }
+                        }
+                    }
+                    next += 1;
+                }
+            } else {
+                let mut root: Vec<usize> = (0..distinct.len()).collect();
+                for i in 0..distinct.len() {
+                    for j in (i + 1)..distinct.len() {
+                        if string_hamming(distinct[i], distinct[j]) <= k {
+                            let (ri, rj) = (find(&mut root, i), find(&mut root, j));
+                            root[ri] = rj;
+                        }
+                    }
+                }
+                for (i, &umi) in distinct.iter().enumerate() {
+                    label.insert(umi, find(&mut root, i));
+                }
+            }
+            umis.iter().map(|umi| label[umi]).collect()
+        }
+
+        /// The expected grouping: an error if the encodable UMIs have more than one base count;
+        /// otherwise the UMIs are split by their dash-delimited segment lengths (empty segments
+        /// counted, as fgbio's `split("-", -1)`), and each part is grouped by a naive port of
+        /// fgbio's edit or adjacency assigner. A non-encodable UMI gets a group per distinct
+        /// string.
+        fn partitioned_groups(
+            umis: &[String],
+            k: u32,
+            adjacency: bool,
+        ) -> std::result::Result<Vec<Vec<usize>>, String> {
+            let upper: Vec<String> = umis.iter().map(|umi| umi.to_uppercase()).collect();
+            let base_counts: BTreeSet<usize> = upper
+                .iter()
+                .filter(|umi| encodable(umi))
+                .map(|umi| umi.bytes().filter(|&b| b != b'-').count())
+                .collect();
+            if base_counts.len() > 1 {
+                let listed: Vec<String> = base_counts.iter().map(ToString::to_string).collect();
+                return Err(format!("Multiple UMI lengths: {}", listed.join(", ")));
+            }
+
+            let mut ids = vec![MoleculeId::None; upper.len()];
+            let mut buckets: BTreeMap<Vec<usize>, Vec<usize>> = BTreeMap::new();
+            let mut fresh: BTreeMap<&str, u64> = BTreeMap::new();
+            for (i, umi) in upper.iter().enumerate() {
+                if encodable(umi) {
+                    buckets.entry(umi.split('-').map(str::len).collect()).or_default().push(i);
+                } else {
+                    let n = fresh.len() as u64;
+                    let n = *fresh.entry(umi.as_str()).or_insert(n);
+                    ids[i] = MoleculeId::Single((1 << 62) + n);
+                }
+            }
+            for (bucket_no, indices) in buckets.values().enumerate() {
+                let strings: Vec<&str> = indices.iter().map(|&i| upper[i].as_str()).collect();
+                let labels = naive_fgbio(&strings, k as usize, adjacency);
+                for (&i, label) in indices.iter().zip(labels) {
+                    ids[i] = MoleculeId::Single(((bucket_no as u64) << 32) + label as u64);
+                }
+            }
+            Ok(partition(&ids))
+        }
+
+        fn expected_edit(umis: &[String], k: u32) -> std::result::Result<Vec<Vec<usize>>, String> {
+            partitioned_groups(umis, k, false)
+        }
+
+        fn expected_adjacency(
+            umis: &[String],
+            k: u32,
+        ) -> std::result::Result<Vec<Vec<usize>>, String> {
+            partitioned_groups(umis, k, true)
+        }
+
+        /// Spell a UMI from its bases and its dash slots: a `-` goes before base slot `p` for
+        /// each `p` in `dashes`, and `p == bases.len()` is a trailing dash.
+        fn spell(bases: &[char], dashes: &[usize]) -> String {
+            let mut umi = String::new();
+            for slot in 0..=bases.len() {
+                for _ in dashes.iter().filter(|&&p| p == slot) {
+                    umi.push('-');
+                }
+                if let Some(&base) = bases.get(slot) {
+                    umi.push(base);
+                }
+            }
+            umi
+        }
+
+        /// Pools that share one base count and use one to three dash layouts, so grouping (not
+        /// the length error) is what is compared: 3..=6 bases over `{A, C}`, 0..=2 dashes per
+        /// layout, 2..=12 distinct (bases, layout) UMIs each repeated 1..=3 times (so the
+        /// adjacency count gate both admits and rejects), shuffled. One time in ten a UMI gains
+        /// or loses a base (the length error), one time in ten a base becomes `N` (a
+        /// non-encodable UMI). k is 0..=2.
+        fn dashed_pool() -> impl PropStrategy<Value = (Vec<String>, u32)> {
+            (3usize..=6, 2usize..=12)
+                .prop_flat_map(|(bases, n)| {
+                    (
+                        vec(vec(0..=bases, 0..=2), 1..=3),
+                        vec((vec(select(vec!['A', 'C']), bases), any::<Index>(), 1usize..=3), n),
+                        option::weighted(0.1, (0..n, any::<bool>())),
+                        option::weighted(0.1, 0..n),
+                        0u32..=2,
+                    )
+                })
+                .prop_flat_map(|(layouts, distinct, resize, invalid, k)| {
+                    let mut spelled: Vec<(String, usize)> = distinct
+                        .iter()
+                        .map(|(bases, which, copies)| {
+                            let layout: &Vec<usize> = which.get(&layouts);
+                            (spell(bases, layout), *copies)
+                        })
+                        .collect();
+                    let first_base =
+                        |umi: &str| umi.find(|c: char| c != '-').expect("at least 3 bases");
+                    if let Some((i, longer)) = resize {
+                        if longer {
+                            spelled[i].0.push('A');
+                        } else {
+                            let at = first_base(&spelled[i].0);
+                            spelled[i].0.remove(at);
+                        }
+                    }
+                    if let Some(i) = invalid {
+                        let at = first_base(&spelled[i].0);
+                        spelled[i].0.replace_range(at..=at, "N");
+                    }
+                    let umis: Vec<String> = spelled
+                        .iter()
+                        .flat_map(|(umi, copies)| std::iter::repeat_n(umi.clone(), *copies))
+                        .collect();
+                    (Just(umis).prop_shuffle(), Just(k))
+                })
+        }
+
+        /// Both group identically, or the assigner fails with exactly the oracle's error: the
+        /// oracle's `Multiple UMI lengths: ...` followed by the `--min-umi-length` hint, so a
+        /// length list that merely starts with the oracle's (e.g. `3, 4, 5` for `3, 4`) fails.
+        fn agrees(
+            got: anyhow::Result<Vec<MoleculeId>>,
+            expected: &std::result::Result<Vec<Vec<usize>>, String>,
+        ) -> bool {
+            match (got, expected) {
+                (Ok(ids), Ok(groups)) => partition(&ids) == *groups,
+                (Err(err), Err(message)) => {
+                    format!("{err:#}") == format!("{message} {MIN_UMI_LENGTH_HINT}")
+                }
+                _ => false,
+            }
+        }
+
+        /// A UMI of four bases and 61 dashes: 65 bytes, too long for a `DashLayout`, so every
+        /// edit/adjacency assigner treats it as non-encodable (its own molecule).
+        const LONG_DASHED: &str =
+            "ACGT-------------------------------------------------------------";
+
+        /// `LONG_DASHED` with its last base changed: one base from it, in the same dash layout.
+        const LONG_DASHED_ONE_OFF: &str =
+            "ACGA-------------------------------------------------------------";
+
+        type Expected = std::result::Result<Vec<Vec<usize>>, &'static str>;
+
+        fn assert_groups(got: anyhow::Result<Vec<MoleculeId>>, expected: Expected) {
+            match expected {
+                Ok(groups) => assert_eq!(partition(&got.expect("assign")), groups),
+                Err(prefix) => {
+                    let message = format!("{:#}", got.expect_err("mixed lengths must error"));
+                    assert!(message.starts_with(prefix), "got: {message}");
+                }
+            }
+        }
+
+        /// The edit or adjacency assigner with `edits`, neighbour-hash forced onto a 4-thread pool
+        /// that every discovery is sent to.
+        fn pooled_assigner(strategy: UmiStrategy, edits: u32) -> Box<dyn UmiAssigner> {
+            let pool = AssignerPool::new(4);
+            match strategy {
+                UmiStrategy::Edit => Box::new(
+                    SimpleErrorUmiAssigner::new(edits)
+                        .with_neighbour_hash(NeighbourHash::Always)
+                        .with_parallel_discovery(ParallelDiscovery::Always)
+                        .with_pool(pool),
+                ),
+                UmiStrategy::Adjacency => Box::new(
+                    AdjacencyUmiAssigner::new(edits, DEFAULT_INDEX_THRESHOLD)
+                        .with_neighbour_hash(NeighbourHash::Always)
+                        .with_parallel_discovery(ParallelDiscovery::Always)
+                        .with_pool(pool),
+                ),
+                UmiStrategy::Identity | UmiStrategy::Paired => {
+                    unreachable!("edit and adjacency only")
+                }
+            }
+        }
+
+        /// `pooled_assigner(strategy, edits).assign(umis)`, asserting how many discoveries ran
+        /// on the pool: on success, one per dash layout that reaches discovery (adjacency: two
+        /// or more distinct UMIs, at least one of which the count gate could admit as a child;
+        /// edit: over [`MERGE_DEFER_POINT`] distinct UMIs, so these small edit pools stay
+        /// sequential and record 0); on error, none.
+        fn pooled_assign(
+            strategy: UmiStrategy,
+            edits: u32,
+            umis: &[Umi],
+        ) -> anyhow::Result<Vec<MoleculeId>> {
+            parallel_probe::take();
+            let got = pooled_assigner(strategy, edits).assign(umis);
+            let runs = parallel_probe::take();
+            let reaches_discovery = |counts: &HashMap<String, usize>| match strategy {
+                UmiStrategy::Edit => counts.len() > MERGE_DEFER_POINT,
+                _ => counts.len() > 1 && adjacency_can_have_child(counts),
+            };
+            let expected = if got.is_ok() {
+                adjacency_layout_counts(umis).values().filter(|c| reaches_discovery(c)).count()
+            } else {
+                0
+            };
+            assert_eq!(runs, expected, "pooled discoveries {strategy:?} umis={umis:?}");
+            got
+        }
+
+        /// The edit or adjacency assigner with `edits` as production builds it
+        /// ([`UmiStrategy::new_assigner_with_pool`], every policy at its default).
+        fn auto_assigner(strategy: UmiStrategy, edits: u32) -> Box<dyn UmiAssigner> {
+            strategy.new_assigner_with_pool(edits, DEFAULT_INDEX_THRESHOLD, AssignerPool::new(4))
+        }
+
+        /// The edit or adjacency assigner with `edits` and no neighbour-hash: the scan or
+        /// index the pooled paths must reproduce id for id.
+        fn scan_assigner(strategy: UmiStrategy, edits: u32) -> Box<dyn UmiAssigner> {
+            match strategy {
+                UmiStrategy::Edit => Box::new(
+                    SimpleErrorUmiAssigner::new(edits).with_neighbour_hash(NeighbourHash::Never),
+                ),
+                UmiStrategy::Adjacency => Box::new(
+                    AdjacencyUmiAssigner::new(edits, DEFAULT_INDEX_THRESHOLD)
+                        .with_neighbour_hash(NeighbourHash::Never),
+                ),
+                UmiStrategy::Identity | UmiStrategy::Paired => {
+                    unreachable!("edit and adjacency only")
+                }
+            }
+        }
+
+        /// UMIs are grouped only within one dash layout (see the module comment). Every UMI here
+        /// appears once, except in `mixed_case`, whose case-folded counts (2 and 1) still pass
+        /// the adjacency count gate (1 <= 2/2 + 1), so both strategies give the same grouping.
+        #[rstest]
+        #[case::dash_swap_k1(&["ACGT-ACGT", "ACGTA-CGT"], 1, Ok(vec![vec![0], vec![1]]))]
+        #[case::three_layouts_k1(&["AC-GA", "AC-GT", "ACG-T"], 1, Ok(vec![vec![0, 1], vec![2]]))]
+        #[case::bases_close_string_far(&["A-AAAA", "AA-AAC"], 1, Ok(vec![vec![0], vec![1]]))]
+        #[case::string_close_across_layouts_k2(
+            &["A-ACAA", "ACAC-A"],
+            2,
+            Ok(vec![vec![0], vec![1]])
+        )]
+        #[case::trailing_dash_vs_inner(&["ACGT-A", "ACGTA-"], 1, Ok(vec![vec![0], vec![1]]))]
+        #[case::same_bases_different_layouts(
+            &["AC-GT", "ACG-T", "ACGT"],
+            1,
+            Ok(vec![vec![0], vec![1], vec![2]])
+        )]
+        #[case::edits0_dash_position_splits(&["AC-GT", "ACG-T"], 0, Ok(vec![vec![0], vec![1]]))]
+        #[case::base_count_equal_layout_differs(
+            &["ACGTACGT-A", "ACGTACGTA"],
+            1,
+            Ok(vec![vec![0], vec![1]])
+        )]
+        #[case::two_layouts_each_grouped(
+            &["AAAA-A", "AAAA-C", "AAAAA", "AAAAC"],
+            1,
+            Ok(vec![vec![0, 1], vec![2, 3]])
+        )]
+        #[case::empty_segments_count(
+            &["ACGT-", "-ACGT", "ACGT"],
+            1,
+            Ok(vec![vec![0], vec![1], vec![2]])
+        )]
+        #[case::mostly_dashes(&["-A--", "-C--", "A---"], 1, Ok(vec![vec![0, 1], vec![2]]))]
+        // Case is folded before comparing: `acgt-a` and `ACGT-A` are one UMI, `ACGT-C` is one
+        // base from it in the same layout (the gate admits a count of 1 under a count of 2), and
+        // `acgta-` is in another layout.
+        #[case::mixed_case(
+            &["acgt-a", "ACGT-A", "ACGT-C", "acgta-"],
+            1,
+            Ok(vec![vec![0, 1, 2], vec![3]])
+        )]
+        // fgumi treats a UMI over 64 characters as non-encodable (its own molecule).
+        #[case::over_64_bytes_is_own_molecule(
+            &[LONG_DASHED, "ACGT"],
+            1,
+            Ok(vec![vec![0], vec![1]])
+        )]
+        // Over 64 characters, two UMIs one base apart in one layout are still not corrected.
+        #[case::over_64_bytes_not_corrected(
+            &[LONG_DASHED, LONG_DASHED_ONE_OFF],
+            1,
+            Ok(vec![vec![0], vec![1]])
+        )]
+        // Non-encodable UMIs (over 64 characters; an N) beside a pool that mixes dash layouts
+        // each get their own molecule; the encodable ones group within their layouts.
+        #[case::mixed_layouts_with_invalid(
+            &["ACGT-A", "ACGT-C", "ACGTA-", LONG_DASHED, "ACGN-A"],
+            1,
+            Ok(vec![vec![0, 1], vec![2], vec![3], vec![4]])
+        )]
+        #[case::base_count_differs(
+            &["ACGT-A", "ACGTAA"],
+            1,
+            Err("Multiple UMI lengths: 5, 6 (use --min-umi-length")
+        )]
+        #[case::zero_and_one_base(
+            &["----", "---A"],
+            1,
+            Err("Multiple UMI lengths: 0, 1 (use --min-umi-length")
+        )]
+        #[case::extra_dash_later(
+            &["AC-GT", "A--GT"],
+            1,
+            Err("Multiple UMI lengths: 3, 4 (use --min-umi-length")
+        )]
+        fn test_pooled_groups_within_dash_layouts_issue_1034(
+            #[case] umis: &[&str],
+            #[case] edits: u32,
+            #[case] expected: Expected,
+            #[values(UmiStrategy::Edit, UmiStrategy::Adjacency)] strategy: UmiStrategy,
+        ) {
+            let umis: Vec<Umi> = umis.iter().map(|umi| (*umi).to_string()).collect();
+            assert_groups(pooled_assign(strategy, edits, &umis), expected.clone());
+            assert_groups(auto_assigner(strategy, edits).assign(&umis), expected);
+        }
+
+        /// The adjacency count gate applies within a dash layout: a child joins when its count
+        /// is at most its parent's count / 2 + 1, and never across layouts.
+        #[rstest]
+        // 2 <= 2 / 2 + 1: the gate admits.
+        #[case::gate_admits_within_layout(
+            &["ACGT-A", "ACGT-A", "ACGT-C"],
+            1,
+            Ok(vec![vec![0, 1, 2]])
+        )]
+        // 3 > 3 / 2 + 1: the gate rejects, so equal-count neighbours stay apart.
+        #[case::gate_rejects_within_layout(
+            &["ACGT-A", "ACGT-A", "ACGT-A", "ACGT-C", "ACGT-C", "ACGT-C"],
+            1,
+            Ok(vec![vec![0, 1, 2], vec![3, 4, 5]])
+        )]
+        // `ACGTA-` is two characters from `ACGT-A` as written, but in another layout.
+        #[case::no_capture_across_layouts_k2(
+            &["ACGT-A", "ACGT-A", "ACGT-A", "ACGT-A", "ACGTA-"],
+            2,
+            Ok(vec![vec![0, 1, 2, 3], vec![4]])
+        )]
+        fn test_pooled_adjacency_count_gate_within_dash_layouts_issue_1034(
+            #[case] umis: &[&str],
+            #[case] edits: u32,
+            #[case] expected: Expected,
+        ) {
+            let umis: Vec<Umi> = umis.iter().map(|umi| (*umi).to_string()).collect();
+            assert_groups(pooled_assign(UmiStrategy::Adjacency, edits, &umis), expected.clone());
+            assert_groups(auto_assigner(UmiStrategy::Adjacency, edits).assign(&umis), expected);
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(500))]
+            #[test]
+            fn prop_assigners_group_within_dash_layouts_issue_1034((umis, k) in dashed_pool()) {
+                let edit = expected_edit(&umis, k);
+                let got = SimpleErrorUmiAssigner::new(k).assign(&umis);
+                prop_assert!(agrees(got, &edit), "sequential edit k={k} umis={umis:?} expected={edit:?}");
+                let adjacency = expected_adjacency(&umis, k);
+                for threshold in [IndexThreshold::Never, IndexThreshold::Always] {
+                    let got = AdjacencyUmiAssigner::new(k, threshold).assign(&umis);
+                    prop_assert!(
+                        agrees(got, &adjacency),
+                        "sequential adjacency {threshold:?} k={k} umis={umis:?} expected={adjacency:?}"
+                    );
+                }
+                // Pooled (neighbour-hash forced onto the pool) and production assigners, each run
+                // twice: the oracle's grouping, and exactly the no-neighbour-hash ids.
+                for strategy in [UmiStrategy::Edit, UmiStrategy::Adjacency] {
+                    let oracle = if strategy == UmiStrategy::Edit { &edit } else { &adjacency };
+                    let scan = scan_assigner(strategy, k).assign(&umis).ok();
+                    for run in 0..2 {
+                        for label in ["pooled", "auto"] {
+                            let got = if label == "pooled" {
+                                pooled_assign(strategy, k, &umis)
+                            } else {
+                                auto_assigner(strategy, k).assign(&umis)
+                            };
+                            prop_assert_eq!(
+                                got.as_ref().ok(),
+                                scan.as_ref(),
+                                "{} {:?} run={} k={} umis={:?}",
+                                label,
+                                strategy,
+                                run,
+                                k,
+                                &umis
+                            );
+                            prop_assert!(
+                                agrees(got, oracle),
+                                "{label} {strategy:?} run={run} k={k} umis={umis:?} expected={oracle:?}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -5885,7 +7171,7 @@ mod tests {
         use proptest::option;
         use proptest::prelude::any;
         use proptest::sample::Index;
-        use proptest::strategy::Strategy as _;
+        use proptest::strategy::Strategy as PropStrategy;
 
         (4usize..=12)
             .prop_flat_map(move |bases| {
@@ -7290,7 +8576,7 @@ mod tests {
         use proptest::option;
         use proptest::prelude::{ProptestConfig, any, prop_assert, prop_assert_eq, proptest};
         use proptest::sample::Index;
-        use proptest::strategy::Strategy as _;
+        use proptest::strategy::Strategy as PropStrategy;
         use std::collections::{HashMap, HashSet};
 
         /// A pool with one dash layout: UMIs of 2 to 12 bases drawn from up to 150 centres,
@@ -8208,6 +9494,10 @@ mod tests {
     #[case::empty_half("ACGT-", Some(4))]
     #[case::exactly_32("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-CCCC", Some(36))]
     #[case::over_32_rejected("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-CCCC", None)]
+    #[case::both_halves_32(
+        "aa:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-bb:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+        Some(64)
+    )]
     fn test_underlying_umi_len_matches_bitenc(#[case] key: &str, #[case] expected: Option<usize>) {
         // Reference: the pre-optimization definition, summing BitEnc encode lengths per half.
         let reference: Option<usize> = key
