@@ -297,6 +297,7 @@ pub(crate) fn build_process_step(
                     group,
                     &filter_config,
                     assigner.as_ref(),
+                    effective_edits,
                     raw_tag,
                     min_umi_length,
                     no_umi,

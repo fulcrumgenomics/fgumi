@@ -1,17 +1,23 @@
 //! Half-mapped templates that are copies of a fully mapped pair.
 //!
 //! A pair with one unmapped read has only one position, so it is in another position group than the
-//! pairs it is a copy of. Their ends are kept in [`pair_ends`] until it is reached.
+//! pairs it is a copy of. It sorts by the alignment start of its mapped read, so the pairs with an
+//! end where it is mapped come before it, or soon after. `dedup` keeps their ends in [`pair_ends`],
+//! and `fgumi group` keeps a window of them ([`window`]) and writes the template into its molecule,
+//! with the molecule's coordinate in `tc`. It is then in their position group if that output is
+//! sorted and grouped again, where [`attach`] finds its molecule.
 
 use std::borrow::Cow;
 
 use fgumi_bam_io::GroupKey;
 use fgumi_raw_bam::RawRecord;
+use fgumi_umi::MoleculeId;
 
 use crate::template::Template;
 
 pub(crate) mod order;
 pub(crate) mod pair_ends;
+pub(crate) mod window;
 
 /// Longest UMI that fits in a [`UmiCode`]; longer UMIs are kept as text.
 const MAX_PACKED_BASES: usize = 15;
@@ -76,6 +82,14 @@ fn umi_of(bases: &[u8]) -> Umi {
     pack(bases).ok_or_else(|| bases.to_ascii_uppercase().into_boxed_slice())
 }
 
+fn upper(bases: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
+    if bases.iter().any(u8::is_ascii_lowercase) {
+        Cow::Owned(bases.to_ascii_uppercase())
+    } else {
+        bases
+    }
+}
+
 /// The UMI of one end of a template.
 #[derive(Clone)]
 struct EndUmi<'a> {
@@ -138,6 +152,41 @@ impl UmiTolerance {
         (distance <= self.edits).then_some(distance)
     }
 
+    /// The distance of the UMIs of two ends, each its segment of the end and its other segment
+    /// (if it has two), if both have the same segments and are within the edits in all.
+    fn end_distance(
+        self,
+        a: (&[u8], Option<&[u8]>),
+        b: (&[u8], Option<&[u8]>),
+    ) -> Option<Distance> {
+        let end = self.text_distance(a.0, b.0)?;
+        let other = match (a.1, b.1) {
+            (None, None) => 0,
+            (Some(a), Some(b)) => self.rest(end).text_distance(a, b)?,
+            _ => return None,
+        };
+        Some((end, end + other))
+    }
+
+    fn umi_distance(self, a: &Umi, b: &Umi) -> Option<u32> {
+        match (a, b) {
+            (Ok(a), Ok(b)) => self.packed_distance(*a, *b),
+            _ => self.text_distance(&umi_text(a), &umi_text(b)),
+        }
+    }
+
+    /// The distance of the UMIs of two ends, each its segment of the end and its other segment
+    /// (if it has two), if both have the same segments and are within the edits in all.
+    fn distance(self, a: (&Umi, Option<&Umi>), b: (&Umi, Option<&Umi>)) -> Option<Distance> {
+        let end = self.umi_distance(a.0, b.0)?;
+        let other = match (a.1, b.1) {
+            (None, None) => 0,
+            (Some(a), Some(b)) => self.rest(end).umi_distance(a, b)?,
+            _ => return None,
+        };
+        Some((end, end + other))
+    }
+
     /// The tolerance of the other segments of two UMIs whose segments of the end differ by `end`.
     fn rest(self, end: u32) -> Self {
         Self { edits: self.edits - end, truncate: false }
@@ -158,6 +207,23 @@ pub(crate) struct HalfMapped {
     /// The UMI segment read with the unmapped read.
     other: Option<Umi>,
     truncate: bool,
+}
+
+fn umi_text(umi: &Umi) -> Cow<'_, [u8]> {
+    match umi {
+        Ok(packed) => {
+            let (bases, len) = unpack(*packed);
+            Cow::Owned(bases[..len].to_vec())
+        }
+        Err(text) => Cow::Borrowed(text),
+    }
+}
+
+impl HalfMapped {
+    /// The unclipped 5' position of the mapped read.
+    pub(crate) fn pos(&self) -> i32 {
+        self.pos
+    }
 }
 
 /// Reads the mapped ends and their UMIs off templates.
@@ -274,6 +340,111 @@ impl EndReader {
         let whole = EndUmi::new(umi, None);
         Some((whole.clone(), whole))
     }
+}
+
+/// Whether exactly one primary read of a pair is mapped, as its own flags say.
+pub(crate) fn is_half_mapped(template: &Template) -> bool {
+    let mapped = |read: Option<&RawRecord>| {
+        read.is_some_and(|read| !read.is_unmapped() && read.is_paired() && read.is_mate_unmapped())
+    };
+    let unmapped = |read: Option<&RawRecord>| read.is_none_or(RawRecord::is_unmapped);
+    (mapped(template.r1()) && unmapped(template.r2()))
+        || (mapped(template.r2()) && unmapped(template.r1()))
+}
+
+/// Removes and returns the half-mapped templates that are in a group of pairs by their `tc` tag.
+pub(crate) fn split_off_placed(templates: &mut Vec<Template>, key: &GroupKey) -> Vec<Template> {
+    if !key.has_mate_position() || !templates.iter().any(is_half_mapped) {
+        return Vec::new();
+    }
+    let (placed, rest) = std::mem::take(templates).into_iter().partition(is_half_mapped);
+    *templates = rest;
+    placed
+}
+
+/// The fully mapped pairs of its position group that a half-mapped template matches.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Placement {
+    /// Whether the template has been given their molecule, which is the only one as close.
+    pub(crate) attached: bool,
+    /// Whether one of them has the same end as the same segment, so that the two would be in one
+    /// family if the template's other read were mapped.
+    pub(crate) same_strand: bool,
+}
+
+/// An end of a fully mapped pair: whether it is the key's second, whether it is R2, its UMI
+/// segments and its molecule.
+type KnownEnd<'a> = (bool, bool, Cow<'a, [u8]>, Option<Cow<'a, [u8]>>, u64);
+
+/// Gives each of `placed` the molecule of the fully mapped pairs in `templates` with the same end
+/// whose UMI is within `edits` of its own, and closest in the segment of that end, then in all. A
+/// template as close to two molecules as to any gets neither. The molecules of `templates` do not
+/// change.
+pub(crate) fn attach(
+    templates: &[Template],
+    placed: &mut [Template],
+    key: &GroupKey,
+    reader: EndReader,
+    edits: u32,
+) -> Vec<Placement> {
+    let paired = templates.iter().any(|template| template.mi.is_paired());
+    let segments = EndReader { by_segment: true, ..reader };
+    let mut ends: Vec<KnownEnd<'_>> = Vec::new();
+    for template in templates {
+        let Some(id) = template.mi.id() else { continue };
+        for (umi, second, is_r2) in segments.pair_ends(template, key).into_iter().flatten() {
+            ends.push((second, is_r2, upper(umi.bases), umi.other.map(upper), id));
+        }
+    }
+    ends.sort_unstable();
+    ends.dedup();
+
+    let place = |template: &mut Template| {
+        let mut placement = Placement::default();
+        let Some(half) = segments.read_half(template, 0, key) else { return placement };
+        let end = (half.contig, half.pos, half.side & 1);
+        let second = end != (key.ref_id1, key.pos1, u32::from(key.strand1));
+        if second && end != (key.ref_id2, key.pos2, u32::from(key.strand2)) {
+            return placement;
+        }
+        let is_r2 = half.side & 2 != 0;
+        let (umi, other) = (umi_text(&half.umi), half.other.as_ref().map(umi_text));
+        let tolerance = UmiTolerance { edits, truncate: half.truncate };
+        let mut closest: Option<(Distance, u64)> = None;
+        let mut tied = false;
+        for (known_second, known_is_r2, known, known_other, id) in &ends {
+            if *known_second != second {
+                continue;
+            }
+            let Some(distance) =
+                tolerance.end_distance((&umi, other.as_deref()), (known, known_other.as_deref()))
+            else {
+                continue;
+            };
+            placement.same_strand |= *known_is_r2 == is_r2;
+            if reader.by_segment && *known_is_r2 != is_r2 {
+                continue;
+            }
+            match closest {
+                Some((best, _)) if distance > best => {}
+                Some((best, closest_id)) if distance == best => tied |= closest_id != *id,
+                _ => {
+                    closest = Some((distance, *id));
+                    tied = false;
+                }
+            }
+        }
+        if let Some((_, id)) = closest.filter(|_| !tied) {
+            template.mi = match (paired, is_r2 == second) {
+                (false, _) => MoleculeId::Single(id),
+                (true, true) => MoleculeId::PairedA(id),
+                (true, false) => MoleculeId::PairedB(id),
+            };
+            placement.attached = true;
+        }
+        placement
+    };
+    placed.iter_mut().map(place).collect()
 }
 
 /// A library and cell barcode hash, as in [`GroupKey`].

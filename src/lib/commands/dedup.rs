@@ -24,7 +24,7 @@ use crate::assigner::{PairedUmiAssigner, Strategy, UmiAssigner};
 use crate::batch_weight::BatchWeight;
 use crate::grouper::{RawPositionGroup, build_templates_from_records};
 use crate::half_mapped::pair_ends::{PairEndBuffer, PairEnds};
-use crate::half_mapped::{EndReader, HalfMapped};
+use crate::half_mapped::{EndReader, HalfMapped, attach, is_half_mapped, split_off_placed};
 use crate::metrics::group::FamilySizeMetrics;
 use crate::metrics::writer::write_metrics;
 use crate::metrics::{DeduplicationCounts, DeduplicationMetrics, DuplicationLadderMetrics};
@@ -1094,6 +1094,7 @@ pub(crate) fn process_position_group(
     group: RawPositionGroup,
     filter_config: &TemplateFilterConfig,
     assigner: &dyn UmiAssigner,
+    edits: u32,
     raw_tag: SamTag,
     min_umi_length: Option<usize>,
     no_umi: bool,
@@ -1171,6 +1172,8 @@ pub(crate) fn process_position_group(
     // and R1/R2 orientation for `get_pair_orientation`) and writes
     // `Template::mi`; it never calls `records_mut()` or touches the BAM bytes.
     let mut templates: Vec<Template> = filtered_templates;
+    let mut placed = split_off_placed(&mut templates, &group_key);
+    let has_placed = !placed.is_empty();
     match assign_umi_groups(&mut templates, assigner, raw_tag, min_umi_length, no_umi) {
         Ok(count) => dedup_counts.too_long_to_correct = count,
         // Same wording as `group`'s chain step, with the full cause chain.
@@ -1180,6 +1183,22 @@ pub(crate) fn process_position_group(
     let copies = pair_ends.is_some();
     if let Some(pair_ends) = pair_ends {
         pair_ends.add_group(end_reader, &group_key, index, &templates);
+    }
+
+    // Half-mapped templates that `fgumi group` put into a molecule of this group (by `tc`) join
+    // the closest duplicate set, or are deduplicated among themselves.
+    if has_placed {
+        let by_segment = splits_by_strand_of_origin(assigner, no_umi);
+        let reader = EndReader { by_segment, ..end_reader };
+        let placements = attach(&templates, &mut placed, &group_key, reader, edits);
+        let mut attached = placements.into_iter().map(|placement| placement.attached);
+        let (mut joined, mut alone): (Vec<_>, Vec<_>) =
+            placed.into_iter().partition(|_| attached.next().unwrap_or(false));
+        if let Err(e) = assign_umi_groups(&mut alone, assigner, raw_tag, min_umi_length, no_umi) {
+            return Err(crate::umi::assign_umi_groups_error(&e));
+        }
+        templates.append(&mut joined);
+        templates.append(&mut alone);
     }
 
     // Clear existing duplicate flags before re-marking. This runs *after* UMI
@@ -1238,6 +1257,18 @@ pub(crate) fn process_position_group(
 
             // Get mutable references to family templates (single collection, not double)
             let mut family_refs: Vec<&mut Template> = templates[start..end].iter_mut().collect();
+            if has_placed {
+                let pairs = family_refs.extract_if(.., |template| !is_half_mapped(template));
+                let mut pairs: Vec<&mut Template> = pairs.collect();
+                if !pairs.is_empty() {
+                    mark_duplicates_in_family(&mut pairs, &mut dedup_counts);
+                    for copy in &mut family_refs {
+                        mark_template_as_duplicate(copy, &mut dedup_counts);
+                        dedup_counts.duplicate_templates += 1;
+                    }
+                    continue;
+                }
+            }
             mark_duplicates_in_family(&mut family_refs, &mut dedup_counts);
         }
     }
@@ -1245,7 +1276,9 @@ pub(crate) fn process_position_group(
     let half_mapped: Vec<HalfMapped> = templates
         .iter()
         .enumerate()
-        .filter(|(_, template)| copies && template.mi.is_assigned() && !is_marked(template))
+        .filter(|(_, template)| {
+            copies && !has_placed && template.mi.is_assigned() && !is_marked(template)
+        })
         .filter_map(|(index, template)| end_reader.read_half(template, index, &group_key))
         .collect();
 
@@ -1699,7 +1732,8 @@ commands deliberately differ here. `dedup` runs no consensus and so needs no suc
 # Half-mapped templates
 
 A half-mapped template (only one of a pair's two primary reads is mapped) sorts after the fully
-mapped pairs of its contig. It is marked as a duplicate, whatever the scores, when it is a copy of a
+mapped pairs that start where its read is mapped (`fgumi sort`), or after every pair of its contig
+(earlier versions, fgbio, samtools). It is marked as a duplicate, whatever the scores, when it is a copy of a
 duplicate set of fully mapped pairs, as if its other read had been mapped when the sets were made.
 It never makes a pair a duplicate. Its mapped end must be an end of the set's pairs: the same
 library, cell (CB tag), contig, unclipped 5' position and strand. With --no-umi, any such pair makes
@@ -1717,8 +1751,9 @@ it a duplicate, as in Picard `MarkDuplicates`. Otherwise:
 
 Only pairs that pass the filters count. A half-mapped template that is no copy, or that has no UMI
 on its mapped end, is deduplicated only with the half-mapped templates at its position, and keeps an
-MI of its own. Copies count as duplicate orphans (and duplicate reads and templates) in --metrics.
---no-half-mapped-copies turns this off.
+MI of its own. One that `fgumi group` put into a molecule, sorted with it by its `tc` tag, is a
+duplicate of the closest duplicate set of that position instead. Copies count as duplicate orphans
+(and duplicate reads and templates) in --metrics. --no-half-mapped-copies turns this off.
 
 # Cell Barcodes
 
@@ -2793,6 +2828,7 @@ mod tests {
             group,
             &filter_config,
             &IdentityUmiAssigner::new(),
+            0,
             SamTag::RX,
             None,
             false,
@@ -4769,6 +4805,7 @@ mod tests {
             group,
             &filter_config,
             &assigner,
+            0,
             SamTag::RX,
             None,
             false,

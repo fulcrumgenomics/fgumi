@@ -5230,7 +5230,7 @@ impl<'a> ChainBuilder<'a> {
         use crate::logging::OperationTimer;
         use crate::per_thread_accumulator::PerThreadAccumulator;
         use crate::pipeline::chains::commands::group::{
-            GroupFinalizeHook, build_group_mi_assign_step, build_group_process_step,
+            GroupFinalizeHook, GroupProcessor, JoinCopies, build_group_process_step,
             build_group_serialize_step,
         };
         use crate::pipeline::steps::group::position::GroupByPosition;
@@ -5409,24 +5409,31 @@ impl<'a> ChainBuilder<'a> {
         };
 
         // ── Step factories (see chains::commands::group) ──────────────────
-        let process_step = build_group_process_step(
-            self.tuning.per_step_byte_limit,
-            group.effective_strategy,
-            group.effective_edits,
-            group.index_threshold,
+        let processor = Arc::new(GroupProcessor {
+            strategy: group.effective_strategy,
+            effective_edits: group.effective_edits,
+            index_threshold: group.index_threshold,
             raw_tag,
-            group.no_umi,
-            group.allow_unmapped,
-            group.parallel_group_min_templates.clone(),
+            parallel_group_min_templates: group.parallel_group_min_templates.clone(),
             num_threads,
             filter_config,
-            accumulators_for_process,
+            accumulators: accumulators_for_process,
             consensus_metrics,
-            header_arc,
-            library_index_arc,
-            group.realign_window.then(|| Arc::new(self.header.clone())),
+            header: header_arc,
+            library_index: library_index_arc,
+            realign_contigs: group.realign_window.then(|| {
+                Arc::new(crate::realign::window_group::ContigNames::from_header(&self.header))
+            }),
+        });
+        let process_step =
+            build_group_process_step(self.tuning.per_step_byte_limit, Arc::clone(&processor));
+        let copies = Arc::default();
+        let mi_assign_step = JoinCopies::new(
+            processor,
+            group.half_mapped_window,
+            Arc::clone(&copies),
+            self.tuning.per_step_byte_limit,
         );
-        let mi_assign_step = build_group_mi_assign_step(self.tuning.per_step_byte_limit);
 
         // Wire GroupByPosition → ProcessOrdered → MiAssign (always appended).
         // With --verify, the position grouper strictly checks template-coordinate
@@ -5494,6 +5501,7 @@ impl<'a> ChainBuilder<'a> {
             family_size_histogram: group.family_size_histogram.clone(),
             grouping_metrics: group.grouping_metrics.clone(),
             metrics_prefix: group.metrics_prefix.clone(),
+            copies,
             timer,
         }));
 
@@ -5678,7 +5686,7 @@ impl<'a> ChainBuilder<'a> {
         // grouping key the metrics recorder ultimately uses is the coordinate
         // `ReadInfoKey`, which is identical across both strands regardless.
         let mut group_mi_step = GroupByMi::new(*SamTag::MI, self.tuning.per_step_byte_limit)
-                .with_copy_order(&self.header)
+            .with_copy_order(&self.header)
             .with_cell_tag(Some(*SamTag::CB))
             .with_record_filter(move |raw| consensus_pregroup_keep_raw(raw, false));
         if strip_strand {

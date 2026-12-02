@@ -532,6 +532,13 @@ pub struct GroupReadsByUmi {
     #[arg(long = "realign-window", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub realign_window: bool,
 
+    /// Longest molecule, in bases from its lower to its upper end, whose upper end half-mapped
+    /// templates can join. Each position group is written once the input is this far past it, so
+    /// memory grows with depth times this span. Longer molecules are written without waiting,
+    /// and the half-mapped templates of their upper end are grouped on their own.
+    #[arg(long = "half-mapped-window", value_name = "BASES", default_value_t = 10_000)]
+    pub half_mapped_window: u32,
+
     /// Allow fully unmapped templates (both reads unmapped). Input must be
     /// template-coordinate sorted (`fgumi sort --order template-coordinate`).
     ///
@@ -745,6 +752,13 @@ pub struct GroupOptions {
     /// removes it, so without one of those the tag reaches the final BAM.
     #[arg(long = "realign-window", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub realign_window: bool,
+
+    /// Longest molecule, in bases from its lower to its upper end, whose upper end half-mapped
+    /// templates can join. Each position group is written once the input is this far past it, so
+    /// memory grows with depth times this span. Longer molecules are written without waiting,
+    /// and the half-mapped templates of their upper end are grouped on their own.
+    #[arg(long = "half-mapped-window", value_name = "BASES", default_value_t = 10_000)]
+    pub half_mapped_window: u32,
 }
 
 impl Default for GroupOptions {
@@ -769,6 +783,7 @@ impl Default for GroupOptions {
             metrics_prefix: None,
             verify: false,
             realign_window: false,
+            half_mapped_window: 10_000,
         }
     }
 }
@@ -868,6 +883,7 @@ impl GroupReadsByUmi {
             metrics_prefix: self.metrics.clone(),
             verify: self.verify,
             realign_window: self.realign_window,
+            half_mapped_window: self.half_mapped_window,
         }
     }
 }
@@ -1667,6 +1683,7 @@ mod tests {
             include_non_pf_reads: false,
             verify: false,
             realign_window: false,
+            half_mapped_window: 10_000,
             strategy,
             edits,
             min_umi_length: None,
