@@ -697,8 +697,8 @@ fn the_whole_umi_is_compared(
     assert_eq!(is_marked(&pairs, &["--strategy", "paired", "--edits", "2"]), expected);
 }
 
-/// Input in template-coordinate order from another tool, where half-mapped templates also come
-/// after the pairs of their contig, is marked alike.
+/// Input in the template-coordinate order of another tool or an earlier version, where half-mapped
+/// templates come after the pairs of their contig, is marked alike.
 #[test]
 fn input_sorted_by_another_tool() {
     let dir = TempDir::new().unwrap();
@@ -711,7 +711,7 @@ fn input_sorted_by_another_tool() {
     let input = dir.path().join("other.sam");
     fs::write(&input, sam_of(&pairs).replace(HEADER, &header)).unwrap();
     let deduped = dir.path().join("dedup.bam");
-    run_dedup(&input, &deduped, PAIRED);
+    run_and_capture_logs("dedup", &input, &deduped, PAIRED);
     assert_eq!(marked(&read_bam_output(&deduped).1), BTreeSet::from(["half".to_string()]));
 }
 

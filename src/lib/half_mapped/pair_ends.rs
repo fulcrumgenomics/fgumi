@@ -1,9 +1,10 @@
 //! Finds the fully mapped pairs with the same end as a half-mapped template.
 //!
-//! Template-coordinate order compares `tid1`, `tid2`, then `pos1`, and a half-mapped template
-//! has the largest `tid2`. It therefore comes after every pair with an end on its contig, so one
-//! pass over the input is enough: [`PairEnds`] collects the ends of the pairs as they go by, and
-//! releases a contig's ends once the input has moved past that contig.
+//! Template-coordinate order compares `tid1`, `tid2`, then `pos1`. A half-mapped template sorts
+//! by the alignment start of its mapped read, after the pairs on its contig that start there (or,
+//! in the order of other tools and earlier versions, after every pair with an end on its contig).
+//! One pass over the input is then enough: [`PairEnds`] collects the ends of the pairs as they go
+//! by, and releases a contig's ends once the input has moved past that contig.
 
 use std::ops::RangeInclusive;
 
@@ -204,11 +205,11 @@ impl Chunk {
         self.molecules.get(index).map(|&offset| self.base + u64::from(offset))
     }
 
-    /// Counts a search, and sorts the entries by position once no more can be added (`sealed`) or
-    /// there have been enough searches for that to pay.
-    fn prepare(&mut self, sealed: bool) {
+    /// Counts a search, and sorts the entries by position once there have been enough searches for
+    /// that to pay. Ends added later in order of position keep them sorted.
+    fn prepare(&mut self) {
         self.searches += 1;
-        if self.is_sorted || !(sealed || self.searches > MAX_UNSORTED_SEARCHES) {
+        if self.is_sorted || self.searches <= MAX_UNSORTED_SEARCHES {
             return;
         }
         let mut order: Vec<(i32, u32)> =
@@ -298,8 +299,6 @@ struct ContigEnds {
     chunks: [Chunks; 3],
     /// The chunks searched for the last end, by kind and index.
     searched: Vec<(usize, usize)>,
-    /// Set once the contig's half-mapped templates have been reached, after which no ends are added.
-    sealed: bool,
     lanes: AHashMap<Lane, u32>,
     last_lane: Option<(Lane, u32)>,
     texts: Vec<Box<[u8]>>,
@@ -313,7 +312,6 @@ impl ContigEnds {
         Self {
             chunks: Default::default(),
             searched: Vec::new(),
-            sealed: false,
             lanes: AHashMap::new(),
             last_lane: None,
             texts: Vec::new(),
@@ -373,7 +371,6 @@ impl ContigEnds {
         half: &'a HalfMapped,
         edits: u32,
     ) -> impl Iterator<Item = (Distance, Option<u64>)> + 'a {
-        self.sealed = true;
         let pos = half.pos;
         self.searched.clear();
         for (kind, chunks) in self.chunks.iter_mut().enumerate() {
@@ -383,7 +380,7 @@ impl ContigEnds {
         for &(kind, index) in &self.searched {
             let chunk = &mut self.chunks[kind].list[index];
             let before = chunk.heap_size();
-            chunk.prepare(true);
+            chunk.prepare();
             self.held = self.held + chunk.heap_size() - before;
         }
         let place = self.lanes.get(&half.lane).map(|lane| place(pos, lane | half.side));
@@ -502,9 +499,6 @@ impl PairEnds {
             ] {
                 let molecules = self.molecules;
                 let known = self.contig(contig);
-                if known.sealed {
-                    continue;
-                }
                 let ends = group_ends.iter().filter(|end| end.second == second);
                 let Some(lane) = known.lane_number(lane) else {
                     self.dropped += ends.count() as u64;
@@ -785,14 +779,19 @@ mod tests {
         assert!(known.contigs.iter().all(|(contig, _)| *contig == 1));
     }
 
-    /// Input in template-coordinate order has no pairs on a contig after its half-mapped templates.
+    /// Half-mapped templates are interleaved with the pairs of their contig.
     #[test]
-    fn ends_after_a_contigs_half_mapped_templates_are_ignored() {
+    fn ends_after_a_contigs_half_mapped_templates_are_found() {
         let mut known = PairEnds::new(true);
         assert!(!contains(&mut known, &half(0, 100, false, b"ACGT"), 0));
         add(&mut known, &batch(pair_key(0, 100, 0, 300)));
-        assert!(!contains(&mut known, &half(0, 100, false, b"ACGT"), 0));
-        assert!(known.contig(0).chunks.iter().all(|chunks| chunks.list.is_empty()));
+        assert!(contains(&mut known, &half(0, 100, false, b"ACGT"), 0));
+        for _ in 0..=MAX_UNSORTED_SEARCHES {
+            assert!(!contains(&mut known, &half(0, 200, false, b"ACGT"), 0));
+        }
+        add(&mut known, &batch(pair_key(0, 150, 0, 300)));
+        assert!(contains(&mut known, &half(0, 150, false, b"ACGT"), 0));
+        assert!(contains(&mut known, &half(0, 100, false, b"ACGT"), 0));
     }
 
     /// Each end is at position 100 of contig 1 and the first end of its molecule, or the second.

@@ -637,6 +637,7 @@ fn record_relative_umi(
 /// reader / raw-record pipeline). Callers must not pass arbitrary external bytes;
 /// raw-field accessors will panic on malformed or truncated input.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn compute_group_key_and_umi_from_raw(
     raw: &[u8],
     library_index: &LibraryIndex,
@@ -670,7 +671,19 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
             // Primaries are keyed 1-based here, the basis `tc` is written in, so
             // its positions are used unconverted. A template with one mapped
             // primary is keyed `single`, as that primary is below (#1089).
-            let key = if tc.has_one_primary() {
+            let mate_ref_id = fgumi_raw_bam::mate_ref_id(raw);
+            let key = if tc.has_one_primary() && mate_ref_id >= 0 {
+                // Keyed by the primary's alignment start, where its unmapped mate is placed.
+                let start = fgumi_raw_bam::mate_pos(raw) + 1;
+                GroupKey::single(
+                    mate_ref_id,
+                    start,
+                    u8::from(tc.neg1),
+                    library_idx,
+                    cell_hash,
+                    name_hash,
+                )
+            } else if tc.has_one_primary() {
                 GroupKey::single(
                     tc.tid1,
                     tc.pos1,
@@ -730,6 +743,30 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
 
     let cell_hash =
         if let Some(cb) = aux_tags.cell { LibraryIndex::hash_cell_barcode(Some(cb)) } else { 0 };
+
+    // A half-mapped pair in the molecule of a fully mapped pair is grouped with that pair.
+    if let Some(tc) = fgumi_raw_bam::TemplateCoordinateTag::from_half_mapped(raw) {
+        let key = GroupKey::paired(
+            tc.tid1,
+            tc.pos1,
+            u8::from(tc.neg1),
+            tc.tid2,
+            tc.pos2,
+            u8::from(tc.neg2),
+            library_idx,
+            cell_hash,
+            name_hash,
+        );
+        return (key, umi);
+    }
+
+    // A pair with one mapped read is sorted by that read's alignment start, which both its records
+    // know whether or not the unmapped one has `MC`.
+    if RawRecordView::new(raw).is_half_mapped() {
+        let start = fgumi_raw_bam::pos(raw) + 1;
+        let key = GroupKey::single(own_ref_id, start, strand, library_idx, cell_hash, name_hash);
+        return (key, umi);
+    }
 
     // Check if paired
     let is_paired = (flg & fgumi_raw_bam::flags::PAIRED) != 0;

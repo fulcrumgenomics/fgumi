@@ -536,6 +536,62 @@ impl LibraryLookup {
     }
 }
 
+/// The key of a primary record of a pair with one mapped read.
+///
+/// One that `fgumi group` put into the molecule of a fully mapped pair sorts with that pair, by its
+/// `tc` tag. Any other sorts at the alignment start of its mapped read, after the pairs whose lower
+/// end is there; both its records know that start, whether or not the unmapped one has `MC`.
+fn half_mapped_key(
+    bam_bytes: &[u8],
+    cb_hash: u64,
+    library: u32,
+    mi: (u64, bool),
+    name_hash: u64,
+) -> TemplateKey {
+    use fgumi_raw_bam::{TemplateCoordinateTag, flags};
+
+    let v = fgumi_raw_bam::RawRecordView::new(bam_bytes);
+    let flag = v.flags();
+    let is_unmapped = flag & flags::UNMAPPED != 0;
+    if let Some(tc) = TemplateCoordinateTag::from_half_mapped(bam_bytes) {
+        let (pos1, pos2) = tc.zero_based_positions();
+        return TemplateKey::new(
+            tc.tid1,
+            pos1,
+            tc.neg1,
+            tc.tid2,
+            pos2,
+            tc.neg2,
+            cb_hash,
+            library,
+            mi,
+            name_hash,
+            is_unmapped,
+        );
+    }
+    let start = if is_unmapped {
+        (v.mate_ref_id(), v.mate_pos(), flag & flags::MATE_REVERSE != 0)
+    } else {
+        (v.ref_id(), v.pos(), flag & flags::REVERSE != 0)
+    };
+    start_key(start, (cb_hash, library, mi, name_hash), is_unmapped)
+}
+
+/// The key of a template with one mapped primary at the alignment `start` of that primary
+/// (contig, 0-based position and strand), with the library, cell barcode, `MI` and name lanes.
+fn start_key(
+    start: (i32, i32, bool),
+    lanes: (u64, u32, (u64, bool), u64),
+    is_upper: bool,
+) -> TemplateKey {
+    let (tid, pos, reverse) = start;
+    let (cb_hash, library, mi, name_hash) = lanes;
+    let no_pos = fgumi_raw_bam::TemplateCoordinateTag::UNKNOWN_POS;
+    TemplateKey::new(
+        tid, pos, reverse, tid, no_pos, false, cb_hash, library, mi, name_hash, is_upper,
+    )
+}
+
 /// Extract a packed `TemplateKey` directly from BAM record bytes.
 ///
 /// This function computes the template-coordinate sort key inline, avoiding
@@ -630,11 +686,21 @@ pub fn extract_template_key_inline(
             // one mapped primary has no upper lane: its primary is keyed
             // `is_upper = false` whichever segment it is, so this read is too.
             let is_upper = (flag & 0x80) != 0 && !tc.has_one_primary();
+            // A template with one mapped primary sorts at that primary's alignment start, where
+            // its unmapped primary, this record's mate, is placed.
+            if tc.has_one_primary() && mate_tid >= 0 {
+                let lanes = (cb_hash, library, mi, name_hash);
+                return start_key((mate_tid, mate_pos, tc.neg1), lanes, false);
+            }
             return TemplateKey::new(
                 tc.tid1, pos1, tc.neg1, tc.tid2, pos2, tc.neg2, cb_hash, library, mi, name_hash,
                 is_upper,
             );
         }
+    }
+
+    if is_paired && is_unmapped != mate_unmapped && !is_secondary && !is_supplementary {
+        return half_mapped_key(bam_bytes, cb_hash, library, mi, name_hash);
     }
 
     // Handle unmapped reads
