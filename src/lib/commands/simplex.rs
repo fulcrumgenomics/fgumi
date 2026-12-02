@@ -19,8 +19,8 @@ use crate::commands::command::Command;
 use crate::commands::common::{
     AllowUnmappedOptions, BamIoOptions, CompressionOptions, ConsensusCallingOptions,
     MinConsensusBaseQualityOptions, OverlappingConsensusOptions, QualityTrimOptions,
-    QueueMemoryOptions, ReadGroupOptions, RejectsOptions, SchedulerOptions, StatsOptions,
-    ThreadingOptions, reject_output_collisions,
+    QueueMemoryOptions, ReadGroupOptions, RejectsOptions, RescueHalfMappedOptions,
+    SchedulerOptions, StatsOptions, ThreadingOptions, reject_output_collisions,
 };
 // Used only by unit tests that read back the `--stats` TSV.
 #[cfg(test)]
@@ -181,6 +181,11 @@ pub struct Simplex {
     #[command(flatten)]
     pub allow_unmapped: AllowUnmappedOptions,
 
+    /// Whether to rescue molecules seen only as half-mapped pairs (the shared
+    /// `--rescue-half-mapped` flag).
+    #[command(flatten)]
+    pub rescue_half_mapped: RescueHalfMappedOptions,
+
     /// Scheduler and pipeline statistics options.
     #[command(flatten)]
     pub scheduler_opts: SchedulerOptions,
@@ -253,6 +258,7 @@ pub struct Simplex {
 ///
 /// `reference` is `#[arg(skip)]`: `--ref` is a cross-stage top-level `runall`
 /// flag (PR B), not a `--simplex::` flag.
+#[allow(clippy::struct_excessive_bools)]
 #[fgumi_cli_macros::multi_options("simplex", "Simplex Options")]
 #[derive(Debug, Clone, clap::Args)]
 pub struct SimplexOptions {
@@ -298,6 +304,10 @@ pub struct SimplexOptions {
     /// `read_group`, rather than as a bare `bool`.
     #[arg(skip = AllowUnmappedOptions { enabled: false })]
     pub allow_unmapped: AllowUnmappedOptions,
+    /// Call molecules seen only as half-mapped pairs from their mapped reads, writing an unpaired
+    /// read for one covering one end. See `RescueHalfMappedOptions`.
+    #[arg(long = "rescue-half-mapped", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub rescue_half_mapped: bool,
     /// Input/output paths and reader mode.
     #[arg(skip)]
     pub io: BamIoOptions,
@@ -344,6 +354,7 @@ impl Default for SimplexOptions {
             metrics: None,
             intervals: None,
             allow_unmapped: AllowUnmappedOptions { enabled: false },
+            rescue_half_mapped: false,
             io: BamIoOptions::default(),
             rejects_opts: RejectsOptions::default(),
             stats_opts: StatsOptions::default(),
@@ -372,6 +383,7 @@ impl Simplex {
             metrics: self.metrics.clone(),
             intervals: self.intervals.clone(),
             allow_unmapped: self.allow_unmapped.clone(),
+            rescue_half_mapped: self.rescue_half_mapped.enabled,
             io: self.io.clone(),
             rejects_opts: self.rejects_opts.clone(),
             stats_opts: self.stats_opts.clone(),
@@ -779,6 +791,7 @@ mod tests {
             // real CLI default (false) is pinned by
             // `test_allow_unmapped_defaults_to_false`.
             allow_unmapped: AllowUnmappedOptions { enabled: true },
+            rescue_half_mapped: RescueHalfMappedOptions::default(),
             scheduler_opts: SchedulerOptions::default(),
             methylation_mode: None,
             reference: None,

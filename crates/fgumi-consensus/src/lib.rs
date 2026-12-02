@@ -80,6 +80,21 @@ pub fn is_mapped_pair(flags: u16) -> bool {
     flags & PAIRED != 0 && flags & (UNMAPPED | MATE_UNMAPPED) == 0
 }
 
+/// Returns true for a molecule, given the flags of its reads, that has a mapped paired read but no
+/// fully mapped pair: one seen only through half-mapped pairs, once their unmapped reads are gone.
+#[must_use]
+pub fn is_rescuable(flags: impl IntoIterator<Item = u16>) -> bool {
+    use fgumi_raw_bam::flags::{PAIRED, UNMAPPED};
+    let mut has_mapped_read = false;
+    for flags in flags {
+        if is_mapped_pair(flags) {
+            return false;
+        }
+        has_mapped_read |= flags & PAIRED != 0 && flags & UNMAPPED == 0;
+    }
+    has_mapped_read
+}
+
 /// Selects the reads whose UMIs build the consensus UMI: the reads of mapped pairs, or every
 /// read when none is part of a mapped pair. Takes the flags of all the reads of the consensus.
 #[cfg(feature = "simplex")]
@@ -120,3 +135,24 @@ pub use duplex_caller::{DuplexConsensusCaller, DuplexConsensusRead};
 pub use codec_caller::{
     CodecConsensusCaller, CodecConsensusError, CodecConsensusOptions, CodecConsensusStats,
 };
+
+#[cfg(test)]
+mod tests {
+    use fgumi_raw_bam::flags::{MATE_UNMAPPED, PAIRED, UNMAPPED};
+    use rstest::rstest;
+
+    const MAPPED_PAIR: u16 = PAIRED;
+    const MATE_UNMAPPED_READ: u16 = PAIRED | MATE_UNMAPPED;
+    const UNMAPPED_READ: u16 = PAIRED | UNMAPPED;
+
+    #[rstest]
+    #[case::half_mapped_reads(&[MATE_UNMAPPED_READ, MATE_UNMAPPED_READ], true)]
+    #[case::half_mapped_pair(&[MATE_UNMAPPED_READ, UNMAPPED_READ], true)]
+    #[case::with_a_mapped_pair(&[MATE_UNMAPPED_READ, MAPPED_PAIR], false)]
+    #[case::unmapped_reads(&[UNMAPPED_READ | MATE_UNMAPPED], false)]
+    #[case::mapped_fragments(&[0], false)]
+    #[case::empty(&[], false)]
+    fn test_is_rescuable(#[case] flags: &[u16], #[case] rescuable: bool) {
+        assert_eq!(super::is_rescuable(flags.iter().copied()), rescuable);
+    }
+}

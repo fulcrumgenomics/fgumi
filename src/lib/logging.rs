@@ -140,6 +140,14 @@ pub fn log_consensus_summary(metrics: &ConsensusMetrics) {
         log::info!("  Pass rate: {}", format_percent(pass_rate, 2));
     }
 
+    if metrics.half_mapped_molecules_rescued > 0 {
+        log::info!(
+            "  Half-mapped molecules rescued: {} ({} as unpaired reads)",
+            format_count(metrics.half_mapped_molecules_rescued),
+            format_count(metrics.half_mapped_fragments_emitted)
+        );
+    }
+
     if metrics.consensus_reads > 0 {
         log::info!("  Avg reads per consensus: {:.1}", metrics.avg_input_reads_per_consensus);
         log::info!("  Avg depth: {:.1}", metrics.avg_raw_read_depth);

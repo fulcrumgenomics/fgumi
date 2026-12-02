@@ -268,7 +268,7 @@ fn run_codec_consensus_batch(
     let mut total_input_records: u64 = 0;
     for MiGroup { mi, mut records } in groups {
         state.caller.clear();
-        crate::commands::common::drop_unmapped_ends(&mut records);
+        crate::commands::common::drop_unmapped_ends(&mut records, false);
         total_input_records += records.len() as u64;
 
         // Use the typed entry point so recoverable "duplex disagreement" errors
@@ -368,9 +368,10 @@ fn run_codec_consensus_batch_with_metrics(
         state.library_index.as_ref().expect("metrics-on state carries the library index");
     // Interior/boundary recording is shared with the other consensus modes and
     // the standalone `MetricsSink`; see `record_batch_metrics`.
+    let rescue_half_mapped = false;
     let mut item = item;
     for group in &mut item.groups {
-        crate::commands::common::drop_unmapped_ends(&mut group.records);
+        crate::commands::common::drop_unmapped_ends(&mut group.records, rescue_half_mapped);
     }
     crate::inline_metrics_collector::record_batch_metrics(
         qc,

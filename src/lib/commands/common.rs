@@ -425,17 +425,26 @@ pub fn consensus_pregroup_keep_flags(flags: u16, allow_unmapped: bool) -> bool {
 }
 
 /// Removes the unmapped reads of a molecule that has a mapped pair (see
-/// [`fgumi_consensus::is_mapped_pair`]).
+/// [`fgumi_consensus::is_mapped_pair`]), or with `rescue_half_mapped` any mapped read.
 ///
 /// They are the other ends of half-mapped pairs, and the reads of fully unmapped pairs, admitted
 /// by `--allow-unmapped`. Where no mapped read of the molecule has the same segment and strand,
 /// they would otherwise be consensus called with no alignment supporting them. Like the reads the
 /// pre-group filter drops, they are not counted as input and are not written to `--rejects`.
-/// A molecule with no mapped pair keeps all its reads.
-pub(crate) fn drop_unmapped_ends(records: &mut Vec<fgumi_raw_bam::RawRecord>) {
-    if records.iter().any(fgumi_raw_bam::RawRecord::is_unmapped)
-        && records.iter().any(|record| fgumi_consensus::is_mapped_pair(record.flags()))
-    {
+/// A molecule with no mapped pair keeps all its reads, unless `rescue_half_mapped` is set and it
+/// has a mapped read; a molecule with no mapped read always keeps them.
+pub(crate) fn drop_unmapped_ends(
+    records: &mut Vec<fgumi_raw_bam::RawRecord>,
+    rescue_half_mapped: bool,
+) {
+    let anchors = |record: &fgumi_raw_bam::RawRecord| {
+        if rescue_half_mapped {
+            !record.is_unmapped()
+        } else {
+            fgumi_consensus::is_mapped_pair(record.flags())
+        }
+    };
+    if records.iter().any(fgumi_raw_bam::RawRecord::is_unmapped) && records.iter().any(anchors) {
         records.retain(|record| !record.is_unmapped());
     }
 }
@@ -1230,6 +1239,24 @@ pub struct AllowUnmappedOptions {
     /// sharing its MI, are still dropped before consensus calling, and are neither
     /// counted nor written to `--rejects`.
     #[arg(long = "allow-unmapped", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub enabled: bool,
+}
+
+/// Option controlling whether a consensus caller rescues molecules seen only as half-mapped pairs.
+///
+/// Shared by the `simplex` and `duplex` commands so the `--rescue-half-mapped` flag stays
+/// identical across both.
+#[derive(Debug, Clone, Default, Args)]
+pub struct RescueHalfMappedOptions {
+    /// Call a molecule that has no pair with both reads mapped from the mapped reads of its
+    /// half-mapped pairs (one read mapped, its mate not), dropping its unmapped reads, also with
+    /// --allow-unmapped. Where those reads cover both ends of the molecule a consensus pair is
+    /// written; where they cover one end, a single unpaired consensus read (no paired flags or
+    /// mate fields) is written instead of rejecting the molecule, so the output can mix paired
+    /// and unpaired reads. In `duplex`, that end is called from both strands where both have
+    /// reads there and from one strand otherwise, subject to --min-reads. A molecule with no
+    /// mapped read is unaffected.
+    #[arg(id = "rescue_half_mapped", long = "rescue-half-mapped", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub enabled: bool,
 }
 
@@ -4000,13 +4027,31 @@ mod tests {
     )]
     #[case::mapped_pairs_alone(&[MAPPED_PAIR, MAPPED_PAIR], &[MAPPED_PAIR, MAPPED_PAIR])]
     fn test_drop_unmapped_ends(#[case] flags: &[u16], #[case] kept: &[u16]) {
+        assert_eq!(dropped_unmapped_ends(flags, false), kept);
+    }
+
+    fn dropped_unmapped_ends(flags: &[u16], rescue_half_mapped: bool) -> Vec<u16> {
         let mut records: Vec<fgumi_raw_bam::RawRecord> = flags
             .iter()
             .map(|&flag| fgumi_raw_bam::make_bam_bytes(0, 0, flag, b"r", &[], 0, 0, 0, &[]).into())
             .collect();
-        drop_unmapped_ends(&mut records);
-        let flags: Vec<u16> = records.iter().map(fgumi_raw_bam::RawRecord::flags).collect();
-        assert_eq!(flags, kept);
+        drop_unmapped_ends(&mut records, rescue_half_mapped);
+        records.iter().map(fgumi_raw_bam::RawRecord::flags).collect()
+    }
+
+    #[rstest]
+    #[case::half_mapped_pairs_alone(
+        &[MATE_UNMAPPED, UNMAPPED_MATE_MAPPED, UNMAPPED_PAIR],
+        &[MATE_UNMAPPED]
+    )]
+    #[case::half_mapped_pair_beside_a_mapped_pair(
+        &[MAPPED_PAIR, MAPPED_PAIR, MATE_UNMAPPED, UNMAPPED_MATE_MAPPED],
+        &[MAPPED_PAIR, MAPPED_PAIR, MATE_UNMAPPED]
+    )]
+    #[case::unmapped_pairs_alone(&[UNMAPPED_PAIR, UNMAPPED_PAIR], &[UNMAPPED_PAIR, UNMAPPED_PAIR])]
+    #[case::fragments_alone(&[FRAGMENT, UNMAPPED_FRAGMENT], &[FRAGMENT])]
+    fn test_drop_unmapped_ends_rescuing_half_mapped(#[case] flags: &[u16], #[case] kept: &[u16]) {
+        assert_eq!(dropped_unmapped_ends(flags, true), kept);
     }
 
     #[rstest]

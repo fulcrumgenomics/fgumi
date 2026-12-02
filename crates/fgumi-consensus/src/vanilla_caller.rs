@@ -432,6 +432,10 @@ pub struct VanillaUmiConsensusCaller {
 
     /// Reusable buffer holding the read name of the consensus record being built.
     read_name_buf: Vec<u8>,
+
+    /// Whether a molecule with no fully mapped pair whose consensus has one end only is written
+    /// as an unpaired read rather than rejected (see [`Self::set_rescue_half_mapped`]).
+    rescue_half_mapped: bool,
 }
 
 #[expect(
@@ -491,6 +495,7 @@ impl VanillaUmiConsensusCaller {
             ref_names: None,
             methylation_count_all_positions: false,
             read_name_buf: Vec::new(),
+            rescue_half_mapped: false,
         }
     }
 
@@ -560,6 +565,15 @@ impl VanillaUmiConsensusCaller {
     /// confirms the base), and a single-strand duplex record gates the counts by the flag.
     pub(crate) fn set_methylation_count_all_positions(&mut self, count_all_positions: bool) {
         self.methylation_count_all_positions = count_all_positions;
+    }
+
+    /// Calls a molecule that has mapped reads but no fully mapped pair from its mapped reads
+    /// alone, writing one unpaired consensus read when they cover one end of the molecule.
+    ///
+    /// The unmapped reads of such a molecule are expected to have been removed before
+    /// [`ConsensusCaller::consensus_reads`]; any left behind are consensus called as usual.
+    pub fn set_rescue_half_mapped(&mut self, rescue: bool) {
+        self.rescue_half_mapped = rescue;
     }
 
     /// Returns the rejected reads
@@ -1424,6 +1438,9 @@ impl VanillaUmiConsensusCaller {
             return Ok(ConsensusOutput::default());
         }
 
+        let rescue = self.rescue_half_mapped
+            && crate::is_rescuable(reads.iter().map(|(_, raw)| raw.flags()));
+
         // Sub-group by read type
         let (fragment_reads, r1_reads, r2_reads) = self.subgroup_reads(reads);
 
@@ -1472,7 +1489,7 @@ impl VanillaUmiConsensusCaller {
         // A read whose read-through clip needs a mate missing from the group fails the run only
         // when it reaches an emitted consensus; one the group rejects anyway (too few reads,
         // a minority alignment, downsampled, or an orphan end) does not.
-        if r1_ok && r2_ok {
+        if (r1_ok && r2_ok) || (rescue && (r1_ok || r2_ok)) {
             let missing = r1_missing_mate
                 .map(|idx| &r1_reads[idx].1)
                 .or_else(|| r2_missing_mate.map(|idx| &r2_reads[idx].1));
@@ -1484,6 +1501,16 @@ impl VanillaUmiConsensusCaller {
         match (r1_ok, r2_ok) {
             (true, true) => {
                 self.stats.record_consensus_pair();
+                if rescue {
+                    self.stats.record_half_mapped_rescue(false);
+                }
+                output.extend(&r1r2_output);
+            }
+            (true, false) | (false, true) if rescue => {
+                let record = r1r2_output.data.get_mut(4..).expect("one consensus record");
+                fgumi_raw_bam::fields::set_flags(record, flags::UNMAPPED);
+                self.stats.record_consensus();
+                self.stats.record_half_mapped_rescue(true);
                 output.extend(&r1r2_output);
             }
             (true, false) => {
