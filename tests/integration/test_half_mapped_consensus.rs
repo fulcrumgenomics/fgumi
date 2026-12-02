@@ -7,6 +7,7 @@ use std::fs;
 use fgumi_lib::sam::SamTag;
 use noodles::sam::alignment::RecordBuf;
 use noodles::sam::alignment::record_buf::data::field::Value;
+use noodles::sam::alignment::record_buf::data::field::value::Array;
 use rstest::rstest;
 use tempfile::TempDir;
 
@@ -99,6 +100,14 @@ fn depth(record: &RecordBuf, tag: SamTag) -> i64 {
     record.data().get(&tag.to_noodles_tag()).and_then(Value::as_int).unwrap_or(0)
 }
 
+fn per_base(record: &RecordBuf, tag: SamTag) -> Option<Vec<i16>> {
+    match record.data().get(&tag.to_noodles_tag()) {
+        Some(Value::Array(Array::Int16(values))) => Some(values.clone()),
+        None => None,
+        other => panic!("{tag:?} is not an int16 array: {other:?}"),
+    }
+}
+
 /// The unmapped read of a half-mapped pair adds no depth where the molecule has a mapped one.
 #[rstest]
 fn unmapped_reads_add_nothing_to_a_pair(
@@ -139,48 +148,71 @@ fn the_consensus_umi_is_that_of_the_pairs(#[values("simplex", "duplex", "codec")
 }
 
 /// Half-mapped pairs of the strand that has no fully mapped pair give their end duplex support.
+///
+/// The expected `[aD, bD]` of R1, the lower end, and R2, the upper end, are given for a molecule
+/// whose fully mapped pairs are of strand A and of strand B. Each strand keeps its own tags on
+/// both reads, except in a molecule of one strand, whose tags are the `a*` ones as in fgbio.
 #[rstest]
-#[case::none(&[], "1,1,0", Some([[2, 0], [2, 0]]))]
-#[case::lower_end(&[Ends::Lower], "1,1,0", Some([[2, 1], [2, 0]]))]
-#[case::upper_end(&[Ends::Upper], "1,1,0", Some([[2, 0], [2, 1]]))]
-#[case::both_ends(&[Ends::Lower, Ends::Upper], "1,1,0", Some([[2, 1], [2, 1]]))]
+#[case::none(&[], "1,1,0", Some([[[2, 0], [2, 0]], [[2, 0], [2, 0]]]))]
+#[case::lower_end(&[Ends::Lower], "1,1,0", Some([[[2, 1], [2, 0]], [[1, 2], [0, 2]]]))]
+#[case::upper_end(&[Ends::Upper], "1,1,0", Some([[[2, 0], [2, 1]], [[0, 2], [1, 2]]]))]
+#[case::both_ends(&[Ends::Lower, Ends::Upper], "1,1,0", Some([[[2, 1], [2, 1]], [[1, 2], [1, 2]]]))]
 #[case::none_where_two_strands_are_needed(&[], "2,1,1", None)]
 #[case::one_end_where_two_strands_are_needed(&[Ends::Lower], "2,1,1", None)]
 #[case::both_ends_where_two_strands_are_needed(
     &[Ends::Lower, Ends::Upper],
     "2,1,1",
-    Some([[2, 1], [2, 1]])
+    Some([[[2, 1], [2, 1]], [[1, 2], [1, 2]]])
 )]
 #[case::too_few_reads(&[Ends::Lower], "3,1,0", None)]
 fn half_mapped_pairs_give_one_end_duplex_support(
     #[case] ends: &[Ends],
     #[case] min_reads: &str,
-    #[case] expected: Option<[[i64; 2]; 2]>,
-    #[values(["A", "B"], ["B", "A"])] strands: [&str; 2],
+    #[case] expected: Option<[[[i64; 2]; 2]; 2]>,
+    #[values("A", "B")] full_strand: &str,
     #[values("true", "false")] allow_unmapped: &str,
 ) {
-    let umis = strands.map(|strand| if strand == "A" { "AAAA-CCCC" } else { "CCCC-AAAA" });
-    let mut pairs: Vec<_> =
-        ["full1", "full2"].iter().map(|name| pair(name, strands[0], umis[0], Ends::Both)).collect();
+    let half_strand = if full_strand == "A" { "B" } else { "A" };
+    let umi = |strand: &str| if strand == "A" { "AAAA-CCCC" } else { "CCCC-AAAA" };
+    let mut pairs: Vec<_> = ["full1", "full2"]
+        .iter()
+        .map(|name| pair(name, full_strand, umi(full_strand), Ends::Both))
+        .collect();
     for (i, ends) in ends.iter().enumerate() {
-        pairs.push(pair(&format!("half{i}"), strands[1], umis[1], *ends));
+        pairs.push(pair(&format!("half{i}"), half_strand, umi(half_strand), *ends));
     }
-    if strands[0] == "B" {
+    if full_strand == "B" {
         pairs.rotate_left(2);
     }
     let unmapped = format!("--allow-unmapped={allow_unmapped}");
     let records = call("duplex", &pairs, &["--min-reads", min_reads, &unmapped]);
-    // The strand with more reads first; the order of the two ends follows from the strands.
-    let ordered = |mut values: [i64; 2]| {
-        values.sort_unstable_by(|a, b| b.cmp(a));
-        values
-    };
-    let mut depths: Vec<_> =
-        records.iter().map(|r| ordered([depth(r, SamTag::AD), depth(r, SamTag::BD)])).collect();
-    depths.sort_unstable();
-    let mut expected = expected.map_or(Vec::new(), |ends| ends.to_vec());
-    expected.sort_unstable();
-    assert_eq!(depths, expected);
+    let expected = expected.map_or(Vec::new(), |[a_full, b_full]| {
+        if full_strand == "A" { a_full.to_vec() } else { b_full.to_vec() }
+    });
+    assert_eq!(records.len(), expected.len());
+    for (record, [a, b]) in records.iter().zip(expected) {
+        assert_eq!([depth(record, SamTag::AD), depth(record, SamTag::BD)], [a, b]);
+        for (tag, depth) in [(SamTag::AD_BASES, a), (SamTag::BD_BASES, b)] {
+            let expected = (depth > 0).then(|| vec![i16::try_from(depth).unwrap(); 10]);
+            assert_eq!(per_base(record, tag), expected, "{tag:?}");
+        }
+    }
+}
+
+/// A molecule made only of half-mapped pairs is not called from one end of a strand, even where
+/// its strands together cover both ends.
+#[rstest]
+fn half_mapped_pairs_alone_give_no_one_end_duplex_support(
+    #[values("A", "B")] two_end_strand: &str,
+) {
+    let one_end_strand = if two_end_strand == "A" { "B" } else { "A" };
+    let umi = |strand: &str| if strand == "A" { "AAAA-CCCC" } else { "CCCC-AAAA" };
+    let pairs = [
+        pair("half1", two_end_strand, umi(two_end_strand), Ends::Lower),
+        pair("half2", two_end_strand, umi(two_end_strand), Ends::Upper),
+        pair("half3", one_end_strand, umi(one_end_strand), Ends::Lower),
+    ];
+    assert!(call("duplex", &pairs, &["--min-reads", "1,1,0"]).is_empty());
 }
 
 /// R1 and R2 of a codec pair in molecule 0, overlapping at 501, or only R1 mapped if `half`.
