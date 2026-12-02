@@ -149,3 +149,42 @@ fn half_mapped_pairs_give_one_end_duplex_support(
     expected.sort_unstable();
     assert_eq!(depths, expected);
 }
+
+/// R1 and R2 of a codec pair in molecule 0, overlapping at 501, or only R1 mapped if `half`.
+fn codec_pair(name: &str, half: bool) -> String {
+    let tail = "IIIIIIIIII\tRG:Z:A\tRX:Z:AAAA-CCCC\tMI:Z:0";
+    if half {
+        format!(
+            "{name}\t73\tchr1\t501\t60\t10M\t=\t501\t0\tACGTACGTAC\t{tail}\n\
+             {name}\t133\tchr1\t501\t0\t*\t=\t501\t0\tTTTTTTTTTT\t{tail}\tMC:Z:10M\tMQ:i:60\n"
+        )
+    } else {
+        format!(
+            "{name}\t99\tchr1\t501\t60\t10M\t=\t501\t10\tACGTACGTAC\t{tail}\tMC:Z:10M\tMQ:i:60\n\
+             {name}\t147\tchr1\t501\t60\t10M\t=\t501\t-10\tACGTACGTAC\t{tail}\tMC:Z:10M\tMQ:i:60\n"
+        )
+    }
+}
+
+/// As in simplex and duplex, `--allow-unmapped` does not let the unmapped read of a half-mapped
+/// pair into the codec call of a molecule with fully mapped pairs, or into its rejects.
+#[test]
+fn codec_drops_unmapped_reads_of_a_molecule_with_pairs() {
+    let dir = TempDir::new().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let input = file("in.sam");
+    let pairs = [codec_pair("full1", false), codec_pair("full2", false), codec_pair("half", true)];
+    fs::write(&input, HEADER.to_string() + &pairs.concat()).unwrap();
+    let called = |allow_unmapped: &str| {
+        let (output, rejects) = (file("out.bam"), file("rejects.bam"));
+        let unmapped = format!("--allow-unmapped={allow_unmapped}");
+        let args = ["codec", "-i", p(&input), "-o", p(&output), "--rejects", p(&rejects)];
+        let args = [&args[..], &["--min-reads", "1", &unmapped]].concat();
+        run_args_and_capture_logs(&args.iter().map(OsStr::new).collect::<Vec<_>>());
+        (read_bam_output(&output).1, read_bam_output(&rejects).1)
+    };
+    let expected = called("false");
+    assert_eq!(expected.0.len(), 1, "one codec consensus read");
+    assert_eq!(expected.1.len(), 1, "the mapped read of the half-mapped pair");
+    assert_eq!(called("true"), expected);
+}
