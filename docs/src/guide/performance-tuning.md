@@ -44,8 +44,10 @@ For memory-constrained environments, pass `--max-memory auto` to detect (cgroup-
 With `--strategy edit`, `adjacency` or `paired` at `--edits 1` or more and `--threads N` greater
 than 1, `fgumi group` and `fgumi dedup` run the UMI neighbour enumeration of large position groups
 on one shared pool of N threads. Only groups that the assigner sends to enumeration take this
-route; groups that keep the N-gram index or the pairwise scan (for example dense pools of short
-UMIs; paired always uses the pairwise scan there) run on a single thread. `--index-threshold
+route. At `--edits 1` a large `edit` or `adjacency` group that would otherwise use the
+single-threaded N-gram index enumerates instead, so that it can use the pool. Groups too small
+for the pool, and groups that keep the pairwise scan (for example dense pools of short UMIs;
+paired always uses the pairwise scan there), run on a single thread. `--index-threshold
 never` or `always` turns enumeration off, so the pool is never used (`--index-threshold always`
 is rejected for `edit` and `adjacency` at `--edits 2` or more).
 The pool is built only when the first such group arrives, and it runs beside the
@@ -66,10 +68,8 @@ These fallbacks change only speed, not molecule IDs or record order.
 any strategy; `--allow-unmapped` only controls which reads are kept, and
 `--parallel-group-min-templates` is deprecated, has no effect, and logs a warning. Every position
 group that does not take the pool route above is assigned on a single thread: every `identity`
-group, and every other group that keeps the N-gram index or the pairwise scan or is too small for
-the pool. In one measurement, taken before large `--edits 1` groups used the pool,
-`--strategy edit --edits 1 --allow-unmapped --threads 8` was about 23% slower than in earlier
-releases. Because output is now identical at every `--threads` value, the MI numbering can differ
+group, and every other group that keeps the pairwise scan or is too small for the pool. Because
+output is now identical at every `--threads` value, the MI numbering can differ
 from an earlier multi-threaded run that used either flag, `--strategy paired` included.
 
 ## Memory Management

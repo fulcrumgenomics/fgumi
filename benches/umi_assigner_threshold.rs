@@ -26,7 +26,7 @@
 //!   and the `umi_assigner/pool_overhead` group. Unset, one count is used: available
 //!   parallelism clamped to 2..=8.
 //! - `FGUMI_BENCH_SWEEP=1`: run the `umi_assigner_sweep/<shape>` groups. Each UMI shape
-//!   (8-mer and 12-mer with one, two or three edits; one edit at 6, 9, 10 and 16 bases;
+//!   (8-mer and 12-mer with one, two or three edits; one edit at 6, 9, 10, 16, 20 and 24 bases;
 //!   the dense 8-mer k=2 and k=3 and 10-mer k=3 shapes the neighbour-hash density guard
 //!   targets; two deep-pool 12-mer k=2 adjacency shapes, singleton-heavy and low-singleton
 //!   (`make_deep_umis`); 9+9 paired with the orientation-prefixed keys `group` builds;
@@ -525,7 +525,8 @@ enum SweepPool {
 /// `sum_i C(L,i) 3^i` for `i <= k`: 24 (8-mer, k=1), 36 (12-mer, k=1), 630 (12-mer,
 /// k=2), 6,570 (12-mer, k=3) and 54 (9+9 paired, k=1), so the k=2 and k=3 shapes stop
 /// earlier, and the k=3 shape places the enumeration-versus-index crossover. The extra k=1
-/// lengths enumerate 18 (6-mer), 27 (9-mer), 30 (10-mer) and 48 (16-mer); the dense shapes
+/// lengths enumerate 18 (6-mer), 27 (9-mer), 30 (10-mer), 48 (16-mer), 60 (20-mer) and 72
+/// (24-mer, a `12-12` paired kit read as one UMI by edit and adjacency); the dense shapes
 /// 276 (8-mer, k=2), 1,788 (8-mer, k=3) and 3,675 (10-mer, k=3), whose `N^2 / 4^L` is 1.2,
 /// 49 and 13. Sequential paired is quadratic in distinct UMIs, hence its lower cap.
 const SWEEP_SHAPES: &[SweepShape] = &[
@@ -663,6 +664,42 @@ const SWEEP_SHAPES: &[SweepShape] = &[
         umi_len: 16,
         edits: 1,
         sizes: &[1024, 4096, 16384, 65536, 262_144],
+        sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
+    },
+    SweepShape {
+        name: "edit_len20_k1",
+        strategy: SweepStrategy::Edit,
+        umi_len: 20,
+        edits: 1,
+        sizes: &[16384, 65536, 262_144, 1_048_576, 4_194_304],
+        sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
+    },
+    SweepShape {
+        name: "edit_len24_k1",
+        strategy: SweepStrategy::Edit,
+        umi_len: 24,
+        edits: 1,
+        sizes: &[16384, 65536, 262_144, 1_048_576, 4_194_304],
+        sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
+    },
+    SweepShape {
+        name: "adjacency_len20_k1",
+        strategy: SweepStrategy::Adjacency,
+        umi_len: 20,
+        edits: 1,
+        sizes: &[16384, 65536, 262_144, 1_048_576, 4_194_304],
+        sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
+    },
+    SweepShape {
+        name: "adjacency_len24_k1",
+        strategy: SweepStrategy::Adjacency,
+        umi_len: 24,
+        edits: 1,
+        sizes: &[16384, 65536, 262_144, 1_048_576, 4_194_304],
         sequential_max: usize::MAX,
         pool: SweepPool::Standard,
     },

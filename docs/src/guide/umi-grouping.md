@@ -52,7 +52,7 @@ Earlier releases also used it (like `--parallel-group-min-templates`) at `--thre
 to select a parallel UMI assigner, latterly only for `--strategy paired`. Every strategy now gives
 identical output at every `--threads` value, so the MI numbering of a multi-threaded run with
 either flag, `--strategy paired` included, can differ from an earlier release, and runs can be
-slower wherever a position group keeps the N-gram index or the pairwise scan (see
+slower wherever a position group keeps the pairwise scan or is too small for the pool (see
 [Performance Tuning](performance-tuning.md#umi-assignment-threads-group-and-dedup)).
 `--parallel-group-min-templates` is deprecated: it is accepted, has no effect, and logs a warning.
 
