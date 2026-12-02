@@ -1248,6 +1248,48 @@ pub(crate) fn mid_pair_split_point(records: &[fgumi_raw_bam::RawRecord]) -> Opti
     }
 }
 
+/// Splits a same-queryname record group into its two reads if it is bwa's mid-pair split (see
+/// [`mid_pair_split_point`]), else returns it unchanged. A secondary or supplementary record goes
+/// with the primary that the first entry of its `SA` tag points to, or else with the primary
+/// before it.
+pub(crate) fn split_mid_pair(
+    mut records: Vec<RawRecord>,
+) -> std::result::Result<(Vec<RawRecord>, Vec<RawRecord>), Vec<RawRecord>> {
+    let Some(split_at) = mid_pair_split_point(&records) else {
+        return Err(records);
+    };
+    if records.len() == 2 {
+        let second = records.split_off(1);
+        return Ok((records, second));
+    }
+    let alignment = |r: &RawRecord| {
+        let strand = if r.is_reverse() { '-' } else { '+' };
+        format!("{},{strand},{}", r.pos() + 1, r.cigar_to_string())
+    };
+    let is_primary = |r: &RawRecord| !r.is_secondary() && !r.is_supplementary();
+    let second_primary = alignment(&records[split_at]);
+    let (mut first, mut second) = (Vec::new(), Vec::new());
+    for (i, record) in records.into_iter().enumerate() {
+        let names_second = !is_primary(&record)
+            && record.tags().find_string(SamTag::SA).is_some_and(|sa| {
+                let entry = sa.split(|&b| b == b';').next().unwrap_or_default();
+                let mut fields = entry.split(|&b| b == b',').skip(1);
+                let (pos, strand, cigar) = (fields.next(), fields.next(), fields.next());
+                let named = [pos, strand, cigar]
+                    .map(|f| String::from_utf8_lossy(f.unwrap_or_default()).into_owned());
+                named.join(",") == second_primary
+            });
+        let goes_second = if is_primary(&record) || record.tags().find_string(SamTag::SA).is_none()
+        {
+            i >= split_at
+        } else {
+            names_second
+        };
+        if goes_second { second.push(record) } else { first.push(record) }
+    }
+    Ok((first, second))
+}
+
 // ============================================================================
 // TemplateIterator
 // ============================================================================
@@ -1352,11 +1394,16 @@ impl<R: std::io::Read> Iterator for TemplateIterator<R> {
             return None;
         }
 
-        if let Some(split_at) = mid_pair_split_point(&batch).filter(|_| self.split_mid_pairs) {
-            let second = batch.split_off(split_at);
-            match Template::from_records(second) {
-                Ok(template) => self.queued = Some(template),
-                Err(e) => return Some(Err(e)),
+        if self.split_mid_pairs {
+            match split_mid_pair(batch) {
+                Ok((first, second)) => {
+                    match Template::from_records(second) {
+                        Ok(template) => self.queued = Some(template),
+                        Err(e) => return Some(Err(e)),
+                    }
+                    batch = first;
+                }
+                Err(unsplit) => batch = unsplit,
             }
         }
         Some(Template::from_records(batch))

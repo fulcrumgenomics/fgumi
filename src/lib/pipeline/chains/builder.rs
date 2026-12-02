@@ -4255,6 +4255,7 @@ impl<'a> ChainBuilder<'a> {
 
         let missing_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let records_emitted = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let split_pairs = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
         let merge_cfg = build_zipper_merge_config(ZipperMergeCaptures {
             zipper_opts: zipper_opts.clone(),
@@ -4262,6 +4263,7 @@ impl<'a> ChainBuilder<'a> {
             tuning: floored_tuning,
             missing_count: Arc::clone(&missing_count),
             records_emitted: Arc::clone(&records_emitted),
+            split_pairs: Arc::clone(&split_pairs),
         })?;
 
         // Split zipper-merge: a Serial ZipperZipStep pairs the unmapped/mapped
@@ -4312,6 +4314,7 @@ impl<'a> ChainBuilder<'a> {
         self.finalize.push(Box::new(ZipperFinalizeHook {
             missing_count,
             records_emitted,
+            split_pairs,
             exclude_missing_reads: zipper_opts.exclude_missing_reads,
             timer,
         }));

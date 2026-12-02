@@ -900,13 +900,27 @@ pub(crate) fn merge_raw_with(
     Ok(())
 }
 
-/// Whether `unmapped` is a pair of which `mapped` is one read aligned unpaired, as bwa `mem -p`
-/// writes a pair split at a chunk boundary; such a pair is merged as two unpaired reads.
-fn is_split_pair(unmapped: &Template, mapped: &Template) -> bool {
+/// Whether `unmapped` is a pair that the aligner wrote as two unpaired reads, `mapped` and
+/// `next_mapped`, as bwa `mem -p` writes a pair split at a chunk boundary; such a pair is merged
+/// as two unpaired reads.
+fn is_split_pair(unmapped: &Template, mapped: &Template, next_mapped: Option<&Template>) -> bool {
     use fgumi_raw_bam::flags::PAIRED;
+    let unpaired = |template: &Template| template.records().iter().all(|r| r.flags() & PAIRED == 0);
     unmapped.records().len() == 2
         && unmapped.records().iter().all(|r| r.flags() & PAIRED != 0)
-        && mapped.records().iter().all(|r| r.flags() & PAIRED == 0)
+        && unpaired(mapped)
+        && next_mapped.is_some_and(|next| next.name() == mapped.name() && unpaired(next))
+}
+
+/// Warns that `count` pairs were aligned as two unpaired reads and so written unpaired.
+pub(crate) fn warn_split_pairs(count: u64) {
+    if count > 0 {
+        log::warn!(
+            "{count} pairs were aligned as two unpaired reads and are written unpaired. bwa mem -p \
+             does this at a chunk boundary when the input mixes pairs with unpaired reads; if most \
+             pairs are affected, check that the aligner ran in paired mode."
+        );
+    }
 }
 
 /// Transfers the QC-fail flag from an unmapped read to one of its mapped records
@@ -1254,7 +1268,7 @@ impl Zipper {
     fn process_raw<U, M>(
         &self,
         unmapped_iter: U,
-        mut mapped_iter: M,
+        mapped_iter: M,
         output_header: &Header,
         tags: &ZipperTags,
         rules: &ZipperMergeRules,
@@ -1279,7 +1293,9 @@ impl Zipper {
         let mut aux_scratch: Vec<u8> = Vec::new();
 
         let mut unmapped_iter = unmapped_iter;
+        let mut mapped_iter = mapped_iter.peekable();
         let mut second_half: Option<Template> = None;
+        let mut split_pairs: u64 = 0;
         loop {
             let mut unmapped_template = match second_half.take() {
                 Some(template) => template,
@@ -1295,10 +1311,12 @@ impl Zipper {
 
             if let Some(ref mut mapped_template) = mapped_peek {
                 if mapped_template.name() == unmapped_template.name() {
-                    if is_split_pair(&unmapped_template, mapped_template) {
+                    let next_mapped = mapped_iter.peek().and_then(|next| next.as_ref().ok());
+                    if is_split_pair(&unmapped_template, mapped_template, next_mapped) {
                         let (first, second) = split_pair_into_singles(unmapped_template)?;
                         unmapped_template = first;
                         second_half = Some(second);
+                        split_pairs += 1;
                     }
                     merge_raw_with(
                         &unmapped_template,
@@ -1372,6 +1390,7 @@ impl Zipper {
             );
         }
 
+        warn_split_pairs(split_pairs);
         if self.exclude_missing_reads && templates_not_in_mapped_bam > 0 {
             info!(
                 "Excluded {templates_not_in_mapped_bam} templates that \
@@ -1626,6 +1645,9 @@ pub(crate) mod merge_step {
         /// after `Pipeline::run` so the final `log_completion` line
         /// reports a real throughput number instead of zero.
         pub records_emitted: Arc<AtomicU64>,
+        /// Counter for pairs the aligner wrote as two unpaired reads (see
+        /// [`super::warn_split_pairs`]).
+        pub split_pairs: Arc<AtomicU64>,
         pub target_batch_count: usize,
         pub output_byte_limit: u64,
     }
@@ -2286,11 +2308,13 @@ pub(crate) mod merge_step {
                         // Match → pair.
                         let pending_a = self.pending_a.as_mut().unwrap();
                         let mut unmapped = pending_a.take_current().unwrap();
-                        let mapped = self.pending_b.as_mut().unwrap().take_current().unwrap();
-                        if super::is_split_pair(&unmapped, &mapped) {
+                        let pending_b = self.pending_b.as_mut().unwrap();
+                        let mapped = pending_b.take_current().unwrap();
+                        if super::is_split_pair(&unmapped, &mapped, pending_b.current()) {
                             let (first, second) = super::split_pair_into_singles(unmapped)?;
                             pending_a.put_back(second);
                             unmapped = first;
+                            self.cfg.split_pairs.fetch_add(1, Ordering::Relaxed);
                         }
                         self.emit_pair(unmapped, mapped, ctx)
                     }
@@ -2472,6 +2496,7 @@ pub(crate) mod merge_step {
                 pg_renames: Arc::default(),
                 missing_count: Arc::new(AtomicU64::new(0)),
                 records_emitted: Arc::new(AtomicU64::new(0)),
+                split_pairs: Arc::new(AtomicU64::new(0)),
                 target_batch_count: 4,
                 output_byte_limit: 1024 * 1024,
             }

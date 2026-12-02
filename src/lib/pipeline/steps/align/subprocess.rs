@@ -100,7 +100,9 @@ use crate::pipeline::steps::align::{
     validate_sq_consistency,
 };
 use crate::pipeline::steps::types::BamTemplateBatch;
-use crate::template::{Template, mid_pair_split_point};
+#[cfg(test)]
+use crate::template::mid_pair_split_point;
+use crate::template::{Template, split_mid_pair};
 
 /// Number of aligner stderr lines retained for failure diagnostics.
 const ALIGNER_STDERR_RING_SIZE: usize = 50;
@@ -1328,11 +1330,13 @@ fn assemble_next_template(
     // Without `accept_mid_pair_split`, a two-unpaired-primary group falls
     // through to `build`, whose "multiple primaries" error is the loud failure
     // an aligner that never pairs (a free-form `--aligner::command`) needs.
-    if let Some(split_at) = mid_pair_split_point(&records).filter(|_| accept_mid_pair_split) {
-        let second = records.split_off(split_at);
-        return Ok(Some(AlignedGroup::MidPairSplit(build(records)?, build(second)?)));
+    if !accept_mid_pair_split {
+        return Ok(Some(AlignedGroup::Template(build(records)?)));
     }
-    Ok(Some(AlignedGroup::Template(build(records)?)))
+    match split_mid_pair(records) {
+        Ok((first, second)) => Ok(Some(AlignedGroup::MidPairSplit(build(first)?, build(second)?))),
+        Err(records) => Ok(Some(AlignedGroup::Template(build(records)?))),
+    }
 }
 
 struct BamTemplateStream {

@@ -50,8 +50,8 @@ use fgumi_bam_io::DecodedRecord;
 /// established here by the run-length grouping, not re-verified in the
 /// constructor.
 ///
-/// With `split_mid_pairs`, a run that [`crate::template::mid_pair_split_point`] splits becomes
-/// two templates.
+/// With `split_mid_pairs`, a run that [`crate::template::split_mid_pair`] splits becomes two
+/// templates.
 pub(crate) fn assemble_closed(
     records: Vec<DecodedRecord>,
     split_mid_pairs: bool,
@@ -71,13 +71,13 @@ pub(crate) fn assemble_closed(
         if run.is_empty() {
             return Ok(());
         }
-        let mut runs = vec![std::mem::take(run)];
-        if let Some(split_at) =
-            crate::template::mid_pair_split_point(&runs[0]).filter(|_| split_mid_pairs)
-        {
-            let second = runs[0].split_off(split_at);
-            runs.push(second);
-        }
+        let records = std::mem::take(run);
+        let runs = if split_mid_pairs {
+            crate::template::split_mid_pair(records)
+                .map_or_else(|unsplit| vec![unsplit], |(first, second)| vec![first, second])
+        } else {
+            vec![records]
+        };
         for records in runs {
             // Trusted constructor: every record in `run` is same-named by
             // construction (grouped just above), so the cross-record QNAME
