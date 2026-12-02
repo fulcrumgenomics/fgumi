@@ -604,11 +604,11 @@ mod tests {
 
     fn half(contig: i32, pos: i32, reverse: bool, umi: &[u8]) -> HalfMapped {
         HalfMapped {
-            index: 0,
             lane: (0, 0),
             contig,
             pos,
             side: side(reverse, false),
+            is_r2: false,
             umi: pack(umi).ok_or_else(|| umi.into()),
             other: None,
             truncate: false,

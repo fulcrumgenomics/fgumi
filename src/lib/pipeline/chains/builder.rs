@@ -5431,6 +5431,7 @@ impl<'a> ChainBuilder<'a> {
         let mi_assign_step = JoinCopies::new(
             processor,
             group.half_mapped_window,
+            self.spec.queue_memory.calculate_memory_limit(num_threads)? / 4,
             Arc::clone(&copies),
             self.tuning.per_step_byte_limit,
         );
@@ -7610,7 +7611,7 @@ impl<'a> ChainBuilder<'a> {
         use crate::logging::OperationTimer;
         use crate::per_thread_accumulator::PerThreadAccumulator;
         use crate::pipeline::chains::commands::dedup::{
-            DedupFinalizeHook, build_mi_assign_step, build_process_step, build_serialize_step,
+            DedupFinalizeHook, DedupHalfMapped, build_process_step, build_serialize_step,
         };
         use crate::pipeline::steps::group::position::GroupByPosition;
         use crate::sam::SamTag;
@@ -7716,7 +7717,6 @@ impl<'a> ChainBuilder<'a> {
 
         let accumulators =
             PerThreadAccumulator::<crate::commands::dedup::CollectedDedupMetrics>::new(num_threads);
-        let accumulators_for_process = Arc::clone(&accumulators);
 
         // ── Step factories (see chains::commands::dedup) ──────────────────
         let process_step = build_process_step(
@@ -7733,7 +7733,6 @@ impl<'a> ChainBuilder<'a> {
                 include_invalid_umis: dedup.include_invalid_umis,
             },
             !dedup.no_half_mapped_copies,
-            accumulators_for_process,
         );
         // Duplication ladder recorder (`--duplication-ladder`).
         // `Some` only when the flag is set; shared (via `Arc`) between the serial
@@ -7750,9 +7749,14 @@ impl<'a> ChainBuilder<'a> {
                 !dedup.no_umi,
             )))
         });
-        let mi_assign_step = build_mi_assign_step(
+        let mi_assign_step = DedupHalfMapped::new(
             self.tuning.per_step_byte_limit,
+            effective_strategy,
             effective_edits,
+            dedup.index_threshold,
+            raw_tag,
+            dedup.min_umi_length,
+            dedup.no_umi,
             pair_ends.clone(),
             self.spec.queue_memory.calculate_memory_limit(num_threads)?,
             Arc::clone(&accumulators),

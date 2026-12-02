@@ -533,9 +533,10 @@ pub struct GroupReadsByUmi {
     pub realign_window: bool,
 
     /// Longest molecule, in bases from its lower to its upper end, whose upper end half-mapped
-    /// templates can join. Each position group is written once the input is this far past it, so
-    /// memory grows with depth times this span. Longer molecules are written without waiting,
-    /// and the half-mapped templates of their upper end are grouped on their own.
+    /// templates can join. Each position group is written once the input is this far past it,
+    /// plus 1,000 bases for soft clipping, so memory grows with depth times this span; the groups
+    /// held are kept within a quarter of --max-memory. Longer molecules are written without
+    /// waiting, and the half-mapped templates of their upper end are grouped on their own.
     #[arg(long = "half-mapped-window", value_name = "BASES", default_value_t = 10_000)]
     pub half_mapped_window: u32,
 
@@ -754,9 +755,10 @@ pub struct GroupOptions {
     pub realign_window: bool,
 
     /// Longest molecule, in bases from its lower to its upper end, whose upper end half-mapped
-    /// templates can join. Each position group is written once the input is this far past it, so
-    /// memory grows with depth times this span. Longer molecules are written without waiting,
-    /// and the half-mapped templates of their upper end are grouped on their own.
+    /// templates can join. Each position group is written once the input is this far past it,
+    /// plus 1,000 bases for soft clipping, so memory grows with depth times this span; the groups
+    /// held are kept within a quarter of --max-memory. Longer molecules are written without
+    /// waiting, and the half-mapped templates of their upper end are grouped on their own.
     #[arg(long = "half-mapped-window", value_name = "BASES", default_value_t = 10_000)]
     pub half_mapped_window: u32,
 }

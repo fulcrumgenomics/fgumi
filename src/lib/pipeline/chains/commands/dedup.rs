@@ -8,29 +8,38 @@
 //! step-factory functions used by `ChainBuilder::add_dedup`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ahash::AHashMap;
 use anyhow::{Result, bail};
 
 use crate::commands::dedup::{
     BatchedProcessedDedupGroups, CollectedDedupMetrics, DedupCounts, DedupPassthrough,
-    DuplicationLadderRecorder, ProcessedDedupGroup, mark_half_mapped_copies,
-    process_position_group, write_dedup_metrics, write_duplication_ladder,
-    write_family_size_histogram,
+    DuplicationLadderRecorder, ProcessedDedupGroup, process_position_group, write_dedup_metrics,
+    write_duplication_ladder, write_family_size_histogram,
 };
 use crate::half_mapped::pair_ends::{PairEndBuffer, PairEnds};
+use crate::half_mapped::{
+    EndReader, MappedEnd, StreamKey, is_half_mapped, mapped_end, past, stream_key,
+};
 use crate::logging::OperationTimer;
 use crate::per_thread_accumulator::PerThreadAccumulator;
 use crate::pipeline::chains::FinalizeHook;
+use crate::pipeline::core::Unpushed;
+use crate::pipeline::core::held::HeldSlot;
+use crate::pipeline::core::outputs::OrderedBytesSingle;
+use crate::pipeline::core::queues::QueueSpec;
+use crate::pipeline::core::reorder::BranchOrdering;
+use crate::pipeline::core::step::{Step, StepCtx, StepKind, StepOutcome, StepProfile};
 use crate::pipeline::steps::group::position::BatchedRawPositionGroups;
 use crate::pipeline::steps::process::{
-    MiAssign, ProcessOrdered, ProcessWithWorkerState, mi_assign, process_ordered,
-    process_with_worker_state,
+    ProcessOrdered, ProcessWithWorkerState, process_ordered, process_with_worker_state,
 };
 use crate::pipeline::steps::types::DecompressedBlock;
 use crate::sam::SamTag;
+use crate::template::Template;
 use crate::template_filter::TemplateFilterConfig;
+use fgumi_bam_io::GroupKey;
 use fgumi_bam_io::LibraryIndex;
 use fgumi_raw_bam::RawRecordView;
 
@@ -272,7 +281,6 @@ pub(crate) fn build_process_step(
     no_umi: bool,
     passthrough: DedupPassthrough,
     half_mapped_copies: bool,
-    accumulators: Arc<PerThreadAccumulator<CollectedDedupMetrics>>,
 ) -> ProcessOrdered<
     BatchedRawPositionGroups,
     BatchedProcessedDedupGroups,
@@ -305,9 +313,6 @@ pub(crate) fn build_process_step(
                     half_mapped_copies.then_some(&mut pair_ends),
                     index,
                 )?;
-                if processed.half_mapped.is_empty() {
-                    accumulators.with_slot(|acc| acc.record(&processed));
-                }
                 processed_batch.push(processed);
             }
             Ok(BatchedProcessedDedupGroups {
@@ -320,103 +325,362 @@ pub(crate) fn build_process_step(
     )
 }
 
-/// Build the `MiAssignDedup` step: serial, `ByItemOrdinal`, assigns
-/// monotonically increasing MI offsets to each batch, and marks the half-mapped
-/// templates that are copies of a fully mapped pair earlier in the input.
-///
-/// When `ladder_recorder` is `Some`, this step also records the
-/// `--duplication-ladder` — per position group, in this
-/// serial/coordinate-order seam, **not** in the parallel serialize step.
-/// `MiAssign` is `Serial` + `ByItemOrdinal`, so batches reach this closure in
-/// input-record order and the groups within a batch are in coordinate order —
-/// see the ordering note on
-/// [`crate::commands::dedup::DuplicationLadderRecorder`].
-///
-/// `pub(crate)` — consumed only by `ChainBuilder::add_dedup`.
-#[allow(clippy::type_complexity)]
-pub(crate) fn build_mi_assign_step(
-    limit_bytes: u64,
-    effective_edits: u32,
-    pair_ends: Option<Arc<parking_lot::Mutex<PairEnds>>>,
-    max_memory: u64,
-    accumulators: Arc<PerThreadAccumulator<CollectedDedupMetrics>>,
-    ladder_recorder: Option<Arc<parking_lot::Mutex<DuplicationLadderRecorder>>>,
-) -> MiAssign<
-    BatchedProcessedDedupGroups,
-    BatchedProcessedDedupGroups,
-    impl Fn(&mut u64, BatchedProcessedDedupGroups) -> std::io::Result<BatchedProcessedDedupGroups>
-    + Send
-    + Sync
-    + 'static,
-> {
-    let warned = AtomicBool::new(false);
-    mi_assign::<BatchedProcessedDedupGroups, BatchedProcessedDedupGroups, _>(
-        "MiAssignDedup",
-        limit_bytes,
-        move |next_mi: &mut u64, mut item: BatchedProcessedDedupGroups| {
-            let bases = assign_mi_offsets(next_mi, &mut item)?;
-            if let Some(pair_ends) = &pair_ends {
-                let mut known = pair_ends.lock();
-                mark_half_mapped_copies(&mut item, &mut known, effective_edits, &bases);
-                let held = known.heap_size() as u64;
-                if held > max_memory && !warned.swap(true, Ordering::Relaxed) {
-                    log::warn!(
-                        "The ends of fully mapped pairs kept to find their half-mapped copies take \
-                         {} MiB, more than --max-memory ({} MiB); --no-half-mapped-copies keeps \
-                         none",
-                        held >> 20,
-                        max_memory >> 20,
-                    );
-                }
-            }
-            for processed in item.groups.iter().filter(|group| !group.half_mapped.is_empty()) {
-                accumulators.with_slot(|acc| acc.record(processed));
-            }
-            if let Some(recorder) = &ladder_recorder {
-                let mut guard = recorder.lock();
-                for processed in &item.groups {
-                    guard.record(processed.library_idx, &processed.dedup_counts);
-                }
-            }
-            Ok(item)
-        },
-    )
+/// How far before its alignment start a half-mapped template's read can be soft-clipped and still
+/// be deduplicated with the others of its end.
+const CLIP_REACH: i32 = 1_000;
+
+/// Half-mapped templates of one end, from any group, with where each is written: the batch and
+/// the group in it.
+type Bucket = Vec<((u64, usize), Template)>;
+
+/// A half-mapped template waiting for the input to pass its end, with where it is written and its
+/// end.
+type Waiting = ((u64, usize), MappedEnd, Template);
+
+/// A batch whose groups wait for their half-mapped templates.
+struct HeldBatch {
+    batch: BatchedProcessedDedupGroups,
+    outstanding: usize,
 }
 
-/// Assign global `MoleculeId` offsets to every template in `item`, advancing the
-/// running `next_mi` counter by each group's `distinct_mi_count`.
+/// The serial `DedupHalfMapped` step: assigns monotonically increasing MI offsets to each batch,
+/// and deduplicates the half-mapped templates sorted apart from any pair with the others of their
+/// end (library, cell barcode, contig, unclipped 5' position and strand), whatever their alignment
+/// start, marking those that copy a fully mapped pair.
 ///
-/// Each group reserves a contiguous block `[base, base + distinct_mi_count)`
-/// from the global counter and shifts its templates' local MI ids by `base`.
-/// Mirrors `chains::commands::group::assign_mi_offsets` (which operates on
-/// `BatchedProcessedPositionGroups`); the two are kept in step by design.
+/// Such a template sorts by the alignment start of its mapped read, so the others of its end and
+/// the pairs it may copy are read before it or soon after: its batch is held until the input has
+/// passed its end by [`CLIP_REACH`]. In the order of other tools, where half-mapped templates come
+/// after every pair of their contig, the templates of one end are read one after another.
 ///
-/// Returns each group's `base`.
+/// The `--duplication-ladder` is recorded here, per position group in input order, as is the
+/// memory held for the ends of fully mapped pairs.
+pub(crate) struct DedupHalfMapped {
+    edits: u32,
+    end_reader: EndReader,
+    assigner: Box<dyn crate::assigner::UmiAssigner>,
+    raw_tag: SamTag,
+    min_umi_length: Option<usize>,
+    no_umi: bool,
+    pair_ends: Option<Arc<parking_lot::Mutex<PairEnds>>>,
+    max_memory: u64,
+    warned: bool,
+    accumulators: Arc<PerThreadAccumulator<CollectedDedupMetrics>>,
+    ladder_recorder: Option<Arc<parking_lot::Mutex<DuplicationLadderRecorder>>>,
+    next_mi: u64,
+    /// Ids that tell the molecules of the ends of fully mapped pairs apart.
+    next_end_id: u64,
+    stream: StreamKey,
+    held: std::collections::VecDeque<HeldBatch>,
+    /// Templates waiting for the input to pass their end: when, a number to keep them apart,
+    /// where they are written, and their end.
+    pending: std::collections::BTreeMap<(StreamKey, u64), Waiting>,
+    next_pending: u64,
+    buckets: AHashMap<MappedEnd, Bucket>,
+    /// The buckets of templates read in order, by when no more templates can join them.
+    closing: std::collections::BTreeSet<(StreamKey, u64, MappedEnd)>,
+    next_bucket: u64,
+    /// The bucket of templates read after the pairs of their contig, full once another end is read.
+    late: Option<MappedEnd>,
+    ready: std::collections::VecDeque<BatchedProcessedDedupGroups>,
+    finished: bool,
+    unpushed: HeldSlot<Unpushed<BatchedProcessedDedupGroups>>,
+    limit_bytes: u64,
+}
+
+impl DedupHalfMapped {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        limit_bytes: u64,
+        strategy: crate::assigner::Strategy,
+        edits: u32,
+        index_threshold: fgumi_umi::IndexThreshold,
+        raw_tag: SamTag,
+        min_umi_length: Option<usize>,
+        no_umi: bool,
+        pair_ends: Option<Arc<parking_lot::Mutex<PairEnds>>>,
+        max_memory: u64,
+        accumulators: Arc<PerThreadAccumulator<CollectedDedupMetrics>>,
+        ladder_recorder: Option<Arc<parking_lot::Mutex<DuplicationLadderRecorder>>>,
+    ) -> Self {
+        Self {
+            edits,
+            end_reader: EndReader::new(*raw_tag, no_umi, !no_umi, min_umi_length),
+            assigner: strategy.new_assigner_full(edits, 1, index_threshold),
+            raw_tag,
+            min_umi_length,
+            no_umi,
+            pair_ends,
+            max_memory,
+            warned: false,
+            accumulators,
+            ladder_recorder,
+            next_mi: 0,
+            next_end_id: 0,
+            stream: (0, false),
+            held: std::collections::VecDeque::new(),
+            pending: std::collections::BTreeMap::new(),
+            next_pending: 0,
+            buckets: AHashMap::new(),
+            closing: std::collections::BTreeSet::new(),
+            next_bucket: 0,
+            late: None,
+            ready: std::collections::VecDeque::new(),
+            finished: false,
+            unpushed: HeldSlot::new(),
+            limit_bytes,
+        }
+    }
+
+    fn add_batch(&mut self, mut item: BatchedProcessedDedupGroups) -> std::io::Result<()> {
+        let buffer = std::mem::take(&mut item.pair_ends);
+        if let Some(pair_ends) = &self.pair_ends {
+            let mut bases = Vec::with_capacity(item.groups.len());
+            for group in &item.groups {
+                bases.push(self.next_end_id);
+                self.next_end_id += group.distinct_mi_count;
+            }
+            pair_ends.lock().add(&buffer.reader(), |group| bases[group]);
+        }
+        let serial = item.batch_serial;
+        let last_contig = item.last_contig;
+        let mut pending: Vec<Vec<Template>> =
+            item.groups.iter_mut().map(|group| std::mem::take(&mut group.pending)).collect();
+        let outstanding = pending.iter().map(Vec::len).sum();
+        self.held.push_back(HeldBatch { batch: item, outstanding });
+        for (index, templates) in pending.iter_mut().enumerate() {
+            let group = &mut self.held.back_mut().expect("the batch just held").batch.groups[index];
+            assign_mi_offset(&mut self.next_mi, group)?;
+            let key = group.key;
+            let copies = !key.has_mate_position();
+            let at = stream_key(&key, copies);
+            let late = copies && at < self.stream;
+            if !late {
+                self.stream = self.stream.max(at);
+            }
+            if !copies {
+                self.close_late()?;
+            }
+            for template in std::mem::take(templates) {
+                let Some((end, start)) = mapped_end(&template, &key) else {
+                    unreachable!("half-mapped templates have a mapped end");
+                };
+                if late {
+                    if self.late.is_some_and(|known| known != end) {
+                        self.close_late()?;
+                    }
+                    self.late = Some(end);
+                    self.buckets.entry(end).or_default().push(((serial, index), template));
+                } else {
+                    let (.., contig, pos, _) = end;
+                    let at = past(contig, pos.max(start), 0);
+                    self.pending.insert((at, self.next_pending), ((serial, index), end, template));
+                    self.next_pending += 1;
+                }
+            }
+            self.resolve(false);
+            self.close_buckets(false)?;
+        }
+        if let Some(pair_ends) = &self.pair_ends {
+            let mut pair_ends = pair_ends.lock();
+            pair_ends.release(last_contig);
+            let held = pair_ends.heap_size() as u64;
+            if held > self.max_memory && !self.warned {
+                self.warned = true;
+                log::warn!(
+                    "The ends of fully mapped pairs kept to find their half-mapped copies take \
+                     {} MiB, more than --max-memory ({} MiB); --no-half-mapped-copies keeps none",
+                    held >> 20,
+                    self.max_memory >> 20,
+                );
+            }
+        }
+        self.release();
+        Ok(())
+    }
+
+    /// Puts the templates whose ends the input has passed into the bucket of their end.
+    fn resolve(&mut self, all: bool) {
+        while let Some(entry) = self.pending.first_entry() {
+            if !all && self.stream <= entry.key().0 {
+                break;
+            }
+            let (origin, end, template) = entry.remove();
+            let bucket = self.buckets.entry(end).or_insert_with(|| {
+                self.closing.insert((past(end.2, end.3, CLIP_REACH), self.next_bucket, end));
+                self.next_bucket += 1;
+                Vec::new()
+            });
+            bucket.push((origin, template));
+        }
+    }
+
+    fn close_buckets(&mut self, all: bool) -> std::io::Result<()> {
+        while let Some(&(close, _, end)) = self.closing.first() {
+            if !all && self.stream <= close {
+                break;
+            }
+            self.closing.pop_first();
+            if let Some(bucket) = self.buckets.remove(&end) {
+                self.dedup_bucket(end, bucket)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn close_late(&mut self) -> std::io::Result<()> {
+        if let Some(end) = self.late.take()
+            && let Some(bucket) = self.buckets.remove(&end)
+        {
+            self.dedup_bucket(end, bucket)?;
+        }
+        Ok(())
+    }
+
+    /// Deduplicates the templates of one end and hands each back to its group.
+    fn dedup_bucket(&mut self, end: MappedEnd, bucket: Bucket) -> std::io::Result<()> {
+        let (library, cell, contig, pos, reverse) = end;
+        let key = GroupKey::single(contig, pos, u8::from(reverse), library, cell, 0);
+        let reader = self.end_reader;
+        let edits = self.edits;
+        let mut pair_ends = self.pair_ends.as_ref().map(|pair_ends| pair_ends.lock());
+        let is_copy = |template: &Template| match (&mut pair_ends, reader.read_half(template, &key))
+        {
+            (Some(known), Some(half)) => known.is_copy(&half, edits),
+            _ => false,
+        };
+        let (items, counts, family_sizes, ids) = crate::commands::dedup::dedup_half_mapped(
+            bucket,
+            self.assigner.as_ref(),
+            self.raw_tag,
+            self.min_umi_length,
+            self.no_umi,
+            is_copy,
+        )?;
+        drop(pair_ends);
+        let base = self.next_mi;
+        self.next_mi = base.checked_add(ids).ok_or_else(|| {
+            std::io::Error::other(
+                "MoleculeId offset overflow: cumulative MI counter exceeded u64::MAX",
+            )
+        })?;
+        let first = self.held.front().map_or(0, |held| held.batch.batch_serial);
+        let mut counted = false;
+        for ((serial, index), mut template) in items {
+            template.mi = template.mi.with_offset(base);
+            let held = &mut self.held[usize::try_from(serial - first).expect("a held batch")];
+            let group = &mut held.batch.groups[index];
+            if !counted {
+                group.dedup_counts.merge(&counts);
+                for (&size, &count) in &family_sizes {
+                    *group.family_sizes.entry(size).or_insert(0) += count;
+                }
+                counted = true;
+            }
+            group.templates.push(template);
+            held.outstanding -= 1;
+        }
+        Ok(())
+    }
+
+    /// Writes the batches at the front whose half-mapped templates have all been deduplicated.
+    fn release(&mut self) {
+        while self.held.front().is_some_and(|held| held.outstanding == 0) {
+            let HeldBatch { mut batch, .. } = self.held.pop_front().expect("a held batch");
+            for group in &mut batch.groups {
+                if group.templates.iter().any(is_half_mapped) {
+                    group.templates.sort_by(|a, b| {
+                        let key =
+                            |t: &Template| (t.mi.to_vec_index().is_none(), t.mi.to_vec_index());
+                        key(a).cmp(&key(b)).then_with(|| a.name().cmp(b.name()))
+                    });
+                }
+            }
+            self.accumulators.with_slot(|acc| {
+                for group in &batch.groups {
+                    acc.record(group);
+                }
+            });
+            if let Some(recorder) = &self.ladder_recorder {
+                let mut guard = recorder.lock();
+                for group in &batch.groups {
+                    guard.record(group.library_idx, &group.dedup_counts);
+                }
+            }
+            self.ready.push_back(batch);
+        }
+    }
+
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.stream = (u64::MAX, true);
+        self.close_late()?;
+        self.resolve(true);
+        self.close_buckets(true)?;
+        self.release();
+        Ok(())
+    }
+}
+
+impl Step for DedupHalfMapped {
+    type Input = BatchedProcessedDedupGroups;
+    type Outputs = OrderedBytesSingle<BatchedProcessedDedupGroups>;
+
+    fn profile(&self) -> StepProfile {
+        StepProfile {
+            name: "DedupHalfMapped",
+            kind: StepKind::Serial,
+            sticky: false,
+            output_queues: vec![QueueSpec::ByteBounded { limit_bytes: self.limit_bytes }],
+            branch_ordering: vec![BranchOrdering::ByItemOrdinal],
+        }
+    }
+
+    fn try_run(&mut self, ctx: &mut StepCtx<'_, Self>) -> std::io::Result<StepOutcome> {
+        if let Some(unpushed) = self.unpushed.take()
+            && let Err(again) = ctx.outputs.retry(unpushed)
+        {
+            self.unpushed.put(again);
+            return Ok(StepOutcome::Contention);
+        }
+        if self.ready.is_empty() {
+            if let Some(item) = ctx.input.pop() {
+                self.add_batch(item)?;
+            } else if ctx.input.is_drained() {
+                if !self.finished {
+                    self.finish()?;
+                    self.finished = true;
+                }
+                if self.ready.is_empty() {
+                    return Ok(StepOutcome::Finished);
+                }
+            } else {
+                return Ok(StepOutcome::NoProgress);
+            }
+        }
+        if let Some(batch) = self.ready.pop_front()
+            && let Err(unpushed) = ctx.outputs.push(batch)
+        {
+            self.unpushed.put(unpushed);
+        }
+        Ok(StepOutcome::Progress)
+    }
+}
+
+/// Assign global `MoleculeId` offsets to the templates of `processed`, advancing the running
+/// `next_mi` counter by its `distinct_mi_count`: the group reserves `[base, base + count)`.
 ///
 /// # Errors
 ///
-/// Returns an `io::Error` if the cumulative MI counter would exceed
-/// [`u64::MAX`].
-fn assign_mi_offsets(
-    next_mi: &mut u64,
-    item: &mut BatchedProcessedDedupGroups,
-) -> std::io::Result<Vec<u64>> {
-    let mut bases = Vec::with_capacity(item.groups.len());
-    for processed in &mut item.groups {
-        let count = processed.distinct_mi_count;
-        let base = *next_mi;
-        bases.push(base);
-        *next_mi = next_mi.checked_add(count).ok_or_else(|| {
-            std::io::Error::other(
-                "MoleculeId offset overflow: cumulative MI counter \
-                 exceeded u64::MAX",
-            )
-        })?;
-        for template in &mut processed.templates {
-            template.mi = template.mi.with_offset(base);
-        }
+/// Returns an `io::Error` if the cumulative MI counter would exceed [`u64::MAX`].
+fn assign_mi_offset(next_mi: &mut u64, processed: &mut ProcessedDedupGroup) -> std::io::Result<()> {
+    let base = *next_mi;
+    *next_mi = next_mi.checked_add(processed.distinct_mi_count).ok_or_else(|| {
+        std::io::Error::other("MoleculeId offset overflow: cumulative MI counter exceeded u64::MAX")
+    })?;
+    for template in &mut processed.templates {
+        template.mi = template.mi.with_offset(base);
     }
-    Ok(bases)
+    Ok(())
 }
 
 /// Build the `DedupSerialize` step: parallel, `ByItemOrdinal`, serializes
@@ -562,12 +826,13 @@ mod tests {
             library_idx: 0,
             input_record_count: 0,
             distinct_mi_count,
-            half_mapped: Vec::new(),
+            key: GroupKey::default(),
+            pending: Vec::new(),
         }
     }
 
     #[test]
-    fn assign_mi_offsets_advances_counter_and_shifts_local_ids() {
+    fn assign_mi_offset_advances_counter_and_shifts_local_ids() {
         // Two groups; the second must be offset past the first's block.
         let mut item = BatchedProcessedDedupGroups {
             batch_serial: 0,
@@ -577,7 +842,9 @@ mod tests {
         };
         let mut next_mi = 10;
 
-        assign_mi_offsets(&mut next_mi, &mut item).expect("no overflow");
+        for group in &mut item.groups {
+            assign_mi_offset(&mut next_mi, group).expect("no overflow");
+        }
 
         // Counter advanced by 2 + 3 over the starting value of 10.
         assert_eq!(next_mi, 15);
@@ -590,7 +857,7 @@ mod tests {
     }
 
     #[test]
-    fn assign_mi_offsets_errors_on_counter_overflow() {
+    fn assign_mi_offset_errors_on_counter_overflow() {
         // A non-zero starting counter plus a u64::MAX block overflows.
         let mut item = BatchedProcessedDedupGroups {
             batch_serial: 0,
@@ -600,7 +867,7 @@ mod tests {
         };
         let mut next_mi = 1;
 
-        let err = assign_mi_offsets(&mut next_mi, &mut item)
+        let err = assign_mi_offset(&mut next_mi, &mut item.groups[0])
             .expect_err("cumulative MI counter should overflow");
         assert_eq!(err.kind(), std::io::ErrorKind::Other);
         assert!(err.to_string().contains("MoleculeId offset overflow"));

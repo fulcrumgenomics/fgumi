@@ -1100,7 +1100,7 @@ fn copies_sorted_after_their_window_stay_on_their_own() {
     let grouped = dir.path().join("group.bam");
     let log = run_and_capture_logs("group", &input, &grouped, PAIRED);
     assert!(log.contains("Sort the input with this version"), "{log}");
-    assert!(log.contains("sorted after their window: 1"), "{log}");
+    assert!(log.contains("read after their pairs were written: 1"), "{log}");
     let expected = BTreeSet::from([names(&["full"]), names(&["later"]), names(&["half"])]);
     assert_eq!(molecules(&read_bam_output(&grouped).1), expected);
 
@@ -1142,9 +1142,9 @@ fn held_groups_do_not_grow_with_the_contig() {
     let log = run_and_capture_logs("group", &sorted, &grouped, &["--strategy", "paired"]);
     let held: usize = log
         .lines()
-        .find_map(|line| line.split("Most position groups held for half-mapped templates: ").nth(1))
+        .find_map(|line| line.split("Most held for half-mapped templates: ").nth(1))
+        .and_then(|held| held.split(' ').next())
         .expect("the most groups held")
-        .trim()
         .parse()
         .unwrap();
     assert!(held < 100, "{held}");
@@ -1177,4 +1177,233 @@ fn runall_with_cells_matches_separate_commands() {
     args.extend(["-i", p(&unsorted), "-o", p(&fused), "--group::strategy", "adjacency"]);
     run(&args);
     assert_eq!(read_bam_output(&fused).1, read_bam_output(&grouped).1);
+}
+
+/// The number of read bases a CIGAR string such as `3S7M` holds.
+fn read_length(cigar: &str) -> usize {
+    let mut length = 0;
+    let mut count = 0;
+    for c in cigar.chars() {
+        if let Some(digit) = c.to_digit(10) {
+            count = count * 10 + digit as usize;
+        } else {
+            if matches!(c, 'M' | 'I' | 'S' | '=' | 'X') {
+                length += count;
+            }
+            count = 0;
+        }
+    }
+    length
+}
+
+/// The SAM records of a template `name` in read group `A` with the UMI `umi`: R1 at `r1` and R2 at
+/// `r2`, each a contig, 1-based alignment start, CIGAR and whether it is reversed, or unmapped.
+fn template(
+    name: &str,
+    r1: Option<(&str, u32, &str, bool)>,
+    r2: Option<(&str, u32, &str, bool)>,
+    umi: &str,
+) -> String {
+    let mut sam = String::new();
+    for (own, mate, segment) in [(r1, r2, 0x40), (r2, r1, 0x80)] {
+        let mut flags = 0x1 | segment;
+        flags |= if own.is_none() { 0x4 } else { 0 } | if mate.is_none() { 0x8 } else { 0 };
+        flags |= if own.is_some_and(|o| o.3) { 0x10 } else { 0 };
+        flags |= if mate.is_some_and(|m| m.3) { 0x20 } else { 0 };
+        let place = own.or(mate).expect("a mapped read");
+        let mate_place = mate.or(own).expect("a mapped read");
+        let (mapq, cigar) = own.map_or((0, "*"), |o| (60, o.2));
+        let length = read_length(place.2);
+        let (seq, qual) = ("A".repeat(length), "I".repeat(length));
+        write!(
+            sam,
+            "{name}\t{flags}\t{}\t{}\t{mapq}\t{cigar}\t{}\t{}\t0\t{seq}\t{qual}\tRG:Z:A\tRX:Z:{umi}",
+            place.0, place.1, mate_place.0, mate_place.1
+        )
+        .unwrap();
+        if let Some(mate) = mate {
+            write!(sam, "\tMC:Z:{}\tMQ:i:60", mate.2).unwrap();
+        }
+        sam.push('\n');
+    }
+    sam
+}
+
+fn sam_with(templates: &[String]) -> String {
+    HEADER.to_string() + &templates.concat()
+}
+
+/// Half-mapped templates that copy no pair are in one family when their unclipped 5' ends are the
+/// same, whatever their alignment starts, and in two when only their alignment starts are.
+#[rstest]
+fn families_of_half_mapped_templates_are_keyed_by_their_unclipped_end(
+    #[values(PAIRED, ADJACENCY)] args: &[&str],
+    #[values(false, true)] sorted_by_another_tool: bool,
+) {
+    let umi = "AAAA-CCCC";
+    let mut templates = vec![
+        template("a", Some(("chr1", 501, "10M", false)), None, umi),
+        template("b", Some(("chr1", 501, "3S7M", false)), None, umi),
+        template("c", Some(("chr1", 504, "3S7M", false)), None, umi),
+        template("d", Some(("chr1", 601, "10M", true)), None, umi),
+        template("e", Some(("chr1", 604, "3S7M", true)), None, umi),
+    ];
+    let records = if sorted_by_another_tool {
+        let later = Some(("chr1", 20_001, "10M", false));
+        templates
+            .insert(0, template("later", later, Some(("chr1", 20_201, "10M", true)), "GGGG-TTTT"));
+        let dir = TempDir::new().unwrap();
+        let header = HEADER.replace("SO:unsorted", "SO:unsorted\tGO:query\tSS:template-coordinate");
+        let order = ["later", "b", "a", "c", "d", "e"];
+        let by_name: BTreeMap<String, String> = templates
+            .iter()
+            .map(|t| (t.split('\t').next().unwrap().to_string(), t.clone()))
+            .collect();
+        let body: String = order.iter().map(|name| by_name[*name].clone()).collect();
+        let input = dir.path().join("other.sam");
+        fs::write(&input, header + &body).unwrap();
+        let output = dir.path().join("out.bam");
+        run_and_capture_logs("group", &input, &output, args);
+        read_bam_output(&output).1
+    } else {
+        group(&sam_with(&templates), args)
+    };
+    let mi = |name: &str| mi_of_template(&records, name);
+    assert_eq!(mi("a"), mi("c"), "same 5' end, other starts");
+    assert_ne!(mi("a"), mi("b"), "other 5' ends, same start");
+    assert_eq!(mi("d"), mi("e"), "same 5' end of reverse reads");
+
+    if !sorted_by_another_tool {
+        let marked = marked(&dedup(&sam_with(&templates), args));
+        assert_eq!(marked.len(), 2, "{marked:?}");
+        assert!(!marked.contains("b"));
+        assert!(marked.contains("a") != marked.contains("c"));
+        assert!(marked.contains("d") != marked.contains("e"));
+    }
+}
+
+/// Soft-clipped and reverse reads of other lengths join the molecule with their unclipped ends.
+#[rstest]
+fn clipped_reads_of_other_lengths_join_by_their_unclipped_ends(
+    #[values(PAIRED, ADJACENCY)] args: &[&str],
+) {
+    let umi = "AAAA-CCCC";
+    let templates = [
+        template(
+            "full",
+            Some(("chr1", 505, "4S11M", false)),
+            Some(("chr1", 701, "15M", true)),
+            umi,
+        ),
+        template("lower", Some(("chr1", 501, "10M", false)), None, umi),
+        template("upper", None, Some(("chr1", 704, "9M3S", true)), umi),
+    ];
+    let records = group(&sam_with(&templates), args);
+    let base = |name: &str| mi_of_template(&records, name).split('/').next().unwrap().to_string();
+    assert_eq!(base("lower"), base("full"));
+    assert_eq!(base("upper"), base("full"));
+    let marked = marked(&dedup(&sam_with(&templates), args));
+    assert_eq!(marked, names(&["lower", "upper"]));
+}
+
+/// A read soft-clipped by more than the clip allowance is read after its molecule is written, so
+/// it stays on its own, with a warning.
+#[test]
+fn a_clip_beyond_the_allowance_stays_on_its_own() {
+    let umi = "AAAA-CCCC";
+    let templates = [
+        template("full", Some(("chr1", 501, "10M", false)), Some(("chr1", 701, "10M", true)), umi),
+        template("half", Some(("chr1", 1_801, "1300S10M", false)), None, umi),
+    ];
+    let dir = TempDir::new().unwrap();
+    let input = sort_sam(&dir, &sam_with(&templates));
+    let output = dir.path().join("out.bam");
+    let log = run_and_capture_logs("group", &input, &output, PAIRED);
+    assert!(log.contains("soft-clipped more than 1000 bases"), "{log}");
+    let records = read_bam_output(&output).1;
+    assert_ne!(mi_of_template(&records, "half"), mi_of_template(&records, "full"));
+}
+
+/// A half-mapped template that sorts before the pair it copies, many batches before, is still put
+/// into its molecule by `group` and marked by `dedup`, with one thread or four.
+#[test]
+fn a_copy_sorted_well_before_its_pair_is_found() {
+    let umi = "AAAA-CCCC";
+    let mut templates = vec![
+        template("full", Some(("chr1", 601, "10M", true)), Some(("chr1", 801, "10M", false)), umi),
+        template("half", Some(("chr1", 601, "10M", true)), None, umi),
+    ];
+    for i in 0..3_000u32 {
+        let lower = Some(("chr1", 605, "10M", false));
+        let upper = Some(("chr1", 1_000 + i, "10M", true));
+        templates.push(template(&format!("filler{i}"), lower, upper, "GGGG-TTTT"));
+    }
+    let sam = sam_with(&templates);
+    let records = group(&sam, PAIRED);
+    let base = |name: &str| mi_of_template(&records, name).split('/').next().unwrap().to_string();
+    assert_eq!(base("half"), base("full"));
+    let marked = marked(&dedup(&sam, PAIRED));
+    assert!(marked.contains("half"), "{marked:?}");
+    assert!(!marked.contains("full"));
+}
+
+/// Contigs whose indices share their low 16 bits, as the sort key keeps them, do not mix their
+/// molecules.
+#[test]
+fn contigs_beyond_65535_keep_their_molecules_apart() {
+    let mut header = String::from("@HD\tVN:1.6\tSO:unsorted\n");
+    for i in 0..=65_536u32 {
+        writeln!(header, "@SQ\tSN:c{i}\tLN:100000").unwrap();
+    }
+    header.push_str("@RG\tID:A\tSM:s\tLB:l1\n");
+    let mut body = String::new();
+    for (contig, umi) in [("c0", "AAAA-CCCC"), ("c65536", "AAAA-CCCC")] {
+        let (lower, upper) = (Some((contig, 501, "10M", false)), Some((contig, 701, "10M", true)));
+        body.push_str(&template(&format!("full_{contig}"), lower, upper, umi));
+        body.push_str(&template(&format!("half_{contig}"), lower, None, umi));
+    }
+    let records = group(&(header.clone() + &body), PAIRED);
+    let base = |name: &str| mi_of_template(&records, name).split('/').next().unwrap().to_string();
+    assert_eq!(base("half_c0"), base("full_c0"));
+    assert_eq!(base("half_c65536"), base("full_c65536"));
+    assert_ne!(base("full_c0"), base("full_c65536"));
+    assert_eq!(marked(&dedup(&(header + &body), PAIRED)), names(&["half_c0", "half_c65536"]));
+}
+
+/// A copy moved after a later molecule and then an earlier one is still out of place: the input
+/// order is `p1, p1b, far, y, c1`.
+#[cfg(feature = "consensus")]
+#[test]
+fn a_copy_after_a_later_and_then_an_earlier_molecule_is_an_error() {
+    let dir = TempDir::new().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let umi = "AAAA-CCCC";
+    let (lower, upper) = (Some(("chr1", 501, "10M", false)), Some(("chr1", 701, "10M", true)));
+    let templates = [
+        template("p1", lower, upper, umi),
+        template("p1b", lower, upper, umi),
+        template("c1", lower, None, umi),
+        template(
+            "far",
+            Some(("chr1", 5_001, "10M", false)),
+            Some(("chr1", 5_201, "10M", true)),
+            umi,
+        ),
+        template("y", Some(("chr1", 400, "10M", false)), None, "GGGG-TTTT"),
+    ];
+    let grouped = file("grouped.bam");
+    run_command("group", &sort_sam(&dir, &sam_with(&templates)), &grouped, PAIRED);
+    let (header, records) = read_bam_output(&grouped);
+    let rank = |record: &RecordBuf| {
+        ["p1", "p1b", "far", "y", "c1"].iter().position(|name| *name == name_of(record))
+    };
+    let mut moved = records;
+    moved.sort_by_key(|record| rank(record));
+    let input = file("moved.bam");
+    write_records(&input, &header, &moved);
+    for reader in MOLECULE_READERS {
+        let found = read_molecules(reader, &input, &file("out.bam"));
+        let log = found.expect_err("a copy out of place");
+        assert!(log.contains("Run `fgumi sort --order template-coordinate`"), "{reader:?}: {log}");
+    }
 }

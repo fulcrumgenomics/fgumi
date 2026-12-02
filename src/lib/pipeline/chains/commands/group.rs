@@ -22,8 +22,11 @@ use crate::commands::group::{
     create_umi_assigner, should_use_parallel, write_metrics_for_chain,
 };
 use crate::grouper::{ProcessedPositionGroup, RawPositionGroup, build_templates_from_records};
-use crate::half_mapped::window::{GroupEnds, Molecule, closest};
-use crate::half_mapped::{EndReader, attach, is_half_mapped, split_off_placed};
+use crate::half_mapped::window::{Closest, EndIndex, GroupEnds};
+use crate::half_mapped::{
+    EndReader, MappedEnd, StreamKey, attach, is_half_mapped, mapped_end, past, split_off_placed,
+    stream_key,
+};
 use crate::logging::OperationTimer;
 use crate::per_thread_accumulator::PerThreadAccumulator;
 use crate::pipeline::chains::FinalizeHook;
@@ -47,7 +50,6 @@ use crate::template::Template;
 use crate::template_filter::{TemplateFilterConfig, filter_template};
 use fgumi_bam_io::{GroupKey, MemoryEstimate};
 use fgumi_metrics::TemplateFilterCounts;
-use fgumi_raw_bam::RawRecord;
 use fgumi_umi::{IndexThreshold, MoleculeId};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -105,11 +107,9 @@ impl FinalizeHook for GroupFinalizeHook {
             total_filter_counts.merge(&acc.filter_counts);
         }
         let copies = std::mem::take(&mut *copies.lock());
-        for (from, to) in copies.size_changes {
-            if let Some(count) = family_size_counter.get_mut(&from) {
-                *count -= 1;
-            }
-            *family_size_counter.entry(to).or_insert(0) += 1;
+        for (size, change) in copies.size_changes {
+            let count = family_size_counter.entry(size).or_insert(0);
+            *count = count.saturating_add_signed(change);
         }
         family_size_counter.retain(|_, count| *count > 0);
         if copies.joined > 0 {
@@ -119,9 +119,28 @@ impl FinalizeHook for GroupFinalizeHook {
             );
         }
         if copies.late > 0 {
-            info!("Half-mapped templates sorted after their window: {}", copies.late);
+            info!("Half-mapped templates read after their pairs were written: {}", copies.late);
         }
-        info!("Most position groups held for half-mapped templates: {}", copies.max_held);
+        if copies.beyond_reach > 0 {
+            log::warn!(
+                "{} half-mapped templates are soft-clipped more than {CLIP_REACH} bases before \
+                 their alignment start and joined no molecule; any copies among them were \
+                 grouped on their own",
+                copies.beyond_reach
+            );
+        }
+        if copies.written_early > 0 {
+            log::warn!(
+                "{} position groups were written before the input passed their ends, to keep the \
+                 groups held for half-mapped templates within memory",
+                copies.written_early
+            );
+        }
+        info!(
+            "Most held for half-mapped templates: {} position groups, {} MiB",
+            copies.max_held,
+            copies.max_held_bytes.div_ceil(1 << 20)
+        );
 
         let metrics = build_grouping_metrics(&total_filter_counts, &family_size_counter);
 
@@ -344,12 +363,7 @@ impl GroupProcessor {
             a_idx.cmp(&b_idx).then_with(|| a.name().cmp(b.name()))
         });
 
-        let windows = self
-            .realign_contigs
-            .as_ref()
-            .map(|c| crate::realign::window_group::compute_segment_windows(&templates, c))
-            .transpose()
-            .map_err(io::Error::other)?;
+        let windows = self.windows(&templates)?;
 
         let mut family_sizes: AHashMap<usize, u64> = AHashMap::with_capacity(50);
         if !templates.is_empty() {
@@ -376,19 +390,38 @@ impl GroupProcessor {
             acc.record_too_long_to_correct(too_long_to_correct);
         });
 
-        // T1 fused inline-metrics tap: when a downstream consensus
-        // stage in this chain requested `--metrics`, record this
-        // position group's templates into the shared accumulator now,
-        // reusing the already-decoded `Template`s (no second BAM read).
-        // `header`/`library_index` are `Some` exactly when
-        // `consensus_metrics` is (built together in `add_group`), so the
-        // three-way match both drives the tap and unwraps the metrics
-        // header/library index without a separate expect.
+        self.record_inline_metrics(&templates)?;
+
+        Ok(ProcessedPositionGroup {
+            templates,
+            family_sizes,
+            filter_counts,
+            input_record_count,
+            distinct_mi_count,
+            windows,
+        })
+    }
+
+    /// The `--realign-window` windows of the segments of `templates`, if requested.
+    fn windows(
+        &self,
+        templates: &[Template],
+    ) -> io::Result<Option<crate::realign::window_group::SegmentWindows>> {
+        self.realign_contigs
+            .as_ref()
+            .map(|c| crate::realign::window_group::compute_segment_windows(templates, c))
+            .transpose()
+            .map_err(io::Error::other)
+    }
+
+    /// Records a position group's templates for the metrics of a consensus stage downstream in
+    /// this chain, if it asked for them, reusing the decoded templates.
+    fn record_inline_metrics(&self, templates: &[Template]) -> io::Result<()> {
         if let (Some(consensus_metrics), Some(header), Some(library_index)) =
             (&self.consensus_metrics, &self.header, &self.library_index)
         {
             let infos = crate::inline_metrics_collector::coordinate_group_from_processed_position(
-                &templates,
+                templates,
                 header,
                 library_index,
             )
@@ -400,15 +433,47 @@ impl GroupProcessor {
                 })
                 .map_err(io::Error::other)?;
         }
+        Ok(())
+    }
 
-        Ok(ProcessedPositionGroup {
-            templates,
-            family_sizes,
-            filter_counts,
-            input_record_count,
-            distinct_mi_count,
-            windows,
-        })
+    /// Assigns the molecules of half-mapped templates that copy no pair and share an end, and
+    /// records their families. Returns their number of molecule ids.
+    fn assign_copies(
+        &self,
+        templates: &mut [Template],
+        assigner: Option<&dyn crate::assigner::UmiAssigner>,
+    ) -> io::Result<u64> {
+        let built;
+        let assigner = if let Some(assigner) = assigner {
+            assigner
+        } else {
+            built = create_umi_assigner(
+                self.strategy,
+                self.effective_edits,
+                self.index_threshold,
+                self.num_threads,
+                false,
+            );
+            built.as_ref()
+        };
+        assigner.reset();
+        let TemplateFilterConfig { no_umi, min_umi_length, .. } = self.filter_config;
+        let too_long =
+            assign_umi_groups_impl(templates, assigner, self.raw_tag, min_umi_length, no_umi)
+                .map_err(|e| crate::umi::assign_umi_groups_error(&e))?;
+        let mut families: AHashMap<usize, usize> = AHashMap::new();
+        for index in templates.iter().filter_map(|template| template.mi.to_vec_index()) {
+            *families.entry(index).or_insert(0) += 1;
+        }
+        let mut family_sizes: AHashMap<usize, u64> = AHashMap::new();
+        for size in families.into_values() {
+            *family_sizes.entry(size).or_insert(0) += 1;
+        }
+        self.accumulators.with_slot(|acc| {
+            acc.record_group(family_sizes, &TemplateFilterCounts::new());
+            acc.record_too_long_to_correct(too_long);
+        });
+        Ok(templates.iter().filter_map(|t| t.mi.id()).max().map_or(0, |max_id| max_id + 1))
     }
 
     /// Assigns UMI groups among the templates other than the half-mapped ones sorted with a pair
@@ -480,53 +545,62 @@ pub(crate) fn build_group_process_step(
     )
 }
 
-/// How far past its end the alignment start of a half-mapped template's read can be, from soft
-/// clipping, for the template to join the molecule.
+/// How far before its alignment start a half-mapped template's read can be soft-clipped for the
+/// template to join its molecule, or a family of other half-mapped templates.
 const CLIP_REACH: i32 = 1_000;
+
+/// Templates written in one batch, unless one position group has more.
+const BATCH_TEMPLATES: usize = 2_000;
 
 /// The half-mapped templates that `group` put into molecules or left on their own.
 #[derive(Debug, Default)]
 pub(crate) struct CopyCounts {
     /// Put into the molecule of a fully mapped pair.
     pub(crate) joined: u64,
-    /// Sorted after the pairs they may copy were written, so left on their own.
+    /// Read after the pairs they may copy were written, so left on their own.
     pub(crate) late: u64,
-    /// Each family that grew, from one size to the next.
-    pub(crate) size_changes: Vec<(usize, usize)>,
+    /// Soft-clipped more than [`CLIP_REACH`] bases before their alignment start, and in no
+    /// molecule of a fully mapped pair.
+    pub(crate) beyond_reach: u64,
+    /// Position groups written before the input passed their ends, to bound memory.
+    pub(crate) written_early: u64,
+    /// The change in the number of families of each size from joining copies.
+    pub(crate) size_changes: AHashMap<usize, i64>,
     /// The most position groups held at once.
     pub(crate) max_held: usize,
+    /// The most memory held at once, in bytes.
+    pub(crate) max_held_bytes: usize,
 }
 
-/// Where the input is, in template-coordinate order: the first lane of the sort key (contigs and
-/// lower position), and whether the half-mapped templates there have been reached.
-type StreamKey = (u64, bool);
+/// Half-mapped templates are put into families with the others of their end.
+type BucketKey = MappedEnd;
 
-/// The first lane of the template-coordinate sort key of `key`'s position, whose contigs keep
-/// their low 16 bits.
-#[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-fn primary(tid1: i32, tid2: i32, pos: i32) -> u64 {
-    let rank =
-        |tid: i32| if tid == GroupKey::UNKNOWN_REF { 0xFFFF } else { u64::from(tid.max(0) as u16) };
-    rank(tid1) << 48 | rank(tid2) << 32 | u64::from((pos as u32) ^ 0x8000_0000)
+/// Half-mapped templates with one end that joined no molecule, from any group, with the group
+/// each is written in.
+#[derive(Debug, Default)]
+struct Bucket {
+    templates: Vec<Template>,
+    groups: Vec<u64>,
 }
 
-/// Where a group is in the input.
-fn stream_key(key: &GroupKey, copies: bool) -> StreamKey {
-    if key.ref_id1 == GroupKey::UNKNOWN_REF {
-        (u64::MAX, true)
-    } else if copies {
-        (primary(key.ref_id1, key.ref_id1, key.pos1), true)
-    } else {
-        (primary(key.ref_id1, key.ref_id2, key.pos1), false)
-    }
+/// A group of half-mapped templates whose templates are being matched or put into families.
+#[derive(Debug)]
+struct Copies {
+    group: FilteredPositionGroup,
+    /// The templates waiting for the input to pass their end, by index.
+    waiting: Vec<Option<Template>>,
+    /// The templates not yet written in this group or in a molecule.
+    outstanding: usize,
+    done: Vec<Template>,
 }
 
+#[derive(Debug)]
 enum HeldGroup {
     Done(ProcessedPositionGroup),
-    /// Half-mapped templates to be matched once the input has passed their ends.
-    Copies(FilteredPositionGroup),
+    Copies(Copies),
 }
 
+#[derive(Debug)]
 struct Held {
     seq: u64,
     key: GroupKey,
@@ -534,30 +608,55 @@ struct Held {
     /// The group is written once the input is past this.
     release: StreamKey,
     ends: Option<GroupEnds>,
-    joined: bool,
+    /// The size of each family, by [`MoleculeId::to_vec_index`], once a template has joined one.
+    sizes: Option<Box<AHashMap<usize, usize>>>,
+    bytes: usize,
 }
 
 /// Assigns global molecule ids to groups and writes them in order, holding back the groups whose
 /// molecules may yet get a half-mapped template. Such a template sorts by the alignment start of
 /// its mapped read, so the molecules with an end where it is mapped are read before it or shortly
-/// after; it is matched once the input has passed that end, and put into its molecule.
+/// after; it is matched once the input has passed that end, and put into its molecule. One that
+/// joins no molecule is put into a family with the others of its end (library, cell barcode,
+/// contig, unclipped 5' position and strand), whatever their alignment start.
 ///
-/// A group is held until the input is past its molecules' upper end (or only their lower end,
-/// for molecules longer than `max_span` or on two contigs), plus [`CLIP_REACH`].
+/// A group of pairs on one contig is held until the input is past its molecules' upper end, or
+/// only their lower end for molecules longer than `max_span`, plus [`CLIP_REACH`]. Pairs on two
+/// contigs are not held, and so are joined by no half-mapped template. Once the held groups take
+/// more than `max_bytes`, the oldest are written early, and the half-mapped templates that would
+/// have joined them are counted as late.
 pub(crate) struct JoinCopies {
     processor: Arc<GroupProcessor>,
     end_reader: EndReader,
     max_span: i32,
+    max_bytes: usize,
     next_mi: u64,
     next_seq: u64,
     stream: StreamKey,
     held: std::collections::VecDeque<Held>,
-    /// The held groups of half-mapped templates, by when they can be matched.
-    pending: std::collections::BTreeSet<(StreamKey, u64)>,
+    held_bytes: usize,
+    index: EndIndex,
+    /// Half-mapped templates waiting for the input to pass their end: when, their group, and their
+    /// index in it.
+    pending: std::collections::BTreeSet<(StreamKey, u64, usize)>,
+    buckets: AHashMap<BucketKey, Bucket>,
+    /// The buckets of templates read in order, by when no more templates can join them.
+    closing: std::collections::BTreeSet<(StreamKey, u64, BucketKey)>,
+    next_bucket: u64,
+    /// The buckets of templates read after their pairs, as other tools sort them, which are full
+    /// once another end is reached.
+    late_buckets: Vec<BucketKey>,
+    late_end: Option<(i32, i32, bool)>,
+    /// The joinable ends of groups written early, until the input is past them.
+    early: AHashMap<MappedEnd, StreamKey>,
     assigner: Option<Box<dyn crate::assigner::UmiAssigner>>,
     counts: Arc<parking_lot::Mutex<CopyCounts>>,
-    released: Vec<ProcessedPositionGroup>,
+    batch: Vec<ProcessedPositionGroup>,
+    batch_templates: usize,
+    ready: std::collections::VecDeque<BatchedProcessedPositionGroups>,
     max_held: usize,
+    max_held_bytes: usize,
+    finished: bool,
     next_ordinal: u64,
     unpushed: HeldSlot<Unpushed<BatchedProcessedPositionGroups>>,
     limit_bytes: u64,
@@ -567,6 +666,7 @@ impl JoinCopies {
     pub(crate) fn new(
         processor: Arc<GroupProcessor>,
         max_span: u32,
+        max_bytes: u64,
         counts: Arc<parking_lot::Mutex<CopyCounts>>,
         limit_bytes: u64,
     ) -> Self {
@@ -575,14 +675,27 @@ impl JoinCopies {
             assigner: processor.batch_assigner(),
             processor,
             max_span: i32::try_from(max_span).unwrap_or(i32::MAX),
+            max_bytes: usize::try_from(max_bytes).unwrap_or(usize::MAX),
             next_mi: 0,
             next_seq: 0,
             stream: (0, false),
             held: std::collections::VecDeque::new(),
+            held_bytes: 0,
+            index: EndIndex::default(),
             pending: std::collections::BTreeSet::new(),
+            buckets: AHashMap::new(),
+            closing: std::collections::BTreeSet::new(),
+            next_bucket: 0,
+            late_buckets: Vec::new(),
+            late_end: None,
+            early: AHashMap::new(),
             counts,
-            released: Vec::new(),
+            batch: Vec::new(),
+            batch_templates: 0,
+            ready: std::collections::VecDeque::new(),
             max_held: 0,
+            max_held_bytes: 0,
+            finished: false,
             next_ordinal: 0,
             unpushed: HeldSlot::new(),
             limit_bytes,
@@ -596,12 +709,15 @@ impl JoinCopies {
                 PendingPositionGroup::HalfMapped(group) => self.add_copies(group)?,
             }
             self.resolve(false)?;
-            self.release();
+            self.close_buckets(false)?;
+            self.release()?;
         }
+        self.seal_batch();
         Ok(())
     }
 
     fn add_pairs(&mut self, key: GroupKey, mut group: ProcessedPositionGroup) -> io::Result<()> {
+        self.close_late_buckets()?;
         assign_mi_offset(&mut self.next_mi, &mut group)?;
         self.stream = self.stream.max(stream_key(&key, false));
         let seq = self.next_seq;
@@ -609,46 +725,85 @@ impl JoinCopies {
         let upper = intra && key.pos2.saturating_sub(key.pos1) <= self.max_span;
         let (ends, release) = if intra && !group.templates.is_empty() {
             let end = if upper { key.pos2 } else { key.pos1 };
-            let release = (primary(key.ref_id1, key.ref_id1, end.saturating_add(CLIP_REACH)), true);
-            (Some(GroupEnds::new(key, upper)), release)
+            let ends = GroupEnds::new(key, upper);
+            for end in ends.joinable() {
+                self.index.insert(end, seq);
+            }
+            (Some(ends), past(key.ref_id1, end, CLIP_REACH))
         } else {
             (None, (0, false))
         };
-        self.push(Held { seq, key, group: HeldGroup::Done(group), release, ends, joined: false });
+        let bytes = group.estimate_heap_size();
+        let held = HeldGroup::Done(group);
+        self.push(Held { seq, key, group: held, release, ends, sizes: None, bytes });
         Ok(())
     }
 
-    fn add_copies(&mut self, group: FilteredPositionGroup) -> io::Result<()> {
-        let at = stream_key(&group.key, true);
+    fn add_copies(&mut self, mut group: FilteredPositionGroup) -> io::Result<()> {
         let key = group.key;
-        if at < self.stream {
+        let at = stream_key(&key, true);
+        let late = at < self.stream;
+        if late {
             self.note_late(&group);
-            let group = self.alone(group)?;
-            let held = HeldGroup::Done(group);
-            let release = (0, false);
-            let seq = self.next_seq;
-            self.push(Held { seq, key, group: held, release, ends: None, joined: false });
-            return Ok(());
+        } else {
+            self.close_late_buckets()?;
+            self.stream = at;
         }
-        self.stream = at;
-        let last_end = group
-            .templates
-            .iter()
-            .filter_map(|template| self.end_reader.read_half(template, 0, &key))
-            .map(|half| half.pos())
-            .fold(key.pos1, i32::max);
-        let resolve = (primary(key.ref_id1, key.ref_id1, last_end), true);
         let seq = self.next_seq;
-        self.pending.insert((resolve, seq));
-        let held = HeldGroup::Copies(group);
-        self.push(Held { seq, key, group: held, release: (0, false), ends: None, joined: false });
+        let templates = std::mem::take(&mut group.templates);
+        let mut waiting = Vec::with_capacity(templates.len());
+        let mut alone = Bucket::default();
+        let mut buckets = Vec::new();
+        for template in templates {
+            let end = is_half_mapped(&template).then(|| mapped_end(&template, &key)).flatten();
+            match end {
+                None => {
+                    alone.templates.push(template);
+                    alone.groups.push(seq);
+                }
+                Some(((lane0, lane1, contig, pos, reverse), _)) if late => {
+                    let end = (contig, pos, reverse);
+                    if self.late_end.is_some_and(|known| known != end) {
+                        self.close_late_buckets()?;
+                    }
+                    self.late_end = Some(end);
+                    buckets.push(((lane0, lane1, contig, pos, reverse), template));
+                }
+                Some(((.., contig, pos, _), start)) => {
+                    self.pending.insert((past(contig, pos.max(start), 0), seq, waiting.len()));
+                    waiting.push(Some(template));
+                }
+            }
+        }
+        let outstanding = waiting.len() + alone.templates.len() + buckets.len();
+        let bytes = 0;
+        let copies = Copies { group, waiting, outstanding, done: Vec::new() };
+        let held = HeldGroup::Copies(copies);
+        let release = (0, false);
+        self.push(Held { seq, key, group: held, release, ends: None, sizes: None, bytes });
+        for (bucket, template) in buckets {
+            if !self.buckets.contains_key(&bucket) {
+                self.late_buckets.push(bucket);
+            }
+            self.add_to_bucket(bucket, None, template, seq);
+        }
+        self.assign_bucket(alone)?;
+        self.finish_if_done(seq)?;
         Ok(())
     }
 
     fn push(&mut self, held: Held) {
         self.next_seq += 1;
+        self.held_bytes += held.bytes;
         self.held.push_back(held);
         self.max_held = self.max_held.max(self.held.len());
+        self.max_held_bytes = self.max_held_bytes.max(self.held_bytes);
+    }
+
+    /// The index in `held` of the group numbered `seq`.
+    fn position(&self, seq: u64) -> usize {
+        let first = self.held.front().map_or(seq, |held| held.seq);
+        usize::try_from(seq - first).expect("a held group")
     }
 
     fn note_late(&mut self, group: &FilteredPositionGroup) {
@@ -664,63 +819,177 @@ impl JoinCopies {
         counts.late += late as u64;
     }
 
-    /// Matches the held half-mapped templates whose ends the input has passed, or all of them at
-    /// the end of the input.
+    /// Matches the half-mapped templates whose ends the input has passed, or all of them at the
+    /// end of the input.
     fn resolve(&mut self, all: bool) -> io::Result<()> {
-        while let Some(&(at, seq)) = self.pending.first() {
-            if !all && self.stream < at {
+        while let Some(&(at, seq, index)) = self.pending.first() {
+            if !all && self.stream <= at {
                 break;
             }
             self.pending.pop_first();
-            let first = self.held.front().map_or(seq, |held| held.seq);
-            let index = usize::try_from(seq - first).expect("a held group");
-            let placeholder = HeldGroup::Copies(empty_group(self.held[index].key));
-            let HeldGroup::Copies(mut group) =
-                std::mem::replace(&mut self.held[index].group, placeholder)
-            else {
-                unreachable!("a held group of half-mapped templates");
-            };
-            let key = group.key;
-            let templates = std::mem::take(&mut group.templates);
-            for template in templates {
-                let reader = self.end_reader;
-                let found = reader.read_half(&template, 0, &key).and_then(|half| {
-                    let groups = self.held.iter_mut().enumerate().filter_map(|(at, held)| {
-                        let HeldGroup::Done(group) = &held.group else { return None };
-                        Some((at, held.ends.as_mut()?, group.templates.as_slice()))
-                    });
-                    closest(groups, &half, reader, self.processor.effective_edits)
-                });
-                match found {
-                    Some((at, molecule)) => self.join(template, at, molecule),
-                    None => group.templates.push(template),
-                }
-            }
-            self.held[index].group = HeldGroup::Done(self.alone(group)?);
+            self.resolve_one(seq, index)?;
         }
         Ok(())
     }
 
-    /// Assigns the molecules of half-mapped templates that copy no pair.
-    fn alone(&mut self, group: FilteredPositionGroup) -> io::Result<ProcessedPositionGroup> {
-        let assigner = self.assigner.as_deref();
-        let mut group = self.processor.process(group, assigner, self.end_reader)?;
-        assign_mi_offset(&mut self.next_mi, &mut group)?;
-        Ok(group)
+    fn resolve_one(&mut self, seq: u64, index: usize) -> io::Result<()> {
+        let position = self.position(seq);
+        let key = self.held[position].key;
+        let HeldGroup::Copies(copies) = &mut self.held[position].group else {
+            unreachable!("a held group of half-mapped templates");
+        };
+        let template = copies.waiting[index].take().expect("a waiting template");
+        let Some((end, start)) = mapped_end(&template, &key) else {
+            unreachable!("waiting templates have a mapped end");
+        };
+        let reader = self.end_reader;
+        let mut found = Closest::default();
+        if let Some(half) = reader.read_half(&template, &key) {
+            let first = self.held.front().map_or(0, |held| held.seq);
+            let edits = self.processor.effective_edits;
+            for seq in self.index.get(&end) {
+                let at = usize::try_from(seq - first).expect("a held group");
+                let held = &mut self.held[at];
+                let (HeldGroup::Done(group), Some(ends)) = (&held.group, held.ends.as_mut()) else {
+                    continue;
+                };
+                ends.offer(&half, &group.templates, reader, edits, at, &mut found);
+            }
+        }
+        let found = found.get();
+        if let Some((at, molecule)) = found {
+            self.join(template, at, molecule);
+            let HeldGroup::Copies(copies) = &mut self.held[position].group else {
+                unreachable!("a held group of half-mapped templates");
+            };
+            copies.outstanding -= 1;
+            return self.finish_if_done(seq);
+        }
+        let (.., contig, pos, reverse) = end;
+        if self.early.contains_key(&end) {
+            self.counts.lock().late += 1;
+        } else if !reverse && start.saturating_sub(pos) > CLIP_REACH {
+            self.counts.lock().beyond_reach += 1;
+        }
+        let close = past(contig, pos, CLIP_REACH);
+        self.add_to_bucket(end, Some(close), template, seq);
+        Ok(())
+    }
+
+    fn add_to_bucket(
+        &mut self,
+        key: BucketKey,
+        close: Option<StreamKey>,
+        template: Template,
+        seq: u64,
+    ) {
+        let bucket = self.buckets.entry(key).or_insert_with(|| {
+            if let Some(close) = close {
+                self.closing.insert((close, self.next_bucket, key));
+                self.next_bucket += 1;
+            }
+            Bucket::default()
+        });
+        bucket.templates.push(template);
+        bucket.groups.push(seq);
+    }
+
+    /// Puts the half-mapped templates of the buckets no more templates can join into families.
+    fn close_buckets(&mut self, all: bool) -> io::Result<()> {
+        while let Some(&(close, _, key)) = self.closing.first() {
+            if !all && self.stream <= close {
+                break;
+            }
+            self.closing.pop_first();
+            let bucket = self.buckets.remove(&key).expect("a bucket being closed");
+            self.assign_bucket(bucket)?;
+        }
+        Ok(())
+    }
+
+    fn close_late_buckets(&mut self) -> io::Result<()> {
+        self.late_end = None;
+        for key in std::mem::take(&mut self.late_buckets) {
+            if let Some(bucket) = self.buckets.remove(&key) {
+                self.assign_bucket(bucket)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Assigns the molecules of a bucket's templates and hands each back to its group.
+    fn assign_bucket(&mut self, bucket: Bucket) -> io::Result<()> {
+        let Bucket { mut templates, groups } = bucket;
+        if templates.is_empty() {
+            return Ok(());
+        }
+        let count = self.processor.assign_copies(&mut templates, self.assigner.as_deref())?;
+        let base = self.next_mi;
+        self.next_mi = base.checked_add(count).ok_or_else(|| {
+            io::Error::other("MoleculeId offset overflow: cumulative MI counter exceeded u64::MAX")
+        })?;
+        let mut finished = Vec::new();
+        for (mut template, seq) in templates.into_iter().zip(groups) {
+            template.mi = template.mi.with_offset(base);
+            let position = self.position(seq);
+            let HeldGroup::Copies(copies) = &mut self.held[position].group else {
+                unreachable!("a held group of half-mapped templates");
+            };
+            copies.done.push(template);
+            copies.outstanding -= 1;
+            if copies.outstanding == 0 {
+                finished.push(seq);
+            }
+        }
+        for seq in finished {
+            self.finish_if_done(seq)?;
+        }
+        Ok(())
+    }
+
+    /// Turns a held group of half-mapped templates whose templates have all been placed into a
+    /// group to write.
+    fn finish_if_done(&mut self, seq: u64) -> io::Result<()> {
+        let position = self.position(seq);
+        let held = &mut self.held[position];
+        let HeldGroup::Copies(copies) = &mut held.group else { return Ok(()) };
+        if copies.outstanding > 0 {
+            return Ok(());
+        }
+        let mut templates = std::mem::take(&mut copies.done);
+        templates.sort_by(|a, b| {
+            a.mi.to_vec_index().cmp(&b.mi.to_vec_index()).then_with(|| a.name().cmp(b.name()))
+        });
+        let FilteredPositionGroup { filter_counts, input_record_count, .. } =
+            std::mem::replace(&mut copies.group, empty_group(held.key));
+        self.processor.accumulators.with_slot(|acc| {
+            acc.record_group(AHashMap::new(), &filter_counts);
+        });
+        self.processor.record_inline_metrics(&templates)?;
+        let windows = self.processor.windows(&templates)?;
+        let group = ProcessedPositionGroup {
+            templates,
+            family_sizes: AHashMap::new(),
+            filter_counts,
+            input_record_count,
+            distinct_mi_count: 0,
+            windows,
+        };
+        let bytes = group.estimate_heap_size();
+        held.bytes = bytes;
+        held.group = HeldGroup::Done(group);
+        self.held_bytes += bytes;
+        self.max_held_bytes = self.max_held_bytes.max(self.held_bytes);
+        Ok(())
     }
 
     /// Puts `template` into `molecule`, with its molecule id and template coordinate.
-    fn join(&mut self, mut template: Template, at: usize, molecule: Molecule) {
+    fn join(&mut self, mut template: Template, at: usize, molecule: MoleculeId) {
         let held = &mut self.held[at];
         let HeldGroup::Done(group) = &mut held.group else {
             unreachable!("molecules are in groups of pairs");
         };
-        let is_r2 = template.r1().is_none_or(RawRecord::is_unmapped);
-        template.mi = match (self.processor.strategy, is_r2 == molecule.second) {
-            (Strategy::Paired, true) => MoleculeId::PairedA(molecule.id),
-            (Strategy::Paired, false) => MoleculeId::PairedB(molecule.id),
-            _ => MoleculeId::Single(molecule.id),
-        };
+        template.mi = molecule;
         let key = held.key;
         let tc = [
             key.ref_id1,
@@ -735,62 +1004,129 @@ impl JoinCopies {
             fgumi_raw_bam::remove_tag(record, SamTag::TC);
             fgumi_raw_bam::append_i32_array_tag(record, SamTag::TC, &tc);
         }
-        let family = template.mi.to_vec_index();
-        let size = group.templates.iter().filter(|known| known.mi.to_vec_index() == family).count();
+        let sizes = held.sizes.get_or_insert_with(|| {
+            let mut sizes = AHashMap::new();
+            for index in group.templates.iter().filter_map(|t| t.mi.to_vec_index()) {
+                *sizes.entry(index).or_insert(0) += 1;
+            }
+            Box::new(sizes)
+        });
+        let size = sizes.entry(molecule.to_vec_index().unwrap_or(0)).or_insert(0);
         let mut counts = self.counts.lock();
         counts.joined += 1;
-        counts.size_changes.push((size, size + 1));
+        if *size > 0 {
+            *counts.size_changes.entry(*size).or_insert(0) -= 1;
+            *counts.size_changes.entry(*size + 1).or_insert(0) += 1;
+        }
+        *size += 1;
         drop(counts);
-        group.templates.push(template);
-        held.joined = true;
+        let bytes = template.estimate_heap_size();
+        held.bytes += bytes;
+        self.held_bytes += bytes;
+        self.max_held_bytes = self.max_held_bytes.max(self.held_bytes);
+        let family = template.mi.to_vec_index();
+        let at = (group.templates).partition_point(|known| {
+            (known.mi.to_vec_index(), known.name()) <= (family, template.name())
+        });
+        group.templates.insert(at, template);
     }
 
-    /// Writes the groups at the front that can no longer get a half-mapped template.
-    fn release(&mut self) {
+    /// Writes the groups at the front that can no longer get a half-mapped template, and the
+    /// oldest groups while the held groups take more than `max_bytes`.
+    fn release(&mut self) -> io::Result<()> {
         while let Some(front) = self.held.front() {
-            let ready = match &front.group {
-                HeldGroup::Done(_) => front.release < self.stream,
-                HeldGroup::Copies(_) => false,
-            };
-            if !ready {
+            let ready = matches!(front.group, HeldGroup::Done(_)) && front.release < self.stream;
+            if ready {
+                self.release_front();
+            } else if self.held_bytes > self.max_bytes {
+                self.release_early()?;
+            } else {
                 break;
             }
-            self.release_front();
         }
+        Ok(())
+    }
+
+    /// Writes the oldest group before the input has passed its ends.
+    fn release_early(&mut self) -> io::Result<()> {
+        let Some(front) = self.held.front() else { return Ok(()) };
+        let seq = front.seq;
+        if let HeldGroup::Copies(_) = front.group {
+            let waiting: Vec<_> = self.pending.iter().filter(|e| e.1 == seq).copied().collect();
+            for entry in waiting {
+                self.pending.remove(&entry);
+                self.resolve_one(seq, entry.2)?;
+            }
+            let buckets: Vec<_> = (self.closing.iter())
+                .filter(|(_, _, key)| self.buckets[key].groups.contains(&seq))
+                .copied()
+                .collect();
+            for entry in buckets {
+                self.closing.remove(&entry);
+                let bucket = self.buckets.remove(&entry.2).expect("a bucket being closed");
+                self.assign_bucket(bucket)?;
+            }
+            self.close_late_buckets()?;
+        }
+        let front = self.held.front().expect("a held group");
+        if front.ends.is_some() {
+            let ends: Vec<_> = front.ends.iter().flat_map(GroupEnds::joinable).collect();
+            for end in ends {
+                self.early.insert(end, front.release);
+            }
+            self.counts.lock().written_early += 1;
+        }
+        self.release_front();
+        if self.early.len() > 1 << 16 {
+            let stream = self.stream;
+            self.early.retain(|_, release| *release >= stream);
+        }
+        Ok(())
     }
 
     fn release_front(&mut self) {
         let Some(held) = self.held.pop_front() else { return };
-        let HeldGroup::Done(mut group) = held.group else {
+        let HeldGroup::Done(group) = held.group else {
             unreachable!("half-mapped templates are matched before they are written");
         };
-        if held.joined {
-            group.templates.sort_by(|a, b| {
-                a.mi.to_vec_index().cmp(&b.mi.to_vec_index()).then_with(|| a.name().cmp(b.name()))
-            });
+        if let Some(ends) = &held.ends {
+            for end in ends.joinable() {
+                self.index.remove(&end, held.seq);
+            }
         }
-        self.released.push(group);
+        self.held_bytes -= held.bytes;
+        self.batch_templates += group.templates.len();
+        self.batch.push(group);
+        if self.batch_templates >= BATCH_TEMPLATES {
+            self.seal_batch();
+        }
+    }
+
+    /// Makes the groups written so far a batch.
+    fn seal_batch(&mut self) {
+        if self.batch.is_empty() {
+            return;
+        }
+        let groups = std::mem::replace(&mut self.batch, Vec::with_capacity(BATCH_TEMPLATES / 4));
+        self.batch_templates = 0;
+        let ordinal = self.next_ordinal;
+        self.next_ordinal += 1;
+        self.ready.push_back(BatchedProcessedPositionGroups::new(ordinal, groups));
     }
 
     fn finish(&mut self) -> io::Result<()> {
         self.stream = (u64::MAX, true);
         self.resolve(true)?;
+        self.close_buckets(true)?;
+        self.close_late_buckets()?;
         while !self.held.is_empty() {
             self.release_front();
         }
+        self.seal_batch();
         let mut counts = self.counts.lock();
         counts.max_held = counts.max_held.max(self.max_held);
+        counts.max_held_bytes = counts.max_held_bytes.max(self.max_held_bytes);
         Ok(())
-    }
-
-    fn take_released(&mut self) -> Option<BatchedProcessedPositionGroups> {
-        if self.released.is_empty() {
-            return None;
-        }
-        let groups = std::mem::take(&mut self.released);
-        let ordinal = self.next_ordinal;
-        self.next_ordinal += 1;
-        Some(BatchedProcessedPositionGroups::new(ordinal, groups))
     }
 }
 
@@ -827,17 +1163,22 @@ impl Step for JoinCopies {
             self.unpushed.put(again);
             return Ok(StepOutcome::Contention);
         }
-        if let Some(item) = ctx.input.pop() {
-            self.add_batch(item)?;
-        } else if ctx.input.is_drained() {
-            self.finish()?;
-            if self.released.is_empty() {
-                return Ok(StepOutcome::Finished);
+        if self.ready.is_empty() {
+            if let Some(item) = ctx.input.pop() {
+                self.add_batch(item)?;
+            } else if ctx.input.is_drained() {
+                if !self.finished {
+                    self.finish()?;
+                    self.finished = true;
+                }
+                if self.ready.is_empty() {
+                    return Ok(StepOutcome::Finished);
+                }
+            } else {
+                return Ok(StepOutcome::NoProgress);
             }
-        } else {
-            return Ok(StepOutcome::NoProgress);
         }
-        if let Some(batch) = self.take_released()
+        if let Some(batch) = self.ready.pop_front()
             && let Err(unpushed) = ctx.outputs.push(batch)
         {
             self.unpushed.put(unpushed);
