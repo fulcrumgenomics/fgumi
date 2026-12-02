@@ -213,15 +213,16 @@
 //! look each one up, in O(u * N(m, k)) time, when `--index-threshold` is numeric and a cost
 //! gate says it is cheaper (see `NeighbourHash::chooses`): at one mismatch only in place of
 //! the N-gram index, once the index's expected candidates per UMI outweigh the
-//! enumeration; at two or more, for Edit once `N(m, k)` is a small enough fraction of `u`,
+//! enumeration or once the discovery is large enough to run on an attached pool; at two or more, for Edit once `N(m, k)` is a small enough fraction of `u`,
 //! and for Adjacency once its count-gated scan would visit enough more pairs than
 //! neighbour-hash makes probes; for both, only while the pool is not so dense that its
 //! edges swamp the enumeration (the density guard). It yields the same molecule ids as the
-//! other paths.
+//! other paths. The Paired assigner enumerates too, when its keys make the reverse-aware
+//! match a Hamming relation on their bases (see "Neighbour-hash discovery" on
+//! [`PairedUmiAssigner`]).
 //!
 //! **Multi-threading**: edge discovery is single-threaded unless a shared [`AssignerPool`] is
-//! attached (see "Parallel discovery" on [`SimpleErrorUmiAssigner`] and
-//! [`AdjacencyUmiAssigner`]).
+//! attached (see "Parallel discovery" on [`Strategy::new_assigner_with_pool`]).
 //!
 //! ## Choosing a Strategy
 //!
@@ -559,7 +560,7 @@ impl NeighbourHash {
 /// with the pipeline's threads.
 pub(crate) const PAR_MIN_PROBES: u64 = 1 << 18;
 
-/// When an edit or adjacency assigner runs its neighbour-hash discovery on the attached
+/// When an edit, adjacency or paired assigner runs its neighbour-hash discovery on the attached
 /// [`AssignerPool`] rather than on the calling thread.
 ///
 /// Every policy yields identical molecule ids; only speed changes. Without a pool, with at most
@@ -594,7 +595,7 @@ impl ParallelDiscovery {
     }
 }
 
-/// Where an edit or adjacency assigner runs its neighbour-hash discovery: the shared pool it
+/// Where an edit, adjacency or paired assigner runs its neighbour-hash discovery: the shared pool it
 /// holds (if any) and the [`ParallelDiscovery`] policy that routes discoveries to it.
 #[derive(Clone, Debug, Default)]
 struct DiscoveryRouting {
@@ -1090,8 +1091,7 @@ pub(crate) mod neighbour_form_probe {
         FORMS.with(|forms| forms.replace((0, 0)))
     }
 }
-
-/// Counts the neighbour-hash discoveries the edit and adjacency assigners run on the shared
+/// Counts the neighbour-hash discoveries the edit, adjacency and paired assigners run on the shared
 /// [`AssignerPool`], so tests can tell a pooled discovery from a sequential one: both produce
 /// the same molecule ids, so the output alone cannot. Per thread (recorded on the thread that
 /// called `assign`, not on a pool worker), and compiled only for tests.
@@ -3144,7 +3144,9 @@ impl AdjacencyUmiAssigner {
     ///   not have to rebuild the vector to drop it.
     /// * `matcher` - Function that returns true if two UMIs should be considered adjacent
     /// * `neighbours` - When given, every node's matching nodes: `neighbours[i]` must be
-    ///   exactly `{j != i : matcher(umi_counts[i], umi_counts[j])}`, ascending. Each BFS step
+    ///   `{j != i : matcher(umi_counts[i], umi_counts[j])}`, ascending, restricted to any range
+    ///   that contains every `j` the count gate admits from `i` (`scan_start(count_i / 2 + 1)`
+    ///   onwards, or all of them). Each BFS step
     ///   then takes its children from that list (filtered by `!assigned` and the count gate)
     ///   instead of the index or the scan, and no index is built. The children are the scan's,
     ///   in the scan's order: every node the count gate admits sits at or after the scan's
@@ -3492,7 +3494,9 @@ impl UmiAssigner for AdjacencyUmiAssigner {
 /// [`NeighbourHash::Auto`] the cost gate picks neighbour-hash at one or more mismatches when it
 /// probes fewer than the scan's pairs (`PairedUmiAssigner::uses_neighbour_hash`); with a shared
 /// [`AssignerPool`] attached ([`Self::with_pool`]), a large discovery runs on that pool (see
-/// [`Strategy::new_assigner_with_pool`]). Molecule ids are identical on every path.
+/// [`Strategy::new_assigner_with_pool`]). A pool that keeps the scan builds the scan's
+/// candidate lists on the attached pool when it is large enough
+/// (`PairedUmiAssigner::scan_lists_on_pool`). Molecule ids are identical on every path.
 ///
 /// # Case sensitivity
 ///
@@ -3794,6 +3798,56 @@ impl PairedUmiAssigner {
         }
         let (forward, reverse) = self.neighbour_hash_encodings(umi_counts)?;
         Some(self.neighbour_lists(&forward, reverse.as_deref()))
+    }
+
+    /// The reverse-aware scan's candidate lists, computed on the attached pool, for a pool whose
+    /// forms neighbour-hash cannot take (asymmetric halves, a pair over 32 bases, mixed or
+    /// non-blocking prefixes) or whose gate kept the scan; `None` to scan on the calling thread.
+    ///
+    /// `lists[i]` is every `j != i` in `[scan_start(count_i / 2 + 1), U)` with
+    /// `matches_paired(key_i, key_j)`, ascending: exactly the nodes the sequential scan tests
+    /// from parent `i`, so with `build_adjacency_graph`'s `!assigned` and count filters each BFS
+    /// step takes the scan's children in the scan's order. Nodes before the scan's start fail
+    /// the count filter anyway, so leaving them out changes nothing. Every list is built whether
+    /// or not its node is dequeued; the scan's `!assigned` short-cut is lost, which the pool
+    /// pays for.
+    ///
+    /// Runs under [`ParallelDiscovery::Auto`] when the scan visits at least [`PAR_MIN_PROBES`]
+    /// pairs ([`scan_pairs_from_index`]), always under `Always`, never under `Never`, and only
+    /// when a pool of two or more threads is attached and builds.
+    fn scan_lists_on_pool(
+        &self,
+        umi_counts: &[(Umi, usize, Option<usize>)],
+        count_index: &[(usize, usize)],
+    ) -> Option<Vec<Vec<usize>>> {
+        use rayon::prelude::*;
+        let n = umi_counts.len();
+        let routes = match self.adjacency.discovery.policy {
+            ParallelDiscovery::Auto => {
+                scan_pairs_from_index(count_index, n) >= u128::from(PAR_MIN_PROBES)
+            }
+            ParallelDiscovery::Always => true,
+            ParallelDiscovery::Never => false,
+        };
+        if !routes {
+            return None;
+        }
+        let pool = self.adjacency.discovery.pool.as_ref()?.get()?;
+        // On the calling thread: the probe is per thread.
+        #[cfg(test)]
+        parallel_probe::record();
+        Some(pool.install(|| {
+            (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    let (parent, count, _) = &umi_counts[i];
+                    let from = scan_start(count_index, n, count / 2 + 1);
+                    (from..n)
+                        .filter(|&j| j != i && self.matches_paired(parent, &umi_counts[j].0))
+                        .collect()
+                })
+                .collect()
+        }))
     }
 
     /// Get the prefix for lower-ordered reads in a pair
@@ -4193,7 +4247,9 @@ impl UmiAssigner for PairedUmiAssigner {
         // else the reverse-aware scan. Either gives every BFS step the same children in the
         // same order, so only speed changes.
         let count_index = count_index(umi_counts.iter().map(|&(_, count, _)| count));
-        let neighbours = self.neighbour_hash_lists(&umi_counts, &count_index);
+        let neighbours = self
+            .neighbour_hash_lists(&umi_counts, &count_index)
+            .or_else(|| self.scan_lists_on_pool(&umi_counts, &count_index));
 
         // Build adjacency graph using the shared helper with our paired matcher
         let (nodes, roots) = self.adjacency.build_adjacency_graph(
@@ -4243,8 +4299,8 @@ impl UmiAssigner for PairedUmiAssigner {
         }
 
         // Build result Vec indexed by input position. Each distinct invalid (non-encodable) UMI
-        // gets its own molecule (see `assign_with_invalid_fallback`), matching the parallel
-        // paired assigner. An unencodable UMI has no valid strand, so it is a plain `Single`.
+        // gets its own molecule (see `assign_with_invalid_fallback`), as in the edit and
+        // adjacency assigners. An unencodable UMI has no valid strand, so it is a plain `Single`.
         Ok(assign_with_invalid_fallback(
             upper_umis,
             |_, umi| umi_to_id.get(umi).copied(),
@@ -4838,8 +4894,9 @@ mod tests {
     /// no pool or a 2-thread pool every discovery is sent to) gives exactly the ids of its
     /// reverse-aware scan ([`NeighbourHash::Never`]), `Vec` for `Vec`, strands included. The
     /// `*_takes_scan` pools are ones whose forms do not make `matches_paired` a Hamming
-    /// relation on 2-bit encodings, so neighbour-hash must not run on them; it runs once on
-    /// every other pool, on the pool exactly when one is attached.
+    /// relation on 2-bit encodings, so neighbour-hash must not run on them (their reverse-aware
+    /// scan runs instead); it runs once on every other pool. On every pool, one discovery runs
+    /// on the pool exactly when one is attached.
     ///
     /// `palindrome` also pins why the reverse cross discovery may skip distance 0: a form's
     /// reverse equals another canonical form only when the two are the same form (here
@@ -4877,12 +4934,47 @@ mod tests {
             .assign(&umis)
             .expect("assign should succeed");
         assert_eq!(neighbour_hash_probe::take(), usize::from(expect_nh), "neighbour-hash runs");
-        assert_eq!(
-            parallel_probe::take(),
-            usize::from(expect_nh && pool.is_some()),
-            "parallel discoveries"
-        );
+        // A pool neighbour-hash cannot take runs the reverse-aware scan, on the pool when one
+        // is attached; either way one discovery runs on the pool exactly when one is attached.
+        assert_eq!(parallel_probe::take(), usize::from(pool.is_some()), "parallel discoveries");
         assert_eq!(ids, expected, "neighbour-hash must not change molecule ids");
+    }
+
+    /// Under [`ParallelDiscovery::Auto`], the reverse-aware scan's candidate lists are built on
+    /// the attached pool exactly when the scan would visit at least [`PAR_MIN_PROBES`] pairs.
+    /// `distinct` singleton forms (every count 1, so every parent scans all `U` nodes) visit
+    /// `U^2` pairs: 511 forms fall one row short of `2^18`, 512 reach it. Neighbour-hash is
+    /// off so the scan always runs; the ids equal the calling-thread scan's either way.
+    #[rstest]
+    #[case::below_threshold(511, 0)]
+    #[case::at_threshold(512, 1)]
+    fn test_paired_scan_lists_on_pool_auto_threshold(
+        #[case] distinct: usize,
+        #[case] pooled: usize,
+    ) {
+        // Halves start with `A` and `T`, so no form is another's swapped spelling and every
+        // form stays distinct; the other bases spell the form's index in base 4.
+        let umis: Vec<Umi> = (0..distinct)
+            .map(|i| {
+                let digits: String =
+                    (0..10).map(|d| ['A', 'C', 'G', 'T'][(i >> (2 * d)) & 3]).collect();
+                format!("A{}-T{}", &digits[..5], &digits[5..])
+            })
+            .collect();
+        assert_eq!(scan_pairs(&vec![1; distinct]) >= u128::from(PAR_MIN_PROBES), pooled == 1);
+        let expected = PairedUmiAssigner::new(1)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .assign(&umis)
+            .expect("assign should succeed");
+        parallel_probe::take();
+        let ids = PairedUmiAssigner::new(1)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .with_parallel_discovery(ParallelDiscovery::Auto)
+            .with_pool(AssignerPool::new(2))
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(parallel_probe::take(), pooled, "pooled scans");
+        assert_eq!(ids, expected);
     }
 
     /// At zero mismatches neighbour-hash finds no edges, forward or reverse, and the scan
@@ -5633,22 +5725,22 @@ mod tests {
                 "aa:AAAT-bb:CCCC", "aa:AAAT-bb:CCCC", "aa:AATT-bb:CCCC", "bb:CCCC-aa:AATT",
             ]), 1)]
         #[case::paired_prefixed_invalid_umis(Strategy::Paired, 1, umi_vec(&["aa:ACGT-bb:TTTT", "aa:ACGN-bb:TTTT", "bb:TTTT-aa:ACGN"]), 0)]
-        #[case::paired_prefixed_asymmetric_halves(Strategy::Paired, 1, umi_vec(&["aa:AC-bb:GTA", "bb:GTA-aa:AC", "aa:ACG-bb:TA"]), 0)]
+        #[case::paired_prefixed_asymmetric_halves(Strategy::Paired, 1, umi_vec(&["aa:AC-bb:GTA", "bb:GTA-aa:AC", "aa:ACG-bb:TA"]), 1)]
         #[case::paired_prefixed_mixed_case(Strategy::Paired, 1, umi_vec(&["aa:acgt-bb:TTTT", "bb:tttt-aa:ACGT"]), 0)]
         // One-character prefixes at two edits: A:CCCC-B:AAAA is two mismatches (the prefixes)
         // from the reverse of A:AAAA-B:CCCC, so it joins that molecule as the other strand.
         #[case::paired_prefixes_within_threshold(
             Strategy::Paired,
             2,
-            umi_vec(&["A:AAAA-B:CCCC", "A:AAAA-B:CCCC", "A:AAAA-B:CCCC", "A:CCCC-B:AAAA"]), 0)]
+            umi_vec(&["A:AAAA-B:CCCC", "A:AAAA-B:CCCC", "A:AAAA-B:CCCC", "A:CCCC-B:AAAA"]), 1)]
         // A pool mixing prefixed and plain keys (never produced by `group`).
-        #[case::paired_prefixed_and_plain(Strategy::Paired, 1, umi_vec(&["aa:ACGT-bb:TTTT", "aa:ACGT-bb:TTTT", "ACGT-TTTT", "TTTT-ACGT"]), 0)]
+        #[case::paired_prefixed_and_plain(Strategy::Paired, 1, umi_vec(&["aa:ACGT-bb:TTTT", "aa:ACGT-bb:TTTT", "ACGT-TTTT", "TTTT-ACGT"]), 1)]
         // #586: an asymmetric-halves pool past the index threshold, both orientations present.
         #[case::paired_asymmetric_ge_index_threshold_issue_586(
             Strategy::Paired,
             1,
             asymmetric_150(),
-            0
+            1
         )]
         fn test_pooled_matches_scan(
             #[case] strategy: Strategy,
@@ -5696,7 +5788,9 @@ mod tests {
         /// `-` moves the split, so 2-bit encodings collide (`AC-GTA` / `ACG-TA`) or forge
         /// reverse matches; the assigners compare the dash-delimited strings, as fgbio does, in
         /// both orientations. The expected base-molecule groups are fgbio's. Asymmetric halves
-        /// take the scan on every path, so the pooled-discovery column is 0.
+        /// never take neighbour-hash; on the pooled path (`ParallelDiscovery::Always`) the
+        /// reverse-aware scan runs on the pool instead, once per position, so the
+        /// pooled-discovery column is 1.
         ///
         /// - `mixed_half_length_collision`: `AC-GTT` is one from `AC-GTA` but not from `ACG-TA`.
         /// - `noncollision`: the halves-swapped encoding of `A-AC` is one from `A-CT`, but the
@@ -5709,13 +5803,13 @@ mod tests {
         #[case::mixed_half_length_collision(
             1,
             &["AC-GTT", "AC-GTT", "AC-GTT", "AC-GTT", "AC-GTA", "ACG-TA"],
-            vec![vec![0, 1, 2, 3, 4], vec![5]], 0)]
-        #[case::noncollision(1, &["A-AC", "A-AC", "A-CT"], vec![vec![0, 1], vec![2]], 0)]
-        #[case::directional_reverse_edge(2, &["TC-TCT", "TCTC-T", "TCTC-T"], vec![vec![0], vec![1, 2]], 0)]
+            vec![vec![0, 1, 2, 3, 4], vec![5]], 1)]
+        #[case::noncollision(1, &["A-AC", "A-AC", "A-CT"], vec![vec![0, 1], vec![2]], 1)]
+        #[case::directional_reverse_edge(2, &["TC-TCT", "TCTC-T", "TCTC-T"], vec![vec![0], vec![1, 2]], 1)]
         #[case::dynamic_reparent_higher_index(
             2,
             &["CT-C", "C-CT", "CG-C", "C-GC", "GC-A", "GC-A"],
-            vec![vec![0, 1], vec![2, 3, 4, 5]], 0)]
+            vec![vec![0, 1], vec![2, 3, 4, 5]], 1)]
         fn test_paired_asymmetric_halves_issue_586(
             #[case] k: u32,
             #[case] umis: &[&str],
@@ -6065,21 +6159,23 @@ mod tests {
         /// grouped with strands: a one-mismatch neighbour joins the molecule and the swapped
         /// spelling is its other strand. A half over 32 bases cannot be encoded,
         /// so each distinct such UMI is its own molecule. The pooled paths give the scan's ids;
-        /// pools over 32 bases take the scan, so the pooled-discovery column is 0.
+        /// pools over 32 bases never take neighbour-hash, so on [`Path::Pooled`] the
+        /// reverse-aware scan runs on the pool once (column 1). A pool whose halves cannot be
+        /// encoded has one valid form at most, and never reaches the scan (column 0).
         #[rstest]
-        #[case::halves_17_17(17, 17, 0, [
+        #[case::halves_17_17(17, 17, 1, [
             MoleculeId::PairedA(0), MoleculeId::PairedA(0), MoleculeId::PairedA(0),
             MoleculeId::PairedA(0), MoleculeId::PairedB(0),
         ])]
-        #[case::halves_18_18(18, 18, 0, [
+        #[case::halves_18_18(18, 18, 1, [
             MoleculeId::PairedA(0), MoleculeId::PairedA(0), MoleculeId::PairedA(0),
             MoleculeId::PairedA(0), MoleculeId::PairedB(0),
         ])]
-        #[case::halves_32_32(32, 32, 0, [
+        #[case::halves_32_32(32, 32, 1, [
             MoleculeId::PairedA(0), MoleculeId::PairedA(0), MoleculeId::PairedA(0),
             MoleculeId::PairedA(0), MoleculeId::PairedB(0),
         ])]
-        #[case::asymmetric_20_13(20, 13, 0, [
+        #[case::asymmetric_20_13(20, 13, 1, [
             MoleculeId::PairedA(0), MoleculeId::PairedA(0), MoleculeId::PairedA(0),
             MoleculeId::PairedA(0), MoleculeId::PairedB(0),
         ])]
