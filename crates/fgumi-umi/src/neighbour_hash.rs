@@ -281,6 +281,39 @@ fn chunked_edges<'a>(
     })
 }
 
+/// The targets within Hamming distance `1..=max_mismatches` of `query`, ascending.
+fn cross_hits(query: &BitEnc, index: &AHashMap<BitEnc, usize>, max_mismatches: u32) -> Vec<usize> {
+    let mut hits = Vec::new();
+    for_each_neighbour(query, max_mismatches, |nb| {
+        if let Some(&t) = index.get(&nb) {
+            hits.push(t);
+        }
+    });
+    hits.sort_unstable();
+    hits
+}
+
+/// Sequential form of [`discover_cross_edges_par`], run on the calling thread: the identical
+/// `(q, t)` pairs in the identical order, under the same preconditions.
+#[must_use]
+pub(crate) fn discover_cross_edges(
+    targets: &[BitEnc],
+    queries: &[BitEnc],
+    max_mismatches: u32,
+) -> Vec<(usize, usize)> {
+    if targets.is_empty() || queries.is_empty() {
+        return Vec::new();
+    }
+    let index = build_index(targets);
+    queries
+        .iter()
+        .enumerate()
+        .flat_map(|(q, query)| {
+            cross_hits(query, &index, max_mismatches).into_iter().map(move |t| (q, t))
+        })
+        .collect()
+}
+
 /// Every `(q, t)` where `targets[t]` is within Hamming distance `1..=max_mismatches` of
 /// `queries[q]`, sorted by `(q, t)`. A query equal to a target (distance 0) is not reported
 /// against it.
@@ -312,14 +345,7 @@ pub fn discover_cross_edges_par(
         .par_iter()
         .enumerate()
         .flat_map_iter(|(q, query)| {
-            let mut hits = Vec::new();
-            for_each_neighbour(query, max_mismatches, |nb| {
-                if let Some(&t) = index.get(&nb) {
-                    hits.push(t);
-                }
-            });
-            hits.sort_unstable();
-            hits.into_iter().map(move |t| (q, t))
+            cross_hits(query, &index, max_mismatches).into_iter().map(move |t| (q, t))
         })
         .collect()
 }
