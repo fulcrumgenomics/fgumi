@@ -7,7 +7,7 @@
 //!
 //! Requires input BAM to be in template-coordinate order (from group).
 
-use crate::half_mapped::order::{CopyOrder, check_copies};
+use crate::half_mapped::order::CopyOrder;
 use crate::logging::OperationTimer;
 use crate::sam::{SamTag, is_template_coordinate_sorted};
 use anyhow::{Result, bail};
@@ -412,8 +412,6 @@ where
     /// (default), group by the molecule base MI so a duplex molecule's `<base>/A`
     /// and `<base>/B` strands fall into one family. See `Downsample::per_strand`.
     per_strand: bool,
-    /// The last record of the family before.
-    previous: Option<RawRecord>,
     order: CopyOrder,
 }
 
@@ -422,7 +420,7 @@ where
     I: Iterator<Item = Result<RawRecord>>,
 {
     fn new(records: I, per_strand: bool, order: CopyOrder) -> Self {
-        Self { records: records.peekable(), per_strand, previous: None, order }
+        Self { records: records.peekable(), per_strand, order }
     }
 
     /// Get the next family of records sharing the same family key.
@@ -464,8 +462,7 @@ where
             }
         }
 
-        check_copies(&self.order, &key, &family, self.previous.as_ref())?;
-        self.previous = family.last().cloned();
+        self.order.check(&key, &family)?;
         Ok(Some((key, family)))
     }
 }

@@ -13,7 +13,7 @@
 
 use std::io;
 
-use crate::half_mapped::order::{CopyOrder, check_copies};
+use crate::half_mapped::order::CopyOrder;
 use crate::mi_group::{MiGroup, MiKey, MiTransform};
 use crate::pipeline::core::Unpushed;
 use crate::pipeline::core::held::HeldSlot;
@@ -137,8 +137,6 @@ pub struct GroupByMi {
     next_ordinal: u64,
     /// Accumulator: completed groups waiting to be packaged into a batch.
     accumulator: Vec<MiGroup>,
-    /// The last record of the last group emitted.
-    last_emitted: Option<fgumi_raw_bam::RawRecord>,
     /// How the input is sorted, to find half-mapped templates apart from their molecule.
     copy_order: CopyOrder,
     /// Held output slot when downstream rejected the most recent push.
@@ -182,7 +180,6 @@ impl GroupByMi {
             next_long_run_warn_at: LONG_RUN_WARN_INTERVAL,
             next_ordinal: 0,
             accumulator: Vec::with_capacity(target_batch_count),
-            last_emitted: None,
             copy_order: CopyOrder::default(),
             held: HeldSlot::new(),
             target_batch_count: target_batch_count.max(1),
@@ -197,7 +194,10 @@ impl GroupByMi {
     /// molecule.
     #[must_use]
     pub(crate) fn with_copy_order(mut self, header: &noodles::sam::Header) -> Self {
-        self.copy_order = CopyOrder::new(header, Some(fgumi_raw_bam::SamTag::CB));
+        let cell_tag = self
+            .cell_tag
+            .map_or(fgumi_raw_bam::SamTag::CB, |[a, b]| fgumi_raw_bam::SamTag::new(a, b));
+        self.copy_order = CopyOrder::new(header, Some(cell_tag));
         self
     }
 
@@ -205,6 +205,9 @@ impl GroupByMi {
     #[must_use]
     pub fn with_cell_tag(mut self, cell_tag: Option<[u8; 2]>) -> Self {
         self.cell_tag = cell_tag;
+        if let Some([a, b]) = cell_tag {
+            self.copy_order.set_cell_tag(fgumi_raw_bam::SamTag::new(a, b));
+        }
         self
     }
 
@@ -377,9 +380,7 @@ impl GroupByMi {
         {
             let records = std::mem::take(&mut self.current_records);
             let label = key.label();
-            let previous = self.accumulator.last().and_then(|group| group.records.last());
-            let previous = previous.or(self.last_emitted.as_ref());
-            check_copies(&self.copy_order, &label, &records, previous)?;
+            self.copy_order.check(&label, &records)?;
             self.accumulator.push(MiGroup::new(label, records));
         }
         Ok(())
@@ -400,9 +401,6 @@ impl GroupByMi {
     /// rather than delayed.
     fn drain_one_batch(&mut self) -> Vec<MiGroup> {
         let take = self.accumulator.len().min(self.target_batch_count);
-        if let Some(last) = self.accumulator[..take].last() {
-            self.last_emitted = last.records.last().cloned();
-        }
         self.accumulator.drain(..take).collect()
     }
 

@@ -11,16 +11,38 @@ use fgumi_sort::{LibraryLookup, cb_hasher, extract_template_key_inline};
 use noodles::sam::Header;
 
 /// Keys records as `fgumi sort --order template-coordinate` does, from the header's libraries and
-/// the cell barcode tag.
+/// the cell barcode tag, and keeps the highest key of the molecules read so far.
 pub(crate) struct CopyOrder {
     libraries: LibraryLookup,
     cell_tag: Option<SamTag>,
     cb_hasher: ahash::RandomState,
+    highest: Option<(u64, u64, u64, u64)>,
 }
 
 impl CopyOrder {
     pub(crate) fn new(header: &Header, cell_tag: Option<SamTag>) -> Self {
-        Self { libraries: LibraryLookup::from_header(header), cell_tag, cb_hasher: cb_hasher() }
+        let libraries = LibraryLookup::from_header(header);
+        Self { libraries, cell_tag, cb_hasher: cb_hasher(), highest: None }
+    }
+
+    /// Keys records by the cell barcode tag `cell_tag`.
+    pub(crate) fn set_cell_tag(&mut self, cell_tag: SamTag) {
+        self.cell_tag = Some(cell_tag);
+    }
+
+    /// Checks the records of the molecule `mi`, read after those of every molecule given before.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if they are of half-mapped templates that belong before a molecule
+    /// already read (see [`check_copies`]).
+    pub(crate) fn check(&mut self, mi: &str, records: &[RawRecord]) -> io::Result<()> {
+        check_copies(self, mi, records)?;
+        if let Some(last) = records.last() {
+            let position = self.position(last);
+            self.highest = self.highest.max(Some(position));
+        }
+        Ok(())
     }
 
     /// The sort key of `record` up to its name: position, strands, library, cell barcode and `MI`.
@@ -38,28 +60,24 @@ impl Default for CopyOrder {
 }
 
 /// Checks a molecule whose `records` are all of half-mapped templates that share it with a fully
-/// mapped pair, and come after `previous`, the last record of the molecule before.
+/// mapped pair, read after every molecule `order` has seen.
 ///
 /// Such a molecule is valid where its template coordinate is in order: the input is then a subset
 /// that its pairs are not part of.
 ///
 /// # Errors
 ///
-/// Returns an error if the molecule's template coordinate and `MI` come before those of `previous`.
-pub(crate) fn check_copies(
-    order: &CopyOrder,
-    mi: &str,
-    records: &[RawRecord],
-    previous: Option<&RawRecord>,
-) -> io::Result<()> {
+/// Returns an error if the molecule's template coordinate and `MI` come before those of a molecule
+/// read before it.
+fn check_copies(order: &CopyOrder, mi: &str, records: &[RawRecord]) -> io::Result<()> {
     let is_copy =
         |record: &RawRecord| record.is_unmapped() || RawRecordView::new(record).is_half_mapped();
     if !records.iter().all(is_copy) {
         return Ok(());
     }
     let copy = records.iter().find(|r| TemplateCoordinateTag::from_half_mapped(r).is_some());
-    let (Some(copy), Some(previous)) = (copy, previous) else { return Ok(()) };
-    if order.position(copy) >= order.position(previous) {
+    let (Some(copy), Some(highest)) = (copy, order.highest) else { return Ok(()) };
+    if order.position(copy) >= highest {
         return Ok(());
     }
     Err(io::Error::new(
@@ -120,8 +138,11 @@ pub(crate) mod tests {
     ) {
         let read = |(mi, pos, half): (u32, i32, bool)| read(&mi.to_string(), pos, half);
         let records: Vec<_> = records.iter().copied().map(read).collect();
-        let found =
-            check_copies(&CopyOrder::default(), "5\tACGT", &records, previous.map(read).as_ref());
+        let mut order = CopyOrder::default();
+        if let Some(previous) = previous {
+            order.check("previous", &[read(previous)]).unwrap();
+        }
+        let found = order.check("5\tACGT", &records);
         assert_eq!(found.is_ok(), expected);
         if let Err(e) = found {
             assert!(e.to_string().contains("of MI 5 are separate"), "{e}");
@@ -136,16 +157,44 @@ pub(crate) mod tests {
     fn copies_after_another_library_or_cell_are_in_place(#[case] tag: SamTag, #[case] value: &str) {
         let header = "@HD\tVN:1.6\n@RG\tID:A\tLB:l1\n@RG\tID:B\tLB:l2\n";
         let header: Header = header.parse().unwrap();
-        let order = CopyOrder::new(&header, Some(SamTag::CB));
         let lanes = [(SamTag::RG, "A"), (SamTag::CB, "AAAA")];
-        let previous = read_in("9", 100, false, &lanes);
         let other: Vec<_> = lanes
             .iter()
             .map(|&(known, own)| (known, if known == tag { value } else { own }))
             .collect();
-        let copy = read_in("5", 100, true, &other);
-        assert!(check_copies(&order, "5", &[copy], Some(&previous)).is_ok());
-        let copy = read_in("5", 100, true, &lanes);
-        assert!(check_copies(&order, "5", &[copy], Some(&previous)).is_err());
+        for (copy, expected) in [(&other[..], true), (&lanes[..], false)] {
+            let mut order = CopyOrder::new(&header, Some(SamTag::CB));
+            order.check("9", &[read_in("9", 100, false, &lanes)]).unwrap();
+            assert_eq!(order.check("5", &[read_in("5", 100, true, copy)]).is_ok(), expected);
+        }
+    }
+
+    /// A copy is checked against every molecule read before it, not only the last: here a
+    /// molecule further on is read before one at the copy's position.
+    #[test]
+    fn copies_are_checked_against_every_molecule_before() {
+        let mut order = CopyOrder::default();
+        for (mi, pos) in [("1", 100), ("1", 100), ("2", 5_000), ("3", 150)] {
+            order.check(mi, &[read(mi, pos, false)]).unwrap();
+        }
+        let copy = read("1", 100, true);
+        assert!(order.check("1", &[copy]).is_err());
+    }
+
+    /// The cell barcode is read from the tag the input was sorted by.
+    #[test]
+    fn the_cell_barcode_is_read_from_the_configured_tag() {
+        let lanes = |cell: &str| [(SamTag::new(b'X', b'C'), cell.to_string())];
+        let record = |mi: &str, pos: i32, half: bool, cell: &str| {
+            let tags = lanes(cell);
+            let tags: Vec<_> = tags.iter().map(|(tag, value)| (*tag, value.as_str())).collect();
+            read_in(mi, pos, half, &tags)
+        };
+        for (tag, expected) in [(SamTag::CB, true), (SamTag::new(b'X', b'C'), false)] {
+            let mut order = CopyOrder::default();
+            order.set_cell_tag(tag);
+            order.check("9", &[record("9", 100, false, "AAAA")]).unwrap();
+            assert_eq!(order.check("5", &[record("5", 100, true, "TTTT")]).is_err(), expected);
+        }
     }
 }
