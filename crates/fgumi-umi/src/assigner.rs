@@ -553,7 +553,8 @@ impl NeighbourHash {
 /// 248,000 probes on which the sequential gate chose neighbour-hash ran at least 2x faster on a
 /// dedicated 8-thread pool (`t8`) than on one thread (`t1`).
 ///
-/// Provisional: to be re-fitted on the production position census, where the pool competes
+/// The same threshold applies at every mismatch count from one up. Provisional: to be
+/// re-fitted per mismatch count on the production position census, where the pool competes
 /// with the pipeline's threads.
 pub(crate) const PAR_MIN_PROBES: u64 = 1 << 18;
 
@@ -568,7 +569,7 @@ pub(crate) const PAR_MIN_PROBES: u64 = 1 << 18;
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ParallelDiscovery {
-    /// Run on the pool at two or more mismatches once a position's probes reach
+    /// Run on the pool at one or more mismatches once a position's probes reach
     /// [`PAR_MIN_PROBES`] (see [`parallel_discovery_pays`]).
     #[default]
     Auto,
@@ -626,12 +627,12 @@ impl DiscoveryRouting {
 }
 
 /// Whether a neighbour-hash discovery of `distinct` UMIs of `len` bases at `max_mismatches` is
-/// large enough to run on the shared pool under [`ParallelDiscovery::Auto`]: two or more
-/// mismatches, and `U * neighbour_count(L, k) >= PAR_MIN_PROBES`. One mismatch never pays. A
+/// large enough to run on the shared pool under [`ParallelDiscovery::Auto`]: one or more
+/// mismatches, and `U * neighbour_count(L, k) >= PAR_MIN_PROBES`. Zero mismatches never pays. A
 /// saturated `neighbour_count`, or a product that overflows `u64`, counts as large: the work
 /// is huge.
 pub(crate) fn parallel_discovery_pays(max_mismatches: u32, distinct: usize, len: usize) -> bool {
-    max_mismatches >= 2
+    max_mismatches >= 1
         && u64::try_from(distinct)
             .ok()
             .and_then(|u| u.checked_mul(neighbour_count(len, max_mismatches)))
@@ -1359,7 +1360,7 @@ impl Strategy {
     /// Under the default policies, an edit or adjacency position's neighbour-hash edge discovery
     /// runs on the pool when all four hold:
     ///
-    /// 1. two or more mismatches (`edits >= 2`);
+    /// 1. one or more mismatches (`edits >= 1`);
     /// 2. the sequential cost gate already chose neighbour-hash for the position (never with
     ///    [`IndexThreshold::Always`] or [`IndexThreshold::Never`], which turn neighbour-hash
     ///    off under the default [`NeighbourHash::Auto`]);
@@ -1939,7 +1940,7 @@ impl UnionFind {
 /// # Parallel discovery
 ///
 /// With a shared [`AssignerPool`] attached ([`Self::with_pool`]), a large neighbour-hash edge
-/// discovery at two or more mismatches runs on that pool; see
+/// discovery at one or more mismatches runs on that pool; see
 /// [`Strategy::new_assigner_with_pool`] for when. Molecule ids are the same either way.
 ///
 /// # Thread Safety
@@ -2541,7 +2542,7 @@ struct Node {
 /// # Parallel discovery
 ///
 /// With a shared [`AssignerPool`] attached ([`Self::with_pool`]), a large neighbour-hash edge
-/// discovery at two or more mismatches runs on that pool; see
+/// discovery at one or more mismatches runs on that pool; see
 /// [`Strategy::new_assigner_with_pool`] for when. Molecule ids are the same either way.
 ///
 /// A pooled discovery keeps each node's admissible neighbours for the BFS, at most 2^24
@@ -5317,8 +5318,8 @@ mod tests {
     }
 
     /// [`parallel_discovery_pays`] at the edges of [`PAR_MIN_PROBES`] (262,144), hand computed
-    /// from `N = neighbour_count(L, k)` (L8 k2: 276, L12 k2: 630, L12 k3: 6,570, L18 k2: 1,431):
-    /// it routes from `U * N >= PAR_MIN_PROBES`, and never at one mismatch.
+    /// from `N = neighbour_count(L, k)` (L12 k1: 36, L8 k2: 276, L12 k2: 630, L12 k3: 6,570,
+    /// L18 k2: 1,431): it routes from `U * N >= PAR_MIN_PROBES`, and never at zero mismatches.
     #[rstest]
     // 416 * 630 = 262,080; 417 * 630 = 262,710.
     #[case::l12_k2_below(2, 416, 12, false)]
@@ -5331,7 +5332,10 @@ mod tests {
     #[case::l8_k2_at(2, 950, 8, true)]
     // 184 * 1,431 = 263,304.
     #[case::l18_k2_at(2, 184, 18, true)]
-    #[case::k1_never(1, 1_000_000, 12, false)]
+    // 7,281 * 36 = 262,116; 7,282 * 36 = 262,152.
+    #[case::l12_k1_below(1, 7_281, 12, false)]
+    #[case::l12_k1_at(1, 7_282, 12, true)]
+    #[case::k0_never(0, 1_000_000, 12, false)]
     // `neighbour_count(1000, 1000)` saturates at `u64::MAX`, so `2 * N` overflows: still large.
     #[case::saturated(1000, 2, 1000, true)]
     fn test_parallel_discovery_pays(
@@ -5607,6 +5611,36 @@ mod tests {
         assert_eq!(parallel_probe::take(), usize::from(routed), "parallel discoveries");
         assert_eq!(pool.is_built(), routed, "the pool is built only when a discovery is sent");
         assert_eq!(ids, sequential_ids(strategy, k, &umis));
+    }
+
+    /// [`ParallelDiscovery::Auto`] routes a one-mismatch neighbour-hash discovery to a 2-thread
+    /// pool once its probes reach [`PAR_MIN_PROBES`]: L12 k=1 (`N` = 36) routes at 7,282
+    /// distinct (262,152 probes) but not at 7,281 (262,116), with neighbour-hash forced and the
+    /// sequential ids either way.
+    #[rstest]
+    #[case::l12_k1_below(7_281, false)]
+    #[case::l12_k1_at(7_282, true)]
+    fn test_auto_routes_k1_at_par_min_probes(
+        #[case] distinct: usize,
+        #[case] routed: bool,
+        #[values(crate::assigner::Strategy::Edit, crate::assigner::Strategy::Adjacency)]
+        strategy: super::Strategy,
+    ) {
+        let umis = umis_with_distinct(distinct, 12, 0xC1 ^ distinct as u64);
+        let pool = AssignerPool::new(2);
+        let expected = pooled_assigner(strategy, 1, None, ParallelDiscovery::Never)
+            .assign(&umis)
+            .expect("assign should succeed");
+        neighbour_hash_probe::take();
+        parallel_probe::take();
+        let ids = pooled_assigner(strategy, 1, Some(pool.clone()), ParallelDiscovery::Auto)
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(neighbour_hash_probe::take(), 1, "neighbour-hash runs");
+        assert_eq!(parallel_probe::take(), usize::from(routed), "parallel discoveries");
+        assert_eq!(pool.is_built(), routed, "the pool is built only when a discovery is sent");
+        assert_eq!(ids, expected);
+        assert_eq!(ids, sequential_ids(strategy, 1, &umis));
     }
 
     /// The production path, [`super::Strategy::new_assigner_with_pool`] with every policy at

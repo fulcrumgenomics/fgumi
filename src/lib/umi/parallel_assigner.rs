@@ -14,7 +14,7 @@
 //! Only [`ParallelPairedAssigner`] is reached from a command (`fgumi group --strategy paired`
 //! with `--allow-unmapped` or `--parallel-group-min-templates`). The identity, edit and
 //! adjacency assigners here are kept for benchmarks and parity tests; `group` and `dedup` run
-//! those strategies' sequential assigners, which spread large k>=2 neighbour enumeration over
+//! those strategies' sequential assigners, which spread large k>=1 neighbour enumeration over
 //! the run's shared `fgumi_umi::AssignerPool` instead.
 
 use std::collections::VecDeque;

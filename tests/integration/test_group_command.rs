@@ -1511,22 +1511,28 @@ fn create_unmapped_umi_bam(path: &std::path::Path, families: &[(String, usize)])
 /// strategies' sequential gates choose neighbour-hash (edit needs `U > 2 * 630`; adjacency's
 /// scan visits about `U_variants * U` pairs, above `5 * 630 * U` once there are more than
 /// 3,150 variants) and the probes (`U * 630`) pass the pool's 2^18 threshold; `pool_routing`
-/// checks both on the real gates rather than trusting that arithmetic. The `--edits 1` and
-/// `--parallel-group-min-templates 0` cases pin that edit's MI numbering no longer depends on
-/// `--threads` where the pool is never used or the flag used to select a parallel assigner.
+/// checks both on the real gates rather than trusting that arithmetic. At `--edits 1` the
+/// gate needs `uses_index && 36 * 4^6 < 16 * U`, i.e. more than 9,216 distinct UMIs: 1,000
+/// centres (about 5,000 distinct) stay off the pool, and 2,000 centres (about 10,000 distinct,
+/// 360,000 probes) reach it. The unrouted `--edits 1` and `--parallel-group-min-templates 0`
+/// cases pin that edit's MI numbering no longer depends on `--threads` where the pool is never
+/// used or the flag used to select a parallel assigner.
 #[rstest]
-#[case::edit_edits_2("edit", "2", &[], true)]
-#[case::adjacency_edits_2("adjacency", "2", &[], true)]
-#[case::edit_edits_1("edit", "1", &[], false)]
-#[case::adjacency_edits_1("adjacency", "1", &[], false)]
-#[case::edit_min_templates_0("edit", "2", &["--parallel-group-min-templates", "0"], true)]
+#[case::edit_edits_2("edit", "2", 1_000, &[], true)]
+#[case::adjacency_edits_2("adjacency", "2", 1_000, &[], true)]
+#[case::edit_edits_1("edit", "1", 1_000, &[], false)]
+#[case::adjacency_edits_1("adjacency", "1", 1_000, &[], false)]
+#[case::edit_edits_1_routed("edit", "1", 2_000, &[], true)]
+#[case::adjacency_edits_1_routed("adjacency", "1", 2_000, &[], true)]
+#[case::edit_min_templates_0("edit", "2", 1_000, &["--parallel-group-min-templates", "0"], true)]
 fn test_group_pooled_discovery_matches_across_threads(
     #[case] strategy: &str,
     #[case] edits: &str,
+    #[case] centres: usize,
     #[case] extra: &[&str],
     #[case] routed: bool,
 ) {
-    let families = planted_umi_families(1_000, 4);
+    let families = planted_umi_families(centres, 4);
     let reads: usize = families.iter().map(|(_, templates)| templates).sum();
     let parsed_strategy = match strategy {
         "edit" => fgumi_umi::assigner::Strategy::Edit,
