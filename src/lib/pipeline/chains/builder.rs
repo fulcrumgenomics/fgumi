@@ -5297,13 +5297,10 @@ impl<'a> ChainBuilder<'a> {
             }
         }
 
-        // Only `--strategy paired` has a parallel assigner: say once per run that the flag
-        // does nothing for this strategy (or under `--no-umi`). The strategy is the one the
-        // user gave, so the message never names the identity strategy `--no-umi` resolves to.
-        // `--allow-unmapped` still controls unmapped filtering for every strategy, so it
-        // gets no such warning.
+        // `--parallel-group-min-templates` no longer does anything: every strategy builds its
+        // assigner on the run's shared pool. Say so once per run whenever it is given.
+        // `--allow-unmapped` still controls unmapped filtering, so it gets no such warning.
         if let Some(message) = crate::commands::group::ignored_min_templates_warning(
-            group.strategy,
             group.no_umi,
             group.parallel_group_min_templates.as_ref(),
         ) {
@@ -5431,9 +5428,6 @@ impl<'a> ChainBuilder<'a> {
             group.index_threshold,
             raw_tag,
             group.no_umi,
-            group.allow_unmapped,
-            group.parallel_group_min_templates.clone(),
-            num_threads,
             assigner_pool,
             filter_config,
             accumulators_for_process,
