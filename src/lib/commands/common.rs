@@ -402,9 +402,10 @@ fn header_sort_and_group_order(header: &Header) -> (String, String, Option<Strin
 /// an unmapped pair however the flag is set. Where unmapped input *is* called,
 /// unmapped reads never displace mapped ones: within any set being consensus
 /// called, `VanillaUmiConsensusCaller::drop_unmapped_if_any_mapped` prefers the
-/// mapped reads. Secondary/supplementary alignments are **always** dropped,
-/// matching fgbio — `--allow-unmapped` never lets non-primary alignments into
-/// grouping.
+/// mapped reads, and after grouping `drop_unmapped_ends` removes every unmapped
+/// read of a molecule that has a mapped pair. Secondary/supplementary alignments
+/// are **always** dropped, matching fgbio: `--allow-unmapped` never lets
+/// non-primary alignments into grouping.
 ///
 /// Returns `true` if the record should be kept.
 #[must_use]
@@ -1224,7 +1225,10 @@ pub struct AllowUnmappedOptions {
     /// secondary/supplementary alignments. Enable for consensus on unmapped input
     /// (e.g. ribosome/protein display), mirroring `fgumi group --allow-unmapped`.
     /// Note that `codec` requires a mapped FR pair, so it emits no consensus for
-    /// an unmapped pair even with this flag.
+    /// an unmapped pair even with this flag. In a molecule that has a pair with both
+    /// reads mapped, the unmapped reads, including those of fully unmapped pairs
+    /// sharing its MI, are still dropped before consensus calling, and are neither
+    /// counted nor written to `--rejects`.
     #[arg(long = "allow-unmapped", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub enabled: bool,
 }

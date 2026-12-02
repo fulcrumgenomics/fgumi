@@ -95,3 +95,16 @@ Any consensus base with quality below the minimum threshold is masked to `N`.
   that fall outside the target region but still share UMIs with mapped molecules). This mirrors
   `fgumi group --allow-unmapped`. `--allow-unmapped` relaxes **only** the unmapped-without-mapped-mate
   rule; secondary and supplementary alignments are always dropped before grouping, regardless of the flag.
+- A molecule can hold half-mapped pairs (one read mapped, its mate not) beside pairs with both
+  reads mapped. The consensus UMI is then built only from the reads of the fully mapped pairs, in
+  `simplex`, `duplex` and `codec`. With `--allow-unmapped`, all unmapped reads of such a molecule,
+  including those of fully unmapped pairs that share its MI, are dropped before consensus calling
+  and are neither counted in the statistics nor written to `--rejects`. A molecule with no fully
+  mapped pair keeps all its reads.
+- In `duplex`, a third `--min-reads` value of 0 also calls a molecule that has a fully mapped
+  pair and whose other strand has reads at one end only, from half-mapped pairs. That end is
+  called from both strands and the other end from one strand, and each strand's depths and errors
+  are written to its own `a*` or `b*` tags on both reads. fgbio calls one-end molecules too, but
+  for any molecule, including one made only of half-mapped pairs, and writes the single-strand
+  data of a `/B`-only end to the `a*` tags. Without a fully mapped pair, such a molecule is
+  rejected.
