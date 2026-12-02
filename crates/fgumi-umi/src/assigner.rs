@@ -332,7 +332,10 @@ const MERGE_DEFER_POINT: usize = 64;
 /// break-even and chose neighbour-hash early for adjacency (L12 / 5,439 distinct, 7.8%
 /// slower). Thresholds (distinct UMIs): L6 72 (so the index floor decides), L8 384, L9 432,
 /// L10 1,920, L12 9,216, L16 196,608. It forgoes 9 to 12% wins at L8 / 213 and edit L10 /
-/// 1,816.
+/// 1,816. Re-checked on EC2 c6a.8xlarge and c7g.8xlarge on 2026-12-02: the default lost >5%
+/// only at ~210 distinct (under 26 us) and on three large rows by 5-8% (edit L20 and L24 at
+/// ~935k distinct on c6a, 183-190 ms; edit L16 at 58k on c7g, 11 ms), which `--threads > 1`
+/// sends to pooled neighbour-hash anyway.
 pub(crate) const NH_K1_INDEX_COST: u128 = 8;
 
 /// The `Edit` strategy's k=2 neighbour-hash cost, as `(numerator, denominator)`: chosen when
@@ -398,8 +401,21 @@ pub(crate) const NH_EDGE_COST: u128 = 32;
 /// L8 k=2 off above 3,237 distinct, where every losing L8 row has a high `P / (N * U)` (6.0
 /// to 22.3, up to 3.0x the scan) because neighbour-hash's cost per probe grows with its edges
 /// there; it forgoes the one winning L8 row (38,134 distinct, 0.83x). k=3 adjacency is
-/// unmeasured.
+/// unmeasured. The paired strategy has its own cost, [`PAIRED_NH_PAIR_COST`].
 pub(crate) const ADJ_NH_PAIR_COST: u128 = 5;
+
+/// The paired strategy's neighbour-hash cost, in scan pairs per probe: chosen when
+/// `PAIRED_NH_PAIR_COST * passes * N * U < P`, with no density guard, where `P` is
+/// [`scan_pairs_from_index`] for the reverse-aware scan and `passes` 1, or 2 when the reverse
+/// encodings are probed too.
+///
+/// Fitted on EC2 c6a.8xlarge and c7g.8xlarge on 2026-12-02, from the paired
+/// `sequential_nh_always` / `sequential_nh_never` ratio against `P / (passes * N * U)`: the
+/// rows separate at 1. Every row above 1.0 ran neighbour-hash at 0.97x (c6a) / 1.04x (c7g) the
+/// scan at 1.06 and 0.12-0.84x above 1.30; every row below 1.0 was 1.18-9.17x slower. The
+/// adjacency cost of 5 ([`ADJ_NH_PAIR_COST`]) forwent the 0.38-0.84x rows at 1.74-4.41: the
+/// paired scan makes up to two string compares per pair, not one `BitEnc` compare.
+pub(crate) const PAIRED_NH_PAIR_COST: u128 = 1;
 
 /// The k>=2 cost term of [`NeighbourHash::chooses`], specific to the strategy's quadratic
 /// competitor. The density guard ([`NH_DENSITY_GUARD`], [`NH_EDGE_COST`]) applies to both.
@@ -548,19 +564,39 @@ impl NeighbourHash {
 ///
 /// At the ~7-9 ns per probe measured in `umi_assigner_threshold` run 3, that is about 2 ms of
 /// single-thread neighbour-hash, against 20-65 us to dispatch onto a rayon pool
-/// (`umi_assigner_threshold`'s `install_par_iter_14` arm). It sits well above break-even on
-/// purpose: the pool is shared with the pipeline's own threads and may be oversubscribed.
-/// Fitted on EC2 (c6a.8xlarge) microbench rows, not on production positions: in
-/// `umi_assigner_threshold`'s `pooled_nh_always` arm, every measured size at or above about
-/// 248,000 probes on which the sequential gate chose neighbour-hash ran at least 2x faster on a
-/// dedicated 8-thread pool (`t8`) than on one thread (`t1`).
+/// (`umi_assigner_threshold`'s `install_par_iter_14` arm). Fitted on EC2 c6a.8xlarge (`x86_64`,
+/// 16 cores) and c7g.8xlarge (Graviton3, 32 cores) on 2026-12-02, at k=1 and at k>=2, from
+/// the `pooled_nh_always` arm against the default sequential assigner:
 ///
-/// The same threshold applies at every mismatch count from one up, and to the paired
-/// reverse-aware scan's pairs (`PairedUmiAssigner::pooled_scan`). Provisional: the fit
-/// used k>=2 rows only (the bench's k=1 shapes have no pooled arm), so k=1 and the paired scan
-/// use it unmeasured. To be re-fitted per mismatch count, and for the scan, on the production
-/// position census, where the pool competes with the pipeline's threads.
+/// - k=1 (edit and adjacency, L6-L24, 64 to 4M templates): every row at or above 2^18
+///   probes ran faster on an 8-thread pool (`t8`) than the default sequential assigner, by at
+///   least 1.09x (c6a) and 1.22x (c7g); at `t16` by at least 1.09x and 1.23x. The gains are
+///   1.1-1.4x on c6a because the k=1 index path is already fast; `t1` to `t8` of pooled
+///   neighbour-hash is 1.2-1.4x. 2^16 still never lost
+///   (1.03x / 1.11x minimum), but at 2^15 c6a `t16` lost 9-12% (L16, 919 distinct, 44k
+///   probes). It forgoes 16 (c6a) and 28 (c7g) rows below 2^18 with >10% wins, all under
+///   4 ms.
+/// - k>=2: no row at or above 2^18 ran slower on `t8` than on `t1`; the only rows under 2x
+///   are `adjacency_len12_k2_low_singleton` (1.62-1.68x on both instances).
+///
+/// The same threshold applies at every mismatch count from one up. It sits above break-even
+/// on purpose: in production the pool competes with the pipeline's own threads. The paired
+/// reverse-aware scan has its own threshold, [`PAR_MIN_SCAN_PAIRS`].
 pub(crate) const PAR_MIN_PROBES: u64 = 1 << 18;
+
+/// The fewest count-gated scan pairs ([`scan_pairs_from_index`]) at which `Auto` splits the
+/// paired reverse-aware scan's BFS rows over the shared [`AssignerPool`]
+/// (`PairedUmiAssigner::pooled_scan`, with the per-row floor [`PAR_MIN_SCAN_ROW`]): 2^18 =
+/// 262,144.
+///
+/// Fitted on EC2 c6a.8xlarge and c7g.8xlarge on 2026-12-02, from the paired
+/// `pooled_nh_never/t8` arm against `sequential_nh_never` on five paired shapes: ~1.9k pairs
+/// ran 0.50-0.60x (c6a) / 0.69-0.78x (c7g), 24k-30k pairs 1.02-1.26x / 1.37-1.52x, 437k-440k
+/// pairs 1.97-2.40x / 2.55-2.90x, and 6.6M-6.8M pairs 3.63-4.31x / 3.94-4.40x. 2^18 sits
+/// between the break-even (~26k pairs on c6a) and the 2x rows, with headroom for the pool
+/// competing with the pipeline's threads. The fit was measured on an earlier form of the pooled
+/// scan that built every row's list up front; the per-row form keeps the threshold, unmeasured.
+pub(crate) const PAR_MIN_SCAN_PAIRS: u128 = 1 << 18;
 
 /// When an edit, adjacency or paired assigner runs its neighbour-hash discovery on the attached
 /// [`AssignerPool`] rather than on the calling thread.
@@ -574,7 +610,8 @@ pub(crate) const PAR_MIN_PROBES: u64 = 1 << 18;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ParallelDiscovery {
     /// Run on the pool at one or more mismatches once a position's probes reach
-    /// [`PAR_MIN_PROBES`] (see [`parallel_discovery_pays`]).
+    /// [`PAR_MIN_PROBES`] (see [`parallel_discovery_pays`]); the paired reverse-aware scan
+    /// runs on the pool once its pairs reach [`PAR_MIN_SCAN_PAIRS`].
     #[default]
     Auto,
     /// Bypass `Auto`'s mismatch-count and probe thresholds, but not pool availability or
@@ -816,10 +853,9 @@ enum AdjacencyNeighbours {
 /// The fewest nodes a row of the paired reverse-aware scan must test before
 /// [`ParallelDiscovery::Auto`] splits it over the pool (`PairedUmiAssigner::pooled_scan`): a
 /// row with fewer unassigned, count-eligible nodes runs on the calling thread, where it
-/// costs less than handing it to the pool. `2^8`, half the side of a [`PAR_MIN_PROBES`] square
+/// costs less than handing it to the pool. `2^8`, half the side of a [`PAR_MIN_SCAN_PAIRS`] square
 /// (`512^2`), so a position of singleton forms that first reaches that many pairs pools its
-/// rows while at least 256 forms are unassigned. Provisional, like [`PAR_MIN_PROBES`] for the
-/// scan.
+/// rows while at least 256 forms are unassigned. Provisional, unmeasured.
 const PAR_MIN_SCAN_ROW: usize = 1 << 8;
 
 /// How the paired BFS finds a node's candidates when it does not scan, ascending either way.
@@ -996,9 +1032,9 @@ fn neighbour_hash_is_cheaper(
 
 /// The paired strategy's neighbour-hash cost term, at every `max_mismatches >= 1` (its
 /// competitor is always the reverse-aware scan, never an index, so k=1 has no index-cost
-/// rule): `ADJ_NH_PAIR_COST * passes * N * U < pairs` ([`ADJ_NH_PAIR_COST`]), where `passes`
-/// is the neighbour-hash passes per UMI (1 forward, or 2 when the reverse encodings are
-/// probed too) and `pairs` the scan's [`scan_pairs_from_index`]. False at zero mismatches,
+/// rule): `PAIRED_NH_PAIR_COST * passes * N * U < pairs` ([`PAIRED_NH_PAIR_COST`]), where
+/// `passes` is the neighbour-hash passes per UMI (1 forward, or 2 when the reverse encodings
+/// are probed too) and `pairs` the scan's [`scan_pairs_from_index`]. False at zero mismatches,
 /// for a zero length, a saturated `neighbour_count`, and any product that does not fit.
 ///
 /// There is no density guard. Edit's and adjacency's guard keeps neighbour-hash off dense
@@ -1009,11 +1045,6 @@ fn neighbour_hash_is_cheaper(
 /// neighbour-hash; at three mismatches, where `N = 1,788` and every form matches every other,
 /// both take 5.1 s. Neither the density nor the retained cap gates the choice: past the cap,
 /// the discovery looks each node's matches up on demand, holding no lists.
-///
-/// Provisional: [`ADJ_NH_PAIR_COST`] was fitted on adjacency k=2 rows, whose scan makes one
-/// `BitEnc` compare per pair; the paired scan makes up to two string compares per pair, so
-/// the constant likely understates the scan's cost (picking the scan a little too often). The
-/// bench has no paired `NeighbourHash::Never` arm to fit it yet; to be re-fitted with one.
 fn paired_neighbour_hash_is_cheaper(
     max_mismatches: u32,
     distinct: usize,
@@ -1032,7 +1063,7 @@ fn paired_neighbour_hash_is_cheaper(
     let cost = passes
         .checked_mul(n)
         .and_then(|p| p.checked_mul(u))
-        .and_then(|p| ADJ_NH_PAIR_COST.checked_mul(p));
+        .and_then(|p| PAIRED_NH_PAIR_COST.checked_mul(p));
     cost.is_some_and(|cost| cost < pairs)
 }
 
@@ -1748,8 +1779,8 @@ impl Strategy {
     ///    single-threaded N-gram index and conditions 3 and 4 hold (never with
     ///    [`IndexThreshold::Always`] or [`IndexThreshold::Never`], which turn neighbour-hash
     ///    off under the default [`NeighbourHash::Auto`]);
-    /// 3. `U * neighbour_count(L, k) >= PAR_MIN_PROBES` (2^18 probes, provisional), for `U`
-    ///    distinct UMIs of `L` bases;
+    /// 3. `U * neighbour_count(L, k) >= PAR_MIN_PROBES` (2^18 probes), for `U` distinct
+    ///    UMIs of `L` bases;
     /// 4. the pool has more than one thread and builds (it is built on first use; a failed
     ///    build falls back to sequential).
     ///
@@ -4014,7 +4045,7 @@ impl PairedUmiAssigner {
     /// `Always` and `Never` force the answer. Under `Auto`, neighbour-hash must be
     /// [possible](NeighbourHash::possible) (one or more mismatches and a numeric
     /// [`IndexThreshold::MinUmis`]) and cheaper than the scan by
-    /// `paired_neighbour_hash_is_cheaper`: `ADJ_NH_PAIR_COST * passes * N * U < pairs`, at
+    /// `paired_neighbour_hash_is_cheaper`: `PAIRED_NH_PAIR_COST * passes * N * U < pairs`, at
     /// every mismatch count, with no density guard. The paired scan never yields to an index
     /// (its index constructors decline the dash), so k=1 has no index-cost rule here.
     fn uses_neighbour_hash(&self, distinct: usize, len: usize, reverse: bool, pairs: u128) -> bool {
@@ -4314,7 +4345,7 @@ impl PairedUmiAssigner {
     /// sequentially, with the row's filter split over the pool and collected in index order, so
     /// rows after the first still skip the nodes earlier rows assigned (see
     /// `build_adjacency_graph`). Under [`ParallelDiscovery::Auto`] the position must visit at
-    /// least [`PAR_MIN_PROBES`] count-eligible range visits, including assigned nodes
+    /// least [`PAR_MIN_SCAN_PAIRS`] count-eligible range visits, including assigned nodes
     /// ([`scan_pairs_from_index`]), and a row must have at least [`PAR_MIN_SCAN_ROW`] unassigned,
     /// count-eligible nodes. `Always` sends every nonempty eligible row, `Never` none. A pool of
     /// two or more threads must be attached; it is built on the first pooled row.
@@ -4326,7 +4357,7 @@ impl PairedUmiAssigner {
         let n = umi_counts.len();
         let min_row = match self.adjacency.discovery.policy {
             ParallelDiscovery::Auto
-                if scan_pairs_from_index(count_index, n) >= u128::from(PAR_MIN_PROBES) =>
+                if scan_pairs_from_index(count_index, n) >= PAR_MIN_SCAN_PAIRS =>
             {
                 PAR_MIN_SCAN_ROW
             }
@@ -5478,13 +5509,14 @@ mod tests {
     }
 
     /// Under [`ParallelDiscovery::Auto`], the reverse-aware scan runs its rows on the attached
-    /// pool exactly when the scan would visit at least [`PAR_MIN_PROBES`] pairs.
-    /// `distinct` singleton forms (every count 1, so every parent scans all `U` nodes) visit
-    /// `U^2` pairs: 511 forms fall one row short of `2^18`, 512 reach it. Neighbour-hash is
-    /// off so the scan always runs; the ids equal the calling-thread scan's either way.
+    /// pool exactly when the scan would visit at least [`PAR_MIN_SCAN_PAIRS`] pairs. `distinct`
+    /// singleton forms (every count 1, so every parent scans all `U` nodes) visit `U^2` pairs:
+    /// 511 forms (261,121 pairs) fall one row short of `2^18`, 512 (262,144) reach it.
+    /// Neighbour-hash is off so the scan always runs; the ids equal the calling-thread scan's
+    /// either way.
     #[rstest]
-    #[case::below_threshold(511, 0)]
-    #[case::at_threshold(512, 1)]
+    #[case::below(511, 0)]
+    #[case::at(512, 1)]
     fn test_paired_pooled_scan_auto_threshold(#[case] distinct: usize, #[case] pooled: usize) {
         // Halves start with `A` and `T`, so no form is another's swapped spelling and every
         // form stays distinct; the other bases spell the form's index in base 4.
@@ -5495,7 +5527,7 @@ mod tests {
                 format!("A{}-T{}", &digits[..5], &digits[5..])
             })
             .collect();
-        assert_eq!(scan_pairs(&vec![1; distinct]) >= u128::from(PAR_MIN_PROBES), pooled == 1);
+        assert_eq!(scan_pairs(&vec![1; distinct]) >= PAR_MIN_SCAN_PAIRS, pooled == 1);
         let expected = PairedUmiAssigner::new(1)
             .with_neighbour_hash(NeighbourHash::Never)
             .assign(&umis)
@@ -5763,7 +5795,7 @@ mod tests {
         );
     }
 
-    /// Under [`ParallelDiscovery::Auto`], a position past [`PAR_MIN_PROBES`] pools only rows of
+    /// Under [`ParallelDiscovery::Auto`], a position past [`PAR_MIN_SCAN_PAIRS`] pools only rows of
     /// at least [`PAR_MIN_SCAN_ROW`] (256) nodes. 1,000 forms seen 10 times scan the singletons
     /// (count at most 10 / 2 + 1 = 6), and each singleton scans the singletons too, so every
     /// row's range is the `singletons` nodes: 1,255 * 255 = 320,025 pairs at 255, past `2^18`,
@@ -5783,7 +5815,7 @@ mod tests {
             .collect();
         let counts: Vec<usize> =
             std::iter::repeat_n(10, 1_000).chain(std::iter::repeat_n(1, singletons)).collect();
-        assert!(scan_pairs(&counts) >= u128::from(PAR_MIN_PROBES), "past the position floor");
+        assert!(scan_pairs(&counts) >= PAR_MIN_SCAN_PAIRS, "past the position floor");
         let expected = PairedUmiAssigner::new(1)
             .with_neighbour_hash(NeighbourHash::Never)
             .assign(&umis)
@@ -5913,7 +5945,7 @@ mod tests {
     }
 
     /// At zero edits no discovery runs, pooled or not, whatever the size: every canonical form
-    /// is its own molecule. 512 singleton forms reach [`PAR_MIN_PROBES`] scanned pairs, which
+    /// is its own molecule. 512 singleton forms reach [`PAR_MIN_SCAN_PAIRS`] scanned pairs, which
     /// would send a scan to the pool.
     #[rstest]
     #[case::auto(ParallelDiscovery::Auto)]
@@ -5976,25 +6008,48 @@ mod tests {
         assert_eq!(molecules.len(), forms.len(), "one molecule per canonical form");
     }
 
-    /// The paired strategy's neighbour-hash gate under `Auto`, hand computed from
-    /// `N = neighbour_count(L, k)` (not through the gate): `5 * passes * N * U < pairs`
-    /// ([`ADJ_NH_PAIR_COST`]), with `passes` 2 when the reverse encodings are probed (the
-    /// unprefixed pool) and 1 otherwise, with no density guard and no retained-cap condition.
-    /// k=1 uses the same pair term
-    /// (the paired scan never yields to an index). Zero pairs, zero mismatches and an explicit
-    /// [`IndexThreshold::Always`] or [`IndexThreshold::Never`] never take it; `Always` and
-    /// `Never` force it.
+    /// [`paired_neighbour_hash_is_cheaper`] on either side of
+    /// `PAIRED_NH_PAIR_COST * passes * N * U == pairs` ([`PAIRED_NH_PAIR_COST`] = 1), at L18
+    /// k=1 (`N` = 54) and 1,000 distinct: 54,000 probes for one
+    /// pass, 108,000 for two. Equal is not cheaper. The `taken_old_cost_would_refuse` row
+    /// (200,000 pairs, `P / (N * U)` = 3.70) is taken now; the former cost of 5 needed more
+    /// than 270,000. This pins the function-level boundary that `test_paired_auto_gate` pins
+    /// through the assigner.
     #[rstest]
-    // L18 (9 + 9) k=1: N = 54; 5 * 54 * 1,000 = 270,000.
-    #[case::l18_k1_at_bound(1, 1_000, 18, false, 270_000, IndexThreshold::MinUmis(100), false)]
-    #[case::l18_k1_above_bound(1, 1_000, 18, false, 270_001, IndexThreshold::MinUmis(100), true)]
-    // Doubled probes for the reverse pass: 540,000.
+    #[case::one_pass_at(1, 1_000, 18, 1, 54_000, false)]
+    #[case::one_pass_above(1, 1_000, 18, 1, 54_001, true)]
+    #[case::two_passes_at(1, 1_000, 18, 2, 108_000, false)]
+    #[case::two_passes_above(1, 1_000, 18, 2, 108_001, true)]
+    #[case::taken_old_cost_would_refuse(1, 1_000, 18, 1, 200_000, true)]
+    fn test_paired_neighbour_hash_is_cheaper_at_fitted_cost(
+        #[case] k: u32,
+        #[case] distinct: usize,
+        #[case] len: usize,
+        #[case] passes: u128,
+        #[case] pairs: u128,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(paired_neighbour_hash_is_cheaper(k, distinct, len, passes, pairs), expected);
+    }
+
+    /// The paired strategy's neighbour-hash gate under `Auto`, hand computed from
+    /// `N = neighbour_count(L, k)` (not through the gate): `passes * N * U < pairs`
+    /// ([`PAIRED_NH_PAIR_COST`] = 1), with `passes` 2 when the reverse encodings are probed
+    /// (the unprefixed pool) and 1 otherwise, with no density guard and no retained-cap
+    /// condition. k=1 uses the same pair term (the paired scan never yields to an index). Zero
+    /// pairs, zero mismatches and an explicit [`IndexThreshold::Always`] or
+    /// [`IndexThreshold::Never`] never take it; `Always` and `Never` force it.
+    #[rstest]
+    // L18 (9 + 9) k=1: N = 54; 54 * 1,000 = 54,000.
+    #[case::l18_k1_at_bound(1, 1_000, 18, false, 54_000, IndexThreshold::MinUmis(100), false)]
+    #[case::l18_k1_above_bound(1, 1_000, 18, false, 54_001, IndexThreshold::MinUmis(100), true)]
+    // Doubled probes for the reverse pass: 108,000.
     #[case::l18_k1_reverse_at_bound(
         1,
         1_000,
         18,
         true,
-        540_000,
+        108_000,
         IndexThreshold::MinUmis(100),
         false
     )]
@@ -6003,7 +6058,7 @@ mod tests {
         1_000,
         18,
         true,
-        540_001,
+        108_001,
         IndexThreshold::MinUmis(100),
         true
     )]
@@ -6012,25 +6067,25 @@ mod tests {
         1_000,
         18,
         true,
-        270_001,
+        54_001,
         IndexThreshold::MinUmis(100),
         false
     )]
-    // L12 k=2: N = 630; 5 * 630 * 1,000 = 3,150,000 (6,300,000 doubled).
-    #[case::l12_k2_at_bound(2, 1_000, 12, false, 3_150_000, IndexThreshold::MinUmis(100), false)]
-    #[case::l12_k2_above_bound(2, 1_000, 12, false, 3_150_001, IndexThreshold::MinUmis(100), true)]
+    // L12 k=2: N = 630; 630 * 1,000 = 630,000 (1,260,000 doubled).
+    #[case::l12_k2_at_bound(2, 1_000, 12, false, 630_000, IndexThreshold::MinUmis(100), false)]
+    #[case::l12_k2_above_bound(2, 1_000, 12, false, 630_001, IndexThreshold::MinUmis(100), true)]
     #[case::l12_k2_reverse_above_bound(
         2,
         1_000,
         12,
         true,
-        6_300_001,
+        1_260_001,
         IndexThreshold::MinUmis(100),
         true
     )]
     // Dense short forms, where edit's and adjacency's density guard would refuse at any size:
     // only the pair term decides, past the retained cap (2^24) too. L8 k=2 (N = 276) at
-    // 65,536 forms, the whole 8-base space: 5 * 276 * 65,536 = 90,439,680 against the scan's
+    // 65,536 forms, the whole 8-base space: 276 * 65,536 = 18,087,936 against the scan's
     // 65,536^2 = 4,294,967,296 pairs.
     #[case::l8_k2_dense_past_cap(
         2,
@@ -6046,11 +6101,11 @@ mod tests {
         65_536,
         8,
         false,
-        90_439_680,
+        18_087_936,
         IndexThreshold::MinUmis(100),
         false
     )]
-    // With the reverse pass: 180,879,360.
+    // With the reverse pass: 36,175,872.
     #[case::l8_k2_dense_reverse_past_cap(
         2,
         65_536,
@@ -6060,14 +6115,14 @@ mod tests {
         IndexThreshold::MinUmis(100),
         true
     )]
-    // L8 k=3 (N = 1,788, `N^2 >= 3 * 4^8`): 5 * 1,788 * 65,536 = 585,891,840.
+    // L8 k=3 (N = 1,788, `N^2 >= 3 * 4^8`): 1,788 * 65,536 = 117,178,368.
     #[case::l8_k3_dense(3, 65_536, 8, false, 4_294_967_296, IndexThreshold::MinUmis(100), true)]
     #[case::l8_k3_dense_at_bound(
         3,
         65_536,
         8,
         false,
-        585_891_840,
+        117_178_368,
         IndexThreshold::MinUmis(100),
         false
     )]
@@ -8825,6 +8880,8 @@ mod tests {
     #[case::k0_never(0, 1_000_000, 12, false)]
     // `neighbour_count(1000, 1000)` saturates at `u64::MAX`, so `2 * N` overflows: still large.
     #[case::saturated(1000, 2, 1000, true)]
+    // `usize::MAX * neighbour_count(32, 2)` overflows `u64`: still large.
+    #[case::overflow(2, usize::MAX, 32, true)]
     fn test_parallel_discovery_pays(
         #[case] k: u32,
         #[case] distinct: usize,
@@ -9129,6 +9186,44 @@ mod tests {
         assert_eq!(pool.is_built(), routed, "the pool is built only when a discovery is sent");
         assert_eq!(ids, expected);
         assert_eq!(ids, sequential_ids(strategy, 1, &umis));
+    }
+
+    /// The pool's thread count decides whether a size [`ParallelDiscovery::Auto`] routes runs
+    /// in parallel: L12 k=1 at 7,282 distinct (262,152 probes, at or above [`PAR_MIN_PROBES`])
+    /// through [`super::Strategy::new_assigner_with_pool`] with every policy at its default
+    /// (`NeighbourHash::Auto`, `ParallelDiscovery::Auto`). The sequential k=1 term alone keeps
+    /// the N-gram index (it needs `36 * 4^6 = 147,456 < 16 * U`, i.e. `U > 9,216`, and
+    /// `16 * 7,282 = 116,512`), and the pooled k=1 override needs a pool of two or more threads.
+    /// So on one thread no neighbour-hash runs, nothing runs in parallel and the pool is never
+    /// built; on two the override takes neighbour-hash and runs it on the built pool. The ids
+    /// are the sequential ones either way.
+    #[rstest]
+    // Expected: (neighbour-hash runs, parallel discoveries, pool built).
+    #[case::one_thread(12, 1, 7_282, 1, (0, 0, false))]
+    #[case::two_threads(12, 1, 7_282, 2, (1, 1, true))]
+    fn test_pool_thread_count_gates_parallel_discovery(
+        #[case] len: usize,
+        #[case] k: u32,
+        #[case] distinct: usize,
+        #[case] threads: usize,
+        #[case] expected: (usize, usize, bool),
+        #[values(crate::assigner::Strategy::Edit, crate::assigner::Strategy::Adjacency)]
+        strategy: super::Strategy,
+    ) {
+        let (expected_neighbour_hash, expected_parallel, expected_built) = expected;
+        assert!(parallel_discovery_pays(k, distinct, len), "the size is routed");
+        let umis = umis_with_distinct(distinct, len, 0x17 ^ distinct as u64);
+        let pool = AssignerPool::new(threads);
+        neighbour_hash_probe::take();
+        parallel_probe::take();
+        let ids = strategy
+            .new_assigner_with_pool(k, IndexThreshold::default(), pool.clone())
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(neighbour_hash_probe::take(), expected_neighbour_hash, "neighbour-hash runs");
+        assert_eq!(parallel_probe::take(), expected_parallel, "parallel discoveries");
+        assert_eq!(pool.is_built(), expected_built, "pool built");
+        assert_eq!(ids, sequential_ids(strategy, k, &umis));
     }
 
     /// The production path, [`super::Strategy::new_assigner_with_pool`] with every policy at
