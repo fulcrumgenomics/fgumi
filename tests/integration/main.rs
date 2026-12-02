@@ -38,6 +38,7 @@ mod test_correct_cutover_parity;
 mod test_cram;
 mod test_dedup_command;
 mod test_dedup_cutover_parity;
+mod test_dedup_half_mapped;
 mod test_downsample_command;
 #[cfg(feature = "consensus")]
 mod test_duplex_command;

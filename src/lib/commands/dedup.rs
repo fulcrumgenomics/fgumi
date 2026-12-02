@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 use crate::assigner::{PairedUmiAssigner, Strategy, UmiAssigner};
 use crate::batch_weight::BatchWeight;
 use crate::grouper::{RawPositionGroup, build_templates_from_records};
+use crate::half_mapped::pair_ends::{MoleculeEnd, PairEndBuffer, PairEnds};
+use crate::half_mapped::{EndReader, HalfMapped};
 use crate::metrics::group::FamilySizeMetrics;
 use crate::metrics::writer::write_metrics;
 use crate::metrics::{DeduplicationCounts, DeduplicationMetrics, DuplicationLadderMetrics};
@@ -303,6 +305,21 @@ pub(crate) struct CollectedDedupCounts {
     pub(crate) family_sizes: AHashMap<usize, u64>,
 }
 
+impl CollectedDedupCounts {
+    /// Adds one position group's counts.
+    pub(crate) fn record(&mut self, processed: &ProcessedDedupGroup) {
+        // A position group is always single-library, so its counts
+        // belong entirely to `processed.library_idx`.
+        self.dedup_counts_by_library
+            .entry(processed.library_idx)
+            .or_default()
+            .merge(&processed.dedup_counts);
+        for (size, count) in &processed.family_sizes {
+            *self.family_sizes.entry(*size).or_insert(0) += count;
+        }
+    }
+}
+
 //////////////////////////////////////////////////////////////////////////////
 // Duplication ladder (--duplication-ladder)
 //////////////////////////////////////////////////////////////////////////////
@@ -455,6 +472,9 @@ pub struct ProcessedDedupGroup {
     /// the cumulative MI counter stays in lockstep with what `serialize_fn`
     /// emits even if the family-size histogram semantics change.
     pub distinct_mi_count: u64,
+    /// The half-mapped templates not marked as duplicates, which may yet be copies of a fully
+    /// mapped pair (see [`mark_half_mapped_copies`]).
+    pub(crate) half_mapped: Vec<HalfMapped>,
 }
 
 impl BatchWeight for ProcessedDedupGroup {
@@ -468,6 +488,7 @@ impl MemoryEstimate for ProcessedDedupGroup {
         self.templates.iter().map(MemoryEstimate::estimate_heap_size).sum::<usize>()
             + self.templates.capacity() * std::mem::size_of::<Template>()
             + self.family_sizes.capacity() * std::mem::size_of::<(usize, u64)>()
+            + self.half_mapped.capacity() * std::mem::size_of::<HalfMapped>()
     }
 }
 
@@ -1066,7 +1087,9 @@ fn count_template_pair_orphan(template: &Template, dedup_counts: &mut DedupCount
 // Position group processing
 //////////////////////////////////////////////////////////////////////////////
 
-/// Process a position group for deduplication.
+/// Process a position group for deduplication, adding the ends of its fully mapped pairs to
+/// `pair_ends`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn process_position_group(
     group: RawPositionGroup,
     filter_config: &TemplateFilterConfig,
@@ -1075,12 +1098,16 @@ pub(crate) fn process_position_group(
     min_umi_length: Option<usize>,
     no_umi: bool,
     passthrough: DedupPassthrough,
+    pair_ends: &mut PairEndBuffer<MoleculeEnd>,
+    index: usize,
 ) -> io::Result<ProcessedDedupGroup> {
+    let group_key = group.group_key;
+    let end_reader = EndReader::new(*raw_tag, no_umi, !no_umi, min_umi_length);
     let mut dedup_counts = DedupCounts::default();
     let input_record_count = group.records.len() as u64;
     // One position group is always a single library (library partitions the
     // grouping key), so this is unambiguous.
-    let library_idx = group.group_key.library_idx;
+    let library_idx = group_key.library_idx;
 
     // Build templates from raw records (deferred from Group step)
     let all_templates = build_templates_from_records(group.records)?;
@@ -1133,6 +1160,7 @@ pub(crate) fn process_position_group(
             library_idx,
             input_record_count,
             distinct_mi_count: 0,
+            half_mapped: Vec::new(),
         });
     }
 
@@ -1148,6 +1176,8 @@ pub(crate) fn process_position_group(
         // Same wording as `group`'s chain step, with the full cause chain.
         Err(e) => return Err(crate::umi::assign_umi_groups_error(&e)),
     }
+
+    pair_ends.add_group(end_reader, &group_key, index, &templates);
 
     // Clear existing duplicate flags before re-marking. This runs *after* UMI
     // assignment above: nothing reads `cached_umi()` again below, so
@@ -1209,6 +1239,13 @@ pub(crate) fn process_position_group(
         }
     }
 
+    let half_mapped: Vec<HalfMapped> = templates
+        .iter()
+        .enumerate()
+        .filter(|(_, template)| template.mi.is_assigned() && !is_marked(template))
+        .filter_map(|(index, template)| end_reader.read_half(template, index, &group_key))
+        .collect();
+
     // Count reads and check for missing tc tags
     let tc_tag_bytes: [u8; 2] = *TC_TAG.as_ref();
     for template in &templates {
@@ -1263,7 +1300,55 @@ pub(crate) fn process_position_group(
         library_idx,
         input_record_count,
         distinct_mi_count,
+        half_mapped,
     })
+}
+
+/// Whether the template has been marked as a duplicate, which marks all of its records.
+fn is_marked(template: &Template) -> bool {
+    template
+        .records()
+        .first()
+        .is_some_and(|raw| (RawRecordView::new(raw).flags() & DUPLICATE_FLAG) != 0)
+}
+
+/// Marks the half-mapped templates of a batch that are copies of a fully mapped pair, and adds the
+/// batch's pairs to `known`. Batches must be given in input order, and `bases` is the first
+/// molecule id of each of the batch's groups.
+///
+/// A copy is one whose mapped end is that of the pairs of exactly one molecule within `edits` (the
+/// closest, see [`PairEnds::closest`]), or of any pair under `--no-umi`. Only the representative of
+/// a family can be unmarked, so this marks whole families; it never clears a mark, and never marks a
+/// fully mapped pair.
+pub(crate) fn mark_half_mapped_copies(
+    batch: &mut BatchedProcessedDedupGroups,
+    known: &mut PairEnds<MoleculeEnd>,
+    edits: u32,
+    no_umi: bool,
+    bases: &[u64],
+) {
+    let pair_ends = std::mem::take(&mut batch.pair_ends);
+    known.add(&mut pair_ends.reader(), usize::MAX, |group| bases[group]);
+    for group in &mut batch.groups {
+        let counts = &mut group.dedup_counts;
+        for half in &group.half_mapped {
+            let is_copy = if no_umi {
+                known.contains(half, edits)
+            } else {
+                known.closest(half, edits).is_some()
+            };
+            if is_copy {
+                let template = &mut group.templates[half.index];
+                let records = template.records().len() as u64;
+                mark_template_as_duplicate(template, counts);
+                counts.unique_reads -= records;
+                counts.unique_templates -= 1;
+                counts.duplicate_templates += 1;
+                counts.duplicate_orphans += 1;
+            }
+        }
+    }
+    known.release(&pair_ends);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -1608,6 +1693,29 @@ requires every read 1 in a molecule to be the same physical strand read from the
 start — which is why `fgumi group` keeps the split even under --no-umi, and why the two
 commands deliberately differ here. `dedup` runs no consensus and so needs no such split.
 
+# Half-mapped templates
+
+A half-mapped template (only one of a pair's two primary reads is mapped) sorts after the fully
+mapped pairs of its contig. It is marked as a duplicate, whatever the scores, when it is a copy of a
+duplicate set of fully mapped pairs, as if its other read had been mapped when the sets were made.
+It never makes a pair a duplicate. Its mapped end must be an end of the set's pairs: the same
+library, cell (CB tag), contig, unclipped 5' position and strand. With --no-umi, any such pair makes
+it a duplicate, as in Picard `MarkDuplicates`. Otherwise:
+
+- It is read 1 in both or read 2 in both. Otherwise the two are from opposite strands, which are
+  never duplicates of each other when UMIs are used (see above).
+- Its whole UMI is within --edits mismatches of the pair's (identity: equal), each segment of a
+  two-segment UMI (e.g. ACGT-CCGG) compared with the segment read by the same read. The segment of
+  the read that did not map was sequenced too. As in grouping, UMIs whose dash-delimited segments
+  differ in length are never compared, and with --min-umi-length the bases of whole UMIs are
+  compared over the length of the shorter one.
+- It is closest to one set: the fewest mismatches on its mapped end, then in all. A template as
+  close to two sets is not marked.
+
+Only pairs that pass the filters count. A half-mapped template that is no copy, or that has no UMI
+on its mapped end, is deduplicated only with the half-mapped templates at its position, and keeps an
+MI of its own. Copies count as duplicate orphans (and duplicate reads and templates) in --metrics.
+
 # Cell Barcodes
 
 If the input data contains cell barcodes (e.g. from single-cell sequencing), reads at the same
@@ -1618,14 +1726,17 @@ correction or error-handling is performed on cell barcodes; they must be correct
 
 # Memory
 
-dedup streams the input and processes one genomic position group at a time, so memory scales with
-parallelism, not input size. The two contributors are:
+dedup streams the input and processes one genomic position group at a time, so memory scales mostly
+with parallelism, not input size. The contributors are:
 
   - Pipeline queue: bounded by --max-memory, which is per thread by default. With the default
     (768 MiB/thread), --threads 16 budgets ~12 GiB of queue alone and --threads 8 budgets ~6 GiB.
   - Per-worker working set: each worker transiently holds the templates of the group it is
     processing (building, scoring, sorting). This is on top of the queue budget, so peak RSS is
     higher than --max-memory; empirically ~1-2 GiB/thread on WGS-scale input.
+  - Ends of fully mapped pairs: about 20 bytes for each end and UMI on one contig, released when the
+    input moves to the next contig, plus the same for the ends on later contigs of pairs that map to
+    two contigs. UMIs longer than 15 bases take more.
 
 A practical rule of thumb for WGS-scale input is to budget ~2 GiB per thread of total RSS. On a
 fixed-RAM host, prefer one of:
@@ -1877,6 +1988,8 @@ pub(crate) use self::CollectedDedupCounts as CollectedDedupMetrics;
 pub struct BatchedProcessedDedupGroups {
     pub batch_serial: u64,
     pub groups: Vec<ProcessedDedupGroup>,
+    /// The ends of the fully mapped pairs in `groups`.
+    pub(crate) pair_ends: PairEndBuffer<MoleculeEnd>,
 }
 
 // ==== impls ported from feat-runall for the chain builder (R2) ====
@@ -1884,6 +1997,7 @@ impl crate::pipeline::core::item::HeapSize for BatchedProcessedDedupGroups {
     fn heap_size(&self) -> usize {
         self.groups.iter().map(MemoryEstimate::estimate_heap_size).sum::<usize>()
             + self.groups.capacity() * std::mem::size_of::<ProcessedDedupGroup>()
+            + self.pair_ends.heap_size()
     }
 }
 
@@ -2674,6 +2788,8 @@ mod tests {
             None,
             false,
             DedupPassthrough { include_unmapped: false, include_invalid_umis },
+            &mut PairEndBuffer::default(),
+            0,
         )
         .expect("process_position_group should succeed");
 
@@ -4361,6 +4477,7 @@ mod tests {
             library_idx: 0,
             input_record_count: 1,
             distinct_mi_count: 0,
+            half_mapped: Vec::new(),
         };
 
         let estimate = batch.estimate_heap_size();
@@ -4647,6 +4764,8 @@ mod tests {
             None,
             false,
             DedupPassthrough::default(),
+            &mut PairEndBuffer::default(),
+            0,
         )
         .expect("process_position_group should succeed on this well-formed fixture");
 

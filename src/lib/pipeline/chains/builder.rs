@@ -7732,8 +7732,13 @@ impl<'a> ChainBuilder<'a> {
                 crate::commands::dedup::DuplicationLadderRecorder::new(dedup.ladder_interval),
             ))
         });
-        let mi_assign_step =
-            build_mi_assign_step(self.tuning.per_step_byte_limit, ladder_recorder.clone());
+        let mi_assign_step = build_mi_assign_step(
+            self.tuning.per_step_byte_limit,
+            effective_edits,
+            dedup.no_umi,
+            Arc::clone(&accumulators),
+            ladder_recorder.clone(),
+        );
         let serialize_step = build_serialize_step(
             self.tuning.per_step_byte_limit,
             dedup.remove_duplicates,
