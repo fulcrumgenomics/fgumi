@@ -45,11 +45,14 @@ With `--strategy edit`, `adjacency` or `paired` at `--edits 1` or more and `--th
 than 1, `fgumi group` and `fgumi dedup` run the UMI neighbour enumeration of large position groups
 on one shared pool of N threads. Only groups that the assigner sends to enumeration take this
 route. At `--edits 1` a large `edit` or `adjacency` group that would otherwise use the
-single-threaded N-gram index enumerates instead, so that it can use the pool. Groups too small
-for the pool, and groups that keep the pairwise scan (for example dense pools of short UMIs;
-paired always uses the pairwise scan there), run on a single thread. `--index-threshold
-never` or `always` turns enumeration off, so the pool is never used (`--index-threshold always`
-is rejected for `edit` and `adjacency` at `--edits 2` or more).
+single-threaded N-gram index enumerates instead, so that it can use the pool. A large `paired`
+group that keeps the pairwise scan (halves of different lengths, a pair over 32 bases, mixed
+prefixes, or a dense pool of short UMIs) runs that scan on the pool too. Groups too small for
+the pool, and `edit` or `adjacency` groups that keep the pairwise scan (for example dense pools
+of short UMIs), run on a single thread. `--index-threshold never` or `always` turns enumeration
+off: `edit` and `adjacency` groups then never use the pool, and a large `paired` group runs its
+pairwise scan on it (`--index-threshold always` is rejected for `edit` and `adjacency` at
+`--edits 2` or more).
 The pool is built only when the first such group arrives, and it runs beside the
 pipeline's own threads, so it adds up to N threads to the process (at `--threads 8`, 20 threads
 in all were measured, 8 of them the pool's). Size a cgroup or a scheduler slot for that, not for
@@ -68,7 +71,7 @@ These fallbacks change only speed, not molecule IDs or record order.
 any strategy; `--allow-unmapped` only controls which reads are kept, and
 `--parallel-group-min-templates` is deprecated, has no effect, and logs a warning. Every position
 group that does not take the pool route above is assigned on a single thread: every `identity`
-group, and every other group that keeps the pairwise scan or is too small for the pool. Because
+group, and every `edit` or `adjacency` group that keeps the pairwise scan, and every group too small for the pool. Because
 output is now identical at every `--threads` value, the MI numbering can differ
 from an earlier multi-threaded run that used either flag, `--strategy paired` included.
 
