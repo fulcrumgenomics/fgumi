@@ -1357,7 +1357,7 @@ fn test_group_assign_census_counts_after_min_umi_length(
 /// `--assign-census` only observes: the output records (MI values and order included)
 /// are identical with and without it, for every strategy, single-threaded and threaded,
 /// including with `--allow-unmapped` and the deprecated `--parallel-group-min-templates`
-/// (which once selected the parallel paired assigner, batch-wide or per group).
+/// (which once selected a separate threaded assigner, batch-wide or per group).
 #[rstest]
 #[case::adjacency(census_input_with_unmapped, &["--strategy", "adjacency"])]
 #[case::identity(census_input_with_unmapped, &["--strategy", "identity", "--edits", "0"])]
@@ -1519,7 +1519,7 @@ fn create_unmapped_umi_bam(path: &std::path::Path, families: &[(String, usize)])
 /// used or the flag used to select a parallel assigner.
 ///
 /// The paired case splits each UMI into `6-6` halves, which `group` prefixes by orientation
-/// (`aa:...-bb:...`). Under `--allow-unmapped` it used to select the parallel paired assigner;
+/// (`aa:...-bb:...`). Under `--allow-unmapped` it used to select a separate threaded assigner;
 /// it now builds the sequential one on the shared pool. With 2,000 centres (about 10,000
 /// distinct keys of 12 stripped bases, above the 7,282 that `36 * U >= 2^18` needs), the
 /// count-gated scan visits about `U * U_variants`, roughly 8 * 10^7 pairs, above the

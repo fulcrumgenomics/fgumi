@@ -1626,9 +1626,8 @@ fn encoded_pairs<'a>(
 /// precomputed per-UMI encoding instead of re-deriving it inside the closure. Every distinct invalid
 /// UMI string gets its own molecule from `mint`, with identical (case-folded) invalid strings
 /// sharing -- mirroring fgbio's `Map[Umi, MoleculeId]`, where every UMI it sees is assigned a
-/// molecule and identical strings collapse. This keeps the sequential and parallel assigners in
-/// agreement on invalid UMIs (see the cross-assigner parity harness in the `parallel_assigner`
-/// tests) and ensures an invalid UMI never joins a valid molecule.
+/// molecule and identical strings collapse. This ensures an invalid UMI never joins a valid
+/// molecule, whether or not the assigner runs on a pool.
 fn assign_with_invalid_fallback(
     raw_umis: &[Umi],
     mut resolve: impl FnMut(usize, &str) -> Option<MoleculeId>,
@@ -1969,8 +1968,7 @@ impl UnionFind {
 ///
 /// # Case sensitivity
 ///
-/// UMI matching is case-insensitive: bases are folded to uppercase before comparison, so
-/// this agrees with the parallel edit assigner on mixed-case input.
+/// UMI matching is case-insensitive: bases are folded to uppercase before comparison.
 ///
 /// # Parallel discovery
 ///
@@ -2314,9 +2312,9 @@ impl UmiAssigner for SimpleErrorUmiAssigner {
             return Ok(Vec::new());
         }
 
-        // Match case-insensitively, consistent with the parallel edit assigner (which
-        // uppercases before encoding). Folding case here keeps the two implementations in
-        // agreement on mixed-case input; it is a no-op for the uppercase UMIs the CLI emits.
+        // Match case-insensitively: `BitEnc` encodes the uppercase form, so folding case here
+        // keeps the string scan and the encoded neighbour search in agreement on mixed-case
+        // input. It is a no-op for the uppercase UMIs the CLI emits.
         let upper_umis: Vec<Umi> = raw_umis.iter().map(|umi| umi.to_uppercase()).collect();
 
         // Encode each UMI exactly once and reuse the result for both the dash-layout check below
@@ -2402,12 +2400,10 @@ impl UmiAssigner for SimpleErrorUmiAssigner {
 
         for (idx, umi) in upper_umis.iter().enumerate() {
             // Skip invalid (non-encodable) UMIs: they cannot be reliably compared (BitEnc
-            // can't represent them) and are left unassigned (MoleculeId::None), identical to
-            // the parallel edit assigner. Without this, a same-length invalid UMI such as
-            // "ACGN" would string-match a valid neighbour like "ACGT" within threshold and
-            // silently group with it, diverging from the parallel path (which encodes with
-            // BitEnc and cannot see "ACGN" at all). See the cross-assigner parity note in the
-            // parallel_assigner tests module.
+            // can't represent them) and are left unassigned (MoleculeId::None). Without this,
+            // a same-length invalid UMI such as "ACGN" would string-match a valid neighbour
+            // like "ACGT" within threshold and silently group with it, diverging from the
+            // encoded neighbour search (which cannot see "ACGN" at all).
             let Some(encoding) = encodings[idx] else {
                 continue;
             };
@@ -3444,8 +3440,7 @@ impl UmiAssigner for AdjacencyUmiAssigner {
 /// # Case sensitivity
 ///
 /// UMI counting, matching, and strand assignment are all case-insensitive: bases are folded
-/// to uppercase before processing, so this agrees with the parallel paired assigner on
-/// mixed-case input.
+/// to uppercase before processing.
 ///
 /// # Thread Safety
 ///
@@ -3771,12 +3766,10 @@ impl PairedUmiAssigner {
     /// calling [`assign`](UmiAssigner::assign), so a production key looks like
     /// `"aa:ACGT-bb:TTTT"`. DNA never contains `:`, so the sequence portion of each
     /// dash-delimited half is the text after the last `:` (and the whole half when no prefix
-    /// was added, e.g. the clean UMIs the unit tests and the cross-assigner parity harness
-    /// pass). Returns the summed base count of both halves (dashes excluded) when every base of
+    /// was added, e.g. the clean UMIs the unit tests pass). Returns the summed base count of both halves (dashes excluded) when every base of
     /// both halves is `ACGT` and neither half exceeds 32 bases.
     ///
-    /// The parallel paired assigner applies the same rule, so both assigners group and
-    /// length-check the same UMIs. A pair over 32 bases in total passes it even though it has no
+    /// A pair over 32 bases in total passes it even though it has no
     /// single `BitEnc` encoding. Without stripping the prefix, every production key (which always carries
     /// a `:`) would read as non-encodable, so a whole-key `BitEnc` check would either isolate
     /// every molecule (as a filter) or never fire (as the length guard).
@@ -4064,8 +4057,7 @@ impl UmiAssigner for PairedUmiAssigner {
         }
 
         // Work on uppercased UMIs so counting, matching, and strand assignment are all
-        // case-insensitive, matching the parallel paired assigner (which canonicalizes to
-        // uppercase). The CLI already emits uppercase UMIs, so when no input UMI contains a
+        // case-insensitive. The CLI already emits uppercase UMIs, so when no input UMI contains a
         // lowercase byte -- the common case -- borrow `raw_umis` directly and allocate nothing.
         // Only when some UMI is mixed-case do we materialize an uppercased copy.
         let upper_owned: Vec<Umi>;
@@ -4089,23 +4081,21 @@ impl UmiAssigner for PairedUmiAssigner {
         let mut umi_counts = Self::count_paired(upper_umis, &underlying);
 
         // Exclude paired UMIs whose underlying sequence is non-BitEnc-encodable before the
-        // length guard, the `umi_counts.len() == 1` fast path, and adjacency grouping. The edit
-        // and adjacency sequential assigners and the parallel paired assigner all group only
-        // encodable UMIs and route each distinct invalid UMI to its own `Single` molecule via
-        // `assign_with_invalid_fallback`; the paired sequential path must match so grouping does
-        // not depend on `--threads` (GRP-01 parity). The check is prefix-aware
+        // length guard, the `umi_counts.len() == 1` fast path, and adjacency grouping. Like the
+        // edit and adjacency assigners, paired groups only encodable UMIs and routes each
+        // distinct invalid UMI to its own `Single` molecule via `assign_with_invalid_fallback`,
+        // so grouping does not depend on `--threads` or on which neighbour search runs. The check is prefix-aware
         // (`underlying_umi_len`) because production keys carry an orientation prefix
         // (`aa:ACGT-bb:TTTT`) that is never encodable as-is — a whole-key `BitEnc` check would
         // wrongly isolate every molecule. Without this filter an invalid canonical UMI would take
         // the fast path and get `PairedA`/`PairedB`, and a *same-length* invalid neighbour
         // (`ACGN-TTTT` beside `ACGT-TTTT`) would string-match into a valid molecule's adjacency
-        // tree, while the parallel path isolates it.
+        // tree, while the neighbour-hash search (which encodes) isolates it.
         umi_counts.retain(|(_, _, underlying_len)| underlying_len.is_some());
         umi_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         // All UMIs were invalid: give each distinct invalid string its own molecule, matching the
-        // parallel paired assigner's `all_invalid_molecule_ids` and the other sequential
-        // assigners' all-invalid branch.
+        // other assigners' all-invalid branch.
         if umi_counts.is_empty() {
             return Ok(assign_with_invalid_fallback(
                 upper_umis,
@@ -4117,7 +4107,7 @@ impl UmiAssigner for PairedUmiAssigner {
         // Reject differing-length paired UMIs the way fgbio does (see check_uniform_umi_length),
         // over the retained (encodable-underlying) UMIs. `underlying_umi_len` is the summed base
         // count of both halves (dashes and the orientation prefix excluded), with each half capped
-        // at 32 bases, as in the parallel paired assigner. Because it strips the prefix, this
+        // at 32 bases. Because it strips the prefix, this
         // guard also fires on the prefixed production keys (a whole-key `BitEnc::from_umi_str`
         // returned `None` for them, so the guard was previously a silent no-op in production).
         // Genuinely differing-length *valid* paired UMIs still trip the guard.
@@ -4130,7 +4120,7 @@ impl UmiAssigner for PairedUmiAssigner {
 
             // Only the single valid molecule's UMIs get a strand; each distinct invalid
             // (non-encodable) UMI gets its own `Single` (see `assign_with_invalid_fallback`),
-            // matching the parallel paired assigner. Strand is by the UMI's own orientation.
+            // as in the multi-molecule path. Strand is by the UMI's own orientation.
             return Ok(assign_with_invalid_fallback(
                 upper_umis,
                 |idx, umi| {
@@ -4206,8 +4196,8 @@ impl UmiAssigner for PairedUmiAssigner {
     }
 
     fn is_same_umi(&self, a: &str, b: &str) -> bool {
-        // Fold case so this helper matches `assign()` (which works on `upper_umis`) and the
-        // parallel paired canonicalizer; mixed-case callers must not disagree.
+        // Fold case so this helper matches `assign()` (which works on `upper_umis`); mixed-case
+        // callers must not disagree.
         let a = a.to_uppercase();
         let b = b.to_uppercase();
         if a == b {
@@ -4223,7 +4213,7 @@ impl UmiAssigner for PairedUmiAssigner {
 
     fn canonicalize(&self, umi: &str) -> String {
         // Fold case before canonicalizing so mixed-case spellings collapse to the same
-        // uppercase canonical form, matching `assign()` and the parallel paired assigner.
+        // uppercase canonical form, matching `assign()`.
         let upper = umi.to_uppercase();
         Self::canonicalize_paired(&upper).unwrap_or(upper)
     }
@@ -4387,13 +4377,11 @@ mod tests {
     }
 
     /// GRP-01 parity: a non-`BitEnc`-encodable UMI (invalid bases) whose base length differs
-    /// from the valid UMIs must NOT trip the differing-length guard. The sequential paths now
-    /// exclude non-encodable UMIs from the length check the same way the parallel assigners do
-    /// (they never see them), then give the invalid UMI its own molecule -- identical to the
-    /// parallel assigner, and enforced by the cross-assigner parity harness
-    /// `test_sequential_and_parallel_assigners_induce_same_partition`. Before this fix the
-    /// sequential `Edit`/`Paired` paths panicked on `["AAAA", "NNN"]`-style input while the
-    /// parallel paths continued on the valid subset. Differing-length *valid* UMIs are still an
+    /// from the valid UMIs must NOT trip the differing-length guard. The assigners exclude
+    /// non-encodable UMIs from the length check (the encoded neighbour search never sees
+    /// them), then give the invalid UMI its own molecule. Before this fix the `Edit`/`Paired`
+    /// scans failed on `["AAAA", "NNN"]`-style input while the encoded paths continued on the
+    /// valid subset. Differing-length *valid* UMIs are still an
     /// error (see `test_sequential_assigner_rejects_differing_umi_lengths`).
     ///
     /// Scoped to the `Edit` and `Paired` sequential paths this fix touched; the `Adjacency`
@@ -5032,8 +5020,8 @@ mod tests {
         assert_eq!(ids, expected);
     }
 
-    /// Paired pool generators, ported from the parallel paired assigner's parity proptests,
-    /// and the property that the sequential paired assigner's neighbour-hash path gives exactly
+    /// Paired pool generators, ported from the deleted threaded paired assigner's parity
+    /// proptests, and the property that the sequential paired assigner's neighbour-hash path gives exactly
     /// the ids of its reverse-aware scan on them.
     mod paired_parity_proptest {
         use super::*;
@@ -5277,14 +5265,14 @@ mod tests {
         }
     }
 
-    /// Ports of the parallel assigners' tests to the unified sequential assigners.
+    /// Ports of the deleted threaded assigners' tests to the unified sequential assigners.
     ///
     /// Each scenario runs on up to three [`Path`]s: the reverse-aware or pairwise scan with no
     /// pool ([`Path::Scan`]: [`NeighbourHash::Never`]), neighbour-hash forced onto a 2-thread
     /// pool that every discovery is sent to ([`Path::Pooled`]: [`NeighbourHash::Always`] and
     /// [`ParallelDiscovery::Always`]), and the production builder
     /// ([`Path::Auto`]: [`Strategy::new_assigner_with_pool`]). Where the old test compared a
-    /// parallel assigner with a sequential one, the port requires `Pooled` and `Auto` to give
+    /// threaded assigner with a sequential one, the port requires `Pooled` and `Auto` to give
     /// exactly the `Scan` ids, `Vec` for `Vec`.
     mod pooled {
         use super::*;
@@ -5397,7 +5385,8 @@ mod tests {
         /// small: identity never discovers, and edit runs discovery only past
         /// [`MERGE_DEFER_POINT`] distinct UMIs, so both are `0` (their pooled discovery is
         /// covered by the large cases of [`test_pooled_matches_scan`]); adjacency runs it once
-        /// per layout with two or more distinct UMIs.
+        /// per layout with two or more distinct UMIs, at least one of which the count gate
+        /// could admit as a child.
         #[rstest]
         #[case::identity_basic(Strategy::Identity, 0, umi_vec(&["AAAA", "AAAA", "TTTT"]), vec![vec![0, 1], vec![2]], 0)]
         #[case::identity_case_insensitive(Strategy::Identity, 0, umi_vec(&["ACGT", "acgt", "AcGt"]), vec![vec![0, 1, 2]], 0)]
@@ -7583,7 +7572,8 @@ mod tests {
     /// `ParallelDiscovery::Always` with a pool sends every discovery to it.
     ///
     /// `parallel_probe` must fire once per neighbour-hash bucket (for edit, every dash layout
-    /// past [`MERGE_DEFER_POINT`]; for adjacency, every layout with two or more distinct UMIs)
+    /// past [`MERGE_DEFER_POINT`]; for adjacency, every layout with two or more distinct UMIs,
+    /// at least one of which the count gate could admit as a child)
     /// when a 4-thread pool is attached under `Always`, and never with no pool or under `Never`.
     #[rstest]
     #[case::l8_k1(8, 1, 300, NeighbourHashPool::Plain)]
@@ -8372,7 +8362,7 @@ mod tests {
     #[case::one_component(&["AAAAAAAA", "AAAAAAAC", "AAAAAAAG", "AAAAAAAT"])]
     #[case::duplicates(&["AAAAAAAA", "AAAAAAAA", "AAAAAAAC", "AAAAAAAC", "TTTTTTTT"])]
     // N-containing UMIs are not BitEnc-encodable and are excluded from matching
-    // (deliberate parity with the parallel assigner); each gets its own id.
+    // (`assign_with_invalid_fallback`); each gets its own id.
     #[case::n_containing(&["AAAAAAAA", "AAAAAAAN", "AAAAAAAC", "NNNNNNNN"])]
     fn test_edit_index_matches_scan(#[case] interesting: &[&str]) {
         let max_mismatches = 1;
@@ -9440,8 +9430,7 @@ mod tests {
     /// routed to its own `Single` by `assign_with_invalid_fallback`. Crucially, the two invalid
     /// spellings that `count_paired` folds together (`ACGN-TGCA` / `TGCA-ACGN`) do *not* share a
     /// molecule here: the fallback keys on the raw (case-folded) string, not the canonical form,
-    /// so distinct spellings stay isolated -- matching the parallel paired assigner and enforced
-    /// by `test_sequential_and_parallel_assigners_induce_same_partition`.
+    /// so distinct spellings stay isolated, as they are for the edit and adjacency assigners.
     #[test]
     fn test_paired_assign_isolates_invalid_umis_after_none_filtering() {
         let assigner = PairedUmiAssigner::new(1);
@@ -9586,8 +9575,8 @@ mod tests {
     fn test_paired_helpers_are_case_insensitive() {
         // `assign()` folds case (see `upper_umis`); the trait helpers that make up the
         // rest of the paired assigner's public, case-insensitive contract must agree, so
-        // that mixed-case callers reaching these helpers directly cannot disagree with the
-        // parallel paired canonicalizer (which uppercases).
+        // that mixed-case callers reaching these helpers directly cannot disagree with
+        // `assign()`.
         //
         // fgbio baseline: case-insensitive matching/canonicalization is what fgbio's
         // user-facing paired path does, since its `GroupReadsByUmi` CLI uppercases every UMI
@@ -9689,7 +9678,7 @@ mod tests {
     // calling `assign`, so production keys look like `"aa:ACGT-bb:TTTT"`. A UMI whose underlying
     // sequence is non-encodable (e.g. a lowercase-n / IUPAC base that bypassed the upstream
     // uppercase-N filter, here spelled with an uppercase `N`) must be isolated into its own
-    // molecule -- matching the parallel paired assigner and the edit/adjacency policy -- not
+    // molecule -- matching the edit/adjacency policy -- not
     // string-matched into a valid neighbour. Regression for the paired-path gap in GRP-01: the
     // prefixed key is never `BitEnc`-encodable as a whole, so the isolation check must strip the
     // prefix (see `underlying_umi_len`).
@@ -10695,14 +10684,13 @@ mod tests {
     /// there; `assign_with_invalid_fallback` is the defensive backstop for a
     /// non-`BitEnc`-encodable UMI that reaches the assigner anyway. Its behavior —
     /// one `Single` molecule per distinct case-folded invalid string, never joined
-    /// to a valid molecule — is a deliberate fgumi choice (it also keeps the
-    /// sequential and parallel assigners in lockstep, see the `parallel_assigner`
-    /// parity harness), so this test pins that documented divergence rather than an
+    /// to a valid molecule — is a deliberate fgumi choice (it also keeps the scan
+    /// and the encoded neighbour search in agreement), so this test pins that documented divergence rather than an
     /// fgbio baseline. The fgbio-identical path — valid ACGT UMIs handled by
     /// `resolve` — is covered by the per-strategy grouping tests
     /// (`test_simple_error_assigner_groups_by_mismatches`,
     /// `test_identity_assigner_groups_exact_matches`, the `test_adjacency_*` tests)
-    /// and the sequential-vs-parallel parity harness in `parallel_assigner`.
+    /// and the scan-vs-pooled ports in `mod pooled` and `mod dash_parity`.
     #[rstest]
     #[case::all_resolved(&["AAAA", "CCCC"], &[] as &[&str], &[0, 1])]
     #[case::all_rejected(&["AAAN", "CCCN"], &["AAAN", "CCCN"], &[100, 101])]

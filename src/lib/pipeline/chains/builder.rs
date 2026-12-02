@@ -5301,7 +5301,6 @@ impl<'a> ChainBuilder<'a> {
         // assigner on the run's shared pool. Say so once per run whenever it is given.
         // `--allow-unmapped` still controls unmapped filtering, so it gets no such warning.
         if let Some(message) = crate::commands::group::ignored_min_templates_warning(
-            group.no_umi,
             group.parallel_group_min_templates.as_ref(),
         ) {
             warn!("{message}");

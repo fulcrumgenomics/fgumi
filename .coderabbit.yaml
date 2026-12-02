@@ -410,21 +410,19 @@ reviews:
         tightening it without citing fgbio.
     - path: "src/lib/{umi,simulate}/**/*.rs"
       instructions: >-
-        Parallel UMI-assignment strategies and the synthetic-data generator.
-        The parallel assigners must produce output identical to the sequential
-        assigners in `crates/fgumi-umi`: treat any change to grouping or
-        assignment as output-changing, require parity coverage against the
-        sequential path, and check the lock-free union-find and partition-merge
-        concurrency. CRITICAL CONTRACT — both paired assigners, SEQUENTIAL
-        `PairedUmiAssigner` and PARALLEL `ParallelPairedAssigner`, receive the
-        same orientation-PREFIXED string keys (`aa:ACGT-bb:TTTT`) built in
+        UMI-assignment helpers around the `crates/fgumi-umi` assigners (the
+        assign/truncate/census glue `group` and `dedup` call, and read-name UMI
+        normalization) and the synthetic-data generator. Treat any change to
+        grouping or assignment as output-changing. CRITICAL CONTRACT — the
+        paired assigner, `PairedUmiAssigner` in `crates/fgumi-umi`, receives
+        orientation-PREFIXED string keys (`aa:ACGT-bb:TTTT`) built in
         `src/lib/commands/group.rs`; the prefix records which read each half
         came from and is what makes `/A` follow read orientation. Those keys
-        are NOT `BitEnc`-encodable as a whole: the parallel assigner encodes
+        are NOT `BitEnc`-encodable as a whole: its neighbour-hash path encodes
         only the prefix-stripped bases and must keep the prefixes in every
-        comparison and strand decision. Unprefixed keys reach the paired
-        assigners only from unit tests. Do not propose dropping the prefixes
-        or encoding the whole key. The `simulate` module is the source of test data for
+        comparison and strand decision. Unprefixed keys reach it only from
+        unit tests. Do not propose dropping the prefixes or encoding the whole
+        key. The `simulate` module is the source of test data for
         much of the suite, so a bug here silently weakens every test consuming
         it: scrutinize its float math (family-size, insert-size, quality,
         strand-bias distributions) for bias, off-by-one, and mis-seeded RNG, and

@@ -3175,10 +3175,9 @@ fn test_dedup_umi_grouping_correct_with_varied_rx_aux_offsets() {
     // must be disjoint from the MI(s) the CCCCCCCC records carry, so no record of
     // one UMI is grouped with the other. Assert cross-UMI disjointness rather than
     // a fixed total MI count: the exact molecule-id integers -- and whether the two
-    // mate sides of one UMI happen to share an id -- are non-deterministic under
-    // `--threads` (the parallel assigner hands out molecule-id blocks in
-    // thread-completion order), so a "4 distinct MIs" count is flaky while the
-    // grouping contract this test exists to check is not.
+    // mate sides of one UMI happen to share an id -- are not part of the grouping
+    // contract this test exists to check, so a "4 distinct MIs" count would pin
+    // more than the contract.
     let aaaa_mis: std::collections::BTreeSet<&String> = partition_mis
         .iter()
         .filter(|((umi_class, _), _)| *umi_class == "AAAAAAAA")

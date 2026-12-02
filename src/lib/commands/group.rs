@@ -131,9 +131,8 @@ fn get_pair_orientation_impl(template: &Template) -> (bool, bool) {
 ///
 /// The message names the option without its front-end spelling
 /// (`--parallel-group-min-templates` in `fgumi group`, `--group::parallel-group-min-templates`
-/// in `fgumi runall`), so it reads right in both. `no_umi` does not change the text.
+/// in `fgumi runall`), so it reads right in both.
 pub(crate) fn ignored_min_templates_warning(
-    _no_umi: bool,
     parallel_group_min_templates: Option<&ParallelMinTemplates>,
 ) -> Option<String> {
     parallel_group_min_templates.map(|_| {
@@ -1060,10 +1059,6 @@ pub(crate) fn write_metrics_for_chain(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::umi::parallel_assigner::{
-        ParallelAdjacencyAssigner, ParallelEditAssigner, ParallelIdentityAssigner,
-        ParallelPairedAssigner,
-    };
     use crate::umi::truncate_umis;
     use std::collections::{BTreeMap, BTreeSet};
     // Production code now writes metrics via `write_metrics_for_chain` (which
@@ -1437,7 +1432,10 @@ mod tests {
         assert_eq!(d.effective_edits, 0);
     }
 
-    use crate::assigner::{IdentityUmiAssigner, PairedUmiAssigner, Strategy};
+    use crate::assigner::{
+        AdjacencyUmiAssigner, IdentityUmiAssigner, PairedUmiAssigner, SimpleErrorUmiAssigner,
+        Strategy,
+    };
     use crate::metrics::TemplateFilterReason;
     use bstr::BString;
     use fgumi_raw_bam::{
@@ -1481,13 +1479,12 @@ mod tests {
         assert!(ParallelMinTemplates::from_str("-1").is_err());
     }
 
-    /// Every strategy's assigner is the sequential one `Strategy::new_assigner_with_pool`
-    /// builds, never one of the parallel assigner types: the chain's group step builds each
-    /// batch's assigner that way, whatever `--allow-unmapped` and
-    /// `--parallel-group-min-templates` say. Paired is the `PairedUmiAssigner` whose
-    /// orientation prefixes `umi_for_read_impl` reads.
+    /// Every strategy's assigner is the sequential type `Strategy::new_assigner_with_pool`
+    /// builds: the chain's group step builds each batch's assigner that way, whatever
+    /// `--allow-unmapped` and `--parallel-group-min-templates` say. Paired is the
+    /// `PairedUmiAssigner` whose orientation prefixes `umi_for_read_impl` reads.
     #[rstest]
-    fn pooled_assigner_is_never_a_parallel_type(
+    fn pooled_assigner_is_the_sequential_type(
         #[values(Strategy::Identity, Strategy::Edit, Strategy::Adjacency, Strategy::Paired)]
         strategy: Strategy,
         #[values(1, 4)] threads: usize,
@@ -1499,26 +1496,22 @@ mod tests {
             fgumi_umi::AssignerPool::new(threads),
         );
         let any = assigner.as_any();
-        assert!(
-            !any.is::<ParallelIdentityAssigner>()
-                && !any.is::<ParallelEditAssigner>()
-                && !any.is::<ParallelAdjacencyAssigner>()
-                && !any.is::<ParallelPairedAssigner>(),
-            "expected a sequential assigner for {strategy:?}"
-        );
-        assert_eq!(any.is::<PairedUmiAssigner>(), strategy == Strategy::Paired);
+        let built = match strategy {
+            Strategy::Identity => any.is::<IdentityUmiAssigner>(),
+            Strategy::Edit => any.is::<SimpleErrorUmiAssigner>(),
+            Strategy::Adjacency => any.is::<AdjacencyUmiAssigner>(),
+            Strategy::Paired => any.is::<PairedUmiAssigner>(),
+        };
+        assert!(built, "expected the sequential assigner for {strategy:?}");
     }
 
-    /// `--parallel-group-min-templates` warns whenever it is set, for every strategy and with
-    /// `--no-umi`, with the one deprecation text; never when it is unset.
+    /// `--parallel-group-min-templates` warns whenever it is set, with the one deprecation
+    /// text; never when it is unset.
     #[rstest]
-    #[case::set(false, Some(ParallelMinTemplates::Fixed(0)), true)]
-    #[case::set_auto(false, Some(ParallelMinTemplates::Auto), true)]
-    #[case::set_no_umi(true, Some(ParallelMinTemplates::Fixed(5)), true)]
-    #[case::unset(false, None, false)]
-    #[case::unset_no_umi(true, None, false)]
+    #[case::set(Some(ParallelMinTemplates::Fixed(0)), true)]
+    #[case::set_auto(Some(ParallelMinTemplates::Auto), true)]
+    #[case::unset(None, false)]
     fn ignored_min_templates_warning_is_a_deprecation(
-        #[case] no_umi: bool,
         #[case] opt: Option<ParallelMinTemplates>,
         #[case] warns: bool,
     ) {
@@ -1527,7 +1520,7 @@ mod tests {
              it will be removed in a future release"
                 .to_string()
         });
-        assert_eq!(ignored_min_templates_warning(no_umi, opt.as_ref()), expected);
+        assert_eq!(ignored_min_templates_warning(opt.as_ref()), expected);
     }
 
     /// The group and dedup chains hand their process steps the pool that
@@ -3003,16 +2996,16 @@ mod tests {
         /// No worker threads: the sequential assigners.
         Sequential,
         /// Four threads and the deprecated `--parallel-group-min-templates 1`, which once
-        /// selected the parallel paired assigner: every strategy now runs its sequential
+        /// selected a separate threaded assigner: every strategy now runs its sequential
         /// assigner with the run's shared pool attached, which ignores the flag.
-        Parallel,
+        Threaded,
     }
 
     impl AssignerPath {
         fn threading(self) -> (ThreadingOptions, Option<ParallelMinTemplates>) {
             match self {
                 Self::Sequential => (ThreadingOptions::none(), None),
-                Self::Parallel => (ThreadingOptions::new(4), Some(ParallelMinTemplates::Fixed(1))),
+                Self::Threaded => (ThreadingOptions::new(4), Some(ParallelMinTemplates::Fixed(1))),
             }
         }
     }
@@ -3085,7 +3078,7 @@ mod tests {
     /// `--min-umi-length 6`.
     #[rstest]
     fn test_truncates_to_shortest_umi_not_min_length(
-        #[values(AssignerPath::Sequential, AssignerPath::Parallel)] path: AssignerPath,
+        #[values(AssignerPath::Sequential, AssignerPath::Threaded)] path: AssignerPath,
     ) -> Result<()> {
         let umis = [("a01", "ACGTACGT"), ("a02", "ACGTACGA")];
         let got = group_families(&umis, Strategy::Identity, 0, Some(6), path)?;
@@ -3107,7 +3100,7 @@ mod tests {
         #[case] edits: u32,
         #[case] suffix: &str,
         #[case] expected_count: u64,
-        #[values(AssignerPath::Sequential, AssignerPath::Parallel)] path: AssignerPath,
+        #[values(AssignerPath::Sequential, AssignerPath::Threaded)] path: AssignerPath,
     ) -> Result<()> {
         use crate::commands::common::test_log_capture::{capture_logs, captured};
 
@@ -3140,7 +3133,7 @@ mod tests {
     /// three positions, each with too-long UMIs, give one warning with their total.
     #[rstest]
     fn test_umis_too_long_to_correct_counted_across_position_groups(
-        #[values(AssignerPath::Sequential, AssignerPath::Parallel)] path: AssignerPath,
+        #[values(AssignerPath::Sequential, AssignerPath::Threaded)] path: AssignerPath,
     ) -> Result<()> {
         use crate::commands::common::test_log_capture::{capture_logs, captured};
 
@@ -3199,7 +3192,7 @@ mod tests {
         #[case] umis: &[(&str, &str)],
         #[case] edits: u32,
         #[case] expected: &str,
-        #[values(AssignerPath::Sequential, AssignerPath::Parallel)] path: AssignerPath,
+        #[values(AssignerPath::Sequential, AssignerPath::Threaded)] path: AssignerPath,
         #[values(Strategy::Edit, Strategy::Adjacency)] strategy: Strategy,
     ) -> Result<()> {
         let got = group_families(umis, strategy, edits, None, path)?;
@@ -3211,7 +3204,7 @@ mod tests {
     /// single-thread and threaded paths: the one-mismatch neighbour joins the molecule.
     #[rstest]
     fn test_paired_long_umis_group_the_same_on_every_path(
-        #[values(AssignerPath::Sequential, AssignerPath::Parallel)] path: AssignerPath,
+        #[values(AssignerPath::Sequential, AssignerPath::Threaded)] path: AssignerPath,
     ) -> Result<()> {
         let umis = [
             ("a01", "ACGTACGTACGTACGTA-TTGCATTGCATTGCATT"),
@@ -3237,7 +3230,7 @@ mod tests {
     #[case::dash_position_ignored("ACGTACGTA-T", "ACG-TACGTA", 8, true)]
     fn test_min_umi_length_compares_bases_of_dashed_umis(
         #[values(Strategy::Edit, Strategy::Adjacency)] strategy: Strategy,
-        #[values(AssignerPath::Sequential, AssignerPath::Parallel)] path: AssignerPath,
+        #[values(AssignerPath::Sequential, AssignerPath::Threaded)] path: AssignerPath,
         #[case] umi_a: &str,
         #[case] umi_b: &str,
         #[case] min_umi_length: usize,
@@ -3276,7 +3269,7 @@ mod tests {
     fn test_min_umi_length_splits_identical_grouping_by_prefix(
         #[values((Strategy::Identity, 0), (Strategy::Edit, 0), (Strategy::Adjacency, 0))]
         strategy_and_edits: (Strategy, u32),
-        #[values(AssignerPath::Sequential, AssignerPath::Parallel)] path: AssignerPath,
+        #[values(AssignerPath::Sequential, AssignerPath::Threaded)] path: AssignerPath,
         #[values(false, true)] reversed: bool,
         #[case] umis: &[(&str, &str)],
         #[case] min_umi_length: usize,
@@ -3297,7 +3290,7 @@ mod tests {
     #[rstest]
     fn test_adjacency_groups_umis_differing_only_by_case(
         #[values(None, Some(8))] min_umi_length: Option<usize>,
-        #[values(AssignerPath::Sequential, AssignerPath::Parallel)] path: AssignerPath,
+        #[values(AssignerPath::Sequential, AssignerPath::Threaded)] path: AssignerPath,
     ) -> Result<()> {
         let umis = [("a01", "aaaaaaaa"), ("a02", "AAAAAAAA")];
         let got = group_families(&umis, Strategy::Adjacency, 1, min_umi_length, path)?;
@@ -4588,7 +4581,7 @@ mod tests {
 
     /// The paired strategy must label strands by read orientation on both the single-thread
     /// and the threaded path (with the deprecated `--parallel-group-min-templates`, which once
-    /// selected the parallel paired assigner): a template whose R1 is the genomically earlier read is
+    /// selected a separate threaded assigner): a template whose R1 is the genomically earlier read is
     /// `/A`, the other strand of the same molecule is `/B` (fgbio's contract). The UMI
     /// spelling must not decide it, so this uses a molecule whose top-strand UMI sorts after
     /// its reverse (`TTTT-AAAA`) and one whose halves are identical (`ACGT-ACGT`), where the
@@ -4660,9 +4653,9 @@ mod tests {
     /// two templates at the same position whose UMIs differ in length must make `group` fail
     /// with an error rather than panic or silently under-group. fgbio's `Paired` / `edits=1`
     /// case (`ACT-ACT` vs `ACT-AC`) is the first case; `Edit` and `Adjacency` cover the
-    /// non-paired assigners. Run with no worker threads, as a one-thread pipeline, and through
-    /// the parallel per-group assigners (`--threads 4` with every group above the template
-    /// threshold) since each path reaches the length guard separately.
+    /// non-paired assigners. Run with no worker threads, as a one-thread pipeline, and on the
+    /// threaded path (`--threads 4` with the deprecated `--parallel-group-min-templates 1`,
+    /// which is now ignored) since each path reaches the length guard separately.
     ///
     /// fgbio only asserts that an exception is thrown; its message lists the UMIs
     /// (`Multiple UMI lengths: ACT-ACT, ACT-AC`). fgumi's lists the distinct base lengths
@@ -4685,7 +4678,7 @@ mod tests {
         None,
         "5, 6"
     )]
-    #[case::paired_parallel(
+    #[case::paired_threaded(
         Strategy::Paired,
         "ACT-ACT",
         "ACT-AC",
@@ -4703,7 +4696,7 @@ mod tests {
         None,
         "34, 35"
     )]
-    #[case::paired_long_parallel(
+    #[case::paired_long_threaded(
         Strategy::Paired,
         "ACGTACGTACGTACGTA-TTGCATTGCATTGCATT",
         "ACGTACGTACGTACGTA-TTGCATTGCATTGCATTG",

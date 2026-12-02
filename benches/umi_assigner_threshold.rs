@@ -1,52 +1,46 @@
-//! Microbenchmark: parallel vs sequential UMI assigner at varying group sizes.
+//! Microbenchmark: UMI assigner cost by strategy, group size, UMI shape and thread count.
 //!
-//! Produced the per-strategy crossover points that backed the `auto` mode of the
-//! now-deprecated `--parallel-group-min-templates` flag (no assigner consults it any
-//! more). For each strategy the gate decides, per position
-//! group, whether enough templates are present to justify the parallel
-//! assigner; the threshold differs per strategy because the per-template work
-//! differs. The hypothesis under test: building a per-group rayon `ThreadPool`
-//! (`ParallelXAssigner::new(threads)`) is expensive enough (~120 us) that for
-//! small groups the sequential assigner wins.
+//! The default groups time the assigners `group` builds with `Strategy::new_assigner_full`,
+//! measuring **construct + assign** per iteration:
 //!
-//! Each bench iteration measures **construct + assign** as a single unit,
-//! because the threshold gate's job is to avoid pool construction. Measuring
-//! `assign()` alone would hide the cost we're trying to eliminate.
+//! - `umi_assigner/{identity,adjacency_1,paired_1}`: the `sequential` arm across
+//!   `GROUP_SIZES`.
+//! - `umi_assigner/edit_1`: edit at one edit across `EDIT_GROUP_SIZES`, one arm per N-gram
+//!   index threshold (`thr<N>`, and `scan` for none), to locate the index crossover.
+//! - `umi_assigner/dashed_1` and `umi_assigner/dashed_mixed_2`: edit and adjacency on
+//!   dashed UMIs with one and two dash layouts.
+//! - `umi_assigner/constructor_only`: building each strategy's assigner alone.
+//! - `umi_assigner/pool_overhead`: a rayon pool's fixed costs (build and drop, one
+//!   `install`, and one small `par_iter`).
 //!
 //! Run with: `cargo bench --bench umi_assigner_threshold`
 //! Report:   `target/criterion/report/index.html`
 //!
 //! # Opt-in sweep
 //!
-//! The groups above answer "when does a per-group pool pay for itself". Whether
-//! intra-group threading pays at all needs more arms, which are off by default so a
-//! plain `cargo bench` keeps its runtime. Environment variables:
+//! The sweep measures whether the shared assigner pool pays at each UMI shape and size. Its
+//! arms are off by default so a plain `cargo bench` keeps its runtime. Environment
+//! variables:
 //!
-//! - `FGUMI_BENCH_THREADS=1,2,4,8,16`: thread counts for the `parallel/t<N>` and
-//!   `parallel_reused/t<N>` sweep arms and the `umi_assigner/pool_overhead` group.
-//!   Unset, one count is used: the one every other group uses (available
-//!   parallelism clamped to 2..=8).
+//! - `FGUMI_BENCH_THREADS=1,2,4,8,16`: thread counts for the sweep's `pooled_*/t<N>` arms
+//!   and the `umi_assigner/pool_overhead` group. Unset, one count is used: available
+//!   parallelism clamped to 2..=8.
 //! - `FGUMI_BENCH_SWEEP=1`: run the `umi_assigner_sweep/<shape>` groups. Each UMI shape
 //!   (8-mer and 12-mer with one, two or three edits; one edit at 6, 9, 10 and 16 bases;
 //!   the dense 8-mer k=2 and k=3 and 10-mer k=3 shapes the neighbour-hash density guard
 //!   targets; two deep-pool 12-mer k=2 adjacency shapes, singleton-heavy and low-singleton
-//!   (`make_deep_umis`); 9+9 paired with
-//!   the orientation-prefixed keys `group` builds; identity) is measured at each size with
-//!   these arms:
-//!   - `sequential`: the assigner `group` uses by default.
+//!   (`make_deep_umis`); 9+9 paired with the orientation-prefixed keys `group` builds;
+//!   identity) is measured at each size with these arms:
+//!   - `sequential`: the assigner `group` builds with no pool, constructed per iteration.
 //!   - `sequential_nh_always` / `sequential_nh_never` (edit and adjacency shapes only):
 //!     the `sequential` assigner with neighbour-hash discovery forced on or off, to fit
 //!     the crossover between the two. Capped by `FGUMI_BENCH_SEQ_MAX` like `sequential`.
-//!   - `parallel/t<N>`: construct + assign, as `--parallel-group-min-templates` does
-//!     per position group today.
-//!   - `parallel_reused/t<N>`: built once outside the timed loop, then `reset` +
-//!     assign per iteration: the shape a run-wide shared pool would give.
-//!     `parallel_reused/t1` always runs: it is the 1-thread neighbour-hash arm.
-//!   - `pooled_nh_always/t<N>` / `pooled_auto/t<N>` (edit and adjacency shapes with k>=2):
-//!     built once on a shared `AssignerPool::new(N)` and warmed with one `assign`, then
-//!     `reset` + assign per iteration. `pooled_nh_always` forces neighbour-hash and
-//!     parallel discovery (the speedup S over `parallel_reused/t1`); `pooled_auto` uses the
-//!     defaults, which is what production does.
+//!   - `pooled_nh_always/t<N>` / `pooled_auto/t<N>` (edit and adjacency shapes with k>=2,
+//!     and the paired shape): built once on a shared `AssignerPool::new(N)` and warmed with
+//!     one `assign`, then `reset` + assign per iteration, as `group` reuses its assigner
+//!     across position groups. `pooled_nh_always` forces neighbour-hash and parallel
+//!     discovery (its `t1` arm is the 1-thread neighbour-hash baseline for the speedup);
+//!     `pooled_auto` uses the defaults, which is what production does.
 //! - `FGUMI_BENCH_SIZES=1024,4096`: template counts for every sweep shape, replacing
 //!   each shape's own list (for example to reach a census maximum).
 //! - `FGUMI_BENCH_SEQ_MAX=N`: run a sweep shape's `sequential` arm only up to `N`
@@ -79,10 +73,6 @@ use fgumi_lib::umi::assigner::{
     AdjacencyUmiAssigner, EDIT_INDEX_THRESHOLD, NeighbourHash, PairedUmiAssigner,
     SimpleErrorUmiAssigner, Strategy, Umi, UmiAssigner,
 };
-use fgumi_lib::umi::parallel_assigner::{
-    ParallelAdjacencyAssigner, ParallelEditAssigner, ParallelIdentityAssigner,
-    ParallelPairedAssigner,
-};
 use fgumi_umi::assigner::ParallelDiscovery;
 use fgumi_umi::{AssignerPool, IndexThreshold};
 
@@ -104,8 +94,8 @@ const COPIES_PER_UMI: usize = 8;
 /// Deterministic seed so all bench inputs are reproducible.
 const SEED: u64 = 0xFEED_BEEF;
 
-/// Number of threads the parallel assigner pool spawns. Mirrors what
-/// `Command::execute` passes (`num_threads`) on a typical workstation.
+/// Default thread count for the sweep's pooled arms and the pool-overhead group: available
+/// parallelism clamped to 2..=8, a typical workstation's `--threads`.
 fn bench_threads() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).clamp(2, 8)
 }
@@ -222,7 +212,6 @@ const INDEX_THRESHOLD: usize = 100;
 
 fn bench_identity(c: &mut Criterion) {
     let mut group = c.benchmark_group("umi_assigner/identity");
-    let threads = bench_threads();
     for &n in GROUP_SIZES {
         let umis = make_umis(n);
         group.throughput(Throughput::Elements(n as u64));
@@ -230,13 +219,6 @@ fn bench_identity(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("sequential", n), &umis, |b, umis| {
             b.iter(|| {
                 let assigner = Strategy::Identity.new_assigner_full(0, INDEX_THRESHOLD);
-                black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
-            });
-        });
-
-        group.bench_with_input(BenchmarkId::new("parallel", n), &umis, |b, umis| {
-            b.iter(|| {
-                let assigner = ParallelIdentityAssigner::new(threads);
                 black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
             });
         });
@@ -269,7 +251,6 @@ fn bench_edit(c: &mut Criterion) {
     // The largest sizes run tens of millions of comparisons per iteration on
     // the unindexed path; the default 100 samples would take minutes each.
     group.sample_size(10);
-    let threads = bench_threads();
     for &n in EDIT_GROUP_SIZES {
         let umis = make_umis(n);
         let distinct: std::collections::HashSet<&str> =
@@ -297,20 +278,12 @@ fn bench_edit(c: &mut Criterion) {
                 });
             });
         }
-
-        group.bench_with_input(BenchmarkId::new("parallel", n), &umis, |b, umis| {
-            b.iter(|| {
-                let assigner = ParallelEditAssigner::new(1, threads);
-                black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
-            });
-        });
     }
     group.finish();
 }
 
 fn bench_adjacency(c: &mut Criterion) {
     let mut group = c.benchmark_group("umi_assigner/adjacency_1");
-    let threads = bench_threads();
     for &n in GROUP_SIZES {
         let umis = make_umis(n);
         group.throughput(Throughput::Elements(n as u64));
@@ -321,13 +294,6 @@ fn bench_adjacency(c: &mut Criterion) {
                 black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
             });
         });
-
-        group.bench_with_input(BenchmarkId::new("parallel", n), &umis, |b, umis| {
-            b.iter(|| {
-                let assigner = ParallelAdjacencyAssigner::new(1, threads);
-                black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
-            });
-        });
     }
     group.finish();
 }
@@ -335,7 +301,6 @@ fn bench_adjacency(c: &mut Criterion) {
 /// Edit and adjacency on dashed UMIs. `dash_at(i)` is where template `i`'s dash goes.
 fn bench_dashed(c: &mut Criterion, name: &str, dash_at: fn(usize) -> usize) {
     let mut group = c.benchmark_group(name);
-    let threads = bench_threads();
     for &n in &[256, 1024, 4096, 16384] {
         let umis: Vec<Umi> = make_umis(n)
             .into_iter()
@@ -358,18 +323,6 @@ fn bench_dashed(c: &mut Criterion, name: &str, dash_at: fn(usize) -> usize) {
                 },
             );
         }
-        group.bench_with_input(BenchmarkId::new("edit/parallel", n), &umis, |b, umis| {
-            b.iter(|| {
-                let assigner = ParallelEditAssigner::new(1, threads);
-                black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
-            });
-        });
-        group.bench_with_input(BenchmarkId::new("adjacency/parallel", n), &umis, |b, umis| {
-            b.iter(|| {
-                let assigner = ParallelAdjacencyAssigner::new(1, threads);
-                black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
-            });
-        });
     }
     group.finish();
 }
@@ -387,7 +340,6 @@ fn bench_dashed_mixed_layouts(c: &mut Criterion) {
 
 fn bench_paired(c: &mut Criterion) {
     let mut group = c.benchmark_group("umi_assigner/paired_1");
-    let threads = bench_threads();
     for &n in GROUP_SIZES {
         let umis = make_paired_umis(n);
         group.throughput(Throughput::Elements(n as u64));
@@ -398,32 +350,18 @@ fn bench_paired(c: &mut Criterion) {
                 black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
             });
         });
-
-        group.bench_with_input(BenchmarkId::new("parallel", n), &umis, |b, umis| {
-            b.iter(|| {
-                let assigner = ParallelPairedAssigner::new(1, threads);
-                black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
-            });
-        });
     }
     group.finish();
 }
 
-/// Isolate the cost of `ParallelXAssigner::new(threads)` — i.e. the rayon
-/// `ThreadPoolBuilder::build()` call — versus the trivial sequential
-/// constructor. This is the cost the threshold gate is designed to avoid.
+/// The cost of building each strategy's assigner with `Strategy::new_assigner_full`, which
+/// the plain groups above pay once per iteration.
 fn bench_constructor_only(c: &mut Criterion) {
     let mut group = c.benchmark_group("umi_assigner/constructor_only");
-    let threads = bench_threads();
 
     group.bench_function("sequential_identity", |b| {
         b.iter(|| {
             black_box(Strategy::Identity.new_assigner_full(0, INDEX_THRESHOLD));
-        });
-    });
-    group.bench_function("parallel_identity", |b| {
-        b.iter(|| {
-            black_box(ParallelIdentityAssigner::new(threads));
         });
     });
     group.bench_function("sequential_edit", |b| {
@@ -431,19 +369,9 @@ fn bench_constructor_only(c: &mut Criterion) {
             black_box(Strategy::Edit.new_assigner_full(1, INDEX_THRESHOLD));
         });
     });
-    group.bench_function("parallel_edit", |b| {
-        b.iter(|| {
-            black_box(ParallelEditAssigner::new(1, threads));
-        });
-    });
     group.bench_function("sequential_adjacency", |b| {
         b.iter(|| {
             black_box(Strategy::Adjacency.new_assigner_full(1, INDEX_THRESHOLD));
-        });
-    });
-    group.bench_function("parallel_adjacency", |b| {
-        b.iter(|| {
-            black_box(ParallelAdjacencyAssigner::new(1, threads));
         });
     });
     group.bench_function("sequential_paired", |b| {
@@ -451,16 +379,11 @@ fn bench_constructor_only(c: &mut Criterion) {
             black_box(Strategy::Paired.new_assigner_full(1, INDEX_THRESHOLD));
         });
     });
-    group.bench_function("parallel_paired", |b| {
-        b.iter(|| {
-            black_box(ParallelPairedAssigner::new(1, threads));
-        });
-    });
     group.finish();
 }
 
 // ============================================================================
-// Opt-in sweep: thread counts, reused assigners, more UMI shapes
+// Opt-in sweep: thread counts, pooled assigners, more UMI shapes
 // ============================================================================
 
 /// Thread counts for the sweep and pool-overhead arms (see the module docs).
@@ -875,17 +798,17 @@ impl SweepShape {
         }
     }
 
-    /// The sequential assigner built as in [`Self::sequential_nh`], routed onto the shared
-    /// `pool` under `policy`, with neighbour-hash discovery forced to `nh` when given and
-    /// otherwise left at its default. `None` for shapes that never use the pool: paired,
-    /// identity, and anything below two edits.
+    /// The sequential assigner built as in [`Self::sequential_nh`] (for paired, as
+    /// [`Self::sequential`] builds it), routed onto the shared `pool` under `policy`, with
+    /// neighbour-hash discovery forced to `nh` when given and otherwise left at its default.
+    /// `None` for shapes without these arms: identity, and edit or adjacency below two edits.
     fn pooled(
         &self,
         pool: &AssignerPool,
         policy: ParallelDiscovery,
         nh: Option<NeighbourHash>,
     ) -> Option<Box<dyn UmiAssigner>> {
-        if self.edits < 2 {
+        if self.edits < 2 && !matches!(self.strategy, SweepStrategy::Paired) {
             return None;
         }
         let index_threshold = IndexThreshold::from(INDEX_THRESHOLD);
@@ -911,29 +834,26 @@ impl SweepShape {
                 }
                 Some(Box::new(assigner))
             }
-            SweepStrategy::Identity | SweepStrategy::Paired => None,
-        }
-    }
-
-    /// The parallel assigner for this shape, with its own `threads`-thread pool.
-    fn parallel(&self, threads: usize) -> Box<dyn UmiAssigner> {
-        match self.strategy {
-            SweepStrategy::Identity => Box::new(ParallelIdentityAssigner::new(threads)),
-            SweepStrategy::Edit => Box::new(ParallelEditAssigner::new(self.edits, threads)),
-            SweepStrategy::Adjacency => {
-                Box::new(ParallelAdjacencyAssigner::new(self.edits, threads))
+            SweepStrategy::Paired => {
+                let mut assigner =
+                    PairedUmiAssigner::new_with_index_threshold(self.edits, index_threshold)
+                        .with_pool(pool.clone())
+                        .with_parallel_discovery(policy);
+                if let Some(nh) = nh {
+                    assigner = assigner.with_neighbour_hash(nh);
+                }
+                Some(Box::new(assigner))
             }
-            SweepStrategy::Paired => Box::new(ParallelPairedAssigner::new(self.edits, threads)),
+            SweepStrategy::Identity => None,
         }
     }
 }
 
-/// Paired UMIs keyed the way `group` keys them for both paired assigners: each half
-/// carries the lower- or higher-read prefix (`aa:`/`bb:` at one edit), and half of the
-/// templates come from the opposite strand, so their halves arrive swapped
-/// (`bb:Y-aa:X`). Errors fall in either half. The unprefixed `make_paired_umis` input
-/// takes a different discovery branch in the parallel assigner, and its right halves are
-/// drawn per template, so it has no families.
+/// Paired UMIs keyed the way `group` keys them for `PairedUmiAssigner`: each half carries
+/// the lower- or higher-read prefix (`aa:`/`bb:` at one edit), and half of the templates
+/// come from the opposite strand, so their halves arrive swapped (`bb:Y-aa:X`). Errors
+/// fall in either half. The unprefixed `make_paired_umis` input draws its right halves per
+/// template, so it has no families.
 fn make_prefixed_paired_umis(n_templates: usize, half_len: usize, edits: u32) -> Vec<Umi> {
     let prefixes = PairedUmiAssigner::new(edits);
     let (lower, higher) = (prefixes.lower_read_umi_prefix(), prefixes.higher_read_umi_prefix());
@@ -985,11 +905,17 @@ fn bench_pooled_arms(
             };
             // Warm: the first routed call builds the pool's threads.
             assigner.assign(umis).expect("assign should succeed");
-            // A forced arm that silently ran sequentially would corrupt the speedup S(t).
-            assert!(
-                t <= 1 || arm != "pooled_nh_always" || pool.is_built(),
-                "{arm}/t{t} at {n} never reached the pool"
-            );
+            // A forced arm that ran sequentially measures no speedup S(t). Every strategy has
+            // inputs too small to discover by neighbour-hash at all (edit below its merge
+            // deferral, adjacency with no admissible child, paired at one form), so this is a
+            // size effect: report it rather than abort the sweep.
+            if t > 1 && arm == "pooled_nh_always" && !pool.is_built() {
+                eprintln!(
+                    "{}: {arm}/t{t} at {n}: pool not used: input below the strategy's \
+                     neighbour-hash floor",
+                    shape.name
+                );
+            }
             group.bench_with_input(BenchmarkId::new(format!("{arm}/t{t}"), n), umis, |b, umis| {
                 b.iter(|| {
                     assigner.reset();
@@ -1009,10 +935,6 @@ fn bench_sweep(c: &mut Criterion) {
         return;
     }
     let threads = sweep_threads();
-    let mut reused_threads = threads.clone();
-    reused_threads.push(1);
-    reused_threads.sort_unstable();
-    reused_threads.dedup();
     let sizes_override = env_usize_list(SIZES_ENV);
     let sequential_max_override = env_usize_list(SEQ_MAX_ENV).map(|v| {
         assert_eq!(v.len(), 1, "{SEQ_MAX_ENV} takes one template count");
@@ -1068,36 +990,6 @@ fn bench_sweep(c: &mut Criterion) {
                         });
                     });
                 }
-            }
-            for &t in &threads {
-                group.bench_with_input(
-                    BenchmarkId::new(format!("parallel/t{t}"), n),
-                    &umis,
-                    |b, umis| {
-                        b.iter(|| {
-                            let assigner = shape.parallel(t);
-                            black_box(
-                                assigner.assign(black_box(umis)).expect("assign should succeed"),
-                            )
-                        });
-                    },
-                );
-            }
-            for &t in &reused_threads {
-                let assigner = shape.parallel(t);
-                group.bench_with_input(
-                    BenchmarkId::new(format!("parallel_reused/t{t}"), n),
-                    &umis,
-                    |b, umis| {
-                        b.iter(|| {
-                            // `group` resets a reused assigner before every position group.
-                            assigner.reset();
-                            black_box(
-                                assigner.assign(black_box(umis)).expect("assign should succeed"),
-                            )
-                        });
-                    },
-                );
             }
             bench_pooled_arms(&mut group, shape, &threads, n, &umis);
         }
