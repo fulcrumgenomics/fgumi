@@ -1449,4 +1449,28 @@ mod tests {
         );
         assert!(decoded.cached_umi().is_none(), "cached_umi returns None after mutation");
     }
+
+    /// The mapped record of a pair whose R1 is mapped forward at 0-based `pos` with `cigar` and
+    /// whose R2 is not.
+    fn half_mapped_record(pos: i32, cigar: &[u32]) -> fgumi_raw_bam::RawRecord {
+        let mut builder = SamBuilder::new();
+        builder.cigar_ops(cigar);
+        let flag = flags::PAIRED | flags::FIRST_SEGMENT | flags::MATE_UNMAPPED;
+        builder.read_name(b"q").flags(flag).ref_id(0).pos(pos).mate_ref_id(0).mate_pos(pos);
+        builder.sequence(&[b'A'; 10]).qualities(&[30; 10]);
+        builder.build()
+    }
+
+    /// The mapped record of a half-mapped pair is grouped at its 1-based alignment start, whatever
+    /// its clipping, with no mate position.
+    #[rstest]
+    #[case::unclipped(&[10 << 4])]
+    #[case::clipped(&[3 << 4 | 4, 7 << 4])]
+    fn half_mapped_records_are_grouped_at_the_alignment_start(#[case] cigar: &[u32]) {
+        let library_index = library_index_with_two_groups();
+        let record = half_mapped_record(503, cigar);
+        let key = compute_group_key_from_raw(record.as_ref(), &library_index, None);
+        assert_eq!((key.ref_id1, key.pos1, key.strand1), (0, 504, 0));
+        assert!(!key.has_mate_position());
+    }
 }

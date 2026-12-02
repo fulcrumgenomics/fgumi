@@ -1874,4 +1874,90 @@ mod moved_key_tests {
     ) {
         assert_eq!(TemplateKeyVariant { cb, tertiary }.ref_width(), size);
     }
+
+    /// The records of a pair whose R1 is mapped at 0-based `pos` with `cigar` and whose R2 is not,
+    /// both with `aux`.
+    fn half_mapped_pair(
+        pos: i32,
+        cigar: &[u32],
+        reverse: bool,
+        aux: &[(SamTag, &[i32])],
+    ) -> [Vec<u8>; 2] {
+        use fgumi_raw_bam::{SamBuilder, flags};
+        let len: u32 =
+            cigar.iter().filter(|op| matches!(*op & 15, 0 | 1 | 4)).map(|op| op >> 4).sum();
+        let len = usize::try_from(len).unwrap();
+        let record = |mapped: bool| {
+            let mut builder = SamBuilder::new();
+            let mut flag = flags::PAIRED;
+            if mapped {
+                flag |= flags::FIRST_SEGMENT | flags::MATE_UNMAPPED;
+                if reverse {
+                    flag |= flags::REVERSE;
+                }
+                builder.cigar_ops(cigar);
+            } else {
+                flag |= flags::LAST_SEGMENT | flags::UNMAPPED;
+                if reverse {
+                    flag |= flags::MATE_REVERSE;
+                }
+            }
+            builder.read_name(b"q").flags(flag).ref_id(0).pos(pos).mate_ref_id(0).mate_pos(pos);
+            builder.sequence(&vec![b'A'; len]).qualities(&vec![30; len]);
+            for (tag, values) in aux {
+                builder.add_array_i32(*tag, values);
+            }
+            builder.build().as_ref().to_vec()
+        };
+        [record(true), record(false)]
+    }
+
+    fn key_of(record: &[u8]) -> TemplateKey {
+        let header = Header::default();
+        extract_template_key_inline(
+            record,
+            &LibraryLookup::from_header(&header),
+            None,
+            &cb_hasher(),
+        )
+    }
+
+    /// Both records of a half-mapped pair are keyed at the alignment start of the mapped read,
+    /// whatever its clipping and strand, with the largest second position.
+    #[rstest::rstest]
+    #[case::forward(&[10 << 4], false)]
+    #[case::clipped(&[3 << 4 | 4, 7 << 4], false)]
+    #[case::reverse(&[10 << 4], true)]
+    #[case::reverse_clipped(&[7 << 4, 3 << 4 | 4], true)]
+    fn half_mapped_pairs_are_keyed_at_the_alignment_start(
+        #[case] cigar: &[u32],
+        #[case] reverse: bool,
+    ) {
+        let [mapped, unmapped] = half_mapped_pair(500, cigar, reverse, &[]);
+        let (mapped, unmapped) = (key_of(&mapped), key_of(&unmapped));
+        let expected = start_key((0, 500, reverse), (0, 0, (0, false), 0), false);
+        assert_eq!(mapped.primary, expected.primary);
+        assert_eq!(mapped.secondary, expected.secondary);
+        assert_eq!(unmapped.primary, mapped.primary);
+        assert_eq!(unmapped.secondary, mapped.secondary);
+        let pair = TemplateKey::new(0, 500, reverse, 0, 900, true, 0, 0, (0, false), 0, false);
+        assert!(pair < mapped, "after the pairs whose lower end is there");
+        let next = start_key((0, 501, false), (0, 0, (0, false), 0), false);
+        assert!(mapped < next, "before the next position");
+    }
+
+    /// A half-mapped pair that `fgumi group` put into a molecule sorts with it, by its `tc` tag.
+    #[test]
+    fn a_copy_in_a_molecule_is_keyed_by_its_tc() {
+        let tc: &[i32] = &[0, 501, 0, 0, 801, 1];
+        let [mapped, unmapped] = half_mapped_pair(500, &[10 << 4], false, &[(SamTag::TC, tc)]);
+        let expected = TemplateKey::new(0, 500, false, 0, 800, true, 0, 0, (0, false), 0, false);
+        for key in [key_of(&mapped), key_of(&unmapped)] {
+            assert_eq!((key.primary, key.secondary), (expected.primary, expected.secondary));
+        }
+        assert_eq!(
+            key_of(&unmapped).primary,
+            half_mapped_key(&unmapped, 0, 0, (0, false), 0).primary
+        );
+    }
 }
