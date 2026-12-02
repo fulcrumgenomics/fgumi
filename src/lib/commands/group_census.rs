@@ -25,8 +25,8 @@
 //! Times are wall-clock nanoseconds on the worker thread.
 //!
 //! - `assign_ns` covers only the `assign` calls, never assigner construction. It is
-//!   therefore comparable to the `umi_assigner_threshold` bench's `parallel_reused/t<N>`
-//!   arm (reset + assign on an assigner built once), not to its `parallel/t<N>` arm
+//!   therefore comparable to the `umi_assigner_threshold` sweep's `pooled_auto/t<N>`
+//!   arm (reset + assign on an assigner built once), not to its `sequential` arm
 //!   (construct + assign).
 //! - `process_ns` covers one position group's work in the group step
 //!   (`build_group_process_step`): building templates, filtering, `assigner.reset()`, UMI

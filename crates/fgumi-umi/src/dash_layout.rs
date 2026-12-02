@@ -49,8 +49,8 @@ impl DashLayout {
 /// The encoding the edit and adjacency assigners group a non-paired UMI by, or `None` if they
 /// cannot encode it and so group it only with identical UMIs: it holds a character other than a
 /// base or `-`, more than [`BitEnc::MAX_BASES`] bases, or more than [`DashLayout::MAX_LEN`]
-/// characters. Every edit/adjacency assigner decides encodability here, so the sequential and
-/// parallel paths cannot disagree on it.
+/// characters. Every edit/adjacency assigner decides encodability here, so the scan and the
+/// pooled neighbour search cannot disagree on it.
 #[must_use]
 pub fn encode_single_umi(umi: &str) -> Option<BitEnc> {
     if umi.len() > DashLayout::MAX_LEN { None } else { BitEnc::from_umi_str(umi) }

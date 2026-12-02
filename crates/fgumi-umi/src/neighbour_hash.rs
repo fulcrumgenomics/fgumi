@@ -214,23 +214,6 @@ pub(crate) fn discover_edges(
         .flat_map(move |(i, u)| edges_for(i, umis.len(), u, &index, max_mismatches))
 }
 
-/// Parallel form of `discover_edges`: every pair of `umis` within `max_mismatches`, as
-/// `(i, j)` with `i < j`, sorted by `(i, j)`; the identical result.
-///
-/// `umis` must be distinct and of one length; both are checked in debug builds only. In a
-/// release build, a duplicated UMI keeps only its last index, so pairs involving its earlier
-/// copies are missed; and enumeration never changes a UMI's length, so no pair of different
-/// lengths is ever reported.
-#[must_use]
-pub fn discover_edges_par(umis: &[BitEnc], max_mismatches: u32) -> Vec<(usize, usize)> {
-    debug_assert_one_length(umis);
-    let index = build_index(umis);
-    umis.par_iter()
-        .enumerate()
-        .flat_map_iter(|(i, u)| edges_for(i, umis.len(), u, &index, max_mismatches))
-        .collect()
-}
-
 /// [`discover_edges`] run on `pool` one chunk of `chunk_umis` UMIs at a time: every pair of
 /// `umis` within `max_mismatches`, as `(i, j)` with `i < j`, in `(i, j)` order; the identical
 /// sequence.
@@ -323,7 +306,7 @@ pub(crate) fn discover_cross_edges(
 /// keeps only its last index, so its earlier copies are never reported; and enumeration never
 /// changes a query's length, so no query is paired with a target of another length.
 #[must_use]
-pub fn discover_cross_edges_par(
+pub(crate) fn discover_cross_edges_par(
     targets: &[BitEnc],
     queries: &[BitEnc],
     max_mismatches: u32,
@@ -460,7 +443,6 @@ mod tests {
         let umis: Vec<BitEnc> =
             umis.iter().map(|s| BitEnc::from_bytes(s.as_bytes()).unwrap()).collect();
         assert_eq!(discover_edges(&umis, k).collect::<Vec<_>>(), expected);
-        assert_eq!(discover_edges_par(&umis, k), expected);
         for chunk_umis in [0, 1, 2, umis.len().max(1)] {
             let chunked: Vec<_> =
                 discover_edges_chunked(test_pool(), &umis, k, chunk_umis).collect();
@@ -538,11 +520,6 @@ mod tests {
                 }
             }
             prop_assert_eq!(discover_edges(&umis, k).collect::<Vec<_>>(), expected);
-        }
-
-        #[test]
-        fn prop_par_matches_seq((umis, k) in pool()) {
-            prop_assert_eq!(discover_edges_par(&umis, k), discover_edges(&umis, k).collect::<Vec<_>>());
         }
 
         /// Chunked pooled discovery yields `discover_edges`' exact sequence at any chunk size,

@@ -14,7 +14,6 @@ pub use fgumi_umi::assigner::{
 };
 
 pub(crate) mod census;
-pub mod parallel_assigner;
 pub mod read_name;
 
 use anyhow::{Result, bail};

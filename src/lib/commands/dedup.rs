@@ -3420,8 +3420,9 @@ mod tests {
 
     /// `dedup` shares the UMI assigners with `group`, so mixed UMI lengths at one position
     /// (fgbio `GroupReadsByUmiTest.scala:513`, "fail when umis have different length") must
-    /// surface as an error from `assign_umi_groups` rather than a panic. `dedup` always builds
-    /// single-threaded assigners, so there is no parallel-assigner case here.
+    /// surface as an error from `assign_umi_groups` rather than a panic. The test builds with
+    /// `new_assigner_full` because the differing-length error fires before any discovery, so a
+    /// pool cannot change the result.
     #[rstest]
     #[case::edit(Strategy::Edit, b"AAAA", b"AAA", MIXED_3_4_WITH_HINT)]
     #[case::adjacency(Strategy::Adjacency, b"AAAA", b"AAA", MIXED_3_4_WITH_HINT)]
