@@ -7720,6 +7720,7 @@ impl<'a> ChainBuilder<'a> {
                 include_unmapped: dedup.include_unmapped,
                 include_invalid_umis: dedup.include_invalid_umis,
             },
+            !dedup.no_half_mapped_copies,
             accumulators_for_process,
         );
         // Duplication ladder recorder (`--duplication-ladder`).
@@ -7732,10 +7733,16 @@ impl<'a> ChainBuilder<'a> {
                 crate::commands::dedup::DuplicationLadderRecorder::new(dedup.ladder_interval),
             ))
         });
+        let pair_ends = (!dedup.no_half_mapped_copies).then(|| {
+            Arc::new(parking_lot::Mutex::new(crate::half_mapped::pair_ends::PairEnds::new(
+                !dedup.no_umi,
+            )))
+        });
         let mi_assign_step = build_mi_assign_step(
             self.tuning.per_step_byte_limit,
             effective_edits,
-            dedup.no_umi,
+            pair_ends.clone(),
+            self.spec.queue_memory.calculate_memory_limit(num_threads)?,
             Arc::clone(&accumulators),
             ladder_recorder.clone(),
         );
@@ -7792,6 +7799,7 @@ impl<'a> ChainBuilder<'a> {
                     sample_override: dedup.sample.clone(),
                 }
             }),
+            pair_ends,
             timer,
         }));
 

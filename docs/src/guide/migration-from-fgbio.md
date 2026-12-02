@@ -197,7 +197,10 @@ and never marks a fully mapped pair because of it:
 - Without UMIs (`--no-umi`), any fully mapped pair with that end makes it a duplicate, as in Picard.
 
 Every record of the half-mapped pair is marked, including its unmapped read, and it is counted in
-`duplicate_orphans`. The input may be sorted by fgumi, fgbio or samtools.
+`duplicate_orphans`. The input may be sorted by fgumi, fgbio or samtools. Finding copies keeps the
+ends of each contig's fully mapped pairs in memory, outside `--max-memory`;
+`--no-half-mapped-copies` turns it off and deduplicates half-mapped pairs only among themselves, as
+fgbio does.
 
 ### Group Metrics
 

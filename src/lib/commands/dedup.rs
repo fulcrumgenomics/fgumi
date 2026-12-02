@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use crate::assigner::{PairedUmiAssigner, Strategy, UmiAssigner};
 use crate::batch_weight::BatchWeight;
 use crate::grouper::{RawPositionGroup, build_templates_from_records};
-use crate::half_mapped::pair_ends::{MoleculeEnd, PairEndBuffer, PairEnds};
+use crate::half_mapped::pair_ends::{PairEndBuffer, PairEnds};
 use crate::half_mapped::{EndReader, HalfMapped};
 use crate::metrics::group::FamilySizeMetrics;
 use crate::metrics::writer::write_metrics;
@@ -1088,7 +1088,7 @@ fn count_template_pair_orphan(template: &Template, dedup_counts: &mut DedupCount
 //////////////////////////////////////////////////////////////////////////////
 
 /// Process a position group for deduplication, adding the ends of its fully mapped pairs to
-/// `pair_ends`.
+/// `pair_ends`, unless half-mapped copies are not looked for.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn process_position_group(
     group: RawPositionGroup,
@@ -1098,7 +1098,7 @@ pub(crate) fn process_position_group(
     min_umi_length: Option<usize>,
     no_umi: bool,
     passthrough: DedupPassthrough,
-    pair_ends: &mut PairEndBuffer<MoleculeEnd>,
+    pair_ends: Option<&mut PairEndBuffer>,
     index: usize,
 ) -> io::Result<ProcessedDedupGroup> {
     let group_key = group.group_key;
@@ -1177,7 +1177,10 @@ pub(crate) fn process_position_group(
         Err(e) => return Err(crate::umi::assign_umi_groups_error(&e)),
     }
 
-    pair_ends.add_group(end_reader, &group_key, index, &templates);
+    let copies = pair_ends.is_some();
+    if let Some(pair_ends) = pair_ends {
+        pair_ends.add_group(end_reader, &group_key, index, &templates);
+    }
 
     // Clear existing duplicate flags before re-marking. This runs *after* UMI
     // assignment above: nothing reads `cached_umi()` again below, so
@@ -1242,7 +1245,7 @@ pub(crate) fn process_position_group(
     let half_mapped: Vec<HalfMapped> = templates
         .iter()
         .enumerate()
-        .filter(|(_, template)| template.mi.is_assigned() && !is_marked(template))
+        .filter(|(_, template)| copies && template.mi.is_assigned() && !is_marked(template))
         .filter_map(|(index, template)| end_reader.read_half(template, index, &group_key))
         .collect();
 
@@ -1316,28 +1319,22 @@ fn is_marked(template: &Template) -> bool {
 /// batch's pairs to `known`. Batches must be given in input order, and `bases` is the first
 /// molecule id of each of the batch's groups.
 ///
-/// A copy is one whose mapped end is that of the pairs of exactly one molecule within `edits` (the
-/// closest, see [`PairEnds::closest`]), or of any pair under `--no-umi`. Only the representative of
-/// a family can be unmarked, so this marks whole families; it never clears a mark, and never marks a
-/// fully mapped pair.
+/// A copy is one whose mapped end is that of the pairs of exactly one molecule within `edits` (see
+/// [`PairEnds::is_copy`]), or of any pair under `--no-umi`. Only the representative of a family can
+/// be unmarked, so this marks whole families; it never clears a mark, and never marks a fully
+/// mapped pair.
 pub(crate) fn mark_half_mapped_copies(
     batch: &mut BatchedProcessedDedupGroups,
-    known: &mut PairEnds<MoleculeEnd>,
+    known: &mut PairEnds,
     edits: u32,
-    no_umi: bool,
     bases: &[u64],
 ) {
     let pair_ends = std::mem::take(&mut batch.pair_ends);
-    known.add(&mut pair_ends.reader(), usize::MAX, |group| bases[group]);
+    known.add(&pair_ends.reader(), |group| bases[group]);
     for group in &mut batch.groups {
         let counts = &mut group.dedup_counts;
         for half in &group.half_mapped {
-            let is_copy = if no_umi {
-                known.contains(half, edits)
-            } else {
-                known.closest(half, edits).is_some()
-            };
-            if is_copy {
+            if known.is_copy(half, edits) {
                 let template = &mut group.templates[half.index];
                 let records = template.records().len() as u64;
                 mark_template_as_duplicate(template, counts);
@@ -1348,7 +1345,7 @@ pub(crate) fn mark_half_mapped_copies(
             }
         }
     }
-    known.release(&pair_ends);
+    known.release(batch.last_contig);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -1487,6 +1484,12 @@ pub struct DedupOptions {
     /// (see "Grouping key" in `fgumi dedup --help`).
     #[arg(long = "no-umi", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub no_umi: bool,
+
+    /// Do not mark half-mapped pairs that copy a fully mapped pair (see "Half-mapped templates"
+    /// in `fgumi dedup --help`), and so do not keep the ends of fully mapped pairs in memory.
+    /// Half-mapped pairs are then deduplicated only among themselves, as in fgbio.
+    #[arg(long = "no-half-mapped-copies", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub no_half_mapped_copies: bool,
 }
 
 impl DedupOptions {
@@ -1715,6 +1718,7 @@ it a duplicate, as in Picard `MarkDuplicates`. Otherwise:
 Only pairs that pass the filters count. A half-mapped template that is no copy, or that has no UMI
 on its mapped end, is deduplicated only with the half-mapped templates at its position, and keeps an
 MI of its own. Copies count as duplicate orphans (and duplicate reads and templates) in --metrics.
+--no-half-mapped-copies turns this off.
 
 # Cell Barcodes
 
@@ -1734,9 +1738,12 @@ with parallelism, not input size. The contributors are:
   - Per-worker working set: each worker transiently holds the templates of the group it is
     processing (building, scoring, sorting). This is on top of the queue budget, so peak RSS is
     higher than --max-memory; empirically ~1-2 GiB/thread on WGS-scale input.
-  - Ends of fully mapped pairs: about 20 bytes for each end and UMI on one contig, released when the
-    input moves to the next contig, plus the same for the ends on later contigs of pairs that map to
-    two contigs. UMIs longer than 15 bases take more.
+  - Ends of fully mapped pairs, kept to find their half-mapped copies: about 20 bytes for each end
+    and UMI on one contig (16 with --no-umi), released when the input moves to the next contig,
+    plus the same for the ends on later contigs of pairs that map to two contigs. UMIs longer than
+    15 bases take more. This is outside --max-memory: about 1 GiB for the largest human contig at
+    30x, more for deeper data. The most held is logged at the end, with a warning if it is more
+    than --max-memory. --no-half-mapped-copies keeps none.
 
 A practical rule of thumb for WGS-scale input is to budget ~2 GiB per thread of total RSS. On a
 fixed-RAM host, prefer one of:
@@ -1989,7 +1996,9 @@ pub struct BatchedProcessedDedupGroups {
     pub batch_serial: u64,
     pub groups: Vec<ProcessedDedupGroup>,
     /// The ends of the fully mapped pairs in `groups`.
-    pub(crate) pair_ends: PairEndBuffer<MoleculeEnd>,
+    pub(crate) pair_ends: PairEndBuffer,
+    /// The contig of the last position group, which the input has reached.
+    pub(crate) last_contig: Option<i32>,
 }
 
 // ==== impls ported from feat-runall for the chain builder (R2) ====
@@ -2788,7 +2797,7 @@ mod tests {
             None,
             false,
             DedupPassthrough { include_unmapped: false, include_invalid_umis },
-            &mut PairEndBuffer::default(),
+            Some(&mut PairEndBuffer::default()),
             0,
         )
         .expect("process_position_group should succeed");
@@ -4764,7 +4773,7 @@ mod tests {
             None,
             false,
             DedupPassthrough::default(),
-            &mut PairEndBuffer::default(),
+            Some(&mut PairEndBuffer::default()),
             0,
         )
         .expect("process_position_group should succeed on this well-formed fixture");
