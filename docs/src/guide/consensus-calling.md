@@ -100,11 +100,55 @@ Any consensus base with quality below the minimum threshold is masked to `N`.
   `simplex`, `duplex` and `codec`. With `--allow-unmapped`, all unmapped reads of such a molecule,
   including those of fully unmapped pairs that share its MI, are dropped before consensus calling
   and are neither counted in the statistics nor written to `--rejects`. A molecule with no fully
-  mapped pair keeps all its reads.
+  mapped pair keeps all its reads, unless `--rescue-half-mapped` is set (see below).
 - In `duplex`, a third `--min-reads` value of 0 also calls a molecule that has a fully mapped
   pair and whose other strand has reads at one end only, from half-mapped pairs. That end is
   called from both strands and the other end from one strand, and each strand's depths and errors
   are written to its own `a*` or `b*` tags on both reads. fgbio calls one-end molecules too, but
   for any molecule, including one made only of half-mapped pairs, and writes the single-strand
   data of a `/B`-only end to the `a*` tags. Without a fully mapped pair, such a molecule is
-  rejected.
+  rejected, unless `--rescue-half-mapped` is set (see below).
+
+## Molecules Seen Only as Half-Mapped Pairs
+
+A molecule whose templates are all half-mapped pairs (one read mapped, its mate not) has no fully
+mapped pair, and by default it is not called from its mapped reads. Without `--allow-unmapped` its
+unmapped reads are dropped before grouping, which leaves reads at one end of the molecule, and a
+consensus of one end only is rejected. With `--allow-unmapped` it is called with its unmapped
+reads, whose consensus has no alignment behind it and often realigns with many mismatches.
+
+`--rescue-half-mapped` (in `simplex` and `duplex`, and as `--simplex::rescue-half-mapped` and
+`--duplex::rescue-half-mapped` in `runall`) calls such a molecule from its mapped reads instead:
+
+- Its unmapped reads are dropped, with or without `--allow-unmapped`, and are neither counted in
+  the statistics nor written to `--rejects`. A molecule with no mapped read is unaffected, so
+  `--allow-unmapped` still calls fully unmapped molecules.
+- Where the mapped reads cover both ends of the molecule, from different templates, a consensus
+  pair is written as usual.
+- Where they cover one end, or only one end has enough reads for `--min-reads`, that end is
+  written as a single unpaired consensus read: flag 4, no paired flags and no mate fields, with
+  the usual consensus tags. Reads at the other end are rejected.
+- In `duplex`, each end is called from both strands where both have reads there and from one
+  strand otherwise, as `--min-reads` allows, and each strand's depths and errors go to its own
+  `a*` or `b*` tags. For the input check of `--min-reads`, a strand's count is that of its R1s or
+  its R2s, whichever is larger.
+- Molecules with a fully mapped pair are called exactly as without the flag.
+- The statistics gain the rows `half_mapped_molecules_rescued` (molecules called this way) and
+  `half_mapped_fragments_emitted` (unpaired reads written, also counted in
+  `consensus_reads_emitted`).
+
+Use it when molecules covered only by half-mapped pairs are worth keeping, for example where one
+read of many pairs runs into sequence that is absent from the reference. The output then mixes
+pairs with unpaired reads. `fgumi fastq` writes an unpaired read as a single record, and
+`fgumi zipper`, `fgumi filter` and `fgumi sort` accept unpaired reads beside pairs. The aligner
+must accept mixed input, for example `bwa mem -p`. With such input `bwa mem -p` can split a pair
+across a chunk boundary and align its two reads as two unpaired reads; the `bwa` presets of
+`runall` merge these, but standalone `fgumi zipper` stops with an error on them.
+
+`codec` has no such option: a CODEC consensus is built from the overlap of each template's R1
+and R2, so a molecule with no fully mapped pair has nothing to call.
+
+fgbio's consensus callers do not look at mapping state. fgbio keeps the unmapped read of a
+half-mapped pair, so it calls a one-end molecule as a pair whose other read is a consensus of the
+unmapped mates, as fgumi does with `--allow-unmapped`. It has no option to write the mapped end
+alone.
