@@ -18,8 +18,8 @@ use anyhow::Result;
 
 use crate::assigner::Strategy;
 use crate::commands::group::{
-    GroupMetricsAccumulator, ParallelMinTemplates, assign_umi_groups_impl, build_grouping_metrics,
-    create_umi_assigner, has_parallel_assigner, should_use_parallel, write_metrics_for_chain,
+    GroupMetricsAccumulator, assign_umi_groups_impl, build_grouping_metrics,
+    write_metrics_for_chain,
 };
 use crate::grouper::{ProcessedPositionGroup, build_templates_from_records};
 use crate::logging::OperationTimer;
@@ -155,9 +155,6 @@ pub(crate) fn build_group_process_step(
     index_threshold: IndexThreshold,
     raw_tag: [u8; 2],
     no_umi: bool,
-    allow_unmapped: bool,
-    parallel_group_min_templates: Option<ParallelMinTemplates>,
-    num_threads: usize,
     // The run's one `--threads`-sized pool, shared by every batch's assigner.
     assigner_pool: AssignerPool,
     filter_config: TemplateFilterConfig,
@@ -193,32 +190,13 @@ pub(crate) fn build_group_process_step(
             let BatchedRawPositionGroups { batch_serial, groups } = item;
             let mut processed_batch: Vec<ProcessedPositionGroup> = Vec::with_capacity(groups.len());
 
-            // Every strategy but a flagged `Paired` builds one assigner for the
-            // whole batch, on the run's shared pool, and reuses it across every
-            // group. `--allow-unmapped` / `--parallel-group-min-templates` route
-            // only `Paired`: with `--allow-unmapped` it builds one (parallel)
-            // batch assigner, while the per-group threshold must decide per group
-            // (template counts vary), so it builds inside the loop below. See
-            // `should_use_parallel` / `create_umi_assigner` in `commands::group`.
-            let paired_flagged = has_parallel_assigner(strategy)
-                && (allow_unmapped || parallel_group_min_templates.is_some());
-            let batch_assigner: Option<Box<dyn crate::assigner::UmiAssigner>> = if !paired_flagged {
-                Some(strategy.new_assigner_with_pool(
-                    effective_edits,
-                    index_threshold,
-                    assigner_pool.clone(),
-                ))
-            } else if allow_unmapped {
-                Some(create_umi_assigner(
-                    strategy,
-                    effective_edits,
-                    index_threshold,
-                    num_threads,
-                    true,
-                ))
-            } else {
-                None
-            };
+            // Every strategy builds one assigner for the whole batch, on the run's shared
+            // pool, and reuses it across every group (`reset` before each).
+            let assigner = strategy.new_assigner_with_pool(
+                effective_edits,
+                index_threshold,
+                assigner_pool.clone(),
+            );
 
             for group in groups {
                 let census_start = assign_census.then(std::time::Instant::now);
@@ -249,36 +227,12 @@ pub(crate) fn build_group_process_step(
                     continue;
                 }
 
-                // Pick the assigner for this group: reuse the batch-wide one, or
-                // build a per-group one for `Paired` under the threshold flag (the
-                // decision depends on this group's size).
-                let per_group_assigner;
-                let assigner: &dyn crate::assigner::UmiAssigner =
-                    if let Some(batch) = &batch_assigner {
-                        batch.as_ref()
-                    } else {
-                        let use_parallel = should_use_parallel(
-                            allow_unmapped,
-                            filtered_templates.len(),
-                            strategy,
-                            parallel_group_min_templates.as_ref(),
-                        );
-                        per_group_assigner = create_umi_assigner(
-                            strategy,
-                            effective_edits,
-                            index_threshold,
-                            num_threads,
-                            use_parallel,
-                        );
-                        per_group_assigner.as_ref()
-                    };
-
                 assigner.reset();
 
                 let mut templates = filtered_templates;
                 let too_long_to_correct = match assign_umi_groups_impl(
                     &mut templates,
-                    assigner,
+                    assigner.as_ref(),
                     raw_tag,
                     filter_config.min_umi_length,
                     no_umi,

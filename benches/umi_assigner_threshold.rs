@@ -1,8 +1,8 @@
 //! Microbenchmark: parallel vs sequential UMI assigner at varying group sizes.
 //!
-//! Produces the per-strategy crossover points backing the `auto` mode of the
-//! `--parallel-group-min-templates` flag in `src/lib/commands/group.rs` (see
-//! `parallel_threshold`). For each strategy the gate decides, per position
+//! Produced the per-strategy crossover points that backed the `auto` mode of the
+//! now-deprecated `--parallel-group-min-templates` flag (no assigner consults it any
+//! more). For each strategy the gate decides, per position
 //! group, whether enough templates are present to justify the parallel
 //! assigner; the threshold differs per strategy because the per-template work
 //! differs. The hypothesis under test: building a per-group rayon `ThreadPool`

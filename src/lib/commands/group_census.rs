@@ -29,17 +29,12 @@
 //!   arm (reset + assign on an assigner built once), not to its `parallel/t<N>` arm
 //!   (construct + assign).
 //! - `process_ns` covers one position group's work in the group step
-//!   (`build_group_process_step`): building templates, filtering, assigner construction
-//!   when the assigner is built per group, `assigner.reset()`, UMI extraction,
-//!   assignment, the MI sort, the `--realign-window` windows when requested, and family
-//!   counting, minus the census's own distinct-UMI counting. The assigner is built per
-//!   group only for `--strategy paired` under `--parallel-group-min-templates` without
-//!   `--allow-unmapped`; a parallel assigner then builds its own rayon pool inside each
-//!   group's time. In every other case one assigner is built per batch, before the
-//!   per-group loop, and that construction is not covered; nor is dropping a per-group
-//!   assigner (its pool's teardown), which happens after the group's time is taken.
+//!   (`build_group_process_step`): building templates, filtering, `assigner.reset()`, UMI
+//!   extraction, assignment, the MI sort, the `--realign-window` windows when requested,
+//!   and family counting, minus the census's own distinct-UMI counting. One assigner is
+//!   built per batch, before the per-group loop, and that construction is not covered.
 //!   Serialization and compression run in later pipeline steps and are not covered.
-//! - The run's shared assigner pool (`edit` and `adjacency` at `--edits 2` or more) is
+//! - The run's shared assigner pool (`edit`, `adjacency` and `paired` at `--edits 1` or more) is
 //!   built lazily, inside the first `assign` call routed to it, so that call's
 //!   `assign_ns` and its group's `process_ns` also carry the pool's one-time thread spawn.
 
