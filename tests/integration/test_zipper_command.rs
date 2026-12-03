@@ -544,3 +544,143 @@ fn test_zipper_keep_aligner_qc_fail(
     ];
     assert_eq!(observed, expected);
 }
+
+/// One record of the split-pair fixtures: unmapped with an `RX` of `rx` if `pos` is `None`, else
+/// aligned 8M at `pos` (0-based) with any extra `tags`.
+fn split_fixture_record(
+    name: &[u8],
+    flag: u16,
+    pos: Option<i32>,
+    rx: &[u8],
+    tags: &[(SamTag, &[u8])],
+) -> RawRecord {
+    let mut b = SamBuilder::new();
+    b.read_name(name).sequence(b"ACGTACGT").qualities(&[30; 8]).flags(flag);
+    match pos {
+        Some(pos) => {
+            b.ref_id(0).pos(pos).mapq(60).cigar_ops(&[8 << 4]);
+        }
+        None => {
+            b.add_string_tag(SamTag::RX, rx);
+        }
+    }
+    for (tag, value) in tags {
+        b.add_string_tag(*tag, value);
+    }
+    b.build()
+}
+
+/// Runs the `fgumi zipper` binary on `unmapped` and `mapped` and returns, for each output record,
+/// its name, flags without the proper-pair bit, and `RX`, with the run's log.
+fn zip_records(
+    unmapped: &[RawRecord],
+    mapped: &[RawRecord],
+    threads: &str,
+) -> (Vec<(String, u16, Option<String>)>, String) {
+    let dir = TempDir::new().unwrap();
+    let (unmapped_bam, mapped_sam, output_bam) =
+        (dir.path().join("u.bam"), dir.path().join("m.sam"), dir.path().join("out.bam"));
+    let reference = create_test_reference(dir.path());
+    create_unmapped_bam(&unmapped_bam, unmapped);
+    create_mapped_sam(&mapped_sam, &create_minimal_header("chr1", 10000), mapped);
+    let args = [
+        "zipper",
+        "--input",
+        mapped_sam.to_str().unwrap(),
+        "--unmapped",
+        unmapped_bam.to_str().unwrap(),
+        "--reference",
+        reference.to_str().unwrap(),
+        "--output",
+        output_bam.to_str().unwrap(),
+        "--threads",
+        threads,
+    ];
+    let log = crate::helpers::cli::run_args_and_capture_logs(
+        &args.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>(),
+    );
+    let mut reader = bam::io::Reader::new(fs::File::open(&output_bam).unwrap());
+    let header = reader.read_header().unwrap();
+    let records = reader
+        .record_bufs(&header)
+        .map(|r| {
+            let r = r.unwrap();
+            let rx = match r.data().get(&Tag::from(SamTag::RX)) {
+                Some(noodles::sam::alignment::record_buf::data::field::Value::String(rx)) => {
+                    Some(rx.to_string())
+                }
+                _ => None,
+            };
+            (r.name().unwrap().to_string(), r.flags().bits() & !flags::PROPER_PAIR, rx)
+        })
+        .collect();
+    (records, log)
+}
+
+const R1: u16 = flags::PAIRED | flags::FIRST_SEGMENT;
+const R2: u16 = flags::PAIRED | flags::LAST_SEGMENT;
+const UNMAPPED_R1: u16 = R1 | flags::UNMAPPED | flags::MATE_UNMAPPED;
+const UNMAPPED_R2: u16 = R2 | flags::UNMAPPED | flags::MATE_UNMAPPED;
+
+/// An unpaired read and pairs in one input, one pair aligned by `bwa mem -p` as two unpaired
+/// reads because a chunk boundary fell between its reads, are merged on both execution paths:
+/// the split pair as two unpaired reads, as `runall` merges it, with one warning that counts it.
+/// A supplementary record of the first read, written after the second read, keeps the first
+/// read's tags because its `SA` tag points to the first read.
+#[rstest::rstest]
+fn test_zipper_merges_a_pair_the_aligner_split_into_unpaired_reads(
+    #[values("1", "4")] threads: &str,
+) {
+    let rec = split_fixture_record;
+    let unmapped = [
+        rec(b"frag", flags::UNMAPPED, None, b"FFFF", &[]),
+        rec(b"split", UNMAPPED_R1, None, b"AAAA", &[]),
+        rec(b"split", UNMAPPED_R2, None, b"CCCC", &[]),
+        rec(b"pair", UNMAPPED_R1, None, b"GGGG", &[]),
+        rec(b"pair", UNMAPPED_R2, None, b"GGGG", &[]),
+    ];
+    let supplementary = flags::SUPPLEMENTARY;
+    let mapped = [
+        rec(b"frag", 0, Some(99), b"", &[]),
+        rec(b"split", 0, Some(99), b"", &[]),
+        rec(b"split", flags::REVERSE, Some(299), b"", &[]),
+        rec(b"split", supplementary, Some(599), b"", &[(SamTag::SA, b"chr1,100,+,8M,60,0;")]),
+        rec(b"pair", R1 | flags::MATE_REVERSE, Some(99), b"", &[]),
+        rec(b"pair", R2 | flags::REVERSE, Some(299), b"", &[]),
+    ];
+    let (records, log) = zip_records(&unmapped, &mapped, threads);
+    let rx = |rx: &str| Some(rx.to_string());
+    let expected = [
+        ("frag", 0, rx("FFFF")),
+        ("split", 0, rx("AAAA")),
+        ("split", supplementary, rx("AAAA")),
+        ("split", flags::REVERSE, rx("CCCC")),
+        ("pair", R1 | flags::MATE_REVERSE, rx("GGGG")),
+        ("pair", R2 | flags::REVERSE, rx("GGGG")),
+    ]
+    .map(|(name, flags, rx)| (name.to_string(), flags, rx));
+    assert_eq!(records, expected);
+    assert_eq!(log.matches("1 pairs were aligned as two unpaired reads").count(), 1, "{log}");
+}
+
+/// A pair of which the aligner wrote only one read, unpaired, is merged as before: the one read,
+/// with no other written and no split-pair warning.
+#[rstest::rstest]
+fn test_zipper_does_not_split_a_pair_with_one_read_aligned(#[values("1", "4")] threads: &str) {
+    let rec = split_fixture_record;
+    let unmapped = [
+        rec(b"one", UNMAPPED_R1, None, b"AAAA", &[]),
+        rec(b"one", UNMAPPED_R2, None, b"AAAA", &[]),
+        rec(b"next", UNMAPPED_R1, None, b"CCCC", &[]),
+        rec(b"next", UNMAPPED_R2, None, b"CCCC", &[]),
+    ];
+    let mapped = [
+        rec(b"one", 0, Some(99), b"", &[]),
+        rec(b"next", R1 | flags::MATE_REVERSE, Some(99), b"", &[]),
+        rec(b"next", R2 | flags::REVERSE, Some(299), b"", &[]),
+    ];
+    let (records, log) = zip_records(&unmapped, &mapped, threads);
+    let names: Vec<_> = records.iter().map(|(name, _, _)| name.as_str()).collect();
+    assert_eq!(names, ["one", "next", "next"]);
+    assert!(!log.contains("pairs were aligned as two unpaired reads"), "{log}");
+}
