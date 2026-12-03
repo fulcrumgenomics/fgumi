@@ -199,6 +199,29 @@ fn half_mapped_pairs_give_one_end_duplex_support(
     }
 }
 
+/// A one-end duplex read whose name does not fit in a record fails the run with that read named.
+#[test]
+fn a_one_end_read_name_that_does_not_fit_fails() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("in.sam");
+    let pairs = [
+        pair("full1", "A", "AAAA-CCCC", Ends::Both),
+        pair("full2", "A", "AAAA-CCCC", Ends::Both),
+        pair("half1", "B", "CCCC-AAAA", Ends::Lower),
+    ];
+    fs::write(&input, HEADER.to_string() + &pairs.concat()).unwrap();
+    let prefix = "p".repeat(300);
+    let output = dir.path().join("out.bam");
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .args(["duplex", "--min-reads", "1,1,0", "--read-name-prefix", &prefix])
+        .args(["-i", p(&input), "-o", p(&output)])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(stderr.contains("could not write the consensus record for read"), "{stderr}");
+}
+
 /// A molecule made only of half-mapped pairs is not called from one end of a strand, even where
 /// its strands together cover both ends.
 #[rstest]
