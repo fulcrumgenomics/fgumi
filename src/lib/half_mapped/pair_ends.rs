@@ -886,6 +886,75 @@ mod tests {
         assert_eq!(known.closest(&half, 2), expected);
     }
 
+    /// A chunk whose ends are out of order is searched whole until it is sorted, and each end keeps
+    /// its molecule through the sort.
+    #[rstest]
+    fn an_unsorted_chunk_is_searched_whole_until_sorted(
+        #[values(None, Some(10))] base: Option<u64>,
+    ) {
+        let mut chunk = Chunk::new(4, base);
+        for (pos, id) in [(200, 12), (100, 11), (200, 13)] {
+            let entry = Entry { pos, lane_and_side: 0, umi: 0, other: WHOLE };
+            chunk.push(entry, base.map(|_| id));
+        }
+        let found = |chunk: &Chunk| -> Vec<_> {
+            chunk.at(200, place(200, 0), None).map(|index| chunk.molecule(index)).collect()
+        };
+        let expected = vec![base.map(|_| 12), base.map(|_| 13)];
+        assert!(!chunk.is_sorted);
+        assert_eq!(found(&chunk), expected);
+        chunk.prepare(true);
+        assert!(chunk.is_sorted);
+        assert_eq!(found(&chunk), expected);
+    }
+
+    /// A UMI that does not pack is compared base by base with one that does.
+    #[rstest]
+    #[case::text_end(b"ACNT", b"ACGT")]
+    #[case::text_half(b"ACGT", b"ACNT")]
+    fn packed_and_text_umis_are_compared(#[case] known: &[u8], #[case] umi: &[u8]) {
+        let mut buffer = PairEndBuffer::default();
+        let code = buffer.code(super::super::umi_of(known));
+        buffer.ends.push(PairEnd {
+            second: false,
+            is_r2: false,
+            umi: code,
+            other: WHOLE,
+            molecule: 0,
+        });
+        buffer.groups.push((pair_key(0, 100, 0, 300), 0, 1));
+        let mut ends = PairEnds::new(false);
+        add(&mut ends, &buffer);
+        assert!(!contains(&mut ends, &half(0, 100, false, umi), 0));
+        assert!(contains(&mut ends, &half(0, 100, false, umi), 1));
+    }
+
+    /// A template whose reads are not both mapped primaries has no pair ends.
+    #[test]
+    fn only_fully_mapped_pairs_have_pair_ends() {
+        use fgumi_raw_bam::{SamBuilder, flags};
+        let record = |flags: u16| {
+            let mut builder = SamBuilder::new();
+            builder.read_name(b"q").sequence(b"ACGT").qualities(&[30; 4]).flags(flags);
+            builder.add_string_tag(*b"RX", b"ACGT-TTTT");
+            builder.build()
+        };
+        let reader = super::super::EndReader::new(*b"RX", false, false, None);
+        let key = pair_key(0, 100, 0, 300);
+        let paired = flags::PAIRED;
+        let half_mapped = Template::from_records(vec![
+            record(paired | flags::FIRST_SEGMENT | flags::MATE_UNMAPPED),
+            record(paired | flags::LAST_SEGMENT | flags::UNMAPPED),
+        ])
+        .unwrap();
+        let no_primary =
+            Template::from_records(vec![record(paired | flags::FIRST_SEGMENT | flags::SECONDARY)])
+                .unwrap();
+        for template in [half_mapped, no_primary] {
+            assert!(reader.pair_ends(&template, &key).iter().all(Option::is_none));
+        }
+    }
+
     /// An end whose molecule does not fit is dropped and counted.
     #[test]
     fn ends_that_do_not_fit_are_counted() {

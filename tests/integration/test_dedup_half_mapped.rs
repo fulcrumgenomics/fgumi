@@ -443,6 +443,39 @@ fn umis_are_compared_with_the_same_dash_layout(
     assert_eq!(is_marked(&[Pair::full("ACGT-CCCC"), Pair::r1_only(LOWER, umi)], &args), expected);
 }
 
+/// A UMI of three or more segments is compared whole, with its dashes in the same places.
+#[rstest]
+#[case::same("AA-CC-GG", true)]
+#[case::two_mismatches("AA-CC-TT", true)]
+#[case::dash_moved("AAC-C-GG", false)]
+fn umis_of_more_than_two_segments_are_compared_whole(#[case] umi: &str, #[case] expected: bool) {
+    let args = ["--strategy", "edit", "--edits", "2"];
+    assert_eq!(is_marked(&[Pair::full("AA-CC-GG"), Pair::r1_only(LOWER, umi)], &args), expected);
+}
+
+/// The ends of a pair whose reads are on one strand are told apart by position.
+#[rstest]
+#[case::r1_at_its_end(Pair::r1_only(("chr1", 501, false), "AAAACCCC"), true)]
+#[case::r2_at_its_end(Pair::r2_only(("chr1", 701, false), "AAAACCCC"), true)]
+#[case::r1_at_the_r2_end(Pair::r1_only(("chr1", 701, false), "AAAACCCC"), false)]
+fn the_ends_of_a_pair_on_one_strand_are_told_apart(#[case] half: Pair, #[case] expected: bool) {
+    let full =
+        Pair::new("full", Some(("chr1", 501, false)), Some(("chr1", 701, false)), "AAAACCCC");
+    assert_eq!(is_marked(&[full, half], IDENTITY), expected);
+}
+
+/// Dedup warns once when the ends it keeps take more than `--max-memory`.
+#[test]
+fn ends_beyond_max_memory_are_warned_about() {
+    let dir = TempDir::new().unwrap();
+    let input =
+        sort_sam(&dir, &sam_of(&[Pair::full("AAAACCCC"), Pair::r1_only(LOWER, "AAAACCCC")]));
+    let output = dir.path().join("out.bam");
+    let args = ["--max-memory", "1K", "--memory-per-thread", "false"];
+    let logs = run_and_capture_logs("dedup", &input, &output, &args);
+    assert_eq!(logs.matches("more than --max-memory").count(), 1, "{logs}");
+}
+
 /// Matching by way of another half-mapped template would join UMIs two edits apart.
 #[test]
 fn matches_are_not_chained() {
