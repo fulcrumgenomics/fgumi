@@ -103,8 +103,6 @@ Any consensus base with quality below the minimum threshold is masked to `N`.
   mapped pair keeps all its reads.
 - In `duplex`, a third `--min-reads` value of 0 also calls a molecule that has a fully mapped
   pair and whose other strand has reads at one end only, from half-mapped pairs. That end is
-  called from both strands and the other end from one strand, and each strand's depths and errors
-  are written to its own `a*` or `b*` tags on both reads. fgbio calls one-end molecules too, but
-  for any molecule, including one made only of half-mapped pairs, and writes the single-strand
-  data of a `/B`-only end to the `a*` tags. Without a fully mapped pair, such a molecule is
-  rejected.
+  called from both strands and the other end from one strand, whose depths and errors are written
+  to the `a*` tags as in fgbio. fgbio calls one-end molecules too, but for any molecule, including
+  one made only of half-mapped pairs. Without a fully mapped pair, such a molecule is rejected.

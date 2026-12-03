@@ -150,12 +150,12 @@ fn the_consensus_umi_is_that_of_the_pairs(#[values("simplex", "duplex", "codec")
 /// Half-mapped pairs of the strand that has no fully mapped pair give their end duplex support.
 ///
 /// The expected `[aD, bD]` of R1, the lower end, and R2, the upper end, are given for a molecule
-/// whose fully mapped pairs are of strand A and of strand B. Each strand keeps its own tags on
-/// both reads, except in a molecule of one strand, whose tags are the `a*` ones as in fgbio.
+/// whose fully mapped pairs are of strand A and of strand B. A read called from one strand has
+/// that strand's tags in `a*`, as in fgbio.
 #[rstest]
 #[case::none(&[], "1,1,0", Some([[[2, 0], [2, 0]], [[2, 0], [2, 0]]]))]
-#[case::lower_end(&[Ends::Lower], "1,1,0", Some([[[2, 1], [2, 0]], [[1, 2], [0, 2]]]))]
-#[case::upper_end(&[Ends::Upper], "1,1,0", Some([[[2, 0], [2, 1]], [[0, 2], [1, 2]]]))]
+#[case::lower_end(&[Ends::Lower], "1,1,0", Some([[[2, 1], [2, 0]], [[1, 2], [2, 0]]]))]
+#[case::upper_end(&[Ends::Upper], "1,1,0", Some([[[2, 0], [2, 1]], [[2, 0], [1, 2]]]))]
 #[case::both_ends(&[Ends::Lower, Ends::Upper], "1,1,0", Some([[[2, 1], [2, 1]], [[1, 2], [1, 2]]]))]
 #[case::none_where_two_strands_are_needed(&[], "2,1,1", None)]
 #[case::one_end_where_two_strands_are_needed(&[Ends::Lower], "2,1,1", None)]

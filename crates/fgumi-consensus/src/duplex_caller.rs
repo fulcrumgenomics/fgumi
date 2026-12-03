@@ -1245,42 +1245,6 @@ impl DuplexConsensusCaller {
         }
     }
 
-    /// Appends one strand's depth and error tags, zero when the strand is absent, and its
-    /// per-base tags if requested and the strand is present.
-    fn append_strand_tags(
-        builder: &mut UnmappedSamBuilder,
-        strand: Option<&VanillaConsensusRead>,
-        [depth_tag, error_tag, min_depth_tag]: [SamTag; 3],
-        [bases_tag, depths_tag, errors_tag, quals_tag]: [SamTag; 4],
-        produce_per_base_tags: bool,
-    ) {
-        // Clamp each per-base depth and error to fgbio's `Short` ceiling before max/min and
-        // summing, so the scalar tags match fgbio (which derives them from capped `Array[Short]`s).
-        let (depth_max, depth_min, error_rate) = strand.map_or((0, 0, 0.0), |strand| {
-            let depths = || strand.depths.iter().map(|&d| clamp_per_base_to_fgbio_short(d));
-            let total_depth: i64 = depths().map(i64::from).sum();
-            let total_errors: i64 =
-                strand.errors.iter().map(|&e| i64::from(clamp_per_base_to_fgbio_short(e))).sum();
-            let error_rate =
-                if total_depth > 0 { total_errors as f32 / total_depth as f32 } else { 0.0 };
-            (depths().max().unwrap_or(0), depths().min().unwrap_or(0), error_rate)
-        });
-        builder.append_int_tag(depth_tag, depth_max);
-        builder.append_float_tag(error_tag, error_rate);
-        builder.append_int_tag(min_depth_tag, depth_min);
-
-        if produce_per_base_tags && let Some(strand) = strand {
-            builder.append_string_tag(bases_tag, &methylation_strand_bases(strand));
-            let depths: Vec<i16> =
-                strand.depths.iter().map(|&d| i16::try_from(d).unwrap_or(i16::MAX)).collect();
-            builder.append_i16_array_tag(depths_tag, &depths);
-            let errors: Vec<i16> =
-                strand.errors.iter().map(|&e| i16::try_from(e).unwrap_or(i16::MAX)).collect();
-            builder.append_i16_array_tag(errors_tag, &errors);
-            builder.append_phred33_string_tag(quals_tag, &strand.quals);
-        }
-    }
-
     /// Writes a `DuplexConsensusRead` as raw BAM bytes into `output`.
     ///
     /// This is the second stage of the two-stage consensus calling process.
@@ -1310,59 +1274,15 @@ impl DuplexConsensusCaller {
         clippy::too_many_arguments,
         reason = "duplex record construction requires many parameters from the calling context"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "BAM record construction has many sequential tag-writing steps"
+    )]
     pub(crate) fn duplex_read_into(
         builder: &mut UnmappedSamBuilder,
         read_name_buf: &mut Vec<u8>,
         output: &mut ConsensusOutput,
         consensus: &DuplexConsensusRead,
-        read_type: ReadType,
-        umi: &str,
-        source_reads_a: &[&RawRecord],
-        source_reads_b: &[&RawRecord],
-        produce_per_base_tags: bool,
-        read_name_prefix: &str,
-        read_group_id: &str,
-        first_of_pair: bool,
-        methylation_mode: crate::MethylationMode,
-        cell_tag: Option<Tag>,
-        cell_barcode: Option<&str>,
-    ) -> Result<()> {
-        Self::duplex_read_in_slots_into(
-            builder,
-            read_name_buf,
-            output,
-            consensus,
-            false,
-            read_type,
-            umi,
-            source_reads_a,
-            source_reads_b,
-            produce_per_base_tags,
-            read_name_prefix,
-            read_group_id,
-            first_of_pair,
-            methylation_mode,
-            cell_tag,
-            cell_barcode,
-        )
-    }
-
-    /// As [`Self::duplex_read_into`], but with `ba_in_own_slot` a BA-only consensus is written to
-    /// the `b*` tags, leaving the `a*` tags empty, rather than to the `a*` tags as fgbio does.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "duplex record construction requires many parameters from the calling context"
-    )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "BAM record construction has many sequential tag-writing steps"
-    )]
-    fn duplex_read_in_slots_into(
-        builder: &mut UnmappedSamBuilder,
-        read_name_buf: &mut Vec<u8>,
-        output: &mut ConsensusOutput,
-        consensus: &DuplexConsensusRead,
-        ba_in_own_slot: bool,
         read_type: ReadType,
         umi: &str,
         source_reads_a: &[&RawRecord],
@@ -1440,30 +1360,88 @@ impl DuplexConsensusCaller {
             builder.append_string_tag(SamTag::RW, rw);
         }
 
+        // Calculate AB strand metrics
+        let ab = &consensus.ab_consensus;
+        let ba_opt = consensus.ba_consensus.as_ref();
         // Per-strand bases (`ac`/`bc`) follow the SEQ convention: in methylation mode each
         // strand's calls are restored (`methylation_strand_bases`), so a strand that saw a
         // conversion agrees with the strand that confirms the molecule's base.
-        let (ab_opt, ba_opt) = if consensus.is_ba_only && ba_in_own_slot {
-            (None, Some(&consensus.ab_consensus))
+
+        // Clamp each per-base depth to fgbio's `Short` ceiling before max/min, so the
+        // scalar aD/aM match fgbio (which derives them from its capped `Array[Short]`).
+        let ab_depth_max =
+            ab.depths.iter().map(|&d| clamp_per_base_to_fgbio_short(d)).max().unwrap_or(0);
+        let ab_depth_min =
+            ab.depths.iter().map(|&d| clamp_per_base_to_fgbio_short(d)).min().unwrap_or(0);
+        let ab_total_depth: i64 =
+            ab.depths.iter().map(|&d| i64::from(clamp_per_base_to_fgbio_short(d))).sum();
+        // Clamp each per-base error count to the same `Short` ceiling before summing, so the
+        // aE numerator matches fgbio (which stores `abConsensus.errors` as a capped `Array[Short]`).
+        let ab_total_errors: i64 =
+            ab.errors.iter().map(|&e| i64::from(clamp_per_base_to_fgbio_short(e))).sum();
+        let ab_error_rate =
+            if ab_total_depth > 0 { ab_total_errors as f32 / ab_total_depth as f32 } else { 0.0 };
+
+        // 4. AB strand tags: aD (int, max depth), aE (float, error rate), aM (int, min depth)
+        builder.append_int_tag(SamTag::AD, ab_depth_max);
+        builder.append_float_tag(SamTag::AE, ab_error_rate);
+        builder.append_int_tag(SamTag::AM, ab_depth_min);
+
+        // 5. Per-base AB tags if requested
+        if produce_per_base_tags {
+            builder.append_string_tag(SamTag::AC, &methylation_strand_bases(ab));
+
+            let ab_depths_i16: Vec<i16> =
+                ab.depths.iter().map(|&d| i16::try_from(d).unwrap_or(i16::MAX)).collect();
+            builder.append_i16_array_tag(SamTag::AD_BASES, &ab_depths_i16);
+
+            let ab_errors_i16: Vec<i16> =
+                ab.errors.iter().map(|&e| i16::try_from(e).unwrap_or(i16::MAX)).collect();
+            builder.append_i16_array_tag(SamTag::AE_BASES, &ab_errors_i16);
+
+            builder.append_phred33_string_tag(SamTag::AQ, &ab.quals);
+        }
+
+        // Calculate BA strand metrics
+        let (ba_depth_max, ba_depth_min, ba_error_rate) = if let Some(ba) = ba_opt {
+            let ba_depth_max =
+                ba.depths.iter().map(|&d| clamp_per_base_to_fgbio_short(d)).max().unwrap_or(0);
+            let ba_depth_min =
+                ba.depths.iter().map(|&d| clamp_per_base_to_fgbio_short(d)).min().unwrap_or(0);
+            let ba_total_depth: i64 =
+                ba.depths.iter().map(|&d| i64::from(clamp_per_base_to_fgbio_short(d))).sum();
+            // Same `Short`-ceiling cap on the bE numerator as the aE strand above.
+            let ba_total_errors: i64 =
+                ba.errors.iter().map(|&e| i64::from(clamp_per_base_to_fgbio_short(e))).sum();
+            let ba_error_rate = if ba_total_depth > 0 {
+                ba_total_errors as f32 / ba_total_depth as f32
+            } else {
+                0.0
+            };
+            (ba_depth_max, ba_depth_min, ba_error_rate)
         } else {
-            (Some(&consensus.ab_consensus), consensus.ba_consensus.as_ref())
+            (0i32, 0i32, 0.0f32)
         };
-        // 4-5. AB strand tags (aD, aE, aM) and its per-base tags if requested
-        Self::append_strand_tags(
-            builder,
-            ab_opt,
-            [SamTag::AD, SamTag::AE, SamTag::AM],
-            [SamTag::AC, SamTag::AD_BASES, SamTag::AE_BASES, SamTag::AQ],
-            produce_per_base_tags,
-        );
-        // 6-7. BA strand tags (bD, bE, bM) and its per-base tags if requested
-        Self::append_strand_tags(
-            builder,
-            ba_opt,
-            [SamTag::BD, SamTag::BE, SamTag::BM],
-            [SamTag::BC_BASES, SamTag::BD_BASES, SamTag::BE_BASES, SamTag::BQ],
-            produce_per_base_tags,
-        );
+
+        // 6. BA strand tags: bD (int), bE (float), bM (int)
+        builder.append_int_tag(SamTag::BD, ba_depth_max);
+        builder.append_float_tag(SamTag::BE, ba_error_rate);
+        builder.append_int_tag(SamTag::BM, ba_depth_min);
+
+        // 7. Per-base BA tags if requested and BA strand exists
+        if produce_per_base_tags && let Some(ba) = ba_opt {
+            builder.append_string_tag(SamTag::BC_BASES, &methylation_strand_bases(ba));
+
+            let ba_depths_i16: Vec<i16> =
+                ba.depths.iter().map(|&d| i16::try_from(d).unwrap_or(i16::MAX)).collect();
+            builder.append_i16_array_tag(SamTag::BD_BASES, &ba_depths_i16);
+
+            let ba_errors_i16: Vec<i16> =
+                ba.errors.iter().map(|&e| i16::try_from(e).unwrap_or(i16::MAX)).collect();
+            builder.append_i16_array_tag(SamTag::BE_BASES, &ba_errors_i16);
+
+            builder.append_phred33_string_tag(SamTag::BQ, &ba.quals);
+        }
 
         // 8. Duplex consensus tags (cD, cM, cE)
         // fgbio's combined depth caps EACH strand's per-base value at the `Short`
@@ -1471,9 +1449,7 @@ impl DuplexConsensusCaller {
         // so clamp per strand per base, then max/min for cD/cM.
         let combined_depths: Vec<i32> = (0..consensus.len())
             .map(|i| {
-                let ab_d = clamp_per_base_to_fgbio_short(
-                    ab_opt.and_then(|a| a.depths.get(i).copied()).unwrap_or(0),
-                );
+                let ab_d = clamp_per_base_to_fgbio_short(ab.depths.get(i).copied().unwrap_or(0));
                 let ba_d = clamp_per_base_to_fgbio_short(
                     ba_opt.and_then(|b| b.depths.get(i).copied()).unwrap_or(0),
                 );
@@ -2740,12 +2716,11 @@ impl DuplexConsensusCaller {
                         (&dr1, ReadType::R1, &filtered_ab_r1_raws, &filtered_ba_r2_raws),
                         (&dr2, ReadType::R2, &filtered_ab_r2_raws, &filtered_ba_r1_raws),
                     ] {
-                        Self::duplex_read_in_slots_into(
+                        Self::duplex_read_into(
                             &mut builder,
                             &mut read_name_buf,
                             &mut output,
                             read,
-                            true,
                             read_type,
                             &base_mi,
                             ab_raws,
