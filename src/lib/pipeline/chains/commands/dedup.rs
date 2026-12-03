@@ -8,16 +8,18 @@
 //! step-factory functions used by `ChainBuilder::add_dedup`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ahash::AHashMap;
 use anyhow::{Result, bail};
 
 use crate::commands::dedup::{
     BatchedProcessedDedupGroups, CollectedDedupMetrics, DedupCounts, DedupPassthrough,
-    DuplicationLadderRecorder, ProcessedDedupGroup, process_position_group, write_dedup_metrics,
-    write_duplication_ladder, write_family_size_histogram,
+    DuplicationLadderRecorder, ProcessedDedupGroup, mark_half_mapped_copies,
+    process_position_group, write_dedup_metrics, write_duplication_ladder,
+    write_family_size_histogram,
 };
+use crate::half_mapped::pair_ends::{PairEndBuffer, PairEnds};
 use crate::logging::OperationTimer;
 use crate::per_thread_accumulator::PerThreadAccumulator;
 use crate::pipeline::chains::FinalizeHook;
@@ -101,6 +103,8 @@ pub(crate) struct DedupFinalizeHook {
     /// On a fused align chain, resolve the library index and sample from the
     /// same completed header used to decode the per-record library IDs.
     pub(crate) runtime_header: Option<RuntimeHeader>,
+    /// The ends of fully mapped pairs kept to find half-mapped copies, unless that is turned off.
+    pub(crate) pair_ends: Option<Arc<parking_lot::Mutex<PairEnds>>>,
     pub(crate) timer: OperationTimer,
 }
 
@@ -133,6 +137,7 @@ impl FinalizeHook for DedupFinalizeHook {
             library_index,
             sample,
             runtime_header,
+            pair_ends,
             timer,
         } = *self;
         let library_index = match runtime_header.as_ref().and_then(|h| h.handle.try_get()) {
@@ -218,6 +223,20 @@ impl FinalizeHook for DedupFinalizeHook {
         // helper, so the two paths cannot drift).
         crate::commands::dedup::log_filtered_templates(&final_counts.filter_counts);
         crate::commands::dedup::log_passthrough_templates(&final_counts);
+        if let Some(pair_ends) = pair_ends {
+            let pair_ends = pair_ends.lock();
+            log::info!(
+                "Most memory held for the ends of fully mapped pairs: {} MiB",
+                pair_ends.peak_heap_size().div_ceil(1 << 20)
+            );
+            if pair_ends.dropped() > 0 {
+                log::warn!(
+                    "{} ends of fully mapped pairs could not be kept, so their half-mapped copies \
+                     were not marked",
+                    pair_ends.dropped()
+                );
+            }
+        }
 
         timer.log_completion(final_counts.total_reads);
 
@@ -238,7 +257,7 @@ impl FinalizeHook for DedupFinalizeHook {
 
 /// Build the `DedupProcess` step: parallel, `ByItemOrdinal`, processes each
 /// position group through [`process_position_group`] and accumulates per-thread
-/// metrics.
+/// metrics, except those of groups with half-mapped templates left to resolve.
 ///
 /// `pub(crate)` — consumed only by `ChainBuilder::add_dedup`.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -252,6 +271,7 @@ pub(crate) fn build_process_step(
     min_umi_length: Option<usize>,
     no_umi: bool,
     passthrough: DedupPassthrough,
+    half_mapped_copies: bool,
     accumulators: Arc<PerThreadAccumulator<CollectedDedupMetrics>>,
 ) -> ProcessOrdered<
     BatchedRawPositionGroups,
@@ -269,7 +289,9 @@ pub(crate) fn build_process_step(
             let mut processed_batch: Vec<ProcessedDedupGroup> = Vec::with_capacity(groups.len());
             let assigner =
                 effective_strategy.new_assigner_full(effective_edits, 1, index_threshold);
-            for group in groups {
+            let mut pair_ends = PairEndBuffer::default();
+            let last_contig = groups.last().map(|group| group.group_key.ref_id1);
+            for (index, group) in groups.into_iter().enumerate() {
                 assigner.reset();
                 let processed = process_position_group(
                     group,
@@ -279,27 +301,27 @@ pub(crate) fn build_process_step(
                     min_umi_length,
                     no_umi,
                     passthrough,
+                    half_mapped_copies.then_some(&mut pair_ends),
+                    index,
                 )?;
-                accumulators.with_slot(|acc| {
-                    // A position group is always single-library, so its counts
-                    // belong entirely to `processed.library_idx`.
-                    acc.dedup_counts_by_library
-                        .entry(processed.library_idx)
-                        .or_default()
-                        .merge(&processed.dedup_counts);
-                    for (size, count) in &processed.family_sizes {
-                        *acc.family_sizes.entry(*size).or_insert(0) += count;
-                    }
-                });
+                if processed.half_mapped.is_empty() {
+                    accumulators.with_slot(|acc| acc.record(&processed));
+                }
                 processed_batch.push(processed);
             }
-            Ok(BatchedProcessedDedupGroups { batch_serial, groups: processed_batch })
+            Ok(BatchedProcessedDedupGroups {
+                batch_serial,
+                groups: processed_batch,
+                pair_ends,
+                last_contig,
+            })
         },
     )
 }
 
 /// Build the `MiAssignDedup` step: serial, `ByItemOrdinal`, assigns
-/// monotonically increasing MI offsets to each batch.
+/// monotonically increasing MI offsets to each batch, and marks the half-mapped
+/// templates that are copies of a fully mapped pair earlier in the input.
 ///
 /// When `ladder_recorder` is `Some`, this step also records the
 /// `--duplication-ladder` — per position group, in this
@@ -313,6 +335,10 @@ pub(crate) fn build_process_step(
 #[allow(clippy::type_complexity)]
 pub(crate) fn build_mi_assign_step(
     limit_bytes: u64,
+    effective_edits: u32,
+    pair_ends: Option<Arc<parking_lot::Mutex<PairEnds>>>,
+    max_memory: u64,
+    accumulators: Arc<PerThreadAccumulator<CollectedDedupMetrics>>,
     ladder_recorder: Option<Arc<parking_lot::Mutex<DuplicationLadderRecorder>>>,
 ) -> MiAssign<
     BatchedProcessedDedupGroups,
@@ -322,11 +348,29 @@ pub(crate) fn build_mi_assign_step(
     + Sync
     + 'static,
 > {
+    let warned = AtomicBool::new(false);
     mi_assign::<BatchedProcessedDedupGroups, BatchedProcessedDedupGroups, _>(
         "MiAssignDedup",
         limit_bytes,
         move |next_mi: &mut u64, mut item: BatchedProcessedDedupGroups| {
-            assign_mi_offsets(next_mi, &mut item)?;
+            let bases = assign_mi_offsets(next_mi, &mut item)?;
+            if let Some(pair_ends) = &pair_ends {
+                let mut known = pair_ends.lock();
+                mark_half_mapped_copies(&mut item, &mut known, effective_edits, &bases);
+                let held = known.heap_size() as u64;
+                if held > max_memory && !warned.swap(true, Ordering::Relaxed) {
+                    log::warn!(
+                        "The ends of fully mapped pairs kept to find their half-mapped copies take \
+                         {} MiB, more than --max-memory ({} MiB); --no-half-mapped-copies keeps \
+                         none",
+                        held >> 20,
+                        max_memory >> 20,
+                    );
+                }
+            }
+            for processed in item.groups.iter().filter(|group| !group.half_mapped.is_empty()) {
+                accumulators.with_slot(|acc| acc.record(processed));
+            }
             if let Some(recorder) = &ladder_recorder {
                 let mut guard = recorder.lock();
                 for processed in &item.groups {
@@ -346,6 +390,8 @@ pub(crate) fn build_mi_assign_step(
 /// Mirrors `chains::commands::group::assign_mi_offsets` (which operates on
 /// `BatchedProcessedPositionGroups`); the two are kept in step by design.
 ///
+/// Returns each group's `base`.
+///
 /// # Errors
 ///
 /// Returns an `io::Error` if the cumulative MI counter would exceed
@@ -353,10 +399,12 @@ pub(crate) fn build_mi_assign_step(
 fn assign_mi_offsets(
     next_mi: &mut u64,
     item: &mut BatchedProcessedDedupGroups,
-) -> std::io::Result<()> {
+) -> std::io::Result<Vec<u64>> {
+    let mut bases = Vec::with_capacity(item.groups.len());
     for processed in &mut item.groups {
         let count = processed.distinct_mi_count;
         let base = *next_mi;
+        bases.push(base);
         *next_mi = next_mi.checked_add(count).ok_or_else(|| {
             std::io::Error::other(
                 "MoleculeId offset overflow: cumulative MI counter \
@@ -367,7 +415,7 @@ fn assign_mi_offsets(
             template.mi = template.mi.with_offset(base);
         }
     }
-    Ok(())
+    Ok(bases)
 }
 
 /// Build the `DedupSerialize` step: parallel, `ByItemOrdinal`, serializes
@@ -408,7 +456,7 @@ pub(crate) fn build_serialize_step(
         move |state: &mut DedupSerializeState,
               item: BatchedProcessedDedupGroups|
               -> std::io::Result<DecompressedBlock> {
-            let BatchedProcessedDedupGroups { batch_serial, groups } = item;
+            let BatchedProcessedDedupGroups { batch_serial, groups, .. } = item;
             let total_records: usize = groups
                 .iter()
                 .map(|g| g.templates.iter().map(|t| t.records().len()).sum::<usize>())
@@ -513,6 +561,7 @@ mod tests {
             library_idx: 0,
             input_record_count: 0,
             distinct_mi_count,
+            half_mapped: Vec::new(),
         }
     }
 
@@ -522,6 +571,8 @@ mod tests {
         let mut item = BatchedProcessedDedupGroups {
             batch_serial: 0,
             groups: vec![make_group(2, &[0, 1]), make_group(3, &[0, 1, 2])],
+            pair_ends: PairEndBuffer::default(),
+            last_contig: None,
         };
         let mut next_mi = 10;
 
@@ -543,6 +594,8 @@ mod tests {
         let mut item = BatchedProcessedDedupGroups {
             batch_serial: 0,
             groups: vec![make_group(u64::MAX, &[])],
+            pair_ends: PairEndBuffer::default(),
+            last_contig: None,
         };
         let mut next_mi = 1;
 
