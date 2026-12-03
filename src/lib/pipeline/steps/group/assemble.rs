@@ -72,13 +72,13 @@ pub(crate) fn assemble_closed(
             return Ok(());
         }
         let records = std::mem::take(run);
-        let runs = if split_mid_pairs {
+        let (records, second) = if split_mid_pairs {
             crate::template::split_mid_pair(records)
-                .map_or_else(|unsplit| vec![unsplit], |(first, second)| vec![first, second])
+                .map_or_else(|unsplit| (unsplit, None), |(first, second)| (first, Some(second)))
         } else {
-            vec![records]
+            (records, None)
         };
-        for records in runs {
+        for records in std::iter::once(records).chain(second) {
             // Trusted constructor: every record in `run` is same-named by
             // construction (grouped just above), so the cross-record QNAME
             // re-verification in `from_records` is redundant work here.
