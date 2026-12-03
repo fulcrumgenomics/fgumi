@@ -47,7 +47,9 @@ Zipper accepts input that mixes pairs with unpaired reads. With such input, `bwa
 chunk between the two reads of a pair and align them as two unpaired reads with the pair's name.
 Zipper merges such a pair as two unpaired reads, as the `bwa` presets of `fgumi runall` do,
 placing each secondary or supplementary record with the read its `SA` tag points to, and logs one
-warning with the number of pairs merged this way. A pair of which only one read was aligned is
+warning with the number of pairs merged this way. A record whose `SA` tag points to neither read,
+or to both because they have the same alignment, goes with the read before it, as `bwa` writes
+each read's records together. A pair of which only one read was aligned is
 merged as before. Many split pairs in input made only of pairs suggest that the aligner did not
 run in paired mode, for example `bwa mem` without `-p` on interleaved input.
 
