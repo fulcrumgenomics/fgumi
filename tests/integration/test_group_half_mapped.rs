@@ -1061,6 +1061,26 @@ fn a_copy_without_mc_stays_whole(#[case] half: Pair) {
     assert_eq!(molecules(&records), expected);
 }
 
+/// With little memory for the groups held for copies, the oldest are written before the input
+/// passes their ends, and copies read after that are grouped on their own.
+#[test]
+fn groups_are_written_early_to_stay_within_memory() {
+    let pairs = [
+        Pair::full("AAAA-CCCC"),
+        Pair::r1_only(LOWER, "AAAA-CCCC").named("lower"),
+        Pair::r2_only(UPPER, "AAAA-CCCC").named("upper"),
+    ];
+    let dir = TempDir::new().unwrap();
+    let input = sort_sam(&dir, &sam_of(&pairs));
+    let output = dir.path().join("out.bam");
+    let args = [PAIRED, &["--max-memory", "1K", "--memory-per-thread", "false"]].concat();
+    let log = run_and_capture_logs("group", &input, &output, &args);
+    assert!(log.contains("1 position groups were written before the input passed"), "{log}");
+    assert!(log.contains("read after their pairs were written: 2"), "{log}");
+    let expected = BTreeSet::from([names(&["full"]), names(&["lower"]), names(&["upper"])]);
+    assert_eq!(molecules(&read_bam_output(&output).1), expected);
+}
+
 /// A molecule longer than `--half-mapped-window` is written without waiting for copies of its
 /// upper end, which are grouped on their own; copies of its lower end still join it.
 #[rstest]
@@ -1231,6 +1251,31 @@ fn template(
 
 fn sam_with(templates: &[String]) -> String {
     HEADER.to_string() + &templates.concat()
+}
+
+/// A family of half-mapped templates at different alignment starts stays together through sorting
+/// and grouping again.
+#[test]
+fn a_family_at_different_starts_stays_together_when_sorted_again() {
+    let umi = "AAAA-CCCC";
+    let templates = [
+        template("a", Some(("chr1", 501, "10M", false)), None, umi),
+        template("b", Some(("chr1", 504, "3S7M", false)), None, umi),
+    ];
+    let dir = TempDir::new().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let (grouped, resorted, again) = (file("grouped.bam"), file("resorted.bam"), file("again.bam"));
+    run_command("group", &sort_sam(&dir, &sam_with(&templates)), &grouped, PAIRED);
+    let records = read_bam_output(&grouped).1;
+    let expected = BTreeSet::from([names(&["a", "b"])]);
+    assert_eq!(molecules(&records), expected);
+    let shuffled = file("shuffled.bam");
+    run(&["sort", "-i", p(&grouped), "-o", p(&shuffled), "--order", "queryname"]);
+    sort(&shuffled, &resorted, &[]);
+    assert_bam_sorted(&resorted, "template-coordinate", Some("mi"));
+    assert_eq!(molecules(&read_bam_output(&resorted).1), expected);
+    run_command("group", &resorted, &again, PAIRED);
+    assert_eq!(molecules(&read_bam_output(&again).1), expected);
 }
 
 /// Half-mapped templates that copy no pair are in one family when their unclipped 5' ends are the
