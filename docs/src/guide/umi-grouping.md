@@ -47,6 +47,55 @@ fgumi group \
   --allow-unmapped
 ```
 
+### Half-Mapped Templates
+
+A half-mapped template is a pair with only one primary read mapped. It has one known end, so it is
+not in the position group of the fully mapped pairs it may be a copy of. If fully mapped pairs have
+the same end (library, cell barcode, contig, unclipped 5' position, and strand), it gets the
+molecule whose UMI is within `--edits` mismatches of its own:
+
+- The whole UMI is compared. Each segment of a two-segment UMI such as `ACGT-CCGG` is compared
+  with the segment read by the same read (the first for read 1, the second for read 2), so with
+  `paired` a template of either strand can join a molecule. The segment of the read that did not
+  map was sequenced too. As in grouping, UMIs whose dash-delimited segments differ in length are
+  never compared, and with `--min-umi-length` their bases are compared over the shorter length.
+- The closest molecule wins: the fewest mismatches on the mapped end, then in all. A template as
+  close to two molecules stays on its own, as does one with no such molecule. Its mapped read can
+  then still support a structural variant. Templates left on their own are grouped with the
+  others of their end, whatever their alignment starts. A family that spans several alignment
+  starts is written together at the start of its first template, which each of its records carries
+  in its `tc` tag, so `fgumi sort` keeps the family together.
+- With `paired`, the strand suffix is that of the matched read if the template's mapped read is the
+  same read (read 1 or read 2), else the other, so it can supply the strand that the molecule
+  lacks. With the other strategies, the end must be read 1 in both or read
+  2 in both.
+- It never changes how fully mapped templates are grouped.
+
+`fgumi sort --order template-coordinate` puts a half-mapped template at the alignment start of its
+mapped read, right after the pairs whose lower end is there (see
+[Template-Coordinate Sort Order](#template-coordinate-sort-order)). Every molecule it can join is
+then read before it or soon after. `fgumi group` holds each position group of pairs on one contig
+until the input has passed the upper end of its molecules by 1,000 bases, the soft clipping
+allowed before a read's alignment start, and writes a joined template within its molecule, with the
+molecule's template coordinate in its `tc` tag, so sorting the output again keeps it there. A
+template clipped by more than that may miss its molecule, and is counted with a warning. Pairs on
+two contigs are not held, and no template joins them. Memory grows with depth times the span held,
+which `--half-mapped-window` caps (10,000 bases by default): a molecule longer than that is written
+without waiting, and the half-mapped templates of its upper end stay on their own. The groups held
+are also kept within a quarter of `--max-memory`: past that, the oldest are written early, and the
+templates that would have joined them are counted as late. Output is streamed in batches, to a
+pipe as to a file.
+
+Input sorted by an earlier fgumi or by another tool puts half-mapped templates after every pair
+of their contig. They are then too late to join a molecule: `fgumi group` keeps them on their own,
+grouped with the others of their end, counts them, and warns once to sort the input again with
+`fgumi sort`.
+
+Consensus uses the mapped read of a half-mapped template. Its unmapped read adds no bases or depth.
+Another tool that sorts the output of `fgumi group` puts a joined template after its molecule; the
+`simplex`, `duplex`, `codec` and `downsample` commands then stop with an error, and `fgumi sort`
+puts it back.
+
 ## Recording Windows for Re-alignment
 
 `--realign-window` stamps each mapped primary read with an `rw` tag: the reference window
@@ -203,6 +252,15 @@ Template-coordinate order sorts reads by:
 6. Read name
 7. Library (from read group)
 8. Whether R1 has the lower coordinates of the pair
+
+A pair with only one mapped read sorts at the alignment start of that read, as if its other end
+were on the same contig at the largest position: after every pair whose lower end is at that
+position, and before the next position. Both of its records know that start, so they stay together
+whether or not the unmapped one has an `MC` tag, and every fully mapped pair it may be a copy of is
+read before it or soon after (see [Half-Mapped Templates](#half-mapped-templates)). Earlier
+versions, fgbio and samtools put it after every pair of its contig instead; sort such input again
+with `fgumi sort` before `fgumi group`. A half-mapped pair that `fgumi group` put into a molecule
+sorts with that molecule, by its `tc` tag.
 
 Reads grouped by `fgumi group` with the same MI will share the same outer start/stop coordinates.
 Because 5' coordinates are strand-aware, reads from opposite strands with the same UMI and

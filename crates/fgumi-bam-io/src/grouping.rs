@@ -637,6 +637,7 @@ fn record_relative_umi(
 /// reader / raw-record pipeline). Callers must not pass arbitrary external bytes;
 /// raw-field accessors will panic on malformed or truncated input.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn compute_group_key_and_umi_from_raw(
     raw: &[u8],
     library_index: &LibraryIndex,
@@ -670,7 +671,21 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
             // Primaries are keyed 1-based here, the basis `tc` is written in, so
             // its positions are used unconverted. A template with one mapped
             // primary is keyed `single`, as that primary is below (#1089).
-            let key = if tc.has_one_primary() {
+            let mate_ref_id = fgumi_raw_bam::mate_ref_id(raw);
+            let key = if let Some((tid, start, reverse)) = tc.family_start() {
+                GroupKey::single(tid, start, u8::from(reverse), library_idx, cell_hash, name_hash)
+            } else if tc.has_one_primary() && mate_ref_id >= 0 {
+                // Keyed by the primary's alignment start, where its unmapped mate is placed.
+                let start = fgumi_raw_bam::mate_pos(raw) + 1;
+                GroupKey::single(
+                    mate_ref_id,
+                    start,
+                    u8::from(tc.neg1),
+                    library_idx,
+                    cell_hash,
+                    name_hash,
+                )
+            } else if tc.has_one_primary() {
                 GroupKey::single(
                     tc.tid1,
                     tc.pos1,
@@ -730,6 +745,39 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
 
     let cell_hash =
         if let Some(cb) = aux_tags.cell { LibraryIndex::hash_cell_barcode(Some(cb)) } else { 0 };
+
+    // A half-mapped pair in a family written together is grouped at the family's start.
+    if let Some((tid, start, reverse)) =
+        fgumi_raw_bam::TemplateCoordinateTag::family_of_half_mapped(raw)
+    {
+        let key =
+            GroupKey::single(tid, start, u8::from(reverse), library_idx, cell_hash, name_hash);
+        return (key, umi);
+    }
+
+    // A half-mapped pair in the molecule of a fully mapped pair is grouped with that pair.
+    if let Some(tc) = fgumi_raw_bam::TemplateCoordinateTag::from_half_mapped(raw) {
+        let key = GroupKey::paired(
+            tc.tid1,
+            tc.pos1,
+            u8::from(tc.neg1),
+            tc.tid2,
+            tc.pos2,
+            u8::from(tc.neg2),
+            library_idx,
+            cell_hash,
+            name_hash,
+        );
+        return (key, umi);
+    }
+
+    // A pair with one mapped read is sorted by that read's alignment start, which both its records
+    // know whether or not the unmapped one has `MC`.
+    if RawRecordView::new(raw).is_half_mapped() {
+        let start = fgumi_raw_bam::pos(raw) + 1;
+        let key = GroupKey::single(own_ref_id, start, strand, library_idx, cell_hash, name_hash);
+        return (key, umi);
+    }
 
     // Check if paired
     let is_paired = (flg & fgumi_raw_bam::flags::PAIRED) != 0;
@@ -1411,5 +1459,29 @@ mod tests {
             "raw_bytes_mut resets the cache to the uncached sentinel",
         );
         assert!(decoded.cached_umi().is_none(), "cached_umi returns None after mutation");
+    }
+
+    /// The mapped record of a pair whose R1 is mapped forward at 0-based `pos` with `cigar` and
+    /// whose R2 is not.
+    fn half_mapped_record(pos: i32, cigar: &[u32]) -> fgumi_raw_bam::RawRecord {
+        let mut builder = SamBuilder::new();
+        builder.cigar_ops(cigar);
+        let flag = flags::PAIRED | flags::FIRST_SEGMENT | flags::MATE_UNMAPPED;
+        builder.read_name(b"q").flags(flag).ref_id(0).pos(pos).mate_ref_id(0).mate_pos(pos);
+        builder.sequence(&[b'A'; 10]).qualities(&[30; 10]);
+        builder.build()
+    }
+
+    /// The mapped record of a half-mapped pair is grouped at its 1-based alignment start, whatever
+    /// its clipping, with no mate position.
+    #[rstest]
+    #[case::unclipped(&[10 << 4])]
+    #[case::clipped(&[3 << 4 | 4, 7 << 4])]
+    fn half_mapped_records_are_grouped_at_the_alignment_start(#[case] cigar: &[u32]) {
+        let library_index = library_index_with_two_groups();
+        let record = half_mapped_record(503, cigar);
+        let key = compute_group_key_from_raw(record.as_ref(), &library_index, None);
+        assert_eq!((key.ref_id1, key.pos1, key.strand1), (0, 504, 0));
+        assert!(!key.has_mate_position());
     }
 }

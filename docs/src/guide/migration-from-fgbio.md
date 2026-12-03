@@ -179,6 +179,17 @@ same 5' start. `dedup` calls no consensus, so it needs no such split.
 > marks more duplicates (+~2 percentage points on a moderately duplicated panel). There is no flag
 > to restore the previous behavior; use the UMI grouping path if you need strand separation.
 
+### Half-Mapped Pairs in `group` and `sort`
+
+fgbio's `GroupReadsByUmi` groups a pair with one mapped read apart from fully mapped pairs, and
+fgbio and samtools sort it after every pair of its contig. fgumi sorts it at the alignment start of
+its mapped read instead, right after the pairs whose lower end is there, and `group` gives it the
+molecule of the fully mapped pairs it is a copy of (same end, whole UMI within `--edits`, the
+closest), so fgumi reports fewer molecules. It is written within that molecule with the molecule's
+template coordinate in `tc`. Input sorted by fgbio or samtools is grouped as before for these pairs,
+with a warning; sort it with `fgumi sort` to join them. See
+[Half-Mapped Templates](umi-grouping.md#half-mapped-templates).
+
 ### Half-Mapped Pairs in `dedup`
 
 A pair with one mapped and one unmapped read has a single known end, and template-coordinate order
