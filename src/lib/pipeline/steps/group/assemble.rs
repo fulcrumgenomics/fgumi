@@ -50,11 +50,11 @@ use fgumi_bam_io::DecodedRecord;
 /// established here by the run-length grouping, not re-verified in the
 /// constructor.
 ///
-/// With `split_mid_pairs`, a run that [`crate::template::split_mid_pair`] splits becomes two
-/// templates.
+/// With the input's contig names in `split_mid_pairs`, a run that
+/// [`crate::template::split_mid_pair`] splits becomes two templates.
 pub(crate) fn assemble_closed(
     records: Vec<DecodedRecord>,
-    split_mid_pairs: bool,
+    split_mid_pairs: Option<&[Vec<u8>]>,
 ) -> io::Result<(Vec<Template>, usize)> {
     let mut templates: Vec<Template> = Vec::new();
     let mut total_heap: usize = 0;
@@ -72,11 +72,10 @@ pub(crate) fn assemble_closed(
             return Ok(());
         }
         let records = std::mem::take(run);
-        let (records, second) = if split_mid_pairs {
-            crate::template::split_mid_pair(records)
-                .map_or_else(|unsplit| (unsplit, None), |(first, second)| (first, Some(second)))
-        } else {
-            (records, None)
+        let (records, second) = match split_mid_pairs {
+            Some(contigs) => crate::template::split_mid_pair(records, contigs)
+                .map_or_else(|unsplit| (unsplit, None), |(first, second)| (first, Some(second))),
+            None => (records, None),
         };
         for records in std::iter::once(records).chain(second) {
             // Trusted constructor: every record in `run` is same-named by
@@ -117,20 +116,21 @@ pub(crate) fn assemble_closed(
 pub struct AssembleTemplates {
     held: HeldSlot<Unpushed<BamTemplateBatch>>,
     output_byte_limit: u64,
-    split_mid_pairs: bool,
+    split_mid_pairs: Option<std::sync::Arc<[Vec<u8>]>>,
 }
 
 impl AssembleTemplates {
     #[must_use]
     pub fn new(output_byte_limit: u64) -> Self {
-        Self { held: HeldSlot::new(), output_byte_limit, split_mid_pairs: false }
+        Self { held: HeldSlot::new(), output_byte_limit, split_mid_pairs: None }
     }
 
     /// Splits a pair that an aligner wrote as two unpaired reads with the pair's name (bwa
     /// `mem -p` at a chunk boundary) into two single-read templates rather than failing on it.
+    /// The input's reference sequence ids index `contigs`.
     #[must_use]
-    pub fn splitting_mid_pairs(mut self) -> Self {
-        self.split_mid_pairs = true;
+    pub fn splitting_mid_pairs(mut self, contigs: std::sync::Arc<[Vec<u8>]>) -> Self {
+        self.split_mid_pairs = Some(contigs);
         self
     }
 }
@@ -140,7 +140,7 @@ impl Clone for AssembleTemplates {
         Self {
             held: HeldSlot::new(),
             output_byte_limit: self.output_byte_limit,
-            split_mid_pairs: self.split_mid_pairs,
+            split_mid_pairs: self.split_mid_pairs.clone(),
         }
     }
 }
@@ -194,7 +194,8 @@ impl Step for AssembleTemplates {
         }
 
         let serial = batch.batch_serial();
-        let (templates, total_heap) = assemble_closed(batch.into_records(), self.split_mid_pairs)?;
+        let (templates, total_heap) =
+            assemble_closed(batch.into_records(), self.split_mid_pairs.as_deref())?;
         let out = BamTemplateBatch::from_parts(serial, templates, total_heap);
         match ctx.outputs.push(out) {
             Ok(()) => Ok(StepOutcome::Progress),
@@ -256,7 +257,7 @@ mod tests {
             decoded_with_hash(b"aaa", R1, 0xDEAD_BEEF),
             decoded_with_hash(b"bbb", R1, 0xDEAD_BEEF),
         ];
-        let (templates, _) = assemble_closed(records, false).expect("assemble ok");
+        let (templates, _) = assemble_closed(records, None).expect("assemble ok");
         let names: Vec<&[u8]> = templates.iter().map(Template::name).collect();
         assert_eq!(
             names,
@@ -275,7 +276,7 @@ mod tests {
             decoded(b"read2", R1),
             decoded(b"read2", R2),
         ];
-        let (templates, total) = assemble_closed(records, false).expect("assemble ok");
+        let (templates, total) = assemble_closed(records, None).expect("assemble ok");
         let names: Vec<&[u8]> = templates.iter().map(Template::name).collect();
         assert_eq!(names, vec![b"read1".as_slice(), b"read2".as_slice()]);
         assert!(templates.iter().all(|t| t.records().len() == 2));
@@ -287,7 +288,7 @@ mod tests {
     #[test]
     fn assemble_closed_single_record_templates() {
         let records = vec![decoded(b"a", 0), decoded(b"b", 0), decoded(b"c", 0)];
-        let (templates, _) = assemble_closed(records, false).expect("assemble ok");
+        let (templates, _) = assemble_closed(records, None).expect("assemble ok");
         assert_eq!(templates.len(), 3);
     }
 
@@ -296,7 +297,7 @@ mod tests {
     #[test]
     fn assemble_closed_nonadjacent_names_are_separate() {
         let records = vec![decoded(b"x", R1), decoded(b"y", R1), decoded(b"x", R1)];
-        let (templates, _) = assemble_closed(records, false).expect("assemble ok");
+        let (templates, _) = assemble_closed(records, None).expect("assemble ok");
         let names: Vec<&[u8]> = templates.iter().map(Template::name).collect();
         assert_eq!(names, vec![b"x".as_slice(), b"y".as_slice(), b"x".as_slice()]);
     }
@@ -304,7 +305,7 @@ mod tests {
     /// An empty batch assembles to no templates.
     #[test]
     fn assemble_closed_empty() {
-        let (templates, total) = assemble_closed(Vec::new(), false).expect("assemble ok");
+        let (templates, total) = assemble_closed(Vec::new(), None).expect("assemble ok");
         assert!(templates.is_empty());
         assert_eq!(total, 0);
     }

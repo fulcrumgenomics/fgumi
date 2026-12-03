@@ -1548,9 +1548,11 @@ impl Command for Zipper {
         // decouples us from the aligner and reading inline naturally
         // backpressures it. Only the parallel path (`--threads >= 2`) spawns
         // reader threads, so a slow consumer never backpressures the input pipe.
+        let mapped_contigs = crate::template::contig_names(&mapped_header);
         let total_records = if self.threads <= 1 {
             let unmapped_iter = TemplateIterator::new(unmapped_raw_reader);
-            let mapped_iter = TemplateIterator::new(mapped_reader).splitting_mid_pairs();
+            let mapped_iter =
+                TemplateIterator::new(mapped_reader).splitting_mid_pairs(mapped_contigs);
             self.process_raw(unmapped_iter, mapped_iter, &output_header, &tags, &rules)?
         } else {
             let (unmapped_tx, unmapped_rx) =
@@ -1567,7 +1569,9 @@ impl Command for Zipper {
             let (mapped_tx, mapped_rx) =
                 std::sync::mpsc::sync_channel::<Result<Template>>(self.buffer);
             std::thread::spawn(move || {
-                for template in TemplateIterator::new(mapped_reader).splitting_mid_pairs() {
+                for template in
+                    TemplateIterator::new(mapped_reader).splitting_mid_pairs(mapped_contigs)
+                {
                     if mapped_tx.send(template).is_err() {
                         break;
                     }
