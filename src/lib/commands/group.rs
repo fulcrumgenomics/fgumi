@@ -734,6 +734,11 @@ pub struct GroupOptions {
     /// Optional output prefix for the full set of metrics files.
     #[arg(short = 'M', long = "metrics")]
     pub metrics_prefix: Option<PathBuf>,
+    /// Also write the grouped BAM here when grouping feeds a consensus stage in
+    /// `runall`, as standalone `fgumi group` would write it, while the records
+    /// stream on to consensus.
+    #[arg(long = "output")]
+    pub output: Option<PathBuf>,
     /// Verify the input is in strict template-coordinate sort order (`--verify`).
     #[arg(long = "verify", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub verify: bool,
@@ -767,6 +772,7 @@ impl Default for GroupOptions {
             family_size_histogram: None,
             grouping_metrics: None,
             metrics_prefix: None,
+            output: None,
             verify: false,
             realign_window: false,
         }
@@ -866,6 +872,7 @@ impl GroupReadsByUmi {
             family_size_histogram: self.family_size_histogram.clone(),
             grouping_metrics: self.grouping_metrics.clone(),
             metrics_prefix: self.metrics.clone(),
+            output: None,
             verify: self.verify,
             realign_window: self.realign_window,
         }

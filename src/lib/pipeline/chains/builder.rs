@@ -5443,6 +5443,12 @@ impl<'a> ChainBuilder<'a> {
         let tail = self.pipeline.append_step(mi_assign_step, tail);
 
         if position == StagePosition::Terminal {
+            if group.output.is_some() {
+                bail!(
+                    "--group::output requires a consensus stage after group; when group is \
+                     the last stage, its BAM is the --output"
+                );
+            }
             // Terminal: append SerializeGroups so the chain tail is DecompressedBlock,
             // ready for BgzfCompress → WriteBgzfFile.
             let serialize_step = build_group_serialize_step(
@@ -5459,6 +5465,10 @@ impl<'a> ChainBuilder<'a> {
             // Intermediate: leave tail as BatchedProcessedPositionGroups so the
             // next stage (add_simplex / add_duplex / add_codec) can wire
             // TemplatesToMiGroups instead of GroupByMi.
+            let tail = match group.output.as_deref() {
+                Some(path) => self.tee_grouped_output(tail, path, assign_tag_bytes)?,
+                None => tail,
+            };
             self.current_tail = Some(tail);
             self.chain_tail_kind = ChainTailKind::BatchedProcessedPositionGroups;
         }
@@ -5497,6 +5507,101 @@ impl<'a> ChainBuilder<'a> {
             timer,
         }));
 
+        Ok(())
+    }
+
+    /// Write the grouped records to `path` while they stream on to consensus
+    /// (`--group::output`), returning the tail the consensus stage consumes.
+    ///
+    /// Appends a two-output step after `MiAssign`: branch 0 passes each batch
+    /// through unchanged, and branch 1 carries the same batch serialized exactly
+    /// as the terminal `SerializeGroups` step serializes it, under the same
+    /// `batch_serial`, into the rejects-style writer
+    /// ([`Self::wire_rejects_writer`]). The file gets the header a terminal
+    /// group would write (the input header with the sort stage's order and the
+    /// `@PG` record), and is created with the other deferred outputs once the
+    /// whole chain has built. On a chain that aligns, the header is the
+    /// aligner's resolved one instead ([`Self::wire_resolved_header_writer`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the output cannot be created on a chain that aligns.
+    fn tee_grouped_output(
+        &mut self,
+        tail: (StepIdx, BranchIdx),
+        path: &std::path::Path,
+        assign_tag_bytes: [u8; 2],
+    ) -> Result<(StepIdx, BranchIdx)> {
+        use crate::pipeline::steps::group::position::BatchedProcessedPositionGroups;
+        use crate::pipeline::steps::process::{Process2Output, process2_with_worker_state};
+        use crate::pipeline::steps::serialize_processed::{
+            SerializeState, serialize_processed_groups,
+        };
+        use crate::pipeline::steps::types::DecompressedBlock;
+
+        let limit = self.tuning.per_step_byte_limit;
+        let tee = process2_with_worker_state(
+            "TeeGroupedOutput",
+            limit,
+            limit,
+            SerializeState::new,
+            move |state: &mut SerializeState,
+                  item: BatchedProcessedPositionGroups|
+                  -> std::io::Result<
+                Process2Output<BatchedProcessedPositionGroups, DecompressedBlock>,
+            > {
+                let (bytes, _) = serialize_processed_groups(state, &item.groups, assign_tag_bytes)?;
+                let block = DecompressedBlock { batch_serial: item.batch_serial, bytes };
+                Ok(Process2Output::both(item, block))
+            },
+        );
+        let tee_tail = self.pipeline.append_step(tee, tail);
+        let branch = (tee_tail.0, BranchIdx(1));
+        if let Some(handle) = self.pending_header_handle.take() {
+            self.wire_resolved_header_writer(branch, path, handle)?;
+        } else {
+            let header = self.header.clone();
+            self.wire_rejects_writer(branch, path, header, "group");
+        }
+        Ok(tee_tail)
+    }
+
+    /// Wire `branch` to a BAM writer whose header is the aligner's
+    /// runtime-resolved header with the pending header transform applied, as
+    /// [`Self::add_sink`] writes a chain that aligns, so the file keeps the
+    /// aligner's `@PG`.
+    ///
+    /// Takes the pending header handle and transform: only a consensus stage
+    /// follows an intermediate group, and it replaces the chain header
+    /// ([`Self::replace_header`]) without reading either.
+    fn wire_resolved_header_writer(
+        &mut self,
+        branch: (StepIdx, BranchIdx),
+        path: &std::path::Path,
+        handle: crate::pipeline::core::header::HeaderHandle,
+    ) -> Result<()> {
+        use crate::pipeline::steps::bgzf::compress::BgzfCompress;
+        use crate::pipeline::steps::sink::write_bgzf::WriteBgzfFile;
+
+        ensure!(
+            !fgumi_bam_io::is_cram_path(path),
+            "CRAM output for {} is not supported on a chain that aligns",
+            path.display()
+        );
+        let level = self.tuning.compression_level;
+        let compress_tail = self
+            .pipeline
+            .append_step(BgzfCompress::new(level, self.tuning.per_step_byte_limit, false), branch);
+        crate::termination::check()?;
+        let write = WriteBgzfFile::new_with_handle(
+            path,
+            handle,
+            level,
+            self.pending_header_transform.take(),
+        )
+        .map_err(|e| anyhow!("WriteBgzfFile::new_with_handle: {e}"))?;
+        self.created_outputs.record(path);
+        self.pipeline.append_step(write, compress_tail);
         Ok(())
     }
 

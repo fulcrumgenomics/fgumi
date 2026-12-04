@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use log::info;
 
+use crate::grouper::ProcessedPositionGroup;
 use crate::pipeline::steps::group::position::BatchedProcessedPositionGroups;
 use crate::pipeline::steps::process::{ProcessWithWorkerState, process_with_worker_state};
 use crate::pipeline::steps::types::DecompressedBlock;
@@ -45,6 +46,14 @@ use crate::template::Template;
 pub struct SerializeState {
     scratch: Vec<u8>,
     mi_buf: String,
+}
+
+impl SerializeState {
+    /// Fresh per-worker scratch state.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self { scratch: Vec::with_capacity(512), mi_buf: String::with_capacity(16) }
+    }
 }
 
 impl crate::pipeline::core::item::HeapSize for SerializeState {}
@@ -94,43 +103,13 @@ pub fn build_serialize_processed_groups_step(
     >(
         "SerializeGroups",
         per_step_byte_limit,
-        || SerializeState { scratch: Vec::with_capacity(512), mi_buf: String::with_capacity(16) },
+        SerializeState::new,
         move |state: &mut SerializeState,
               item: BatchedProcessedPositionGroups|
               -> io::Result<DecompressedBlock> {
             let BatchedProcessedPositionGroups { batch_serial, groups } = item;
-            // Size by record count, not template count: a paired-end template
-            // holds ~2 records, so `templates.len()` under-sized the buffer ~2×
-            // and forced reallocs. `input_record_count` is the per-group record
-            // tally; summed once here for both the capacity hint and the
-            // progress counter below.
-            let total_input_records: u64 =
-                groups.iter().fold(0u64, |acc, g| acc.saturating_add(g.input_record_count));
-            // The `saturating_mul`/`unwrap_or(usize::MAX)` is purely overflow-
-            // defensive and unreachable for realistic record counts (a count
-            // approaching `usize::MAX / 800` is impossible for any BAM). It is a
-            // theoretical guard only: if it ever did saturate to `usize::MAX`,
-            // the `with_capacity(usize::MAX)` would itself abort — so the guard
-            // protects against the multiply wrapping, not against a real
-            // allocation of that size.
-            let mut output = Vec::with_capacity(
-                usize::try_from(total_input_records.saturating_mul(800)).unwrap_or(usize::MAX),
-            );
-            for processed in &groups {
-                emit_templates_raw_with_mi(
-                    &processed.templates,
-                    0, // already mi_assign'd upstream — base offset is 0
-                    processed.windows.as_ref(),
-                    assign_tag_bytes,
-                    &mut state.scratch,
-                    &mut state.mi_buf,
-                    |bytes| {
-                        output.extend_from_slice(bytes);
-                        Ok(())
-                    },
-                )?;
-            }
-
+            let (output, total_input_records) =
+                serialize_processed_groups(state, &groups, assign_tag_bytes)?;
             let prev = progress_counter.fetch_add(total_input_records, Ordering::Relaxed);
             if (prev + total_input_records) / 1_000_000 > prev / 1_000_000 {
                 info!("Processed {} records", prev + total_input_records);
@@ -139,6 +118,56 @@ pub fn build_serialize_processed_groups_step(
             Ok(DecompressedBlock { batch_serial, bytes: output })
         },
     )
+}
+
+/// Serialize an MI-assigned batch of position groups into framed BAM record
+/// bytes, as the `SerializeGroups` step writes them, returning the bytes and the
+/// batch's input record count.
+///
+/// Shared by [`build_serialize_processed_groups_step`] and the `runall`
+/// `--group::output` tee in the chain builder, so the grouped BAM a fused chain
+/// writes beside its consensus output is the one standalone `fgumi group` writes.
+///
+/// # Errors
+///
+/// Returns an error if a template's records cannot be serialized.
+pub(crate) fn serialize_processed_groups(
+    state: &mut SerializeState,
+    groups: &[ProcessedPositionGroup],
+    assign_tag_bytes: [u8; 2],
+) -> io::Result<(Vec<u8>, u64)> {
+    // Size by record count, not template count: a paired-end template
+    // holds ~2 records, so `templates.len()` under-sized the buffer ~2×
+    // and forced reallocs. `input_record_count` is the per-group record
+    // tally; summed once here for both the capacity hint and the
+    // caller's progress counter.
+    let total_input_records: u64 =
+        groups.iter().fold(0u64, |acc, g| acc.saturating_add(g.input_record_count));
+    // The `saturating_mul`/`unwrap_or(usize::MAX)` is purely overflow-
+    // defensive and unreachable for realistic record counts (a count
+    // approaching `usize::MAX / 800` is impossible for any BAM). It is a
+    // theoretical guard only: if it ever did saturate to `usize::MAX`,
+    // the `with_capacity(usize::MAX)` would itself abort — so the guard
+    // protects against the multiply wrapping, not against a real
+    // allocation of that size.
+    let mut output = Vec::with_capacity(
+        usize::try_from(total_input_records.saturating_mul(800)).unwrap_or(usize::MAX),
+    );
+    for processed in groups {
+        emit_templates_raw_with_mi(
+            &processed.templates,
+            0, // already mi_assign'd upstream — base offset is 0
+            processed.windows.as_ref(),
+            assign_tag_bytes,
+            &mut state.scratch,
+            &mut state.mi_buf,
+            |bytes| {
+                output.extend_from_slice(bytes);
+                Ok(())
+            },
+        )?;
+    }
+    Ok((output, total_input_records))
 }
 
 /// Emit raw-byte primary reads for a batch of templates with MI tags injected.
