@@ -5300,10 +5300,8 @@ impl<'a> ChainBuilder<'a> {
         // `--parallel-group-min-templates` no longer does anything: every strategy builds its
         // assigner on the run's shared pool. Say so once per run whenever it is given.
         // `--allow-unmapped` still controls unmapped filtering, so it gets no such warning.
-        if let Some(message) = crate::commands::group::ignored_min_templates_warning(
-            group.parallel_group_min_templates.as_ref(),
-        ) {
-            warn!("{message}");
+        if group.parallel_group_min_templates.is_some() {
+            warn!("{}", crate::commands::group::PARALLEL_MIN_TEMPLATES_DEPRECATED);
         }
 
         warn_unwired_pipeline_flags(&self.spec.scheduler);
