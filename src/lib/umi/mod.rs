@@ -370,18 +370,17 @@ mod tests {
     }
 
     /// The assigners [`assign_umis`] is exercised with: every strategy as `Strategy` builds it,
-    /// and pooled: on a 2-thread [`AssignerPool`] that every discovery is sent to, with
-    /// neighbour-hash forced (identity has neither, so `PooledIdentity` is its plain assigner).
+    /// and adjacency and paired pooled: on a 2-thread [`AssignerPool`] that every discovery is
+    /// sent to, with neighbour-hash forced. Identity has no discovery, and edit stays sequential
+    /// on any pool of at most 64 distinct UMIs per layout (every input here), so neither has a
+    /// pooled variant.
     ///
     /// These are small-input wiring checks: the discovery probe is private to `fgumi-umi`, whose
-    /// `assigner::tests::pooled` tests assert that the pool ran. Pooled edit stays sequential
-    /// here, as it does for any pool of at most 64 distinct UMIs per layout.
+    /// `assigner::tests::pooled` tests assert that the pool ran.
     #[derive(Debug, Clone, Copy)]
     enum TestAssigner {
         Identity,
-        PooledIdentity,
         Edit(u32),
-        PooledEdit(u32),
         Adjacency(u32),
         PooledAdjacency(u32),
         Paired(u32),
@@ -395,16 +394,7 @@ mod tests {
             let pool = || AssignerPool::new(2);
             match self {
                 Self::Identity => Strategy::Identity.new_assigner(0),
-                Self::PooledIdentity => {
-                    Strategy::Identity.new_assigner_with_pool(0, DEFAULT_INDEX_THRESHOLD, pool())
-                }
                 Self::Edit(edits) => Strategy::Edit.new_assigner(edits),
-                Self::PooledEdit(edits) => Box::new(
-                    SimpleErrorUmiAssigner::new(edits)
-                        .with_neighbour_hash(NeighbourHash::Always)
-                        .with_parallel_discovery(ParallelDiscovery::Always)
-                        .with_pool(pool()),
-                ),
                 Self::Adjacency(edits) => Strategy::Adjacency.new_assigner(edits),
                 Self::PooledAdjacency(edits) => Box::new(
                     AdjacencyUmiAssigner::new(edits, DEFAULT_INDEX_THRESHOLD)
@@ -468,9 +458,7 @@ mod tests {
     fn test_assign_umis_splits_identical_only_assigners_by_prefix(
         #[values(
             TestAssigner::Identity,
-            TestAssigner::PooledIdentity,
             TestAssigner::Edit(0),
-            TestAssigner::PooledEdit(0),
             TestAssigner::Adjacency(0),
             TestAssigner::PooledAdjacency(0)
         )]
@@ -505,7 +493,6 @@ mod tests {
     fn test_assign_umis_compares_bases_with_edits(
         #[values(
             TestAssigner::Edit(1),
-            TestAssigner::PooledEdit(1),
             TestAssigner::Adjacency(1),
             TestAssigner::PooledAdjacency(1)
         )]
@@ -521,7 +508,7 @@ mod tests {
     /// truncate together to `ACGT`, `ACGT` and `TTTT`.
     #[rstest]
     fn test_assign_umis_does_not_split_with_edits(
-        #[values(TestAssigner::Edit(1), TestAssigner::PooledEdit(1))] assigner: TestAssigner,
+        #[values(TestAssigner::Edit(1), TestAssigner::PooledAdjacency(1))] assigner: TestAssigner,
     ) {
         assert_eq!(
             partition(assigner, &["ACGTA", "ACGTC", "TTTT"], 4),
@@ -577,10 +564,8 @@ mod tests {
     /// strategies count the two long ones, and those that group only identical UMIs count none.
     #[rstest]
     #[case::identity(TestAssigner::Identity, 0)]
-    #[case::pooled_identity(TestAssigner::PooledIdentity, 0)]
     #[case::edit_0(TestAssigner::Edit(0), 0)]
     #[case::edit_1(TestAssigner::Edit(1), 2)]
-    #[case::pooled_edit_1(TestAssigner::PooledEdit(1), 2)]
     #[case::adjacency_1(TestAssigner::Adjacency(1), 2)]
     #[case::pooled_adjacency_1(TestAssigner::PooledAdjacency(1), 2)]
     fn test_assign_umis_counts_too_long_to_correct(

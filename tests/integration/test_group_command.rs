@@ -1524,7 +1524,8 @@ fn create_unmapped_umi_bam(path: &std::path::Path, families: &[(String, usize)])
 /// distinct keys of 12 stripped bases, above the 7,282 that `36 * U >= 2^18` needs), the
 /// count-gated scan visits about `U * U_variants`, roughly 8 * 10^7 pairs, above the
 /// `5 * 36 * U` neighbour-hash cost, so the gate picks neighbour-hash and the probes reach the
-/// pool; `pool_routing` checks that on the real gates.
+/// pool; `pool_routing` checks that on the real gates. A third paired run at `--threads 4` with
+/// `--index-threshold never` takes the reverse-aware scan instead (on the pool) and must match.
 #[rstest]
 #[case::edit_edits_2("edit", "2", 1_000, &[], true)]
 #[case::adjacency_edits_2("adjacency", "2", 1_000, &[], true)]
@@ -1561,8 +1562,8 @@ fn test_group_pooled_discovery_matches_across_threads(
     let dir = TempDir::new().expect("temp dir");
     let input = dir.path().join("input.bam");
     create_unmapped_umi_bam(&input, &families);
-    let run = |threads: &str| {
-        let output = dir.path().join(format!("threads{threads}.bam"));
+    let run = |threads: &str, more: &[&str]| {
+        let output = dir.path().join(format!("threads{threads}{}.bam", more.len()));
         let mut args = vec![
             "group",
             "--input",
@@ -1580,14 +1581,15 @@ fn test_group_pooled_discovery_matches_across_threads(
             "1",
         ];
         args.extend_from_slice(extra);
+        args.extend_from_slice(more);
         GroupReadsByUmi::try_parse_from(args)
             .expect("failed to parse group args")
             .execute("fgumi group")
             .unwrap_or_else(|e| panic!("group (--threads {threads}) failed: {e:#}"));
         read_group_records(&output)
     };
-    let threads1 = run("1");
-    let threads4 = run("4");
+    let threads1 = run("1", &[]);
+    let threads4 = run("4", &[]);
     assert_eq!(threads1.len(), reads, "every read is grouped");
     let mi = SamTag::MI.to_noodles_tag();
     let distinct_mi: std::collections::HashSet<String> = threads1
@@ -1601,6 +1603,12 @@ fn test_group_pooled_discovery_matches_across_threads(
         distinct_mi.len()
     );
     assert_eq!(threads1, threads4, "--threads 4 output must match --threads 1 record for record");
+    if strategy == "paired" {
+        // Both runs above take neighbour-hash; `--index-threshold never` turns it off, so the
+        // reverse-aware scan (on the pool at `--threads 4`) must give the same records.
+        let scan = run("4", &["--index-threshold", "never"]);
+        assert_eq!(threads1, scan, "the paired scan must match neighbour-hash record for record");
+    }
 }
 
 /// The group chain logs the `parallel-group-min-templates` deprecation warning exactly once

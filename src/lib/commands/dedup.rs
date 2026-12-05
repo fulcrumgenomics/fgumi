@@ -752,25 +752,7 @@ fn umi_for_read(umi: &str, is_r1_earlier: bool, assigner: &dyn UmiAssigner) -> R
             bail!("Expected PairedUmiAssigner")
         };
 
-        let result = if is_r1_earlier {
-            format!(
-                "{}:{}-{}:{}",
-                paired.lower_read_umi_prefix(),
-                parts[0],
-                paired.higher_read_umi_prefix(),
-                parts[1]
-            )
-        } else {
-            format!(
-                "{}:{}-{}:{}",
-                paired.higher_read_umi_prefix(),
-                parts[0],
-                paired.lower_read_umi_prefix(),
-                parts[1]
-            )
-        };
-
-        Ok(result)
+        Ok(paired.orientation_key(parts[0], parts[1], is_r1_earlier))
     }
 }
 
@@ -1393,9 +1375,9 @@ pub struct DedupOptions {
     /// strategy can never index. The index is a pure optimization: it never changes
     /// which reads group together. Edit and Adjacency index only at --edits 1, and Edit
     /// floors a numeric threshold at its own measured crossover (200 distinct UMIs);
-    /// Paired is index-eligible at every --edits value, but its keys carry a `-` that the
-    /// N-gram and BK-tree indexes cannot encode, so Paired never indexes: it compares every
-    /// pair or enumerates. With a numeric threshold, large Edit, Adjacency and Paired
+    /// Paired never indexes, at any --edits value: its keys carry a `-` that the N-gram and
+    /// BK-tree indexes cannot encode, so it compares every pair or enumerates, and rejects
+    /// `always`. With a numeric threshold, large Edit, Adjacency and Paired
     /// position groups may find neighbours by enumeration instead.
     #[arg(long = "index-threshold", default_value = "100")]
     pub index_threshold: IndexThreshold,
@@ -1625,17 +1607,25 @@ correction or error-handling is performed on cell barcodes; they must be correct
 
 With --strategy edit, adjacency or paired at --edits 1 or more and --threads greater than 1, a
 large position group whose UMI neighbours are found by enumeration runs that search on one
-shared pool of --threads threads, built only when the first such group arrives. At --edits 1 a
-large edit or adjacency group that would otherwise use the single-threaded N-gram index
-enumerates instead, so that it can use the pool. A large paired group that keeps the pairwise
-scan (halves of different lengths, a pair over 32 bases, mixed prefixes, or a dense pool of
-short UMIs) runs that scan on the pool too. Groups too small for the pool, and edit or adjacency
-groups that keep the pairwise scan (for example dense pools of short UMIs), run on a single
-thread. --index-threshold never or always turns enumeration off: edit and adjacency groups then
-never use the pool, and a large paired group runs its pairwise scan on it (always is rejected
-for edit and adjacency at --edits 2 or more). The pool adds up to --threads threads on top of the pipeline's own (at --threads 8,
-20 threads in all were measured, 8 of them the pool's). Output is identical at every
---threads value.
+shared pool of --threads threads, built only when the first such group arrives. An adjacency
+or paired enumeration that exceeds the retained-neighbour limit instead looks neighbours up
+on demand on the calling thread; when the sample predicts this, it does not build the pool.
+This remains enumeration, not the pairwise scan. At --edits 1 a large edit or adjacency group
+that would otherwise use the single-threaded N-gram index enumerates instead when it can use
+the pool; an adjacency group predicted to exceed the retention limit keeps the index.
+A paired group that keeps the pairwise scan
+(halves of different lengths, a pair over 32 bases, mixed prefixes, or too few pairs to repay
+enumeration) splits each step of that scan over the pool instead, under its own size
+gate: at least 2^18 count-eligible scan-range visits across the group, including visits to
+already-assigned nodes, and at least 256 unassigned count-eligible forms in the step. It can use
+the pool where enumeration would not. At --edits 0 a paired group runs no search, since no two of
+its UMIs can match. Groups too small for the pool, and edit or adjacency groups that keep the
+pairwise scan (for example dense pools of short UMIs), run on a single thread.
+--index-threshold never or always turns enumeration off: edit and adjacency groups then never
+use the pool, and under never a large paired group runs its pairwise scan on it. Always is
+rejected for paired, which never indexes, and for edit and adjacency at --edits 2 or more. The
+pool adds up to --threads threads on top of the pipeline's own (at --threads 8, 20 threads in all were measured, 8 of them the pool's). Output
+is identical at every --threads value.
 
 # Memory
 

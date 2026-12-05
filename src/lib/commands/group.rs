@@ -104,17 +104,7 @@ fn umi_for_read_impl(umi: &str, is_r1_earlier: bool, assigner: &dyn UmiAssigner)
         let Some(paired) = assigner.as_any().downcast_ref::<PairedUmiAssigner>() else {
             bail!("Expected PairedUmiAssigner")
         };
-        let (lower, higher) = (paired.lower_read_umi_prefix(), paired.higher_read_umi_prefix());
-
-        // When R1 is earlier: lower_prefix:part0-higher_prefix:part1
-        // When R2 is earlier: higher_prefix:part0-lower_prefix:part1
-        let result = if is_r1_earlier {
-            format!("{lower}:{}-{higher}:{}", parts[0], parts[1])
-        } else {
-            format!("{higher}:{}-{lower}:{}", parts[0], parts[1])
-        };
-
-        Ok(result)
+        Ok(paired.orientation_key(parts[0], parts[1], is_r1_earlier))
     }
 }
 
@@ -124,23 +114,17 @@ fn get_pair_orientation_impl(template: &Template) -> (bool, bool) {
     get_pair_orientation_raw(template)
 }
 
-/// The run-time warning for `--parallel-group-min-templates`: `Some` whenever the flag is set,
-/// for every strategy and with `--no-umi`, because it no longer does anything (every strategy
-/// builds its sequential assigner on the run's shared pool); `None` when it is unset. Logged
-/// once per run by the chain's group stage, which both `fgumi group` and `fgumi runall` build.
+/// The run-time warning for `--parallel-group-min-templates`, logged once per run whenever the
+/// flag is set, for every strategy and with `--no-umi`, because it no longer does anything
+/// (every strategy builds its sequential assigner on the run's shared pool). The chain's group
+/// stage logs it, and both `fgumi group` and `fgumi runall` build that stage.
 ///
 /// The message names the option without its front-end spelling
 /// (`--parallel-group-min-templates` in `fgumi group`, `--group::parallel-group-min-templates`
 /// in `fgumi runall`), so it reads right in both.
-pub(crate) fn ignored_min_templates_warning(
-    parallel_group_min_templates: Option<&ParallelMinTemplates>,
-) -> Option<String> {
-    parallel_group_min_templates.map(|_| {
-        "the group option parallel-group-min-templates is deprecated and has no effect; it \
-         will be removed in a future release"
-            .to_string()
-    })
-}
+pub(crate) const PARALLEL_MIN_TEMPLATES_DEPRECATED: &str = "the group option \
+    parallel-group-min-templates is deprecated and has no effect; it will be removed in a future \
+    release";
 
 /// Assign UMI groups to templates (static implementation).
 ///
@@ -291,7 +275,7 @@ fn assign_umi_groups_for_indices_impl(
 ///
 /// Either the literal `auto` or an explicit non-negative integer. Still parsed so existing
 /// command lines keep working, but no assigner consults it: setting it only logs the
-/// deprecation warning (see [`ignored_min_templates_warning`]).
+/// deprecation warning once per run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParallelMinTemplates {
     /// The literal `auto`.
@@ -324,12 +308,14 @@ are grouped by template, and then templates are sorted by the 5' mapping positio
 the reads from the template, used from earliest mapping position to latest. Reads that
 have the same end positions are then sub-grouped by UMI sequence.
 
-Requires input to be template-coordinate sorted (header must advertise
-SO:unsorted, GO:query, and SS:template-coordinate). Sort upstream sources
+By default, input must be template-coordinate sorted (header must advertise
+SO:unsorted, GO:query, and SS:template-coordinate). With --allow-unmapped, query-grouped
+input (SO:queryname or GO:query) is also accepted, including input with mapped reads.
+Query grouping alone can split mapped families; to group them by position, sort upstream sources
 (`fgumi extract`, `samtools sort -n`, `fgumi merge --order queryname`, etc.)
 with `fgumi sort -i input.bam -o sorted.bam --order template-coordinate`
-before piping into this tool. Output is always written in template-coordinate
-order, sorted by:
+before piping into this tool. For template-coordinate input, output remains in
+template-coordinate order, sorted by:
 
    1. The lower genome coordinate of the two outer ends of the templates (strand-aware)
    2. The sequencing library
@@ -339,7 +325,7 @@ order, sorted by:
 
 During grouping, reads and templates are filtered out as follows:
 
-1. Templates are filtered if all reads for the template are unmapped
+1. Templates are filtered if all reads for the template are unmapped (unless --allow-unmapped)
 2. Templates are filtered if any non-secondary, non-supplementary read has mapping quality < min-map-q
 3. Templates are filtered if any UMI sequence contains one or more N (or n) bases
 4. Templates are filtered if --min-umi-length is specified and the UMI does not meet the length requirement
@@ -402,25 +388,32 @@ different cells are never grouped together, even if they share a UMI sequence an
 The cell barcode is read from the standard `CB` tag. No correction or
 error-handling is performed on cell barcodes; they must be corrected upstream.
 
-Multi-threaded operation is supported via --threads N, which spawns N pipeline threads.
+Multi-threaded operation is supported via --threads N, which sizes the pipeline's worker pool.
 Note this differs from fgbio, where --threads sizes only the pool of UMI-comparison worker
-threads; in fgumi --threads sizes the whole read/assign/write pipeline.
-
-Example: --threads 8 spawns 8 pipeline threads (2 reader, 4 workers, 2 writer)
+threads; in fgumi --threads sizes the whole read/assign/write pipeline, not a fixed split of
+reader, assignment and writer threads. It is not a process-wide thread cap.
 
 With --strategy edit, adjacency or paired at --edits 1 or more and --threads greater than 1, a
 large position group whose UMI neighbours are found by enumeration runs that search on one
-shared pool of --threads threads, built only when the first such group arrives. At --edits 1 a
-large edit or adjacency group that would otherwise use the single-threaded N-gram index
-enumerates instead, so that it can use the pool. A large paired group that keeps the pairwise
-scan (halves of different lengths, a pair over 32 bases, mixed prefixes, or a dense pool of
-short UMIs) runs that scan on the pool too. Groups too small for the pool, and edit or adjacency
-groups that keep the pairwise scan (for example dense pools of short UMIs), run on a single
-thread. --index-threshold never or always turns enumeration off: edit and adjacency groups then
-never use the pool, and a large paired group runs its pairwise scan on it (always is rejected
-for edit and adjacency at --edits 2 or more). The pool adds up to --threads threads on top of the pipeline's own (at --threads 8,
-20 threads in all were measured, 8 of them the pool's). Output is identical at every
---threads value.
+shared pool of --threads threads, built only when the first such group arrives. An adjacency
+or paired enumeration that exceeds the retained-neighbour limit instead looks neighbours up
+on demand on the calling thread; when the sample predicts this, it does not build the pool.
+This remains enumeration, not the pairwise scan. At --edits 1 a large edit or adjacency group
+that would otherwise use the single-threaded N-gram index enumerates instead when it can use
+the pool; an adjacency group predicted to exceed the retention limit keeps the index.
+A paired group that keeps the pairwise scan
+(halves of different lengths, a pair over 32 bases, mixed prefixes, or too few pairs to repay
+enumeration) splits each step of that scan over the pool instead, under its own size
+gate: at least 2^18 count-eligible scan-range visits across the group, including visits to
+already-assigned nodes, and at least 256 unassigned count-eligible forms in the step. It can use
+the pool where enumeration would not. At --edits 0 a paired group runs no search, since no two of
+its UMIs can match. Groups too small for the pool, and edit or adjacency groups that keep the
+pairwise scan (for example dense pools of short UMIs), run on a single thread.
+--index-threshold never or always turns enumeration off: edit and adjacency groups then never
+use the pool, and under never a large paired group runs its pairwise scan on it. Always is
+rejected for paired, which never indexes, and for edit and adjacency at --edits 2 or more. The
+pool adds up to --threads threads on top of the pipeline's own (at --threads 8, 20 threads in all were measured, 8 of them the pool's). Output
+is identical at every --threads value.
 
 Note: --allow-unmapped and --parallel-group-min-templates no longer select a parallel UMI
 assigner. Earlier releases did so at --threads greater than 1 (latterly for --strategy paired
@@ -488,15 +481,15 @@ pub struct GroupReadsByUmi {
     #[arg(long = "realign-window", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub realign_window: bool,
 
-    /// Allow fully unmapped templates (both reads unmapped). Input must be
-    /// template-coordinate sorted (`fgumi sort --order template-coordinate`).
+    /// Allow fully unmapped templates (both reads unmapped) and query-grouped input.
+    /// Input must be template-coordinate sorted or query-grouped (`SO:queryname` or `GO:query`).
     ///
     /// Groups unmapped reads by UMI only within each library/cell barcode.
     /// Useful for ribosome display or other protocols with unmapped reads.
-    /// Template-coordinate sort clusters unmapped reads by library/cell-barcode,
-    /// which is what the streaming grouper needs to see consecutive same-cell
-    /// reads. Queryname-sorted or FASTQ-order input (e.g. `fgumi extract`
-    /// output) is rejected — pipe through `fgumi sort` first.
+    /// Queryname-sorted or query-grouped FASTQ-order input (e.g. `fgumi extract`
+    /// output) is accepted. Mapped templates are accepted too, but query grouping alone
+    /// can split their families; use `fgumi sort --order template-coordinate` to group
+    /// mapped templates by position.
     ///
     /// IMPORTANT: All unmapped reads are placed in a single position group,
     /// meaning reads with identical/similar UMIs will be grouped together
@@ -507,14 +500,15 @@ pub struct GroupReadsByUmi {
     /// concatenated sequence with dashes removed (30 bases for 15bp-15bp UMIs).
     /// With --edits 1, only 1 mismatch is allowed across ALL bases.
     ///
-    /// This flag only controls which reads are kept; it does not choose the UMI assigner.
+    /// This flag controls unmapped-template filtering and accepted input ordering,
+    /// not the UMI assigner.
     /// Earlier releases also used it, at `--threads` greater than 1, to select a parallel
     /// assigner (for every strategy, later only for `--strategy paired`). Every strategy now
     /// builds its sequential assigner, whose large neighbour discoveries run on the run's
     /// shared pool (see the command help), and its output is identical at every `--threads`
     /// value, so the MI numbering can differ from an earlier multi-threaded run with this
-    /// flag. Position groups too small for the pool, or that keep the pairwise scan, run
-    /// single-threaded.
+    /// flag. Position groups too small for the pool and edit/adjacency groups that keep the
+    /// pairwise scan run single-threaded; a large paired scan can use the shared pool.
     #[arg(long = "allow-unmapped", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub allow_unmapped: bool,
 
@@ -569,9 +563,9 @@ pub struct GroupReadsByUmi {
     /// strategy can never index. The index is a pure optimization: it never changes
     /// which reads group together. Edit and Adjacency index only at --edits 1, and Edit
     /// floors a numeric threshold at its own measured crossover (200 distinct UMIs);
-    /// Paired is index-eligible at every --edits value, but its keys carry a `-` that the
-    /// N-gram and BK-tree indexes cannot encode, so Paired never indexes: it compares every
-    /// pair or enumerates. With a numeric threshold, large Edit, Adjacency and Paired
+    /// Paired never indexes, at any --edits value: its keys carry a `-` that the N-gram and
+    /// BK-tree indexes cannot encode, so it compares every pair or enumerates, and rejects
+    /// `always`. With a numeric threshold, large Edit, Adjacency and Paired
     /// position groups may find neighbours by enumeration instead.
     #[arg(long = "index-threshold", default_value = "100")]
     pub index_threshold: IndexThreshold,
@@ -633,7 +627,8 @@ pub struct GroupOptions {
     /// Include non-PF reads.
     #[arg(short = 'n', long = "include-non-pf-reads", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub include_non_pf_reads: bool,
-    /// Allow fully unmapped templates.
+    /// Allow fully unmapped templates and query-grouped input (`SO:queryname` or `GO:query`).
+    /// Use template-coordinate order to group mapped templates by position.
     #[arg(long = "allow-unmapped", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub allow_unmapped: bool,
     /// The strategy as requested on the command line.
@@ -1507,22 +1502,15 @@ mod tests {
         assert!(built, "expected the sequential assigner for {strategy:?}");
     }
 
-    /// `--parallel-group-min-templates` warns whenever it is set, with the one deprecation
-    /// text; never when it is unset.
-    #[rstest]
-    #[case::set(Some(ParallelMinTemplates::Fixed(0)), true)]
-    #[case::set_auto(Some(ParallelMinTemplates::Auto), true)]
-    #[case::unset(None, false)]
-    fn ignored_min_templates_warning_is_a_deprecation(
-        #[case] opt: Option<ParallelMinTemplates>,
-        #[case] warns: bool,
-    ) {
-        let expected = warns.then(|| {
-            "the group option parallel-group-min-templates is deprecated and has no effect; \
-             it will be removed in a future release"
-                .to_string()
-        });
-        assert_eq!(ignored_min_templates_warning(opt.as_ref()), expected);
+    /// The `--parallel-group-min-templates` deprecation text, pinned: users and the
+    /// integration test read it.
+    #[test]
+    fn parallel_min_templates_deprecation_text() {
+        assert_eq!(
+            PARALLEL_MIN_TEMPLATES_DEPRECATED,
+            "the group option parallel-group-min-templates is deprecated and has no effect; it \
+             will be removed in a future release"
+        );
     }
 
     /// The group and dedup chains hand their process steps the pool that
@@ -3798,6 +3786,9 @@ mod tests {
     )]
     #[case::edit_needs_one_edit(Strategy::Edit, 2, "the edit strategy only indexes at --edits 1")]
     #[case::edit_zero_edits(Strategy::Edit, 0, "the edit strategy only indexes at --edits 1")]
+    // Every paired form carries a dash, which the paired index constructors decline.
+    #[case::paired_one_edit(Strategy::Paired, 1, "the paired strategy never uses the UMI index")]
+    #[case::paired_two_edits(Strategy::Paired, 2, "the paired strategy never uses the UMI index")]
     fn test_index_threshold_always_rejected_when_index_unreachable(
         #[case] strategy: Strategy,
         #[case] edits: u32,
@@ -3818,7 +3809,8 @@ mod tests {
     /// integer under a strategy that never indexes.
     #[rstest]
     #[case::adjacency_one_edit(Strategy::Adjacency, 1, IndexThreshold::Always)]
-    #[case::paired_two_edits(Strategy::Paired, 2, IndexThreshold::Always)]
+    #[case::paired_two_edits_with_number(Strategy::Paired, 2, IndexThreshold::MinUmis(100))]
+    #[case::paired_two_edits_with_never(Strategy::Paired, 2, IndexThreshold::Never)]
     #[case::edit_one_edit(Strategy::Edit, 1, IndexThreshold::Always)]
     // Edit at two edits cannot index, but a bare integer there is still inert-and-legal,
     // exactly as it is for identity.
@@ -4590,8 +4582,8 @@ mod tests {
     /// two strands' UMIs are the same string.
     #[rstest]
     #[case::sequential(false)]
-    #[case::parallel(true)]
-    fn test_paired_strand_follows_read_orientation(#[case] parallel: bool) -> Result<()> {
+    #[case::threaded(true)]
+    fn test_paired_strand_follows_read_orientation(#[case] threaded: bool) -> Result<()> {
         let mut records = Vec::new();
         // (name, r1_pos, r2_pos, umi, r1_reverse); each molecule has both strands.
         let templates = [
@@ -4618,7 +4610,7 @@ mod tests {
             },
             ..test_group_cmd(Strategy::Paired, 1)
         };
-        if parallel {
+        if threaded {
             cmd.threading = ThreadingOptions::new(4);
             cmd.parallel_group_min_templates = Some(ParallelMinTemplates::Fixed(1));
         }
@@ -6919,8 +6911,8 @@ mod tests {
     }
 
     /// `--allow-unmapped` with `--threads > 1` once sent every paired group to the parallel
-    /// assigner; it now builds the same pooled assigner as `--threads 1`, and must group exactly
-    /// like it: unmapped mates
+    /// assigner; it now builds the same pooled assigner as `--threads 1`, and must give exactly
+    /// its MI tags: unmapped mates
     /// have no genomic order, so the keys `AAAA-TTTT` and `TTTT-AAAA` get the same prefix
     /// order and are two molecules on both paths, and identical halves stay one.
     #[test]
@@ -6969,22 +6961,8 @@ mod tests {
         let parallel = run(ThreadingOptions::new(4))?;
         assert_eq!(sequential.len(), 8);
 
-        // Compare up to molecule-id relabeling: same partition and the same /A-/B suffixes.
-        let shape = |named: &[(String, String)]| -> Vec<(String, String)> {
-            let mut base_rank: Vec<String> = Vec::new();
-            named
-                .iter()
-                .map(|(name, mi)| {
-                    let (base, strand) = mi.split_once('/').unwrap_or((mi, ""));
-                    let rank = base_rank.iter().position(|b| b == base).unwrap_or_else(|| {
-                        base_rank.push(base.to_string());
-                        base_rank.len() - 1
-                    });
-                    (name.clone(), format!("{rank}/{strand}"))
-                })
-                .collect()
-        };
-        assert_eq!(shape(&sequential), shape(&parallel), "seq={sequential:?} par={parallel:?}");
+        // Output is identical at every thread count: the same MI tag on every record.
+        assert_eq!(sequential, parallel);
 
         // Spot-check the expected grouping: the swapped-halves keys are distinct molecules,
         // and the two identical-halves templates share one family.

@@ -3173,11 +3173,10 @@ fn test_dedup_umi_grouping_correct_with_varied_rx_aux_offsets() {
 
     // Distinct UMIs are distinct molecules: the MI(s) the AAAAAAAA records carry
     // must be disjoint from the MI(s) the CCCCCCCC records carry, so no record of
-    // one UMI is grouped with the other. Assert cross-UMI disjointness rather than
-    // a fixed total MI count: the exact molecule-id integers -- and whether the two
-    // mate sides of one UMI happen to share an id -- are not part of the grouping
-    // contract this test exists to check, so a "4 distinct MIs" count would pin
-    // more than the contract.
+    // one UMI is grouped with the other. MI is per template, so both mate sides of a
+    // UMI carry the same id and there are 2 distinct MIs. Assert disjointness rather
+    // than pinning the two ids: the molecule-id integers are not part of the grouping
+    // contract this test exists to check.
     let aaaa_mis: std::collections::BTreeSet<&String> = partition_mis
         .iter()
         .filter(|((umi_class, _), _)| *umi_class == "AAAAAAAA")

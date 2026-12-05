@@ -213,11 +213,11 @@
 //! look each one up, in O(u * N(m, k)) time, when `--index-threshold` is numeric and a cost
 //! gate says it is cheaper (see `NeighbourHash::chooses`): at one mismatch only in place of
 //! the N-gram index, once the index's expected candidates per UMI outweigh the
-//! enumeration or once the discovery is large enough to run on an attached pool; at two or more, for Edit once `N(m, k)` is a small enough fraction of `u`,
-//! and for Adjacency once its count-gated scan would visit enough more pairs than
-//! neighbour-hash makes probes; for both, only while the pool is not so dense that its
-//! edges swamp the enumeration (the density guard). It yields the same molecule ids as the
-//! other paths. The Paired assigner enumerates too, when its keys make the reverse-aware
+//! enumeration or once the discovery is large enough to run on an attached pool; at two or
+//! more, for Edit once `N(m, k)` is a small enough fraction of `u`, and for Adjacency once
+//! its count-gated scan would visit enough more pairs than neighbour-hash makes probes; for
+//! both, only while the pool is not so dense that its edges swamp the enumeration (the
+//! density guard). It yields the same molecule ids as the other paths. The Paired assigner enumerates too, when its keys make the reverse-aware
 //! match a Hamming relation on their bases (see "Neighbour-hash discovery" on
 //! [`PairedUmiAssigner`]).
 //!
@@ -268,7 +268,7 @@ use crate::index_threshold::{DEFAULT_INDEX_THRESHOLD, IndexThreshold};
 #[cfg(test)]
 use crate::neighbour_hash::index_build_probe;
 use crate::neighbour_hash::{
-    NeighbourIndex, discover_cross_edges, discover_cross_edges_par, discover_edges,
+    NeighbourIndex, discover_cross_edges, discover_cross_edges_chunked, discover_edges,
     discover_edges_chunked, neighbour_count,
 };
 use crate::pool::{AssignerPool, NeighbourRetention};
@@ -555,9 +555,11 @@ impl NeighbourHash {
 /// 248,000 probes on which the sequential gate chose neighbour-hash ran at least 2x faster on a
 /// dedicated 8-thread pool (`t8`) than on one thread (`t1`).
 ///
-/// The same threshold applies at every mismatch count from one up. Provisional: to be
-/// re-fitted per mismatch count on the production position census, where the pool competes
-/// with the pipeline's threads.
+/// The same threshold applies at every mismatch count from one up, and to the paired
+/// reverse-aware scan's pairs (`PairedUmiAssigner::pooled_scan`). Provisional: the fit
+/// used k>=2 rows only (the bench's k=1 shapes have no pooled arm), so k=1 and the paired scan
+/// use it unmeasured. To be re-fitted per mismatch count, and for the scan, on the production
+/// position census, where the pool competes with the pipeline's threads.
 pub(crate) const PAR_MIN_PROBES: u64 = 1 << 18;
 
 /// When an edit, adjacency or paired assigner runs its neighbour-hash discovery on the attached
@@ -595,8 +597,8 @@ impl ParallelDiscovery {
     }
 }
 
-/// Where an edit, adjacency or paired assigner runs its neighbour-hash discovery: the shared pool it
-/// holds (if any) and the [`ParallelDiscovery`] policy that routes discoveries to it.
+/// Where an edit, adjacency or paired assigner runs its neighbour-hash discovery: the shared
+/// pool it holds (if any) and the [`ParallelDiscovery`] policy that routes discoveries to it.
 #[derive(Clone, Debug, Default)]
 struct DiscoveryRouting {
     pool: Option<AssignerPool>,
@@ -633,7 +635,7 @@ impl DiscoveryRouting {
     /// or more threads, neighbour-hash is the parallel choice whatever the sequential cost
     /// term says. Only under [`NeighbourHash::Auto`] with a numeric `--index-threshold`
     /// ([`NeighbourHash::possible`]: an explicit `always` asks for the index); builds the pool
-    /// when it routes there.
+    /// when it routes there, after `can_retain` confirms that retained discovery is viable.
     ///
     /// The sequential k=1 cost term ([`NH_K1_INDEX_COST`]) was fitted on uniformly random
     /// UMIs of at most 16 bases, where the two methods run within about 25% of each other on
@@ -647,13 +649,16 @@ impl DiscoveryRouting {
         index_threshold: IndexThreshold,
         max_mismatches: u32,
         uses_index: bool,
-        distinct: usize,
-        len: usize,
+        shape: (usize, usize),
+        can_retain: impl FnOnce() -> bool,
     ) -> bool {
+        let (distinct, len) = shape;
         neighbour_hash == NeighbourHash::Auto
             && neighbour_hash.possible(max_mismatches, index_threshold)
             && max_mismatches == 1
             && uses_index
+            && self.routes(max_mismatches, distinct, len)
+            && can_retain()
             && self.pool_for(max_mismatches, distinct, len).is_some()
     }
 }
@@ -675,16 +680,16 @@ pub(crate) fn parallel_discovery_pays(max_mismatches: u32, distinct: usize, len:
 /// read count: 4,096 slots, about 100 KiB. Past it the map grows as distinct UMIs arrive.
 const EDIT_SEEN_INITIAL_CAPACITY: usize = 4096;
 
-/// The most neighbour entries retained by a shared pool's one admitted adjacency position:
+/// The most neighbour entries retained by a shared pool's one admitted adjacency or paired position:
 /// 2^24 = 16,777,216, 128 MiB of `usize` on 64-bit targets. With the pinned toolchain's minimum
-/// capacity of four and doubling growth, each nonempty list holds at most four times its length:
-/// at most 512 MiB of list capacity in total, plus 24 bytes per distinct UMI for list headers.
+/// capacity of four and doubling growth, total list capacity is at most four times the entries
+/// pushed before deduplication: at most 512 MiB, plus 24 bytes per distinct UMI for list headers.
 /// The lease spans discovery and BFS; concurrent positions use on-demand lookup. The neighbour
 /// index, graph and temporary discovery chunks are separate allocations, not part of this cap.
 ///
 /// Past it the position drops its lists and looks each node's neighbours up as the BFS reaches
-/// it (see `AdjacencyUmiAssigner::neighbours`): the same ids, at most `U * N` more probes, on
-/// one thread. The cap binds on a saturated pool, such as 262,144 distinct 18-base UMIs that
+/// it (see `AdjacencyUmiAssigner::neighbours` and `PairedUmiAssigner::neighbours`): the same
+/// ids, on one thread. The paired reverse-aware scan retains no lists and is not capped here. The cap binds on a saturated pool, such as 262,144 distinct 18-base UMIs that
 /// vary at only nine bases, where every UMI has 351 neighbours at k=2: 92M entries, about
 /// 1 GiB as lists.
 const NH_MAX_RETAINED_NEIGHBOURS: usize = 1 << 24;
@@ -723,16 +728,140 @@ fn sampled_entries_exceed(
     sampled * distinct as u128 > cap as u128 * nodes as u128
 }
 
+/// One linear-scan row of `build_adjacency_graph`: every node in `[search_from, end)` that is
+/// unassigned, has at most `max_child_count` reads and `matches`, ascending. Every node from
+/// `end` on must be assigned, so the row is the same as over `[search_from, U)`.
+///
+/// Dispatch requires at least the pool's row floor of unassigned, count-eligible nodes.
+/// Preflight retains at most that floor; a sparse row or failed pool build reuses the checked
+/// indices and continues the same iterator, rather than walking the suffix twice. A dense row
+/// stops preflight at the floor, then matches those checked candidates before the untouched
+/// suffix on the pool. Eligibility is checked once per node, and matches stay in index order.
+fn scan_row<M>(
+    nodes: &[Node],
+    umi_counts: &[(Umi, usize, Option<usize>)],
+    search_from: usize,
+    end: usize,
+    max_child_count: usize,
+    matches: M,
+    pooled_scan: Option<(&AssignerPool, usize)>,
+) -> Vec<usize>
+where
+    M: Fn(&str) -> bool + Sync,
+{
+    #[cfg(test)]
+    let visit_counter = scan_visit_probe::counter();
+    let mut candidates = (search_from..end).filter(|&child| {
+        #[cfg(test)]
+        scan_visit_probe::record_caller(visit_counter.as_deref());
+        !nodes[child].assigned && nodes[child].count <= max_child_count
+    });
+    let matching = |child: &usize| matches(&umi_counts[*child].0);
+    if let Some((pool, min_row)) = pooled_scan
+        && end - search_from >= min_row
+    {
+        let checked: Vec<_> = candidates.by_ref().take(min_row).collect();
+        if checked.len() == min_row
+            && let Some(pool) = pool.get()
+        {
+            use rayon::prelude::*;
+            #[cfg(test)]
+            parallel_probe::record_row();
+            let remaining_start = checked.last().map_or(search_from, |&child| child + 1);
+            return pool.install(|| {
+                checked
+                    .into_par_iter()
+                    .chain((remaining_start..end).into_par_iter().filter(|&child| {
+                        #[cfg(test)]
+                        scan_visit_probe::record(visit_counter.as_deref());
+                        !nodes[child].assigned && nodes[child].count <= max_child_count
+                    }))
+                    .filter(matching)
+                    .collect()
+            });
+        }
+        return checked.into_iter().chain(candidates).filter(matching).collect();
+    }
+    candidates.filter(matching).collect()
+}
+
+/// One past the highest unassigned node at or after `search_from`, lowered from `end` (every
+/// node from `end` on already assigned); `search_from` or less when there is none.
+fn unassigned_end_from(nodes: &[Node], search_from: usize, mut end: usize) -> usize {
+    #[cfg(test)]
+    let visit_counter = scan_visit_probe::counter();
+    while end > search_from {
+        #[cfg(test)]
+        scan_visit_probe::record_tail_read(visit_counter.as_deref());
+        if !nodes[end - 1].assigned {
+            break;
+        }
+        end -= 1;
+    }
+    end
+}
+
 /// How the adjacency BFS finds a node's neighbour-hash candidates, ascending either way.
 enum AdjacencyNeighbours {
     /// Discovered up front on the pool: each node's neighbours the count rule can admit.
     Lists {
         lists: Vec<Vec<usize>>,
-        /// Dropped after `lists`, so another position cannot retain while they are live.
+        /// Dropped after `lists`, returning shared admission only after deallocation.
         _retention: NeighbourRetention,
     },
     /// Looked up when the node is dequeued.
     Probe(NeighbourIndex),
+}
+
+/// The fewest nodes a row of the paired reverse-aware scan must test before
+/// [`ParallelDiscovery::Auto`] splits it over the pool (`PairedUmiAssigner::pooled_scan`): a
+/// row with fewer unassigned, count-eligible nodes runs on the calling thread, where it
+/// costs less than handing it to the pool. `2^8`, half the side of a [`PAR_MIN_PROBES`] square
+/// (`512^2`), so a position of singleton forms that first reaches that many pairs pools its
+/// rows while at least 256 forms are unassigned. Provisional, like [`PAR_MIN_PROBES`] for the
+/// scan.
+const PAR_MIN_SCAN_ROW: usize = 1 << 8;
+
+/// How the paired BFS finds a node's candidates when it does not scan, ascending either way.
+enum PairedNeighbours {
+    /// Built up front on the pool by neighbour-hash: each node's matching forms the count rule
+    /// can admit.
+    Lists {
+        lists: Vec<Vec<usize>>,
+        /// Dropped after `lists`, returning shared admission only after deallocation.
+        _retention: NeighbourRetention,
+    },
+    /// No node has a candidate: at zero edits every canonical form is its own molecule.
+    Isolated,
+    /// Looked up by neighbour-hash when the node is dequeued: node `i`'s matches are the forward
+    /// encodings within `max_mismatches` of `forward[i]` and, for an unprefixed pool, of
+    /// `reverse[i]`, less `i` itself.
+    Probe { index: NeighbourIndex, forward: Vec<BitEnc>, reverse: Option<Vec<BitEnc>> },
+}
+
+impl PairedNeighbours {
+    /// Node `i`'s candidates, ascending and each once; `scratch` holds a looked-up list.
+    ///
+    /// The reverse lookup finds every cross match of `i` in both directions: the halves have
+    /// equal length, so `reverse[q]` is within `k` of `forward[i]` exactly when `forward[q]` is
+    /// within `k` of `reverse[i]`.
+    fn candidates<'a>(&'a self, i: usize, scratch: &'a mut Vec<usize>) -> &'a [usize] {
+        match self {
+            Self::Lists { lists, .. } => &lists[i],
+            Self::Isolated => &[],
+            Self::Probe { index, forward, reverse } => {
+                scratch.clear();
+                index.push_neighbours_of(&forward[i], scratch);
+                if let Some(reverse) = reverse {
+                    index.push_neighbours_of(&reverse[i], scratch);
+                    scratch.retain(|&j| j != i);
+                }
+                scratch.sort_unstable();
+                scratch.dedup();
+                scratch
+            }
+        }
+    }
 }
 
 /// Neighbour-hash probes per chunk of a pooled discovery: 2^21 = 2,097,152, eight times
@@ -787,6 +916,46 @@ fn discover_edges_on<'a>(
     }
 }
 
+/// [`discover_cross_edges`] on `pool` when one is given (in chunks of
+/// `PAR_CHUNK_PROBES / neighbour_count(L, k)` queries, as [`discover_edges_on`]), else lazily on
+/// the calling thread: the identical `(q, t)` sequence either way. `index`, when given, is an
+/// index already built over `targets` at `max_mismatches`; the pooled path reuses it, as in
+/// [`discover_edges_on`].
+fn discover_cross_edges_on<'a>(
+    pool: Option<&'a rayon::ThreadPool>,
+    targets: &'a [BitEnc],
+    queries: &'a [BitEnc],
+    max_mismatches: u32,
+    index: Option<&'a NeighbourIndex>,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    match pool {
+        Some(pool) => {
+            // On the calling thread: the probe is per thread.
+            #[cfg(test)]
+            parallel_probe::record_cross();
+            let len = targets.first().map_or(0, BitEnc::len);
+            let per_query = neighbour_count(len, max_mismatches).max(1);
+            let chunk_queries = usize::try_from(PAR_CHUNK_PROBES / per_query).unwrap_or(usize::MAX);
+            Either::Left(match index {
+                Some(index) => Either::Left(index.discover_cross_edges_chunked(
+                    pool,
+                    targets,
+                    queries,
+                    chunk_queries,
+                )),
+                None => Either::Right(discover_cross_edges_chunked(
+                    pool,
+                    targets,
+                    queries,
+                    max_mismatches,
+                    chunk_queries,
+                )),
+            })
+        }
+        None => Either::Right(discover_cross_edges(targets, queries, max_mismatches)),
+    }
+}
+
 /// The cost terms of [`NeighbourHash::chooses`] (everything but the policy and the k=1
 /// `uses_index` condition), in exact `u128` arithmetic. False for a zero length, a saturated
 /// `neighbour_count`, and any product or power that does not fit. At k=1
@@ -825,20 +994,26 @@ fn neighbour_hash_is_cheaper(
     cost_term && density_guard_holds(n, u, len)
 }
 
-/// The paired strategy's neighbour-hash cost terms, at every `max_mismatches >= 1` (its
+/// The paired strategy's neighbour-hash cost term, at every `max_mismatches >= 1` (its
 /// competitor is always the reverse-aware scan, never an index, so k=1 has no index-cost
 /// rule): `ADJ_NH_PAIR_COST * passes * N * U < pairs` ([`ADJ_NH_PAIR_COST`]), where `passes`
 /// is the neighbour-hash passes per UMI (1 forward, or 2 when the reverse encodings are
-/// probed too) and `pairs` the scan's [`scan_pairs_from_index`], then the density guard
-/// ([`NH_DENSITY_GUARD`], [`NH_EDGE_COST`]) on `N` and `U`, unless `passes * N * U` is at most
-/// [`NH_MAX_RETAINED_NEIGHBOURS`]. False at zero mismatches, for a zero length, a saturated
-/// `neighbour_count`, and any product that does not fit.
+/// probed too) and `pairs` the scan's [`scan_pairs_from_index`]. False at zero mismatches,
+/// for a zero length, a saturated `neighbour_count`, and any product that does not fit.
 ///
-/// The guard was fitted against adjacency's `BitEnc` scan. The paired scan compares strings,
-/// so a dense pool of short UMIs it would send there costs far more: 50,000 distinct 4+4 forms
-/// at two mismatches (`N = 276`) take about 3.7 s on the scan and 0.2 s by neighbour-hash on one
-/// thread. When the probes fit under the retained cap, the discovery's entries are bounded
-/// whatever the density, so only the cost term decides.
+/// There is no density guard. Edit's and adjacency's guard keeps neighbour-hash off dense
+/// pools where the set-merge or the `BitEnc` scan stops early; the paired scan compares
+/// strings and visits every count-eligible pair, so on a dense pool of short UMIs
+/// neighbour-hash stays far cheaper. On one thread, 65,536 distinct 4+4 forms at two
+/// mismatches (`N = 276`, the whole 8-base space) take 7.5 s on the scan and 0.27 s by
+/// neighbour-hash; at three mismatches, where `N = 1,788` and every form matches every other,
+/// both take 5.1 s. Neither the density nor the retained cap gates the choice: past the cap,
+/// the discovery looks each node's matches up on demand, holding no lists.
+///
+/// Provisional: [`ADJ_NH_PAIR_COST`] was fitted on adjacency k=2 rows, whose scan makes one
+/// `BitEnc` compare per pair; the paired scan makes up to two string compares per pair, so
+/// the constant likely understates the scan's cost (picking the scan a little too often). The
+/// bench has no paired `NeighbourHash::Never` arm to fit it yet; to be re-fitted with one.
 fn paired_neighbour_hash_is_cheaper(
     max_mismatches: u32,
     distinct: usize,
@@ -854,10 +1029,11 @@ fn paired_neighbour_hash_is_cheaper(
     let Ok(u) = u128::try_from(distinct) else {
         return false;
     };
-    let probes = passes.checked_mul(n).and_then(|p| p.checked_mul(u));
-    let cost = probes.and_then(|p| ADJ_NH_PAIR_COST.checked_mul(p));
-    let bounded = probes.is_some_and(|p| p <= NH_MAX_RETAINED_NEIGHBOURS as u128);
-    cost.is_some_and(|cost| cost < pairs) && (bounded || density_guard_holds(n, u, len))
+    let cost = passes
+        .checked_mul(n)
+        .and_then(|p| p.checked_mul(u))
+        .and_then(|p| ADJ_NH_PAIR_COST.checked_mul(p));
+    cost.is_some_and(|cost| cost < pairs)
 }
 
 /// The k>=2 density guard of [`NeighbourHash::chooses`] for `n = neighbour_count(len, k)` and
@@ -1023,6 +1199,75 @@ impl Default for BkTree {
     }
 }
 
+/// Counts eligibility visits and suffix endpoint reads for one caller without timing tests.
+/// Workers share the caller's counter, so sharing a pool cannot mix unrelated tests' visits.
+#[cfg(test)]
+mod scan_visit_probe {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// One caller's eligibility work, its portion before dispatch, and suffix endpoint reads.
+    #[derive(Default)]
+    pub(super) struct Counter {
+        total: AtomicUsize,
+        caller: AtomicUsize,
+        tail_reads: AtomicUsize,
+    }
+
+    thread_local! {
+        static VISITS: RefCell<Option<Arc<Counter>>> = const { RefCell::new(None) };
+    }
+
+    /// Start an isolated observation on the calling thread.
+    pub(super) fn start() {
+        VISITS.with(|visits| *visits.borrow_mut() = Some(Arc::new(Counter::default())));
+    }
+
+    /// Capture the caller's observation so workers record to the same counter.
+    pub(super) fn counter() -> Option<Arc<Counter>> {
+        VISITS.with(|visits| visits.borrow().clone())
+    }
+
+    /// Count a real eligibility check, whether in preflight, serial scan or pooled scan.
+    pub(super) fn record(counter: Option<&Counter>) {
+        if let Some(counter) = counter {
+            counter.total.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Also count caller-side checks to verify preflight stops at the dispatch floor.
+    pub(super) fn record_caller(counter: Option<&Counter>) {
+        record(counter);
+        if let Some(counter) = counter {
+            counter.caller.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Count each node read while lowering the carried suffix endpoint.
+    pub(super) fn record_tail_read(counter: Option<&Counter>) {
+        if let Some(counter) = counter {
+            counter.tail_reads.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Read the suffix inspections before `take` ends the observation.
+    pub(super) fn tail_reads() -> usize {
+        VISITS.with(|visits| {
+            visits.borrow().as_ref().map_or(0, |count| count.tail_reads.load(Ordering::Relaxed))
+        })
+    }
+
+    /// Stop observation and return `(total, caller)` after all scan work has joined.
+    pub(super) fn take() -> (usize, usize) {
+        VISITS.with(|visits| {
+            visits.borrow_mut().take().map_or((0, 0), |count| {
+                (count.total.load(Ordering::Relaxed), count.caller.load(Ordering::Relaxed))
+            })
+        })
+    }
+}
+
 /// Counts the candidate indexes the sequential edit, adjacency and paired assigners actually
 /// build (an N-gram index, or for paired at k>1 a BK-tree), so tests can tell an indexed
 /// assignment from one that fell back to the scan: both produce the same molecule ids, so the
@@ -1091,6 +1336,41 @@ pub(crate) mod neighbour_form_probe {
         FORMS.with(|forms| forms.replace((0, 0)))
     }
 }
+
+/// Observes retention sampling and admission at the paired strand-mapping boundary. These
+/// operations do not affect molecule IDs, so output comparisons alone cannot detect extra work
+/// or a lease held beyond its last use. Per thread and compiled only for tests.
+#[cfg(test)]
+mod retention_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SAMPLES: Cell<usize> = const { Cell::new(0) };
+        static STRAND_MAP_ADMITTED: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    /// Record an actual adjacency retention sample, not a bound-only check.
+    pub(super) fn sample() {
+        SAMPLES.with(|samples| samples.set(samples.get() + 1));
+    }
+
+    /// Reset and return this thread's sample count.
+    pub(super) fn take_samples() -> usize {
+        SAMPLES.with(|samples| samples.replace(0))
+    }
+
+    /// Observe whether another position can acquire admission as strand mapping starts.
+    pub(super) fn strand_map(pool: Option<&super::AssignerPool>) {
+        let admitted = pool.is_some_and(|pool| pool.try_retain_neighbours().is_some());
+        STRAND_MAP_ADMITTED.with(|value| value.set(Some(admitted)));
+    }
+
+    /// Reset and return the last strand-mapping observation, if that boundary was reached.
+    pub(super) fn take_strand_map() -> Option<bool> {
+        STRAND_MAP_ADMITTED.with(|value| value.replace(None))
+    }
+}
+
 /// Counts the neighbour-hash discoveries the edit, adjacency and paired assigners run on the shared
 /// [`AssignerPool`], so tests can tell a pooled discovery from a sequential one: both produce
 /// the same molecule ids, so the output alone cannot. Per thread (recorded on the thread that
@@ -1101,6 +1381,8 @@ pub(crate) mod parallel_probe {
 
     thread_local! {
         static RUNS: Cell<usize> = const { Cell::new(0) };
+        static CROSS_RUNS: Cell<usize> = const { Cell::new(0) };
+        static ROWS: Cell<usize> = const { Cell::new(0) };
     }
 
     /// Record one pooled discovery on this thread.
@@ -1111,6 +1393,33 @@ pub(crate) mod parallel_probe {
     /// The pooled discoveries recorded on this thread since the last call, resetting the count.
     pub(crate) fn take() -> usize {
         RUNS.with(|runs| runs.replace(0))
+    }
+
+    /// Record one scan row split over the pool on this thread.
+    pub(crate) fn record_row() {
+        ROWS.with(|rows| rows.set(rows.get() + 1));
+    }
+
+    /// The pooled scan rows recorded on this thread since the last call, resetting the count.
+    pub(crate) fn take_rows() -> usize {
+        ROWS.with(|rows| rows.replace(0))
+    }
+
+    /// The pooled scan rows recorded on this thread since the last `take_rows`, unchanged.
+    pub(crate) fn peek_rows() -> usize {
+        ROWS.with(Cell::get)
+    }
+
+    /// Record one pooled paired cross-edge (reverse) pass on this thread. Counted apart from
+    /// [`record`] because it belongs to the same discovery as that pool's forward pass.
+    pub(crate) fn record_cross() {
+        CROSS_RUNS.with(|runs| runs.set(runs.get() + 1));
+    }
+
+    /// The pooled cross-edge passes recorded on this thread since the last call, resetting the
+    /// count.
+    pub(crate) fn take_cross() -> usize {
+        CROSS_RUNS.with(|runs| runs.replace(0))
     }
 }
 
@@ -1350,8 +1659,9 @@ impl Strategy {
     /// Whether this strategy consults the UMI index at all, at `edits`.
     ///
     /// `Identity` has no index code path. `Edit` and `Adjacency` index only at
-    /// `edits == 1`; `Paired` indexes at every edit distance, N-gram for k=1 and BK-tree
-    /// for k>1.
+    /// `edits == 1`. `Paired` never indexes: its index constructors decline the `-` that every
+    /// paired canonical form carries (see [`PairedUmiAssigner::uses_index`]), so it always
+    /// runs the reverse-aware scan or neighbour-hash discovery.
     ///
     /// Both `edits == 1` gates are read from the assigner that enforces them
     /// (`SimpleErrorUmiAssigner::indexes_at_edit_distance` and
@@ -1370,10 +1680,9 @@ impl Strategy {
     #[must_use]
     pub fn can_use_index(&self, edits: u32) -> bool {
         match self {
-            Strategy::Identity => false,
+            Strategy::Identity | Strategy::Paired => false,
             Strategy::Edit => SimpleErrorUmiAssigner::indexes_at_edit_distance(edits),
             Strategy::Adjacency => AdjacencyUmiAssigner::indexes_at_edit_distance(edits),
-            Strategy::Paired => true,
         }
     }
 
@@ -1449,13 +1758,20 @@ impl Strategy {
     /// discovery" on [`AdjacencyUmiAssigner`]); it then looks each node's neighbours up on the
     /// calling thread. For example, at k=2 a position of two reads per UMI covering all
     /// 262,144 combinations of nine of 18 bases passes all four conditions, but is predicted
-    /// to pass the cap. It also uses on-demand lookup when another position sharing this pool
-    /// already retains lists: only one position may retain them at a time, and its admission
-    /// is held through the graph walk (see `NH_MAX_RETAINED_NEIGHBOURS` for the memory bound).
+    /// to pass the cap. Adjacency and paired lists share one retention admission held through
+    /// the graph walk; concurrent enumerations use on-demand lookup without waiting (see
+    /// `NH_MAX_RETAINED_NEIGHBOURS` for the aggregate memory bound).
     ///
-    /// Otherwise discovery runs on the calling thread. The pool runs it in chunks of UMIs and
-    /// yields the edges in the sequential order, so molecule ids are the same either way; only
-    /// speed changes.
+    /// Otherwise neighbour-hash discovery runs on the calling thread. The pool runs it in
+    /// chunks of UMIs and yields the edges in the sequential order, so molecule ids are the
+    /// same either way; only speed changes.
+    ///
+    /// Paired positions that keep the reverse-aware scan can also use the pool at one or more
+    /// mismatches. Under the default policies, the position must reach at least `PAR_MIN_PROBES`
+    /// (2^18) count-eligible range visits, including assigned nodes, and each pooled row must
+    /// have at least `PAR_MIN_SCAN_ROW` (256) unassigned, count-eligible nodes. The pool must
+    /// have more than one thread and build on the first eligible row; otherwise the row runs
+    /// on the calling thread. Rows below the row floor also run on the calling thread.
     ///
     /// # Panics
     ///
@@ -1605,7 +1921,10 @@ pub fn check_uniform_single_umi_length(lengths: impl IntoIterator<Item = usize>)
 /// before any bucket is assigned; the first error `assign_bucket` returns; or an error if
 /// `assign_bucket` returns the wrong number of ids for a bucket, or an id it also returned for
 /// an earlier bucket.
-pub fn assign_per_layout<F>(raw_umis: &[Umi], mut assign_bucket: F) -> Result<Vec<MoleculeId>>
+pub(crate) fn assign_per_layout<F>(
+    raw_umis: &[Umi],
+    mut assign_bucket: F,
+) -> Result<Vec<MoleculeId>>
 where
     F: FnMut(&[Umi]) -> Result<Vec<MoleculeId>>,
 {
@@ -2131,8 +2450,8 @@ impl SimpleErrorUmiAssigner {
             self.index_threshold,
             self.max_mismatches,
             uses_index,
-            distinct,
-            len,
+            (distinct, len),
+            || true,
         )
     }
 
@@ -2625,15 +2944,14 @@ struct Node {
 /// discovery at one or more mismatches runs on that pool; see
 /// [`Strategy::new_assigner_with_pool`] for when. Molecule ids are the same either way.
 ///
-/// A pooled discovery keeps each node's admissible neighbours for the BFS, at most 2^24
-/// entries across every position sharing the pool. Only one position may retain lists at a
-/// time; a competing position uses on-demand lookup without waiting. Its admission lasts until
-/// the BFS drops the lists. On 64-bit targets, their capacity is at most 512 MiB plus 24 bytes
-/// per distinct UMI in that position for list headers (see `NH_MAX_RETAINED_NEIGHBOURS`).
-/// A sequential discovery, or a pooled one past the entry cap, looks each node's neighbours up
-/// when the BFS reaches it and keeps no edges. When a sample of nodes predicts the cap would
-/// be passed, the pooled discovery is skipped (and the pool not built) for that on-demand
-/// lookup from the start.
+/// A pooled discovery keeps each node's admissible neighbours for the BFS. One position at a
+/// time may retain lists across the shared pool, at most 2^24 entries; its admission lasts
+/// until the BFS drops the lists. Capacity is at most 512 MiB plus 24 bytes per distinct UMI
+/// for headers on 64-bit targets (see `NH_MAX_RETAINED_NEIGHBOURS`). A discovery already
+/// selected by the sequential cost gate uses on-demand lookup if admission is busy, a sample
+/// predicts the cap would be passed, or discovery actually passes it. A pooled-only override
+/// instead keeps the N-gram index when its sample or admission declines, without building the
+/// pool. Both routes preserve molecule ids.
 ///
 /// # Thread Safety
 ///
@@ -2716,6 +3034,8 @@ impl AdjacencyUmiAssigner {
         }
         let index = index();
         let mut found = Vec::new();
+        #[cfg(test)]
+        retention_probe::sample();
         sampled_entries_exceed(umi_counts.len(), self.retained_cap, |i| {
             index.neighbours_of(&umi_counts[i].0, &mut found);
             found.iter().filter(|&&j| umi_counts[j].1 <= umi_counts[i].1 / 2 + 1).count()
@@ -2755,7 +3075,8 @@ impl AdjacencyUmiAssigner {
     /// [`MultiMismatchCost::ScanPairs`] of `pairs`, the [`scan_pairs_from_index`] of the
     /// position's counts (not read at one mismatch). Never with an explicit
     /// [`IndexThreshold::Always`] or [`IndexThreshold::Never`] under [`NeighbourHash::Auto`].
-    /// Taken, it pre-empts the N-gram index.
+    /// Taken, it pre-empts the N-gram index. A pooled-only override calls `can_retain` before
+    /// building the pool; a false result preserves the sequential gate's index route.
     ///
     /// At two or more mismatches the competitor is the count-gated scan, which visits, for each
     /// node, every node whose count is at most `count / 2 + 1`, so its cost is set by the count
@@ -2763,7 +3084,13 @@ impl AdjacencyUmiAssigner {
     /// `20 * N < U` was 1.38x slower on the low-singleton pool at 22,998 distinct). So `Auto`
     /// compares the scan's pairs with neighbour-hash's `U * N` probes
     /// ([`ADJ_NH_PAIR_COST`]), behind the same density guard as `Edit`.
-    fn uses_neighbour_hash(&self, distinct: usize, len: usize, pairs: u128) -> bool {
+    fn uses_neighbour_hash(
+        &self,
+        distinct: usize,
+        len: usize,
+        pairs: u128,
+        can_retain: impl FnOnce() -> bool,
+    ) -> bool {
         let uses_index = self.uses_index(distinct);
         self.neighbour_hash.chooses(
             self.max_mismatches,
@@ -2777,9 +3104,33 @@ impl AdjacencyUmiAssigner {
             self.index_threshold,
             self.max_mismatches,
             uses_index,
-            distinct,
-            len,
+            (distinct, len),
+            can_retain,
         )
+    }
+
+    /// Select neighbour-hash candidates for a position, admitting a pooled-only override
+    /// before it builds the pool. Its retention prediction and discovery share one index
+    /// and one owned admission through the graph walk.
+    fn routed_neighbours(
+        &self,
+        umi_counts: &[(BitEnc, usize, usize)],
+        pairs: u128,
+    ) -> Option<AdjacencyNeighbours> {
+        let mut neighbour_index = None;
+        let mut retention = None;
+        let use_neighbour_hash =
+            self.uses_neighbour_hash(umi_counts.len(), umi_counts[0].0.len(), pairs, || {
+                !self.predicts_retained_overflow(umi_counts, || {
+                    let encoded: Vec<_> = umi_counts.iter().map(|&(enc, _, _)| enc).collect();
+                    neighbour_index.insert(NeighbourIndex::new(&encoded, self.max_mismatches))
+                }) && {
+                    retention =
+                        self.discovery.pool.as_ref().and_then(AssignerPool::try_retain_neighbours);
+                    retention.is_some()
+                }
+            });
+        use_neighbour_hash.then(|| self.neighbours(umi_counts, neighbour_index, retention))
     }
 
     /// How the BFS finds each node's neighbour-hash candidates (see [`AdjacencyNeighbours`]).
@@ -2793,30 +3144,38 @@ impl AdjacencyUmiAssigner {
     /// the edges arrive in the same `(i, j)` order at any thread count, so the cap trips at the
     /// same edge whatever the pool's size. When a sample predicts the cap would trip
     /// ([`sampled_entries_exceed`]), the discovery is skipped and the lookup is on demand from
-    /// the start. A shared retention permit admits only one position at a time and stays with
-    /// the returned lists through BFS; a busy pool uses on-demand lookup without waiting.
+    /// the start.
     ///
     /// Either way a node's candidates are its within-`max_mismatches` neighbours ascending,
     /// which the BFS filters as it would the scan's range, so molecule ids do not change.
     ///
+    /// `index` and `retention` may already be prepared by the pooled-only override; reuse them
+    /// rather than rebuilding the index or reacquiring admission.
     /// Precondition: `umi_counts` holds distinct encodings of one length, as `assign` builds it.
-    fn neighbours(&self, umi_counts: &[(BitEnc, usize, usize)]) -> AdjacencyNeighbours {
+    fn neighbours(
+        &self,
+        umi_counts: &[(BitEnc, usize, usize)],
+        mut index: Option<NeighbourIndex>,
+        retention: Option<NeighbourRetention>,
+    ) -> AdjacencyNeighbours {
         #[cfg(test)]
         neighbour_hash_probe::record();
         let encoded: Vec<BitEnc> = umi_counts.iter().map(|&(enc, _, _)| enc).collect();
         let len = encoded.first().map_or(0, BitEnc::len);
         // Built once per position, when first needed: by the prediction's sample, the pooled
         // discovery, or the on-demand lookup. Each later step reuses it, so a pooled discovery
-        // whose cap trips falls back without building a second.
-        let mut index = None;
+        // whose cap trips falls back without building a second. The pooled override may have
+        // already built it while predicting retention before selecting neighbour-hash.
         // The pool is built (`pool_for`) only after the prediction keeps the discovery, so a
         // run whose every routed position is predicted to trip never builds it.
         if self.discovery.routes(self.max_mismatches, encoded.len(), len)
-            && !self.predicts_retained_overflow(umi_counts, || {
-                index.insert(NeighbourIndex::new(&encoded, self.max_mismatches))
-            })
-            && let Some(retention) =
+            && (retention.is_some()
+                || !self.predicts_retained_overflow(umi_counts, || {
+                    index.get_or_insert_with(|| NeighbourIndex::new(&encoded, self.max_mismatches))
+                }))
+            && let Some(retention) = retention.or_else(|| {
                 self.discovery.pool.as_ref().and_then(AssignerPool::try_retain_neighbours)
+            })
             && let Some(pool) = self.discovery.pool_for(self.max_mismatches, encoded.len(), len)
             && let Some(lists) = self.retained_lists(
                 Some(pool),
@@ -3036,9 +3395,7 @@ impl AdjacencyUmiAssigner {
         };
         // Neighbour-hash discovery, when the cost gate picks it, pre-empts the N-gram
         // index, so it is not built.
-        let neighbours = self
-            .uses_neighbour_hash(umi_counts.len(), umi_counts[0].0.len(), pairs)
-            .then(|| self.neighbours(umi_counts));
+        let neighbours = self.routed_neighbours(umi_counts, pairs);
         // One node's on-demand neighbours, reused across nodes.
         let mut probed = Vec::new();
 
@@ -3071,10 +3428,12 @@ impl AdjacencyUmiAssigner {
                     let parent_enc = &umi_counts[idx].0;
 
                     // Find matching children using neighbour-hash, the index or a linear scan
-                    let matching_indices: Vec<usize> = if let Some(ref neighbours) = neighbours {
+                    if let Some(ref neighbours) = neighbours {
                         // Ascending, like the sequential scan. Every node the count gate
                         // admits sits at or after `search_from` (counts descend), so the
-                        // count filter alone restricts to the scan's range.
+                        // count filter alone restricts to the scan's range. Filtering inside
+                        // the loop equals filtering first: a list holds each node once, so
+                        // marking one child assigned never changes a later entry's test.
                         let candidates = match neighbours {
                             AdjacencyNeighbours::Lists { lists, .. } => &lists[idx],
                             AdjacencyNeighbours::Probe(index) => {
@@ -3082,15 +3441,18 @@ impl AdjacencyUmiAssigner {
                                 &probed
                             }
                         };
-                        candidates
-                            .iter()
-                            .copied()
-                            .filter(|&child_idx| {
-                                !nodes[child_idx].assigned
-                                    && nodes[child_idx].count <= max_child_count
-                            })
-                            .collect()
-                    } else if let Some(ref index) = ngram_index {
+                        for &child_idx in candidates {
+                            if !nodes[child_idx].assigned
+                                && nodes[child_idx].count <= max_child_count
+                            {
+                                nodes[idx].children.push(child_idx);
+                                queue.push_back(child_idx);
+                                nodes[child_idx].assigned = true;
+                            }
+                        }
+                        continue;
+                    }
+                    let matching_indices: Vec<usize> = if let Some(ref index) = ngram_index {
                         // N-gram accelerated search
                         let candidates = index.find_within_encoded(parent_enc, self.max_mismatches);
                         candidates
@@ -3143,7 +3505,7 @@ impl AdjacencyUmiAssigner {
     ///   by descending count). The third element is unused here and carried only so callers do
     ///   not have to rebuild the vector to drop it.
     /// * `matcher` - Function that returns true if two UMIs should be considered adjacent
-    /// * `neighbours` - When given, every node's matching nodes: `neighbours[i]` must be
+    /// * `neighbours` - When given, every node's matching nodes: node `i`'s candidates must be
     ///   `{j != i : matcher(umi_counts[i], umi_counts[j])}`, ascending, restricted to any range
     ///   that contains every `j` the count gate admits from `i` (`scan_start(count_i / 2 + 1)`
     ///   onwards, or all of them). Each BFS step
@@ -3153,6 +3515,12 @@ impl AdjacencyUmiAssigner {
     ///   start (counts descend), and the parent itself is already assigned.
     /// * `count_index` - The [`count_index`] of `umi_counts`' counts, which the caller has
     ///   already built for its own cost gate.
+    /// * `pooled_scan` - When given, `(pool, min_row)`: a linear-scan row whose range holds at
+    ///   least `min_row` unassigned, count-eligible nodes runs
+    ///   its filter on the pool, collected in index order. The filter
+    ///   reads only `assigned` and the counts, which no step changes while a row is scanned, so
+    ///   the row's children (and their order) are the sequential scan's. The pool is built on
+    ///   the first such row; a failed build scans on the calling thread.
     ///
     /// # Returns
     ///
@@ -3161,8 +3529,9 @@ impl AdjacencyUmiAssigner {
         &self,
         umi_counts: &[(Umi, usize, Option<usize>)],
         matcher: F,
-        neighbours: Option<&[Vec<usize>]>,
+        neighbours: Option<&PairedNeighbours>,
         count_index: &[(usize, usize)],
+        pooled_scan: Option<(&AssignerPool, usize)>,
     ) -> (Vec<Node>, Vec<usize>)
     where
         F: Fn(&str, &str) -> bool + Sync,
@@ -3175,6 +3544,13 @@ impl AdjacencyUmiAssigner {
 
         let mut roots = Vec::new();
         let mut queue = VecDeque::new();
+        let mut probed = Vec::new();
+        #[cfg(test)]
+        let rows_before = parallel_probe::peek_rows();
+        // One past the highest unassigned node: rows only scan `[search_from, U)`, so a row
+        // whose `search_from` is at or past it has nothing to test. Nodes are never unassigned,
+        // so it only falls, and is lowered lazily when a row reads it.
+        let mut unassigned_end = nodes.len();
 
         // Try to build index for fast candidate search (if enough UMIs).
         // Unlike `build_adjacency_graph_bitenc`, this path indexes at every edit
@@ -3222,58 +3598,55 @@ impl AdjacencyUmiAssigner {
 
                     // Find matching children using the neighbour lists, an index (N-gram or
                     // BK-tree) or the linear scan
-                    let matching_indices: Vec<usize> = if let Some(neighbours) = neighbours {
-                        neighbours[idx]
-                            .iter()
-                            .copied()
+                    if let Some(neighbours) = neighbours {
+                        // Filtering inside the loop equals filtering first: a list holds each
+                        // node once, so marking one child assigned never changes a later
+                        // entry's test.
+                        for &child_idx in neighbours.candidates(idx, &mut probed) {
+                            if !nodes[child_idx].assigned
+                                && nodes[child_idx].count <= max_child_count
+                            {
+                                nodes[idx].children.push(child_idx);
+                                queue.push_back(child_idx);
+                                nodes[child_idx].assigned = true;
+                            }
+                        }
+                        continue;
+                    }
+                    // N-gram or BK-tree accelerated search: `find_within` already checked the
+                    // Hamming distance, so the matcher is not called again.
+                    let indexed = if let Some(ref index) = ngram_index {
+                        Some(index.find_within(parent_umi, self.max_mismatches))
+                    } else {
+                        bktree
+                            .as_ref()
+                            .map(|tree| tree.find_within(parent_umi, self.max_mismatches))
+                    };
+                    let matching_indices: Vec<usize> = if let Some(candidates) = indexed {
+                        candidates
+                            .into_iter()
+                            .map(|(child_idx, _dist)| child_idx)
                             .filter(|&child_idx| {
                                 !nodes[child_idx].assigned
                                     && nodes[child_idx].count <= max_child_count
-                            })
-                            .collect()
-                    } else if let Some(ref index) = ngram_index {
-                        // N-gram accelerated search: candidates already verified by distance
-                        // No need to call matcher() again - find_within() already checked Hamming distance
-                        let candidates = index.find_within(parent_umi, self.max_mismatches);
-                        candidates
-                            .into_iter()
-                            .filter_map(|(child_idx, _dist)| {
-                                if !nodes[child_idx].assigned
-                                    && nodes[child_idx].count <= max_child_count
-                                {
-                                    Some(child_idx)
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect()
-                    } else if let Some(ref tree) = bktree {
-                        // BK-tree accelerated search: candidates already verified by distance
-                        // No need to call matcher() again - find_within() already checked Hamming distance
-                        let candidates = tree.find_within(parent_umi, self.max_mismatches);
-                        candidates
-                            .into_iter()
-                            .filter_map(|(child_idx, _dist)| {
-                                if !nodes[child_idx].assigned
-                                    && nodes[child_idx].count <= max_child_count
-                                {
-                                    Some(child_idx)
-                                } else {
-                                    None
-                                }
                             })
                             .collect()
                     } else {
-                        // Sequential linear search
-                        let start_idx = search_from;
-                        (start_idx..nodes.len())
-                            .filter(|&child_idx| {
-                                // Check cheap conditions first (assigned, count) before expensive matcher
-                                !nodes[child_idx].assigned
-                                    && nodes[child_idx].count <= max_child_count
-                                    && matcher(parent_umi, &umi_counts[child_idx].0)
-                            })
-                            .collect()
+                        // Every node of `[search_from, U)` assigned: nothing to test, so
+                        // the row is skipped rather than walked or sent to the pool.
+                        unassigned_end = unassigned_end_from(&nodes, search_from, unassigned_end);
+                        if unassigned_end <= search_from {
+                            continue;
+                        }
+                        scan_row(
+                            &nodes,
+                            umi_counts,
+                            search_from,
+                            unassigned_end,
+                            max_child_count,
+                            |child| matcher(parent_umi, child),
+                            pooled_scan,
+                        )
                     };
 
                     // Add matching children
@@ -3284,6 +3657,11 @@ impl AdjacencyUmiAssigner {
                     }
                 }
             }
+        }
+        // One pooled discovery per position, on the calling thread (the probe is per thread).
+        #[cfg(test)]
+        if parallel_probe::peek_rows() > rows_before {
+            parallel_probe::record();
         }
 
         (nodes, roots)
@@ -3485,18 +3863,21 @@ impl UmiAssigner for AdjacencyUmiAssigner {
 ///
 /// Step 2 finds each BFS node's candidate children either by the reverse-aware linear scan
 /// (`matches_paired` against every node the count gate admits) or, when a position's canonical
-/// forms make `matches_paired` a plain Hamming relation on 2-bit encodings, from neighbour
-/// lists built by neighbour-hash. That holds for `group`'s orientation-prefixed keys
+/// forms make `matches_paired` a plain Hamming relation on 2-bit encodings, by neighbour-hash.
+/// That holds for `group`'s orientation-prefixed keys
 /// (`aa:ACGT-bb:TTTT`, whose prefixes rule out every reverse match) and for unprefixed keys
 /// (whose reverse matches are found by probing each form's halves-swapped encoding), when the
 /// halves have equal length and the pair fits in 32 bases; see
-/// `PairedUmiAssigner::neighbour_hash_encodings`. Other pools keep the scan. Under the default
-/// [`NeighbourHash::Auto`] the cost gate picks neighbour-hash at one or more mismatches when it
-/// probes fewer than the scan's pairs (`PairedUmiAssigner::uses_neighbour_hash`); with a shared
+/// `PairedUmiAssigner::neighbour_hash_encodings`. On the calling thread each node's matches are
+/// looked up when the BFS reaches it; on the pool they are discovered up front, up to a cap of
+/// 2^24 retained entries (see `PairedUmiAssigner::neighbours`). Other pools keep the scan.
+/// Under the default [`NeighbourHash::Auto`] the cost gate picks neighbour-hash at one or more
+/// mismatches when it probes fewer than the scan's pairs (`PairedUmiAssigner::uses_neighbour_hash`); with a shared
 /// [`AssignerPool`] attached ([`Self::with_pool`]), a large discovery runs on that pool (see
-/// [`Strategy::new_assigner_with_pool`]). A pool that keeps the scan builds the scan's
-/// candidate lists on the attached pool when it is large enough
-/// (`PairedUmiAssigner::scan_lists_on_pool`). Molecule ids are identical on every path.
+/// [`Strategy::new_assigner_with_pool`]). A pool that keeps the scan splits each BFS row's
+/// scan over the attached pool when the position and the row are large enough
+/// (`PairedUmiAssigner::pooled_scan`). At zero mismatches no discovery runs: every canonical
+/// form is its own molecule. Molecule ids are identical on every path.
 ///
 /// # Case sensitivity
 ///
@@ -3574,7 +3955,9 @@ impl PairedUmiAssigner {
     /// is not an index, and finds reverse matches itself; see "Neighbour-hash discovery" on the
     /// type) — see the `test_paired_forms_are_never_indexed_because_of_the_dash` and
     /// `test_paired_assigner_never_builds_an_index` regression tests. (The indexed candidate
-    /// search is forward-Hamming only, so it would drop reverse matches.)
+    /// search is forward-Hamming only, so it would drop reverse matches.) For the same reason
+    /// [`Strategy::can_use_index`] reports `false` for `Paired`, so the CLI rejects
+    /// `--index-threshold always` with it.
     #[must_use]
     pub fn uses_index(&self, num_umis: usize) -> bool {
         self.adjacency.index_admits(num_umis)
@@ -3607,6 +3990,21 @@ impl PairedUmiAssigner {
         self
     }
 
+    /// Set the most entries a pooled neighbour-hash discovery retains before it falls back
+    /// (default [`NH_MAX_RETAINED_NEIGHBOURS`]).
+    #[cfg(test)]
+    fn with_retained_neighbour_cap(mut self, cap: usize) -> Self {
+        self.adjacency = self.adjacency.with_retained_neighbour_cap(cap);
+        self
+    }
+
+    /// Turn the sampled prediction of the retained cap off, so the cap itself trips.
+    #[cfg(test)]
+    fn without_retained_prediction(mut self) -> Self {
+        self.adjacency = self.adjacency.without_retained_prediction();
+        self
+    }
+
     /// Whether a position of `distinct` canonical forms of `len` prefix-stripped bases, whose
     /// count-gated scan visits `pairs` pairs ([`scan_pairs_from_index`]), discovers its
     /// candidates by neighbour-hash, given that its forms admit it (see
@@ -3616,9 +4014,9 @@ impl PairedUmiAssigner {
     /// `Always` and `Never` force the answer. Under `Auto`, neighbour-hash must be
     /// [possible](NeighbourHash::possible) (one or more mismatches and a numeric
     /// [`IndexThreshold::MinUmis`]) and cheaper than the scan by
-    /// `paired_neighbour_hash_is_cheaper`: `ADJ_NH_PAIR_COST * passes * N * U < pairs`, then
-    /// the density guard, at every mismatch count. The paired scan never yields to an index (its
-    /// index constructors decline the dash), so k=1 has no index-cost rule here.
+    /// `paired_neighbour_hash_is_cheaper`: `ADJ_NH_PAIR_COST * passes * N * U < pairs`, at
+    /// every mismatch count, with no density guard. The paired scan never yields to an index
+    /// (its index constructors decline the dash), so k=1 has no index-cost rule here.
     fn uses_neighbour_hash(&self, distinct: usize, len: usize, reverse: bool, pairs: u128) -> bool {
         let adjacency = &self.adjacency;
         match adjacency.neighbour_hash {
@@ -3690,11 +4088,7 @@ impl PairedUmiAssigner {
                 match prefixes {
                     None => {
                         let blocks = first_prefix.len() == second_prefix.len()
-                            && first_prefix
-                                .bytes()
-                                .zip(second_prefix.bytes())
-                                .filter(|(a, b)| a != b)
-                                .count()
+                            && count_mismatches(first_prefix, second_prefix)
                                 > self.adjacency.max_mismatches as usize;
                         if !blocks {
                             return None;
@@ -3719,54 +4113,166 @@ impl PairedUmiAssigner {
         Some((forward, reverse))
     }
 
-    /// Every canonical form's matching forms by neighbour-hash, from
-    /// [`Self::neighbour_hash_encodings`]: `neighbours[i]` is exactly
+    /// How the BFS finds each canonical form's matching forms by neighbour-hash, from
+    /// [`Self::neighbour_hash_encodings`]: node `i`'s candidates are exactly
     /// `{j != i : matches_paired(key_i, key_j)}`, ascending, as
-    /// `AdjacencyUmiAssigner::build_adjacency_graph` requires.
+    /// `AdjacencyUmiAssigner::build_adjacency_graph` requires (see [`PairedNeighbours`]).
     ///
-    /// The forward edges are those of `forward` within `max_mismatches`. With `reverse`, the
-    /// cross edges between each form's reverse encoding and every forward encoding are added
-    /// both ways (the relation is symmetric there), and each list is sorted and deduplicated.
-    /// The cross discovery skips distance 0 (a reverse encoding equal to a forward one), which
-    /// loses nothing: `reverse(key_i) == key_j` means both canonicalise to the same form, so
-    /// `j == i` (a palindrome such as `ACGT-ACGT`), and a self edge is not wanted. Cross edges
-    /// at distance 1 or more from a form to itself are dropped for the same reason.
+    /// The forward matches are those of `forward` within `max_mismatches`. With `reverse`, the
+    /// cross matches between each form's reverse encoding and every forward encoding count both
+    /// ways (the relation is symmetric there). Cross discovery skips distance 0 (a reverse
+    /// encoding equal to a forward one), which loses nothing: `reverse(key_i) == key_j` means
+    /// both canonicalise to the same form, so `j == i` (a palindrome such as `ACGT-ACGT`), and a
+    /// self edge is not wanted. Cross matches at distance 1 or more from a form to itself are
+    /// dropped for the same reason.
     ///
-    /// Discovery runs on the attached pool when [`DiscoveryRouting::pool_for`] routes it there
-    /// (`U` forms of `L` bases), else on the calling thread; the lists are the same either way.
-    fn neighbour_lists(&self, forward: &[BitEnc], reverse: Option<&[BitEnc]>) -> Vec<Vec<usize>> {
+    /// On the calling thread, each node's matches are looked up when it is dequeued, holding no
+    /// lists, as for adjacency (`AdjacencyUmiAssigner::neighbours`). When
+    /// [`DiscoveryRouting::pool_for`] routes discovery to the pool (`U` forms of `L` bases), it
+    /// runs up front there and each node keeps only the matches the count rule can admit; past
+    /// the adjacency assigner's retained cap (counting entries before deduplication) every list
+    /// is dropped and the lookup is on demand instead. When a sample predicts the cap would trip
+    /// ([`Self::predicts_retained_overflow`]), the discovery is skipped and the lookup is on
+    /// demand from the start. The same shared retention admission as adjacency is held through
+    /// the graph walk; a busy admission uses on-demand lookup without waiting. The candidates
+    /// are the same either way.
+    fn neighbours(
+        &self,
+        umi_counts: &[(Umi, usize, Option<usize>)],
+        forward: Vec<BitEnc>,
+        reverse: Option<Vec<BitEnc>>,
+    ) -> PairedNeighbours {
+        #[cfg(test)]
+        neighbour_hash_probe::record();
         let max_mismatches = self.adjacency.max_mismatches;
         let len = forward.first().map_or(0, BitEnc::len);
-        let pool = self.adjacency.discovery.pool_for(max_mismatches, forward.len(), len);
-        let mut neighbours = vec![Vec::new(); forward.len()];
-        for (i, j) in discover_edges_on(pool, forward, max_mismatches, None) {
-            neighbours[i].push(j);
-            neighbours[j].push(i);
+        let discovery = &self.adjacency.discovery;
+        // Built once, when first needed: by the prediction's sample, the pooled discovery
+        // (forward and cross both index `forward`), or the on-demand lookup. Each later step
+        // reuses it, as for adjacency.
+        let mut index = None;
+        // The pool is built (`pool_for`) only after the prediction keeps the discovery, as for
+        // adjacency.
+        if discovery.routes(max_mismatches, forward.len(), len)
+            && !self.predicts_retained_overflow(umi_counts, &forward, reverse.as_deref(), || {
+                index.insert(NeighbourIndex::new(&forward, max_mismatches))
+            })
+            && let Some(retention) =
+                discovery.pool.as_ref().and_then(AssignerPool::try_retain_neighbours)
+            && let Some(pool) = discovery.pool_for(max_mismatches, forward.len(), len)
+            && let Some(lists) = self.retained_lists(
+                Some(pool),
+                umi_counts,
+                &forward,
+                reverse.as_deref(),
+                index.get_or_insert_with(|| NeighbourIndex::new(&forward, max_mismatches)),
+            )
+        {
+            #[cfg(test)]
+            neighbour_form_probe::record(true);
+            return PairedNeighbours::Lists { lists, _retention: retention };
+        }
+        #[cfg(test)]
+        neighbour_form_probe::record(false);
+        let index = index.unwrap_or_else(|| NeighbourIndex::new(&forward, max_mismatches));
+        PairedNeighbours::Probe { index, forward, reverse }
+    }
+
+    /// Whether a pooled discovery should be skipped for on-demand lookup because the entries
+    /// [`Self::retained_lists`] pushes are predicted to pass the retained cap, as
+    /// `AdjacencyUmiAssigner::predicts_retained_overflow` does for adjacency. Node `i` pushes
+    /// its admissible forward matches once and its admissible cross matches (looked up from
+    /// `reverse[i]`, less `i`) twice, once as each end of a cross pair, so the sample counts
+    /// them that way and the pushes are at most `U * N * 3` (`U * N` when prefixed). The index
+    /// `index` builds is called only when that bound passes the cap.
+    fn predicts_retained_overflow<'a>(
+        &self,
+        umi_counts: &[(Umi, usize, Option<usize>)],
+        forward: &[BitEnc],
+        reverse: Option<&[BitEnc]>,
+        index: impl FnOnce() -> &'a NeighbourIndex,
+    ) -> bool {
+        let adjacency = &self.adjacency;
+        #[cfg(test)]
+        if !adjacency.predict_retained {
+            return false;
+        }
+        let len = forward.first().map_or(0, BitEnc::len);
+        let per_node = u128::from(neighbour_count(len, adjacency.max_mismatches))
+            * if reverse.is_some() { 3 } else { 1 };
+        if per_node * forward.len() as u128 <= adjacency.retained_cap as u128 {
+            return false;
+        }
+        let index = index();
+        let admits =
+            |parent: usize, child: usize| umi_counts[child].1 <= umi_counts[parent].1 / 2 + 1;
+        let mut found = Vec::new();
+        sampled_entries_exceed(forward.len(), adjacency.retained_cap, |i| {
+            found.clear();
+            index.push_neighbours_of(&forward[i], &mut found);
+            let mut entries = found.iter().filter(|&&j| admits(i, j)).count();
+            if let Some(reverse) = reverse {
+                found.clear();
+                index.push_neighbours_of(&reverse[i], &mut found);
+                entries += 2 * found.iter().filter(|&&j| j != i && admits(i, j)).count();
+            }
+            entries
+        })
+    }
+
+    /// Every node's admissible matching forms from a discovery on `pool`, each list ascending
+    /// and deduplicated, or `None` once more than the retained cap's entries would be pushed
+    /// (a form reached both forward and by its reverse counts twice). The partial lists are
+    /// then dropped, all of them: a list cut short would silently lose children. Both
+    /// discoveries reuse `index`, an index over `forward`, rather than building their own.
+    fn retained_lists(
+        &self,
+        pool: Option<&rayon::ThreadPool>,
+        umi_counts: &[(Umi, usize, Option<usize>)],
+        forward: &[BitEnc],
+        reverse: Option<&[BitEnc]>,
+        index: &NeighbourIndex,
+    ) -> Option<Vec<Vec<usize>>> {
+        let max_mismatches = self.adjacency.max_mismatches;
+        let cap = self.adjacency.retained_cap;
+        let admits =
+            |parent: usize, child: usize| umi_counts[child].1 <= umi_counts[parent].1 / 2 + 1;
+        let mut lists = vec![Vec::new(); forward.len()];
+        let mut retained = 0usize;
+        let mut push = |lists: &mut [Vec<usize>], parent: usize, child: usize| {
+            if admits(parent, child) {
+                if retained == cap {
+                    return false;
+                }
+                lists[parent].push(child);
+                retained += 1;
+            }
+            true
+        };
+        for (i, j) in discover_edges_on(pool, forward, max_mismatches, Some(index)) {
+            if !push(&mut lists, i, j) || !push(&mut lists, j, i) {
+                return None;
+            }
         }
         if let Some(reverse) = reverse {
-            let cross = match pool {
-                Some(pool) => {
-                    pool.install(|| discover_cross_edges_par(forward, reverse, max_mismatches))
-                }
-                None => discover_cross_edges(forward, reverse, max_mismatches),
-            };
-            for (q, t) in cross {
-                if q != t {
-                    neighbours[q].push(t);
-                    neighbours[t].push(q);
+            for (q, t) in
+                discover_cross_edges_on(pool, forward, reverse, max_mismatches, Some(index))
+            {
+                if q != t && (!push(&mut lists, q, t) || !push(&mut lists, t, q)) {
+                    return None;
                 }
             }
-            for list in &mut neighbours {
+            for list in &mut lists {
                 list.sort_unstable();
                 list.dedup();
             }
         }
-        #[cfg(test)]
-        neighbour_hash_probe::record();
-        neighbours
+        // Forward-only lists ascend unsorted: edges come sorted by `(i, j)` with `i < j`.
+        debug_assert!(lists.iter().all(|list| list.is_sorted()));
+        Some(lists)
     }
 
-    /// The neighbour lists for `umi_counts` (sorted, encodable canonical forms of one base
+    /// How the BFS finds `umi_counts`' candidates (sorted, encodable canonical forms of one base
     /// length, with their `count_index`) when neighbour-hash discovers them, or `None` for the
     /// reverse-aware scan: [`Self::uses_neighbour_hash`] must pick it and the forms must admit
     /// it ([`Self::neighbour_hash_encodings`]).
@@ -3778,7 +4284,7 @@ impl PairedUmiAssigner {
         &self,
         umi_counts: &[(Umi, usize, Option<usize>)],
         count_index: &[(usize, usize)],
-    ) -> Option<Vec<Vec<usize>>> {
+    ) -> Option<PairedNeighbours> {
         let adjacency = &self.adjacency;
         if !adjacency.neighbour_hash.possible(adjacency.max_mismatches, adjacency.index_threshold) {
             return None;
@@ -3797,57 +4303,69 @@ impl PairedUmiAssigner {
             return None;
         }
         let (forward, reverse) = self.neighbour_hash_encodings(umi_counts)?;
-        Some(self.neighbour_lists(&forward, reverse.as_deref()))
+        Some(self.neighbours(umi_counts, forward, reverse))
     }
 
-    /// The reverse-aware scan's candidate lists, computed on the attached pool, for a pool whose
-    /// forms neighbour-hash cannot take (asymmetric halves, a pair over 32 bases, mixed or
-    /// non-blocking prefixes) or whose gate kept the scan; `None` to scan on the calling thread.
+    /// The pool and the shortest row to scan on it, for a position whose forms neighbour-hash
+    /// cannot take (asymmetric halves, a pair over 32 bases, mixed or non-blocking prefixes) or
+    /// whose gate kept the reverse-aware scan; `None` to scan on the calling thread.
     ///
-    /// `lists[i]` is every `j != i` in `[scan_start(count_i / 2 + 1), U)` with
-    /// `matches_paired(key_i, key_j)`, ascending: exactly the nodes the sequential scan tests
-    /// from parent `i`, so with `build_adjacency_graph`'s `!assigned` and count filters each BFS
-    /// step takes the scan's children in the scan's order. Nodes before the scan's start fail
-    /// the count filter anyway, so leaving them out changes nothing. Every list is built whether
-    /// or not its node is dequeued; the scan's `!assigned` short-cut is lost, which the pool
-    /// pays for.
-    ///
-    /// Runs under [`ParallelDiscovery::Auto`] when the scan visits at least [`PAR_MIN_PROBES`]
-    /// pairs ([`scan_pairs_from_index`]), always under `Always`, never under `Never`, and only
-    /// when a pool of two or more threads is attached and builds.
-    fn scan_lists_on_pool(
-        &self,
+    /// The BFS scans each dequeued node's row (`[scan_start(count / 2 + 1), U)`) as it would
+    /// sequentially, with the row's filter split over the pool and collected in index order, so
+    /// rows after the first still skip the nodes earlier rows assigned (see
+    /// `build_adjacency_graph`). Under [`ParallelDiscovery::Auto`] the position must visit at
+    /// least [`PAR_MIN_PROBES`] count-eligible range visits, including assigned nodes
+    /// ([`scan_pairs_from_index`]), and a row must have at least [`PAR_MIN_SCAN_ROW`] unassigned,
+    /// count-eligible nodes. `Always` sends every nonempty eligible row, `Never` none. A pool of
+    /// two or more threads must be attached; it is built on the first pooled row.
+    fn pooled_scan<'a>(
+        &'a self,
         umi_counts: &[(Umi, usize, Option<usize>)],
         count_index: &[(usize, usize)],
-    ) -> Option<Vec<Vec<usize>>> {
-        use rayon::prelude::*;
+    ) -> Option<(&'a AssignerPool, usize)> {
         let n = umi_counts.len();
-        let routes = match self.adjacency.discovery.policy {
-            ParallelDiscovery::Auto => {
-                scan_pairs_from_index(count_index, n) >= u128::from(PAR_MIN_PROBES)
+        let min_row = match self.adjacency.discovery.policy {
+            ParallelDiscovery::Auto
+                if scan_pairs_from_index(count_index, n) >= u128::from(PAR_MIN_PROBES) =>
+            {
+                PAR_MIN_SCAN_ROW
             }
-            ParallelDiscovery::Always => true,
-            ParallelDiscovery::Never => false,
+            ParallelDiscovery::Auto | ParallelDiscovery::Never => return None,
+            ParallelDiscovery::Always => 1,
         };
-        if !routes {
-            return None;
-        }
-        let pool = self.adjacency.discovery.pool.as_ref()?.get()?;
-        // On the calling thread: the probe is per thread.
-        #[cfg(test)]
-        parallel_probe::record();
-        Some(pool.install(|| {
-            (0..n)
-                .into_par_iter()
-                .map(|i| {
-                    let (parent, count, _) = &umi_counts[i];
-                    let from = scan_start(count_index, n, count / 2 + 1);
-                    (from..n)
-                        .filter(|&j| j != i && self.matches_paired(parent, &umi_counts[j].0))
-                        .collect()
-                })
-                .collect()
-        }))
+        let pool = self.adjacency.discovery.pool.as_ref()?;
+        (pool.threads() > 1).then_some((pool, min_row))
+    }
+
+    /// Build the graph from sorted, valid canonical forms of one underlying base length.
+    /// Candidate lists and their shared admission drop here, before strand mapping starts.
+    fn build_adjacency_graph(
+        &self,
+        umi_counts: &[(Umi, usize, Option<usize>)],
+    ) -> (Vec<Node>, Vec<usize>) {
+        // Candidate discovery: neighbour-hash when the forms admit it and the gate picks it,
+        // else the reverse-aware scan. Either gives every BFS step the same children in the
+        // same order, so only speed changes.
+        let count_index = count_index(umi_counts.iter().map(|&(_, count, _)| count));
+        // At zero edits no two canonical forms match: a forward match is the same string, and a
+        // reverse match is the other spelling of the same form, which `count_paired` merged. So
+        // every form is a root and no discovery runs.
+        let neighbours = if self.adjacency.max_mismatches == 0 {
+            Some(PairedNeighbours::Isolated)
+        } else {
+            self.neighbour_hash_lists(umi_counts, &count_index)
+        };
+        let pooled_scan = match neighbours {
+            None => self.pooled_scan(umi_counts, &count_index),
+            Some(_) => None,
+        };
+        self.adjacency.build_adjacency_graph(
+            umi_counts,
+            |lhs, rhs| self.matches_paired(lhs, rhs),
+            neighbours.as_ref(),
+            &count_index,
+            pooled_scan,
+        )
     }
 
     /// Get the prefix for lower-ordered reads in a pair
@@ -3866,6 +4384,23 @@ impl PairedUmiAssigner {
     /// String slice containing the higher prefix
     pub fn higher_read_umi_prefix(&self) -> &str {
         &self.higher_prefix
+    }
+
+    /// The orientation-prefixed key that `group` and `dedup` hand to [`assign`] for a paired
+    /// UMI with halves `first` and `second`: `<lower>:first-<higher>:second` when the read's
+    /// R1 is the genomically earlier read (or it has no mate), else
+    /// `<higher>:first-<lower>:second`. The neighbour-hash path depends on this format (see
+    /// "Neighbour-hash discovery" on the type).
+    ///
+    /// [`assign`]: UmiAssigner::assign
+    #[must_use]
+    pub fn orientation_key(&self, first: &str, second: &str, r1_earlier: bool) -> String {
+        let (a, b) = if r1_earlier {
+            (&self.lower_prefix, &self.higher_prefix)
+        } else {
+            (&self.higher_prefix, &self.lower_prefix)
+        };
+        format!("{a}:{first}-{b}:{second}")
     }
 
     /// Base length of the underlying (prefix-stripped) UMI, or `None` if it is not
@@ -4243,21 +4778,10 @@ impl UmiAssigner for PairedUmiAssigner {
             ));
         }
 
-        // Candidate discovery: neighbour-hash when the forms admit it and the gate picks it,
-        // else the reverse-aware scan. Either gives every BFS step the same children in the
-        // same order, so only speed changes.
-        let count_index = count_index(umi_counts.iter().map(|&(_, count, _)| count));
-        let neighbours = self
-            .neighbour_hash_lists(&umi_counts, &count_index)
-            .or_else(|| self.scan_lists_on_pool(&umi_counts, &count_index));
+        let (nodes, roots) = self.build_adjacency_graph(&umi_counts);
 
-        // Build adjacency graph using the shared helper with our paired matcher
-        let (nodes, roots) = self.adjacency.build_adjacency_graph(
-            &umi_counts,
-            |lhs, rhs| self.matches_paired(lhs, rhs),
-            neighbours.as_deref(),
-            &count_index,
-        );
+        #[cfg(test)]
+        retention_probe::strand_map(self.adjacency.discovery.pool.as_ref());
 
         // Assign IDs with A/B variants - build a map from UMI string to MoleculeId
         // Use owned strings since we need to store reversed UMIs
@@ -4780,13 +5304,7 @@ mod tests {
         seed: u64,
     ) -> Vec<Umi> {
         let bases = [b'A', b'C', b'G', b'T'];
-        let mut state = seed | 1;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut next = xorshift(seed);
         let mols: Vec<(Vec<u8>, Vec<u8>)> = (0..molecules)
             .map(|_| {
                 let mut half =
@@ -4800,9 +5318,12 @@ mod tests {
                 let m = ((next() % molecules as u64) * (next() % molecules as u64)) as usize
                     / molecules;
                 let (l, r) = &mols[m];
-                let (mut first, mut second) =
-                    if next() % 2 == 0 { (l.clone(), r.clone()) } else { (r.clone(), l.clone()) };
-                if next() % 3 == 0 {
+                let (mut first, mut second) = if next().is_multiple_of(2) {
+                    (l.clone(), r.clone())
+                } else {
+                    (r.clone(), l.clone())
+                };
+                if next().is_multiple_of(3) {
                     let pos = (next() % (2 * half_len as u64)) as usize;
                     let half = if pos < half_len { &mut first } else { &mut second };
                     let at = pos % half_len;
@@ -4817,7 +5338,7 @@ mod tests {
                     None => format!("{first}-{second}"),
                     Some(len) => {
                         let (lower, higher) = ("a".repeat(len), "b".repeat(len));
-                        if next() % 2 == 0 {
+                        if next().is_multiple_of(2) {
                             format!("{lower}:{first}-{higher}:{second}")
                         } else {
                             format!("{higher}:{first}-{lower}:{second}")
@@ -4886,6 +5407,16 @@ mod tests {
                 reads_of(&[("a:ACGT-b:TGCA", 10), ("a:TGCA-b:ACGT", 2), ("a:GGGG-b:CCCC", 2)])
             }
             "over_32_bases_takes_scan" => paired_family_pool(17, 30, 200, None, 0xA14),
+            // Two prefix pairs, each blocking on its own (`aa`/`bb` and `cc`/`dd` differ at
+            // both positions): the encodings drop the prefixes, so neighbour-hash would link
+            // `aa:ACGT-bb:TTTT` with `cc:ACGA-dd:TTTT`, which the scan compares with their
+            // prefixes and keeps apart.
+            "different_prefix_pairs_takes_scan" => reads_of(&[
+                ("aa:ACGT-bb:TTTT", 10),
+                ("aa:ACGA-bb:TTTT", 2),
+                ("cc:ACGA-dd:TTTT", 3),
+                ("cc:ACGT-dd:TTTA", 1),
+            ]),
             other => panic!("unknown case {other}"),
         }
     }
@@ -4913,6 +5444,7 @@ mod tests {
     #[case::mixed_prefixed_unprefixed_takes_scan("mixed_prefixed_unprefixed_takes_scan", 1, false)]
     #[case::non_blocking_prefixes_takes_scan("non_blocking_prefixes_takes_scan", 2, false)]
     #[case::over_32_bases_takes_scan("over_32_bases_takes_scan", 1, false)]
+    #[case::different_prefix_pairs_takes_scan("different_prefix_pairs_takes_scan", 1, false)]
     fn test_paired_nh_matches_scan(
         #[case] label: &str,
         #[case] k: u32,
@@ -4927,6 +5459,7 @@ mod tests {
         let pool = threads.map(AssignerPool::new);
         neighbour_hash_probe::take();
         parallel_probe::take();
+        parallel_probe::take_cross();
         let ids = PairedUmiAssigner::new(k)
             .with_neighbour_hash(NeighbourHash::Always)
             .with_parallel_discovery(ParallelDiscovery::Always)
@@ -4937,21 +5470,22 @@ mod tests {
         // A pool neighbour-hash cannot take runs the reverse-aware scan, on the pool when one
         // is attached; either way one discovery runs on the pool exactly when one is attached.
         assert_eq!(parallel_probe::take(), usize::from(pool.is_some()), "parallel discoveries");
+        // Unprefixed neighbour-hash pools also probe the reverse encodings; that pass runs on
+        // the pool exactly when the forward pass does.
+        let cross = expect_nh && pool.is_some() && !umis.iter().any(|u| u.contains(':'));
+        assert_eq!(parallel_probe::take_cross(), usize::from(cross), "pooled cross passes");
         assert_eq!(ids, expected, "neighbour-hash must not change molecule ids");
     }
 
-    /// Under [`ParallelDiscovery::Auto`], the reverse-aware scan's candidate lists are built on
-    /// the attached pool exactly when the scan would visit at least [`PAR_MIN_PROBES`] pairs.
+    /// Under [`ParallelDiscovery::Auto`], the reverse-aware scan runs its rows on the attached
+    /// pool exactly when the scan would visit at least [`PAR_MIN_PROBES`] pairs.
     /// `distinct` singleton forms (every count 1, so every parent scans all `U` nodes) visit
     /// `U^2` pairs: 511 forms fall one row short of `2^18`, 512 reach it. Neighbour-hash is
     /// off so the scan always runs; the ids equal the calling-thread scan's either way.
     #[rstest]
     #[case::below_threshold(511, 0)]
     #[case::at_threshold(512, 1)]
-    fn test_paired_scan_lists_on_pool_auto_threshold(
-        #[case] distinct: usize,
-        #[case] pooled: usize,
-    ) {
+    fn test_paired_pooled_scan_auto_threshold(#[case] distinct: usize, #[case] pooled: usize) {
         // Halves start with `A` and `T`, so no form is another's swapped spelling and every
         // form stays distinct; the other bases spell the form's index in base 4.
         let umis: Vec<Umi> = (0..distinct)
@@ -4977,9 +5511,449 @@ mod tests {
         assert_eq!(ids, expected);
     }
 
-    /// At zero mismatches neighbour-hash finds no edges, forward or reverse, and the scan
-    /// links no two canonical forms either (a reverse match at distance 0 is the same form), so
-    /// [`NeighbourHash::Always`] still equals [`NeighbourHash::Never`].
+    /// Live paired neighbour lists share the run's retention admission: a contender uses
+    /// on-demand lookups with identical ids, and can retain again after the owner is dropped.
+    #[rstest]
+    fn test_paired_retention_is_shared(
+        #[values(1, 2)] k: u32,
+        #[values(false, true)] prefixed: bool,
+    ) {
+        let key_assigner = PairedUmiAssigner::new(k);
+        let umis: Vec<Umi> = ["AAAA", "AAAT", "AATT"]
+            .into_iter()
+            .map(|left| {
+                if prefixed {
+                    key_assigner.orientation_key(left, "CCCC", true)
+                } else {
+                    format!("{left}-CCCC")
+                }
+            })
+            .collect();
+        let counts: Vec<_> = umis.iter().map(|umi| (umi.clone(), 1, Some(8))).collect();
+        let count_index = count_index([1, 1, 1]);
+        let pool = AssignerPool::new(2);
+        let make_assigner = || {
+            PairedUmiAssigner::new(k)
+                .with_neighbour_hash(NeighbourHash::Always)
+                .with_parallel_discovery(ParallelDiscovery::Always)
+                .with_pool(pool.clone())
+        };
+        let owner = make_assigner();
+        let held = owner.neighbour_hash_lists(&counts, &count_index).unwrap();
+        assert!(matches!(held, PairedNeighbours::Lists { .. }));
+        let expected = PairedUmiAssigner::new(k)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .assign(&umis)
+            .unwrap();
+        neighbour_form_probe::take();
+        let contender = make_assigner();
+        let ids = contender.assign(&umis).unwrap();
+        assert_eq!(neighbour_form_probe::take(), (0, 1), "the live owner excludes retention");
+        assert_eq!(ids, expected);
+        drop(held);
+        contender.reset();
+        assert_eq!(contender.assign(&umis).unwrap(), expected);
+        assert_eq!(neighbour_form_probe::take(), (1, 0), "dropping the lists releases admission");
+    }
+
+    /// Paired neighbour-hash gives the scan's ids on every form: on-demand lookup on the calling
+    /// thread (no pool, or a one-thread pool), retained lists on the pool, and the pool's
+    /// fallback to on-demand lookup when the retained entries reach the cap (at the first entry,
+    /// part way through discovery, at the last entry, or never), and the skip straight to
+    /// on-demand lookup when a sample predicts the cap would trip, for a prefixed pool (forward
+    /// lookups only), an unprefixed one (forward and reverse) and a palindrome. `expected` is
+    /// `(lists, probes, pooled discoveries)` from `neighbour_form_probe` and `parallel_probe`:
+    /// a predicted trip runs no pooled discovery and leaves the pool unbuilt, a real one runs it
+    /// and drops it. Every form builds one index over the forward encodings, which the sample,
+    /// both pooled discoveries and the on-demand lookup share.
+    ///
+    /// The pooled discoveries push 159 (`prefixed_k2`), 66 (`unprefixed_symmetric_k1`, a form
+    /// reached forward and by its reverse counting twice) and 6 (`palindrome`) admissible
+    /// entries, so a cap one below that is the last entry's.
+    #[rstest]
+    #[case::prefixed_no_pool("prefixed_k2", 2, None, usize::MAX, false, (0, 1, 0))]
+    #[case::prefixed_one_thread("prefixed_k2", 2, Some(1), usize::MAX, false, (0, 1, 0))]
+    #[case::prefixed_pooled_uncapped("prefixed_k2", 2, Some(4), usize::MAX, false, (1, 0, 1))]
+    #[case::prefixed_pooled_cap_exact("prefixed_k2", 2, Some(4), 159, false, (1, 0, 1))]
+    #[case::prefixed_pooled_cap_last_entry("prefixed_k2", 2, Some(4), 158, false, (0, 1, 1))]
+    #[case::prefixed_pooled_cap_mid("prefixed_k2", 2, Some(4), 80, false, (0, 1, 1))]
+    #[case::prefixed_pooled_cap_zero("prefixed_k2", 2, Some(4), 0, false, (0, 1, 1))]
+    #[case::unprefixed_no_pool("unprefixed_symmetric_k1", 1, None, usize::MAX, false, (0, 1, 0))]
+    #[case::unprefixed_one_thread("unprefixed_symmetric_k1", 1, Some(1), usize::MAX, false, (0, 1, 0))]
+    #[case::unprefixed_pooled_uncapped("unprefixed_symmetric_k1", 1, Some(4), usize::MAX, false, (1, 0, 1))]
+    #[case::unprefixed_pooled_cap_exact("unprefixed_symmetric_k1", 1, Some(4), 66, false, (1, 0, 1))]
+    #[case::unprefixed_pooled_cap_last_entry("unprefixed_symmetric_k1", 1, Some(4), 65, false, (0, 1, 1))]
+    #[case::unprefixed_pooled_cap_mid("unprefixed_symmetric_k1", 1, Some(4), 33, false, (0, 1, 1))]
+    #[case::unprefixed_pooled_cap_zero("unprefixed_symmetric_k1", 1, Some(4), 0, false, (0, 1, 1))]
+    #[case::palindrome_no_pool("palindrome", 1, None, usize::MAX, false, (0, 1, 0))]
+    #[case::palindrome_pooled_uncapped("palindrome", 1, Some(4), usize::MAX, false, (1, 0, 1))]
+    #[case::palindrome_pooled_cap_last_entry("palindrome", 1, Some(4), 5, false, (0, 1, 1))]
+    #[case::palindrome_pooled_cap_zero("palindrome", 1, Some(4), 0, false, (0, 1, 1))]
+    // With the prediction on, a sampled pool whose cap is far below its entries skips the
+    // pooled discovery; one uncapped keeps it, since no bound passes `usize::MAX`.
+    #[case::prefixed_pooled_uncapped_predicted("prefixed_k2", 2, Some(4), usize::MAX, true, (1, 0, 1))]
+    #[case::prefixed_pooled_cap_mid_predicted("prefixed_k2", 2, Some(4), 80, true, (0, 1, 0))]
+    #[case::prefixed_pooled_cap_zero_predicted("prefixed_k2", 2, Some(4), 0, true, (0, 1, 0))]
+    #[case::unprefixed_pooled_cap_mid_predicted("unprefixed_symmetric_k1", 1, Some(4), 33, true, (0, 1, 0))]
+    #[case::unprefixed_pooled_cap_zero_predicted("unprefixed_symmetric_k1", 1, Some(4), 0, true, (0, 1, 0))]
+    #[case::palindrome_pooled_cap_zero_predicted("palindrome", 1, Some(4), 0, true, (0, 1, 0))]
+    fn test_paired_neighbour_forms_match_the_scan(
+        #[case] label: &str,
+        #[case] k: u32,
+        #[case] threads: Option<usize>,
+        #[case] cap: usize,
+        #[case] predict: bool,
+        #[case] expected: (usize, usize, usize),
+    ) {
+        let umis = paired_nh_case(label);
+        let scan = PairedUmiAssigner::new(k)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .assign(&umis)
+            .expect("assign should succeed");
+        neighbour_form_probe::take();
+        parallel_probe::take();
+        index_build_probe::take();
+        let pool = threads.map(AssignerPool::new);
+        let assigner = PairedUmiAssigner::new(k)
+            .with_neighbour_hash(NeighbourHash::Always)
+            .with_parallel_discovery(ParallelDiscovery::Always)
+            .with_retained_neighbour_cap(cap)
+            .with_pool(pool.clone());
+        let assigner = if predict { assigner } else { assigner.without_retained_prediction() };
+        let ids = assigner.assign(&umis).expect("assign should succeed");
+        let (lists, probes) = neighbour_form_probe::take();
+        assert_eq!((lists, probes, parallel_probe::take()), expected, "(lists, probes, pooled)");
+        assert_eq!(
+            index_build_probe::take(),
+            1,
+            "the sample, the forward and cross discoveries and the lookup share one index"
+        );
+        assert_eq!(
+            pool.is_some_and(|pool| pool.is_built()),
+            expected.2 > 0,
+            "the pool is built only when a pooled discovery runs"
+        );
+        let molecules: HashSet<_> = ids.iter().map(MoleculeId::id).collect();
+        let distinct: HashSet<_> = umis.iter().collect();
+        assert!(molecules.len() < distinct.len(), "molecules span several distinct UMIs");
+        assert_eq!(ids, scan, "every form must give the scan's ids");
+    }
+
+    /// The graph walk is the last consumer of retained candidates. Release its lists and
+    /// admission before allocating the strand map, without changing either strand's IDs.
+    #[rstest]
+    #[case::one_edit(1)]
+    #[case::two_edits(2)]
+    fn test_paired_releases_retention_before_strand_mapping(
+        #[case] edits: u32,
+        #[values(2, 4)] threads: usize,
+    ) {
+        let umis = ["AAAA-CCCC", "AAAT-CCCC", "CCCC-AAAA", "CCCC-AAAT"].map(String::from);
+        let pool = AssignerPool::new(threads);
+        let assigner = PairedUmiAssigner::new(edits)
+            .with_neighbour_hash(NeighbourHash::Always)
+            .with_parallel_discovery(ParallelDiscovery::Always)
+            .with_pool(pool);
+        neighbour_form_probe::take();
+        retention_probe::take_strand_map();
+        let ids = assigner.assign(&umis).unwrap();
+        assert_eq!(neighbour_form_probe::take(), (1, 0), "discovery must retain lists");
+        assert_eq!(
+            retention_probe::take_strand_map(),
+            Some(true),
+            "another position can retain before strand mapping starts"
+        );
+        assert_eq!(
+            ids,
+            [
+                MoleculeId::PairedA(0),
+                MoleculeId::PairedA(0),
+                MoleculeId::PairedB(0),
+                MoleculeId::PairedB(0),
+            ]
+        );
+    }
+
+    /// The reverse-aware scan run row by row on the pool gives the calling-thread scan's ids, on
+    /// a prefixed pool, an unprefixed one and a palindrome. Each BFS row's filter is split over
+    /// the pool, so rows still skip the nodes earlier rows assigned. A pool whose build fails
+    /// scans on the calling thread.
+    #[rstest]
+    #[case::prefixed_k1("prefixed_k1", 1, false, 1)]
+    #[case::prefixed_k2("prefixed_k2", 2, false, 1)]
+    #[case::unprefixed_k1("unprefixed_symmetric_k1", 1, false, 1)]
+    #[case::palindrome_k1("palindrome", 1, false, 1)]
+    #[case::failed_build("unprefixed_symmetric_k1", 1, true, 0)]
+    fn test_paired_pooled_scan_matches_the_serial_scan(
+        #[case] label: &str,
+        #[case] k: u32,
+        #[case] failing: bool,
+        #[case] pooled: usize,
+    ) {
+        let umis = paired_nh_case(label);
+        let scan = PairedUmiAssigner::new(k)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .assign(&umis)
+            .expect("assign should succeed");
+        parallel_probe::take();
+        let pool = if failing { AssignerPool::failing(4) } else { AssignerPool::new(4) };
+        let ids = PairedUmiAssigner::new(k)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .with_parallel_discovery(ParallelDiscovery::Always)
+            .with_pool(pool)
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(parallel_probe::take(), pooled, "pooled scans");
+        let molecules: HashSet<_> = ids.iter().map(MoleculeId::id).collect();
+        let distinct: HashSet<_> = umis.iter().collect();
+        assert!(molecules.len() < distinct.len(), "molecules span several distinct UMIs");
+        assert_eq!(ids, scan, "the pooled scan must give the calling-thread scan's ids");
+    }
+
+    /// Every node in the range is checked for eligibility once in total, across preflight and
+    /// workers. Already-checked candidates must not be rechecked after successful dispatch.
+    #[rstest]
+    #[case::sparse(&[(1, 2), (5, 6), (7, 8)], 4, false, 0..8, &[], &[1, 7], (8, 8, false, 0))]
+    #[case::no_eligible(&[], 4, false, 0..8, &[], &[], (8, 8, false, 0))]
+    #[case::below_range_floor(&[(1, 2), (5, 6), (7, 8)], 9, false, 0..8, &[], &[1, 7], (8, 8, false, 0))]
+    #[case::floor_early_exit(&[(0, 3), (5, 6), (7, 8)], 2, false, 0..8, &[], &[0, 1, 2, 7], (8, 2, true, 1))]
+    #[case::failed_pool(&[(0, 3), (5, 6), (7, 8)], 2, true, 0..8, &[], &[0, 1, 2, 7], (8, 8, true, 0))]
+    #[case::assigned_prefix_ends_at_floor(&[(510, 512)], 2, false, 0..512, &[], &[511], (512, 512, true, 1))]
+    #[case::assigned_prefix_and_suffix(&[(63, 68)], 1, false, 0..68, &[], &[63, 65], (68, 64, true, 1))]
+    #[case::nonzero_bounded_range(&[(0, 3), (4, 10)], 1, false, 3..8, &[4], &[7], (5, 3, true, 1))]
+    #[case::count_ineligible_suffix(&[(0, 8)], 1, false, 0..8, &[1, 7], &[0, 2], (8, 1, true, 1))]
+    #[case::floor_256(&[(256, 514)], 256, false, 0..514, &[], &[511, 513], (514, 512, true, 1))]
+    #[case::zero_floor(&[(0, 8)], 0, false, 3..8, &[], &[7], (5, 0, true, 1))]
+    #[case::zero_floor_empty_range(&[], 0, false, 3..3, &[], &[], (0, 0, true, 1))]
+    fn test_scan_row_reuses_preflight(
+        #[case] unassigned: &[(usize, usize)],
+        #[case] floor: usize,
+        #[case] failing: bool,
+        #[case] range: std::ops::Range<usize>,
+        #[case] too_heavy: &[usize],
+        #[case] expected: &[usize],
+        #[case] observations: (usize, usize, bool, usize),
+    ) {
+        let nodes: Vec<_> = (0..1_024)
+            .map(|i| Node {
+                count: if too_heavy.contains(&i) { 2 } else { 1 },
+                children: Vec::new(),
+                assigned: !unassigned.iter().any(|&(start, end)| (start..end).contains(&i)),
+            })
+            .collect();
+        let counts: Vec<_> = (0..1_024).map(|i| (i.to_string(), nodes[i].count, None)).collect();
+        let pool = if failing { AssignerPool::failing(2) } else { AssignerPool::new(2) };
+        scan_visit_probe::start();
+        parallel_probe::take_rows();
+        let found = scan_row(
+            &nodes,
+            &counts,
+            range.start,
+            range.end,
+            1,
+            |child| matches!(child, "0" | "1" | "2" | "7" | "63" | "65" | "511" | "513"),
+            Some((&pool, floor)),
+        );
+        assert_eq!(found, expected, "matches stay in ascending candidate order");
+        let (total, caller) = scan_visit_probe::take();
+        assert_eq!(
+            (total, caller, pool.is_built(), parallel_probe::take_rows()),
+            observations,
+            "(total eligibility visits, caller visits, pool built, pooled rows)"
+        );
+    }
+
+    /// Under [`ParallelDiscovery::Auto`], a position past [`PAR_MIN_PROBES`] pools only rows of
+    /// at least [`PAR_MIN_SCAN_ROW`] (256) nodes. 1,000 forms seen 10 times scan the singletons
+    /// (count at most 10 / 2 + 1 = 6), and each singleton scans the singletons too, so every
+    /// row's range is the `singletons` nodes: 1,255 * 255 = 320,025 pairs at 255, past `2^18`,
+    /// with rows of 255 (none pooled) or of 256 (the heavy forms' rows pooled).
+    #[rstest]
+    #[case::rows_below_floor(255, 0)]
+    #[case::rows_at_floor(256, 1)]
+    fn test_paired_pooled_scan_row_floor(#[case] singletons: usize, #[case] pooled: usize) {
+        let form = |i: usize| {
+            let digits: String =
+                (0..10).map(|d| ['A', 'C', 'G', 'T'][(i >> (2 * d)) & 3]).collect();
+            format!("A{}-T{}", &digits[..5], &digits[5..])
+        };
+        let umis: Vec<Umi> = (0..1_000)
+            .flat_map(|i| std::iter::repeat_n(form(i), 10))
+            .chain((1_000..1_000 + singletons).map(form))
+            .collect();
+        let counts: Vec<usize> =
+            std::iter::repeat_n(10, 1_000).chain(std::iter::repeat_n(1, singletons)).collect();
+        assert!(scan_pairs(&counts) >= u128::from(PAR_MIN_PROBES), "past the position floor");
+        let expected = PairedUmiAssigner::new(1)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .assign(&umis)
+            .expect("assign should succeed");
+        parallel_probe::take();
+        let ids = PairedUmiAssigner::new(1)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .with_parallel_discovery(ParallelDiscovery::Auto)
+            .with_pool(AssignerPool::new(2))
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(parallel_probe::take(), pooled, "pooled scans");
+        assert_eq!(ids, expected);
+    }
+
+    /// Only unassigned, count-eligible nodes count toward the scan's dispatch floor. The
+    /// first root captures 255 of 256 singletons; the last remains unmatched, keeping the
+    /// suffix wide while later heavy roots have just one eligible comparison each.
+    #[rstest]
+    #[case::all_captured(false, 256)]
+    #[case::one_remaining(true, 255)]
+    fn test_paired_pooled_scan_uses_eligible_unassigned_count(
+        #[case] leave_one: bool,
+        #[case] captured: usize,
+    ) {
+        let heavy = |i: usize| {
+            let digits: String =
+                (0..10).map(|d| ['A', 'C', 'G', 'T'][(i >> (2 * d)) & 3]).collect();
+            format!("CCCCCCCCCCCC{}-GGGGGGGGGGGG{}", &digits[..5], &digits[5..])
+        };
+        let root = heavy(0);
+        let mut singletons = Vec::new();
+        // Mutate only fixed flank bases, never the heavy forms' variable bases.
+        for first in 0..12 {
+            for second in first + 1..12 {
+                for a in ['A', 'G', 'T'] {
+                    for b in ['A', 'G', 'T'] {
+                        let mut form = root.as_bytes().to_vec();
+                        form[first] = a as u8;
+                        form[second] = b as u8;
+                        singletons.push(String::from_utf8(form).unwrap());
+                    }
+                }
+            }
+        }
+        singletons.truncate(256);
+        if leave_one {
+            singletons[255] = format!("{}-{}", "T".repeat(17), "T".repeat(17));
+        }
+        let umis: Vec<Umi> =
+            (0..1_000).flat_map(|i| std::iter::repeat_n(heavy(i), 10)).chain(singletons).collect();
+        let expected = PairedUmiAssigner::new(2)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .assign(&umis)
+            .unwrap();
+        parallel_probe::take_rows();
+        let ids = PairedUmiAssigner::new(2)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .with_pool(AssignerPool::new(2))
+            .assign(&umis)
+            .unwrap();
+        assert_eq!(parallel_probe::take_rows(), 1, "only the first root has 256 candidates");
+        assert_eq!(ids, expected);
+        assert!(ids[10_000..10_000 + captured].iter().all(|id| *id == ids[0]));
+        if leave_one {
+            assert_ne!(ids[10_255], ids[0]);
+        }
+    }
+
+    /// A scan row whose count-eligible range is already assigned is skipped, not sent to the
+    /// pool. 1,000 forms seen 10 times sort before 12 singletons, each within one mismatch of
+    /// the first heavy form, so that root's row takes them all. Every later row (the heavy
+    /// forms', and the singletons', which scan the singletons too) has only assigned nodes to
+    /// test. Without the suffix skip, preflight still rejects those rows for pooling but
+    /// repeatedly walks the assigned singletons. Carrying the lowered endpoint also avoids
+    /// rereading that tail: one initial unassigned-node check plus the 12 assigned tail reads.
+    #[test]
+    fn test_paired_pooled_scan_skips_assigned_rows() {
+        let heavy = |i: usize| {
+            let digits: String =
+                (0..10).map(|d| ['A', 'C', 'G', 'T'][(i >> (2 * d)) & 3]).collect();
+            format!("CC{}-GG{}", &digits[..5], &digits[5..])
+        };
+        // One mismatch from `heavy(0)` = `CCAAAAA-GGAAAAA` at one of its four flank bases
+        // (`CC`, `GG`), which no heavy form varies, so none is a heavy form: 12 singletons.
+        let root = heavy(0);
+        let mut singletons = Vec::new();
+        for p in [0, 1, 8, 9] {
+            for b in ['A', 'C', 'G', 'T'] {
+                let mut form: Vec<char> = root.chars().collect();
+                if form[p] == b {
+                    continue;
+                }
+                form[p] = b;
+                singletons.push(form.into_iter().collect::<String>());
+            }
+        }
+        assert_eq!(singletons.len(), 12);
+        let umis: Vec<Umi> = (0..1_000)
+            .flat_map(|i| std::iter::repeat_n(heavy(i), 10))
+            .chain(singletons.iter().cloned())
+            .collect();
+        let expected = PairedUmiAssigner::new(1)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .assign(&umis)
+            .expect("assign should succeed");
+        parallel_probe::take();
+        parallel_probe::take_rows();
+        scan_visit_probe::start();
+        let ids = PairedUmiAssigner::new(1)
+            .with_neighbour_hash(NeighbourHash::Never)
+            .with_parallel_discovery(ParallelDiscovery::Always)
+            .with_pool(AssignerPool::new(2))
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(
+            scan_visit_probe::tail_reads(),
+            13,
+            "one initial check and 12 assigned tail reads"
+        );
+        assert_eq!(scan_visit_probe::take().0, 12, "assigned suffixes are not scanned again");
+        assert_eq!(parallel_probe::take(), 1, "the root's row is pooled");
+        assert_eq!(parallel_probe::take_rows(), 1, "only the root's row has a node to test");
+        assert_eq!(ids, expected);
+        let root_id = ids[0];
+        assert!(ids[10_000..].iter().all(|id| *id == root_id), "the root takes every singleton");
+    }
+
+    /// At zero edits no discovery runs, pooled or not, whatever the size: every canonical form
+    /// is its own molecule. 512 singleton forms reach [`PAR_MIN_PROBES`] scanned pairs, which
+    /// would send a scan to the pool.
+    #[rstest]
+    #[case::auto(ParallelDiscovery::Auto)]
+    #[case::always(ParallelDiscovery::Always)]
+    fn test_paired_zero_edits_skips_discovery(#[case] policy: ParallelDiscovery) {
+        let umis: Vec<Umi> = (0..512)
+            .map(|i: usize| {
+                let digits: String =
+                    (0..10).map(|d| ['A', 'C', 'G', 'T'][(i >> (2 * d)) & 3]).collect();
+                format!("A{}-T{}", &digits[..5], &digits[5..])
+            })
+            .collect();
+        scan_visit_probe::start();
+        let sequential = PairedUmiAssigner::new(0)
+            .with_parallel_discovery(policy)
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(scan_visit_probe::take().0, 0, "candidate visits without a pool");
+        parallel_probe::take();
+        neighbour_hash_probe::take();
+        scan_visit_probe::start();
+        let pool = AssignerPool::new(4);
+        let ids = PairedUmiAssigner::new(0)
+            .with_parallel_discovery(policy)
+            .with_pool(pool.clone())
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(parallel_probe::take(), 0, "pooled discoveries");
+        assert_eq!(neighbour_hash_probe::take(), 0, "neighbour-hash discoveries");
+        assert_eq!(scan_visit_probe::take().0, 0, "candidate visits");
+        assert!(!pool.is_built(), "the pool is never built");
+        let molecules: HashSet<_> = ids.iter().map(MoleculeId::id).collect();
+        assert_eq!(molecules.len(), umis.len(), "every form is its own molecule");
+        assert_eq!(ids, sequential, "the pool must not change the ids");
+    }
+
+    /// At zero mismatches no two canonical forms are linked (a reverse match at distance 0 is
+    /// the same form), so discovery is skipped under every policy and
+    /// [`NeighbourHash::Always`] equals [`NeighbourHash::Never`]; each distinct form is its own
+    /// molecule.
     #[rstest]
     #[case::prefixed("prefixed_k1")]
     #[case::unprefixed("unprefixed_symmetric_k1")]
@@ -4992,14 +5966,21 @@ mod tests {
                 .assign(&umis)
                 .expect("assign should succeed")
         };
-        assert_eq!(assign(NeighbourHash::Always), assign(NeighbourHash::Never));
+        let ids = assign(NeighbourHash::Never);
+        assert_eq!(assign(NeighbourHash::Always), ids);
+        let molecules: HashSet<_> = ids.iter().map(MoleculeId::id).collect();
+        let forms: HashSet<_> = umis
+            .iter()
+            .map(|umi| PairedUmiAssigner::canonicalize_paired(umi).expect("paired"))
+            .collect();
+        assert_eq!(molecules.len(), forms.len(), "one molecule per canonical form");
     }
 
     /// The paired strategy's neighbour-hash gate under `Auto`, hand computed from
     /// `N = neighbour_count(L, k)` (not through the gate): `5 * passes * N * U < pairs`
     /// ([`ADJ_NH_PAIR_COST`]), with `passes` 2 when the reverse encodings are probed (the
-    /// unprefixed pool) and 1 otherwise, then the density guard unless `passes * N * U` fits the
-    /// retained cap ([`NH_MAX_RETAINED_NEIGHBOURS`]). k=1 uses the same pair term
+    /// unprefixed pool) and 1 otherwise, with no density guard and no retained-cap condition.
+    /// k=1 uses the same pair term
     /// (the paired scan never yields to an index). Zero pairs, zero mismatches and an explicit
     /// [`IndexThreshold::Always`] or [`IndexThreshold::Never`] never take it; `Always` and
     /// `Never` force it.
@@ -5047,43 +6028,46 @@ mod tests {
         IndexThreshold::MinUmis(100),
         true
     )]
-    // L8 k=2 (N = 276): the density guard rejects every size here, but probes within the
-    // retained cap (2^24 = 16,777,216) bypass it. 60,787 forms probe 16,777,212, 60,788 probe
-    // 16,777,488; with the reverse pass (552 per form), 30,393 probe 16,776,936 and 30,394
-    // probe 16,777,488.
-    #[case::l8_k2_dense_within_cap(
+    // Dense short forms, where edit's and adjacency's density guard would refuse at any size:
+    // only the pair term decides, past the retained cap (2^24) too. L8 k=2 (N = 276) at
+    // 65,536 forms, the whole 8-base space: 5 * 276 * 65,536 = 90,439,680 against the scan's
+    // 65,536^2 = 4,294,967,296 pairs.
+    #[case::l8_k2_dense_past_cap(
         2,
-        60_787,
+        65_536,
         8,
         false,
-        u128::MAX,
+        4_294_967_296,
         IndexThreshold::MinUmis(100),
         true
     )]
-    #[case::l8_k2_density_guard(
+    #[case::l8_k2_dense_at_bound(
         2,
-        60_788,
+        65_536,
         8,
         false,
-        u128::MAX,
+        90_439_680,
         IndexThreshold::MinUmis(100),
         false
     )]
-    #[case::l8_k2_dense_reverse_within_cap(
+    // With the reverse pass: 180,879,360.
+    #[case::l8_k2_dense_reverse_past_cap(
         2,
-        30_393,
+        65_536,
         8,
         true,
-        u128::MAX,
+        4_294_967_296,
         IndexThreshold::MinUmis(100),
         true
     )]
-    #[case::l8_k2_density_guard_reverse(
-        2,
-        30_394,
+    // L8 k=3 (N = 1,788, `N^2 >= 3 * 4^8`): 5 * 1,788 * 65,536 = 585,891,840.
+    #[case::l8_k3_dense(3, 65_536, 8, false, 4_294_967_296, IndexThreshold::MinUmis(100), true)]
+    #[case::l8_k3_dense_at_bound(
+        3,
+        65_536,
         8,
-        true,
-        u128::MAX,
+        false,
+        585_891_840,
         IndexThreshold::MinUmis(100),
         false
     )]
@@ -5974,6 +6958,22 @@ mod tests {
             }
         }
 
+        /// `orientation_key` prefixes the halves by which read is genomically earlier.
+        #[rstest]
+        #[case::r1_earlier_k1(1, true, "aa:ACG-bb:TTA")]
+        #[case::r2_earlier_k1(1, false, "bb:ACG-aa:TTA")]
+        #[case::r1_earlier_k0(0, true, "a:ACG-b:TTA")]
+        fn test_paired_orientation_key(
+            #[case] k: u32,
+            #[case] r1_earlier: bool,
+            #[case] expected: &str,
+        ) {
+            assert_eq!(
+                PairedUmiAssigner::new(k).orientation_key("ACG", "TTA", r1_earlier),
+                expected
+            );
+        }
+
         /// `reset()` returns a reused pooled assigner to its initial numbering: the chain
         /// group/dedup loops reuse one assigner across position groups and rely on each group
         /// emitting local ids `0..k`.
@@ -6803,17 +7803,23 @@ mod tests {
         out
     }
 
-    /// Deterministic UMIs with a controllable number of distinct sequences, so a
-    /// test can land in a chosen regime.
-    fn umis_with_distinct(target_distinct: usize, umi_len: usize, seed: u64) -> Vec<Umi> {
-        let bases = [b'A', b'C', b'G', b'T'];
+    /// A xorshift64 generator seeded with `seed | 1` (xorshift never leaves zero), for
+    /// deterministic test pools.
+    fn xorshift(seed: u64) -> impl FnMut() -> u64 {
         let mut state = seed | 1;
-        let mut next = || {
+        move || {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
             state
-        };
+        }
+    }
+
+    /// Deterministic UMIs with a controllable number of distinct sequences, so a
+    /// test can land in a chosen regime.
+    fn umis_with_distinct(target_distinct: usize, umi_len: usize, seed: u64) -> Vec<Umi> {
+        let bases = [b'A', b'C', b'G', b'T'];
+        let mut next = xorshift(seed);
         let mut out: Vec<Umi> = Vec::new();
         let mut generated = std::collections::HashSet::new();
         while generated.len() < target_distinct {
@@ -7381,7 +8387,7 @@ mod tests {
             )
             .with_neighbour_hash(policy)
             .with_pool(pool)
-            .uses_neighbour_hash(distinct, len, 0),
+            .uses_neighbour_hash(distinct, len, 0, || true),
             crate::assigner::Strategy::Identity | crate::assigner::Strategy::Paired => {
                 unreachable!("edit and adjacency")
             }
@@ -7568,13 +8574,7 @@ mod tests {
     /// Each distinct string of `umis` repeated a geometric number of times (1 to 11, halving
     /// in frequency per step), so the adjacency count gate both admits and rejects edges.
     fn with_geometric_counts(umis: &[Umi], seed: u64) -> Vec<Umi> {
-        let mut state = seed | 1;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut next = xorshift(seed);
         let mut first_seen = HashSet::new();
         let mut out = Vec::new();
         for umi in umis {
@@ -8022,7 +9022,7 @@ mod tests {
                             .with_parallel_discovery(ParallelDiscovery::Always)
                             .with_pool(pool);
                         assert_ne!(discovery_panic, Some(i), "injected discovery panic");
-                        let neighbours = assigner.neighbours(counts);
+                        let neighbours = assigner.neighbours(counts, None, None);
                         completed.fetch_add(1, Ordering::Relaxed);
                         neighbours
                     }
@@ -8241,6 +9241,57 @@ mod tests {
         assert_eq!(indices, expected_indices);
     }
 
+    /// A one-edit pooled override must predict retention before building the pool. If it
+    /// cannot retain, or the pool fails, the sequential cost gate's N-gram route stays active.
+    /// A sample that keeps discovery shares its index with the retained-list discovery.
+    #[rstest]
+    #[case::over_cap(0, false, false, NeighbourHash::Auto, (false, 0, 1), 1)]
+    #[case::sampled_below_cap(10_000, false, false, NeighbourHash::Auto, (true, 1, 0), 1)]
+    #[case::pool_failure(10_000, true, false, NeighbourHash::Auto, (true, 0, 1), 1)]
+    #[case::busy_admission(10_000, false, true, NeighbourHash::Auto, (false, 0, 1), 1)]
+    #[case::bound_below_cap(usize::MAX, false, false, NeighbourHash::Auto, (true, 1, 0), 0)]
+    #[case::ordinary_sampled_below_cap(10_000, false, false, NeighbourHash::Always, (true, 1, 0), 1)]
+    #[case::ordinary_over_cap(0, false, false, NeighbourHash::Always, (false, 0, 0), 1)]
+    fn test_adjacency_pooled_override_checks_retention_first(
+        #[case] cap: usize,
+        #[case] failing: bool,
+        #[case] busy: bool,
+        #[case] neighbour_hash: NeighbourHash,
+        #[case] expected: (bool, usize, usize),
+        #[case] samples: usize,
+    ) {
+        let umis: Vec<Umi> = (0..256_usize)
+            .flat_map(|i| {
+                let digits: String =
+                    (0..4).map(|d| ['A', 'C', 'G', 'T'][(i >> (2 * d)) & 3]).collect();
+                std::iter::repeat_n(format!("{digits}{}", "A".repeat(20)), 2)
+            })
+            .collect();
+        let pool = if failing { AssignerPool::failing(2) } else { AssignerPool::new(2) };
+        let _held = busy.then(|| pool.try_retain_neighbours().unwrap());
+        let assigner = AdjacencyUmiAssigner::new(1, DEFAULT_INDEX_THRESHOLD)
+            .with_neighbour_hash(neighbour_hash)
+            .with_parallel_discovery(ParallelDiscovery::Always)
+            .with_retained_neighbour_cap(cap)
+            .with_pool(pool.clone());
+        parallel_probe::take();
+        index_probe::take();
+        index_build_probe::take();
+        retention_probe::take_samples();
+        let ids = assigner.assign(&umis).unwrap();
+        assert_eq!(retention_probe::take_samples(), samples, "sample each position at most once");
+        assert_eq!(
+            (pool.is_built(), parallel_probe::take(), index_probe::take()),
+            expected,
+            "(pool attempted, pooled discovery, N-gram index)"
+        );
+        assert_eq!(index_build_probe::take(), 1, "prediction and discovery reuse the index");
+        assert!(ids.iter().all(|id| *id == MoleculeId::Single(0)));
+        if !busy {
+            assert!(pool.try_retain_neighbours().is_some(), "return admission after every route");
+        }
+    }
+
     /// Adjacency neighbour-hash gives the scan's ids on every form: on-demand lookup on the
     /// calling thread (no pool, or a one-thread pool), retained lists on the pool, the pool's
     /// fallback to on-demand lookup when the retained entries reach the cap (at the first
@@ -8329,7 +9380,7 @@ mod tests {
                 let assigner = AdjacencyUmiAssigner::new(2, DEFAULT_INDEX_THRESHOLD)
                     .with_parallel_discovery(ParallelDiscovery::Always)
                     .with_pool(pool);
-                assigner.neighbours(counts)
+                assigner.neighbours(counts, None, None)
             }
         }));
         let retained = neighbours
@@ -8341,7 +9392,10 @@ mod tests {
         let assigner = AdjacencyUmiAssigner::new(2, DEFAULT_INDEX_THRESHOLD)
             .with_parallel_discovery(ParallelDiscovery::Always)
             .with_pool(pool);
-        assert!(matches!(assigner.neighbours(&counts), AdjacencyNeighbours::Lists { .. }));
+        assert!(matches!(
+            assigner.neighbours(&counts, None, None),
+            AdjacencyNeighbours::Lists { .. }
+        ));
     }
 
     /// A competing position uses complete on-demand candidates, and a discarded discovery
@@ -8362,7 +9416,7 @@ mod tests {
             .with_retained_neighbour_cap(cap)
             .without_retained_prediction()
             .with_pool(pool.clone());
-        let neighbours = holder.neighbours(&counts);
+        let neighbours = holder.neighbours(&counts, None, None);
         assert_eq!(matches!(neighbours, AdjacencyNeighbours::Lists { .. }), holds_retention);
         neighbour_form_probe::take();
         let umis: Vec<_> = ["AAAA", "AAAC", "AACC", "GGGG"].map(String::from).into();
@@ -8377,7 +9431,10 @@ mod tests {
         let assigner = AdjacencyUmiAssigner::new(2, DEFAULT_INDEX_THRESHOLD)
             .with_parallel_discovery(ParallelDiscovery::Always)
             .with_pool(pool);
-        assert!(matches!(assigner.neighbours(&counts), AdjacencyNeighbours::Lists { .. }));
+        assert!(matches!(
+            assigner.neighbours(&counts, None, None),
+            AdjacencyNeighbours::Lists { .. }
+        ));
     }
 
     /// A pool whose build fails falls back to sequential discovery: same ids, no parallel run.
@@ -8458,14 +9515,17 @@ mod tests {
                 .with_neighbour_hash(policy)
         };
         assert_eq!(
-            assigner(NeighbourHash::Auto).uses_neighbour_hash(distinct, len, pairs),
+            assigner(NeighbourHash::Auto).uses_neighbour_hash(distinct, len, pairs, || true),
             expected
         );
         assert!(
-            assigner(NeighbourHash::Always).uses_neighbour_hash(distinct, len, pairs),
+            assigner(NeighbourHash::Always).uses_neighbour_hash(distinct, len, pairs, || true),
             "Always"
         );
-        assert!(!assigner(NeighbourHash::Never).uses_neighbour_hash(distinct, len, pairs), "Never");
+        assert!(
+            !assigner(NeighbourHash::Never).uses_neighbour_hash(distinct, len, pairs, || true),
+            "Never"
+        );
     }
 
     /// The reads per distinct upper-cased UMI of `bucket` in `umis`, sorted descending: the
@@ -9284,13 +10344,7 @@ mod tests {
         // relation has real edges rather than being all-singletons.
         let mut umis: Vec<Umi> = Vec::new();
         let bases = [b'A', b'C', b'G', b'T'];
-        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
-        let mut rnd = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
+        let mut rnd = xorshift(0x2545_F491_4F6C_DD1D);
         for _ in 0..1000 {
             let umi: String =
                 (0..10).map(|_| bases[(rnd() % 4) as usize] as char).collect::<String>();
@@ -11108,7 +12162,7 @@ mod tests {
     /// `Strategy::can_use_index` is what turns `--index-threshold always` into a
     /// command-line error, so it must name exactly the combinations that have an
     /// index code path. Identity has none; edit's and adjacency's are gated on one
-    /// mismatch; paired's is not gated on the edit distance at all.
+    /// mismatch; paired's never runs, because its constructors decline the dash.
     #[rstest]
     #[case::identity(crate::assigner::Strategy::Identity, 0, false)]
     #[case::edit_zero_edits(crate::assigner::Strategy::Edit, 0, false)]
@@ -11117,8 +12171,8 @@ mod tests {
     #[case::adjacency_zero_edits(crate::assigner::Strategy::Adjacency, 0, false)]
     #[case::adjacency_one_edit(crate::assigner::Strategy::Adjacency, 1, true)]
     #[case::adjacency_two_edits(crate::assigner::Strategy::Adjacency, 2, false)]
-    #[case::paired_one_edit(crate::assigner::Strategy::Paired, 1, true)]
-    #[case::paired_two_edits(crate::assigner::Strategy::Paired, 2, true)]
+    #[case::paired_one_edit(crate::assigner::Strategy::Paired, 1, false)]
+    #[case::paired_two_edits(crate::assigner::Strategy::Paired, 2, false)]
     fn test_strategy_can_use_index(
         #[case] strategy: crate::assigner::Strategy,
         #[case] edits: u32,

@@ -2,7 +2,7 @@
 
 ## Overview
 
-`fgumi group` assigns reads that appear to come from the same original molecule to the same group by writing a shared Molecular Identifier (`MI`) tag. Grouping relies on template-coordinate sort order.
+`fgumi group` assigns reads that appear to come from the same original molecule to the same group by writing a shared Molecular Identifier (`MI`) tag. Grouping mapped templates by position relies on template-coordinate sort order; `--allow-unmapped` also accepts query-grouped input for unmapped workflows.
 
 This page describes:
 1. How reads and templates are filtered before grouping
@@ -47,7 +47,10 @@ fgumi group \
   --allow-unmapped
 ```
 
-`--allow-unmapped` only controls which reads are kept; it does not choose the UMI assigner.
+`--allow-unmapped` includes fully unmapped templates and also accepts query-grouped input
+(`SO:queryname` or `GO:query`); it does not choose the UMI assigner. Query-grouped input may
+contain mapped templates, but query grouping alone can split their families; use
+template-coordinate order to group them by position.
 Earlier releases also used it (like `--parallel-group-min-templates`) at `--threads` greater than 1
 to select a parallel UMI assigner, latterly only for `--strategy paired`. Every strategy now gives
 identical output at every `--threads` value, so the MI numbering of a multi-threaded run with
@@ -181,20 +184,21 @@ large position groups may indicate high on-target duplication or UMI exhaustion.
 
 ## Template-Coordinate Sort Order
 
-`fgumi group` requires its input to be template-coordinate sorted. The header must advertise
-`SO:unsorted`, `GO:query`, and `SS:template-coordinate`; without `SS:template-coordinate` the
-input is treated as queryname-grouped (e.g. FASTQ-order output from `fgumi extract`) and
-rejected with an actionable error pointing back here. `fgumi group` does **not** sort
-internally — pre-sort with:
+By default, `fgumi group` requires template-coordinate sorted input: the header must advertise
+`SO:unsorted`, `GO:query`, and `SS:template-coordinate`. With `--allow-unmapped`, query-grouped
+input (`SO:queryname` or `GO:query`, including output from `fgumi extract`) is also accepted.
+Mapped templates are accepted in that input too, but query grouping alone can split their
+families. `fgumi group` does **not** sort internally; to group mapped templates by position,
+pre-sort with:
 
 ```bash
 fgumi sort --order template-coordinate --input aligned.bam --output sorted.bam
 ```
 
 The streaming grouper relies on records that share a position key being consecutive in the
-input, which is what template-coordinate sort guarantees. Any other ordering (queryname,
-coordinate, FASTQ-order) would split each true molecule across many small groups and assign
-distinct `MI` values to reads that should share one.
+input, which is what template-coordinate sort guarantees. Other orderings (queryname,
+coordinate, FASTQ-order) can split mapped molecules across small groups and assign distinct
+`MI` values to reads that should share one.
 
 For single-cell data, the `CB` cell barcode tag is automatically incorporated in the sort key,
 keeping templates from different cells at the same locus separate:

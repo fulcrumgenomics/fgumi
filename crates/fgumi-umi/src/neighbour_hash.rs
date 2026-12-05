@@ -144,12 +144,19 @@ impl NeighbourIndex {
     /// each index appears once, because distinct sequences map to distinct indices.
     pub(crate) fn neighbours_of(&self, umi: &BitEnc, out: &mut Vec<usize>) {
         out.clear();
+        self.push_neighbours_of(umi, out);
+        out.sort_unstable();
+    }
+
+    /// Append to `out` the indices of every indexed UMI within `1..=max_mismatches` of `umi`, in
+    /// enumeration order (not sorted). `umi` need not be indexed, but must have the indexed
+    /// UMIs' length.
+    pub(crate) fn push_neighbours_of(&self, umi: &BitEnc, out: &mut Vec<usize>) {
         for_each_neighbour(umi, self.max_mismatches, |nb| {
             if let Some(&j) = self.index.get(&nb) {
                 out.push(j);
             }
         });
-        out.sort_unstable();
     }
 
     /// [`discover_edges_chunked`] over `umis`, the UMIs this index was built from, reusing the
@@ -162,6 +169,27 @@ impl NeighbourIndex {
     ) -> impl Iterator<Item = (usize, usize)> + 'a {
         debug_assert_eq!(self.index.len(), umis.len(), "the index must be over `umis`");
         chunked_edges(pool, umis, Cow::Borrowed(&self.index), self.max_mismatches, chunk_umis)
+    }
+
+    /// [`discover_cross_edges_chunked`] with this index's UMIs as the targets, reusing the index
+    /// rather than building a second one: the identical sequence. `targets` must be the UMIs
+    /// this index was built from.
+    pub(crate) fn discover_cross_edges_chunked<'a>(
+        &'a self,
+        pool: &'a rayon::ThreadPool,
+        targets: &'a [BitEnc],
+        queries: &'a [BitEnc],
+        chunk_queries: usize,
+    ) -> impl Iterator<Item = (usize, usize)> + 'a {
+        debug_assert_eq!(self.index.len(), targets.len(), "the index must be over `targets`");
+        chunked_cross_edges(
+            pool,
+            targets,
+            queries,
+            Cow::Borrowed(&self.index),
+            self.max_mismatches,
+            chunk_queries,
+        )
     }
 }
 
@@ -276,41 +304,8 @@ fn cross_hits(query: &BitEnc, index: &AHashMap<BitEnc, usize>, max_mismatches: u
     hits
 }
 
-/// Sequential form of [`discover_cross_edges_par`], run on the calling thread: the identical
-/// `(q, t)` pairs in the identical order, under the same preconditions.
-#[must_use]
-pub(crate) fn discover_cross_edges(
-    targets: &[BitEnc],
-    queries: &[BitEnc],
-    max_mismatches: u32,
-) -> Vec<(usize, usize)> {
-    if targets.is_empty() || queries.is_empty() {
-        return Vec::new();
-    }
-    let index = build_index(targets);
-    queries
-        .iter()
-        .enumerate()
-        .flat_map(|(q, query)| {
-            cross_hits(query, &index, max_mismatches).into_iter().map(move |t| (q, t))
-        })
-        .collect()
-}
-
-/// Every `(q, t)` where `targets[t]` is within Hamming distance `1..=max_mismatches` of
-/// `queries[q]`, sorted by `(q, t)`. A query equal to a target (distance 0) is not reported
-/// against it.
-///
-/// `targets` must be distinct, and every target and query of one length; both are checked in
-/// debug builds only. Queries need not be distinct. In a release build, a duplicated target
-/// keeps only its last index, so its earlier copies are never reported; and enumeration never
-/// changes a query's length, so no query is paired with a target of another length.
-#[must_use]
-pub(crate) fn discover_cross_edges_par(
-    targets: &[BitEnc],
-    queries: &[BitEnc],
-    max_mismatches: u32,
-) -> Vec<(usize, usize)> {
+/// Asserts, in debug builds only, that every target and query has one length.
+fn debug_assert_cross_one_length(targets: &[BitEnc], queries: &[BitEnc]) {
     debug_assert!(
         {
             let mut all = targets.iter().chain(queries);
@@ -319,18 +314,85 @@ pub(crate) fn discover_cross_edges_par(
         },
         "neighbour-hash needs UMIs of one length"
     );
+}
+
+/// Every `(q, t)` where `targets[t]` is within Hamming distance `1..=max_mismatches` of
+/// `queries[q]`, in `(q, t)` order. A query equal to a target (distance 0) is not reported
+/// against it.
+///
+/// The pairs are yielded lazily, one query's at a time, as in [`discover_edges`].
+///
+/// `targets` must be distinct, and every target and query of one length; both are checked in
+/// debug builds only. Queries need not be distinct. In a release build, a duplicated target
+/// keeps only its last index, so its earlier copies are never reported; and enumeration never
+/// changes a query's length, so no query is paired with a target of another length.
+pub(crate) fn discover_cross_edges<'a>(
+    targets: &'a [BitEnc],
+    queries: &'a [BitEnc],
+    max_mismatches: u32,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    debug_assert_cross_one_length(targets, queries);
     // Nothing can pair, and enumerating a query's neighbours could still be astronomical.
-    if targets.is_empty() || queries.is_empty() {
-        return Vec::new();
-    }
+    let queries = if targets.is_empty() { &[][..] } else { queries };
     let index = build_index(targets);
-    queries
-        .par_iter()
-        .enumerate()
-        .flat_map_iter(|(q, query)| {
-            cross_hits(query, &index, max_mismatches).into_iter().map(move |t| (q, t))
+    queries.iter().enumerate().flat_map(move |(q, query)| {
+        cross_hits(query, &index, max_mismatches).into_iter().map(move |t| (q, t))
+    })
+}
+
+/// [`discover_cross_edges`] run on `pool` one chunk of `chunk_queries` queries at a time: the
+/// identical `(q, t)` sequence, under the same preconditions.
+///
+/// As in [`discover_edges_chunked`], each chunk's pairs are found in parallel and collected
+/// in `q` order, then yielded before the next chunk is discovered, so only one chunk's pairs
+/// are held at a time: at most `chunk_queries * neighbour_count(L, k)`. The index over the
+/// targets is built once, on the calling thread; [`NeighbourIndex::discover_cross_edges_chunked`]
+/// reuses an existing one instead. A `chunk_queries` of 0 is treated as 1.
+pub(crate) fn discover_cross_edges_chunked<'a>(
+    pool: &'a rayon::ThreadPool,
+    targets: &'a [BitEnc],
+    queries: &'a [BitEnc],
+    max_mismatches: u32,
+    chunk_queries: usize,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    debug_assert_cross_one_length(targets, queries);
+    chunked_cross_edges(
+        pool,
+        targets,
+        queries,
+        Cow::Owned(build_index(targets)),
+        max_mismatches,
+        chunk_queries,
+    )
+}
+
+/// The body of [`discover_cross_edges_chunked`] over `index`, the index of `targets`, owned or
+/// borrowed.
+fn chunked_cross_edges<'a>(
+    pool: &'a rayon::ThreadPool,
+    targets: &'a [BitEnc],
+    queries: &'a [BitEnc],
+    index: Cow<'a, AHashMap<BitEnc, usize>>,
+    max_mismatches: u32,
+    chunk_queries: usize,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let queries = if targets.is_empty() { &[][..] } else { queries };
+    let chunk_queries = chunk_queries.max(1);
+    (0..queries.len()).step_by(chunk_queries).flat_map(move |start| {
+        let chunk = &queries[start..queries.len().min(start + chunk_queries)];
+        let index = index.as_ref();
+        pool.install(|| {
+            chunk
+                .par_iter()
+                .enumerate()
+                .flat_map_iter(|(offset, query)| {
+                    cross_hits(query, index, max_mismatches)
+                        .into_iter()
+                        .map(move |t| (start + offset, t))
+                })
+                .collect::<Vec<_>>()
         })
-        .collect()
+    })
 }
 
 #[cfg(test)]
@@ -473,7 +535,12 @@ mod tests {
         let encode = |umis: &[&str]| -> Vec<BitEnc> {
             umis.iter().map(|s| BitEnc::from_bytes(s.as_bytes()).unwrap()).collect()
         };
-        assert_eq!(discover_cross_edges_par(&encode(targets), &encode(queries), k), expected);
+        let (targets, queries) = (encode(targets), encode(queries));
+        let seq: Vec<_> = discover_cross_edges(&targets, &queries, k).collect();
+        assert_eq!(seq, expected, "sequential");
+        let chunked: Vec<_> =
+            discover_cross_edges_chunked(test_pool(), &targets, &queries, k, 1).collect();
+        assert_eq!(chunked, expected, "chunked");
     }
 
     fn pool() -> impl Strategy<Value = (Vec<BitEnc>, u32)> {
@@ -536,6 +603,7 @@ mod tests {
             (targets, k) in pool(),
             picks in prop::collection::vec(any::<prop::sample::Index>(), 0..60),
             seed in any::<usize>(),
+            chunk_queries in 0usize..80,
         ) {
             // Queries: some targets themselves (distance 0, never reported), some one-base
             // variants of targets, and duplicates; queries need not be distinct.
@@ -561,7 +629,12 @@ mod tests {
                     }
                 }
             }
-            prop_assert_eq!(discover_cross_edges_par(&targets, &queries, k), expected);
+            let seq: Vec<_> = discover_cross_edges(&targets, &queries, k).collect();
+            prop_assert_eq!(&seq, &expected);
+            let chunked: Vec<_> =
+                discover_cross_edges_chunked(test_pool(), &targets, &queries, k, chunk_queries)
+                    .collect();
+            prop_assert_eq!(chunked, expected);
         }
     }
 }

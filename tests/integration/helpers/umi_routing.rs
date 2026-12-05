@@ -10,7 +10,7 @@
 /// `group` and `dedup` hand the assigner, so a shape that stops reaching the pool fails the
 /// test's own assertion instead of passing vacuously. For `Strategy::Paired`, each `A-B` UMI
 /// is handed over as the orientation-prefixed key `group` builds for a read whose R1 is
-/// genomically earlier (or that has no mate): `<lower>:A-<higher>:B`.
+/// genomically earlier (or that has no mate), `PairedUmiAssigner::orientation_key`.
 pub fn pool_routing(
     strategy: fgumi_umi::assigner::Strategy,
     edits: u32,
@@ -22,11 +22,7 @@ pub fn pool_routing(
         }
         let paired = fgumi_umi::PairedUmiAssigner::new(edits);
         let (first, second) = umi.split_once('-').expect("a paired UMI has two segments");
-        format!(
-            "{}:{first}-{}:{second}",
-            paired.lower_read_umi_prefix(),
-            paired.higher_read_umi_prefix()
-        )
+        paired.orientation_key(first, second, true)
     };
     let umis: Vec<String> = families
         .iter()
