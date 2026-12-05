@@ -24,9 +24,10 @@ use std::path::Path;
 use tempfile::TempDir;
 
 use crate::helpers::assertions::assert_bam_sorted;
-use crate::helpers::bam_generator::{create_minimal_header, to_record_buf};
+use crate::helpers::bam_generator::{create_minimal_header, planted_umi_families, to_record_buf};
 use crate::helpers::cli::run_and_capture_logs;
 use crate::helpers::merge_fixtures::read_raw;
+use crate::helpers::umi_routing::pool_routing;
 
 /// Create a template-coordinate sorted BAM with UMI-tagged reads.
 ///
@@ -3980,4 +3981,77 @@ fn test_dedup_warns_about_umis_too_long_to_correct(#[values("1", "4")] threads: 
         duplicates.keys().map(|name| name.split('_').next().unwrap_or_default()).collect();
     assert_eq!(prefixes, ["far", "long"], "one duplicate template per position: {duplicates:?}");
     assert!(duplicates.values().all(|&reads| reads == 2), "both reads of each: {duplicates:?}");
+}
+
+/// `dedup` output is identical at `--threads 1` and `--threads 4`, including when a position
+/// group's UMI neighbour discovery runs on the shared assigner pool (at `--threads 1` no pool
+/// is built).
+///
+/// One position holds the planted families `test_group_pooled_discovery_matches_across_threads`
+/// uses (1,000 12-base centres with four templates each and about 4,000 one- and two-mismatch
+/// variants with one each), so the run makes many multi-template molecules; `pool_routing`
+/// checks on the real gates that at `--edits 2` the position reaches the pool and at
+/// `--edits 1` it does not.
+#[rstest]
+#[case::edit_edits_2("edit", "2", true)]
+#[case::adjacency_edits_2("adjacency", "2", true)]
+#[case::edit_edits_1("edit", "1", false)]
+#[case::adjacency_edits_1("adjacency", "1", false)]
+fn test_dedup_pooled_discovery_matches_across_threads(
+    #[case] strategy: &str,
+    #[case] edits: &str,
+    #[case] routed: bool,
+) {
+    let families = planted_umi_families(1_000, 4);
+    let templates: usize = families.iter().map(|(_, templates)| templates).sum();
+    let parsed_strategy = match strategy {
+        "edit" => fgumi_umi::assigner::Strategy::Edit,
+        "adjacency" => fgumi_umi::assigner::Strategy::Adjacency,
+        other => panic!("no case uses --strategy {other}"),
+    };
+    let (pooled, molecules) = pool_routing(parsed_strategy, edits.parse().unwrap(), &families);
+    assert_eq!(pooled, routed, "the input must reach the pool exactly when expected");
+    assert!(molecules > 100, "the input must make many molecules, got {molecules}");
+
+    let temp_dir = TempDir::new().unwrap();
+    let input_bam = temp_dir.path().join("input.bam");
+    let records = families.iter().enumerate().flat_map(|(i, (umi, count))| {
+        create_duplicate_group(&format!("t{i:05}"), umi, *count, 100)
+    });
+    create_sorted_bam(&input_bam, records.collect());
+
+    let run = |threads: &str| {
+        let output_bam = temp_dir.path().join(format!("threads{threads}.bam"));
+        MarkDuplicates::try_parse_from([
+            "dedup",
+            "--input",
+            input_bam.to_str().unwrap(),
+            "--output",
+            output_bam.to_str().unwrap(),
+            "--strategy",
+            strategy,
+            "--edits",
+            edits,
+            "--threads",
+            threads,
+            "--compression-level",
+            "1",
+        ])
+        .expect("failed to parse dedup args")
+        .execute("fgumi dedup")
+        .expect("dedup must succeed");
+        (dedup_output_summary(&output_bam), read_deduped_records(&output_bam))
+    };
+    let (threads1, records1) = run("1");
+    let (_, records4) = run("4");
+    assert_eq!(threads1.len(), 2 * templates, "both reads of every template are written");
+    let distinct_mi: std::collections::HashSet<_> =
+        threads1.iter().filter_map(|(_, _, mi)| mi.as_ref()).collect();
+    assert!(distinct_mi.len() > 100, "many molecules, got {}", distinct_mi.len());
+    assert!(
+        distinct_mi.len() < templates / 2,
+        "molecules span several templates, got {}",
+        distinct_mi.len()
+    );
+    assert_eq!(records1, records4, "--threads 4 output must match --threads 1 record for record");
 }

@@ -42,10 +42,23 @@
 //!   - `parallel_reused/t<N>`: built once outside the timed loop, then `reset` +
 //!     assign per iteration: the shape a run-wide shared pool would give.
 //!     `parallel_reused/t1` always runs: it is the 1-thread neighbour-hash arm.
+//!   - `pooled_nh_always/t<N>` / `pooled_auto/t<N>` (edit and adjacency shapes with k>=2):
+//!     built once on a shared `AssignerPool::new(N)` and warmed with one `assign`, then
+//!     `reset` + assign per iteration. `pooled_nh_always` forces neighbour-hash and
+//!     parallel discovery (the speedup S over `parallel_reused/t1`); `pooled_auto` uses the
+//!     defaults, which is what production does.
 //! - `FGUMI_BENCH_SIZES=1024,4096`: template counts for every sweep shape, replacing
 //!   each shape's own list (for example to reach a census maximum).
 //! - `FGUMI_BENCH_SEQ_MAX=N`: run a sweep shape's `sequential` arm only up to `N`
 //!   templates, replacing each shape's own cap (paired is quadratic).
+//!
+//! - `FGUMI_BENCH_PAIRS=1`: instead of timing the sweep, print one
+//!   `pairs <shape> <n> U=<distinct> N=<neighbours> P=<pairs>` line per adjacency sweep shape
+//!   and size (sizes from `FGUMI_BENCH_SIZES` when set), where `P` is the number of
+//!   `(parent, candidate)` pairs the count-gated adjacency scan visits and `N` the
+//!   neighbours per UMI at the shape's edit distance: the inputs the adjacency k>=2
+//!   neighbour-hash gate was fitted on. Nothing is timed; run it with the
+//!   `umi_assigner_sweep` filter so the other groups are skipped too.
 //!
 //! Every input prints one `<label>: <n> templates -> <d> distinct UMIs` line, because
 //! assignment cost follows distinct UMIs, not templates. The deep-pool shapes add the share
@@ -70,7 +83,8 @@ use fgumi_lib::umi::parallel_assigner::{
     ParallelAdjacencyAssigner, ParallelEditAssigner, ParallelIdentityAssigner,
     ParallelPairedAssigner,
 };
-use fgumi_umi::IndexThreshold;
+use fgumi_umi::assigner::ParallelDiscovery;
+use fgumi_umi::{AssignerPool, IndexThreshold};
 
 /// Group sizes with extra resolution around expected cross-over regions:
 ///   - Paired: ~128-256 (per earlier coarse bench)
@@ -215,7 +229,7 @@ fn bench_identity(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("sequential", n), &umis, |b, umis| {
             b.iter(|| {
-                let assigner = Strategy::Identity.new_assigner_full(0, 1, INDEX_THRESHOLD);
+                let assigner = Strategy::Identity.new_assigner_full(0, INDEX_THRESHOLD);
                 black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
             });
         });
@@ -303,7 +317,7 @@ fn bench_adjacency(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("sequential", n), &umis, |b, umis| {
             b.iter(|| {
-                let assigner = Strategy::Adjacency.new_assigner_full(1, 1, INDEX_THRESHOLD);
+                let assigner = Strategy::Adjacency.new_assigner_full(1, INDEX_THRESHOLD);
                 black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
             });
         });
@@ -338,7 +352,7 @@ fn bench_dashed(c: &mut Criterion, name: &str, dash_at: fn(usize) -> usize) {
                 &umis,
                 |b, umis| {
                     b.iter(|| {
-                        let assigner = strategy.new_assigner_full(1, 1, INDEX_THRESHOLD);
+                        let assigner = strategy.new_assigner_full(1, INDEX_THRESHOLD);
                         black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
                     });
                 },
@@ -380,7 +394,7 @@ fn bench_paired(c: &mut Criterion) {
 
         group.bench_with_input(BenchmarkId::new("sequential", n), &umis, |b, umis| {
             b.iter(|| {
-                let assigner = Strategy::Paired.new_assigner_full(1, 1, INDEX_THRESHOLD);
+                let assigner = Strategy::Paired.new_assigner_full(1, INDEX_THRESHOLD);
                 black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
             });
         });
@@ -404,7 +418,7 @@ fn bench_constructor_only(c: &mut Criterion) {
 
     group.bench_function("sequential_identity", |b| {
         b.iter(|| {
-            black_box(Strategy::Identity.new_assigner_full(0, 1, INDEX_THRESHOLD));
+            black_box(Strategy::Identity.new_assigner_full(0, INDEX_THRESHOLD));
         });
     });
     group.bench_function("parallel_identity", |b| {
@@ -414,7 +428,7 @@ fn bench_constructor_only(c: &mut Criterion) {
     });
     group.bench_function("sequential_edit", |b| {
         b.iter(|| {
-            black_box(Strategy::Edit.new_assigner_full(1, 1, INDEX_THRESHOLD));
+            black_box(Strategy::Edit.new_assigner_full(1, INDEX_THRESHOLD));
         });
     });
     group.bench_function("parallel_edit", |b| {
@@ -424,7 +438,7 @@ fn bench_constructor_only(c: &mut Criterion) {
     });
     group.bench_function("sequential_adjacency", |b| {
         b.iter(|| {
-            black_box(Strategy::Adjacency.new_assigner_full(1, 1, INDEX_THRESHOLD));
+            black_box(Strategy::Adjacency.new_assigner_full(1, INDEX_THRESHOLD));
         });
     });
     group.bench_function("parallel_adjacency", |b| {
@@ -434,7 +448,7 @@ fn bench_constructor_only(c: &mut Criterion) {
     });
     group.bench_function("sequential_paired", |b| {
         b.iter(|| {
-            black_box(Strategy::Paired.new_assigner_full(1, 1, INDEX_THRESHOLD));
+            black_box(Strategy::Paired.new_assigner_full(1, INDEX_THRESHOLD));
         });
     });
     group.bench_function("parallel_paired", |b| {
@@ -457,6 +471,9 @@ const SWEEP_ENV: &str = "FGUMI_BENCH_SWEEP";
 const SIZES_ENV: &str = "FGUMI_BENCH_SIZES";
 /// Template count above which a sweep shape's `sequential` arm is skipped.
 const SEQ_MAX_ENV: &str = "FGUMI_BENCH_SEQ_MAX";
+/// Set to anything but empty or `0` to print the adjacency scan's pair counts instead of
+/// timing the sweep.
+const PAIRS_ENV: &str = "FGUMI_BENCH_PAIRS";
 
 /// Parses a comma-separated list of positive integers from `name`, or `None` if unset.
 ///
@@ -487,6 +504,61 @@ fn sweep_threads() -> Vec<usize> {
 
 fn sweep_enabled() -> bool {
     std::env::var(SWEEP_ENV).is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+fn pairs_enabled() -> bool {
+    std::env::var(PAIRS_ENV).is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Sequences at Hamming distance `1..=edits` from one of `len` bases:
+/// `sum_{d=1..=edits} C(len, d) * 3^d`, the probes neighbour-hash makes per UMI.
+fn neighbours_per_umi(len: usize, edits: u32) -> u128 {
+    let mut total = 0_u128;
+    let mut binom = 1_u128;
+    for d in 1..=(edits as usize).min(len) {
+        binom = binom * (len - d + 1) as u128 / d as u128;
+        total += binom * 3_u128.pow(d as u32);
+    }
+    total
+}
+
+/// The `(parent, candidate)` pairs the count-gated adjacency scan visits on `umis`: every
+/// distinct UMI is dequeued once, and from a parent of count `c` the scan walks every UMI
+/// whose count is at most `c / 2 + 1`. Computed here from the sorted counts, independently
+/// of the assigner's own `scan_pairs`.
+fn adjacency_scan_pairs(umis: &[Umi]) -> u128 {
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for umi in umis {
+        *counts.entry(umi.as_str()).or_default() += 1;
+    }
+    let mut ascending: Vec<usize> = counts.into_values().collect();
+    ascending.sort_unstable();
+    ascending
+        .iter()
+        .map(|&count| {
+            let bound = count / 2 + 1;
+            ascending.partition_point(|&other| other <= bound) as u128
+        })
+        .sum()
+}
+
+/// The `FGUMI_BENCH_PAIRS` mode: one `pairs` line per adjacency sweep shape and size.
+fn print_adjacency_pairs(sizes_override: Option<&[usize]>) {
+    for shape in SWEEP_SHAPES {
+        if !matches!(shape.strategy, SweepStrategy::Adjacency) {
+            continue;
+        }
+        for &n in sizes_override.unwrap_or(shape.sizes) {
+            let umis = shape.make_umis(n);
+            println!(
+                "pairs {} {n} U={} N={} P={}",
+                shape.name,
+                distinct_umis(&umis),
+                neighbours_per_umi(shape.umi_len, shape.edits),
+                adjacency_scan_pairs(&umis)
+            );
+        }
+    }
 }
 
 /// The strategy a sweep shape exercises.
@@ -775,7 +847,7 @@ impl SweepShape {
             SweepStrategy::Adjacency => Strategy::Adjacency,
             SweepStrategy::Paired => Strategy::Paired,
         };
-        strategy.new_assigner_full(self.edits, 1, INDEX_THRESHOLD)
+        strategy.new_assigner_full(self.edits, INDEX_THRESHOLD)
     }
 
     /// Whether this shape has a neighbour-hash arm (edit and adjacency only).
@@ -797,9 +869,48 @@ impl SweepShape {
                 .with_neighbour_hash(policy),
             )),
             SweepStrategy::Adjacency => Some(Box::new(
-                AdjacencyUmiAssigner::new(self.edits, 1, index_threshold)
-                    .with_neighbour_hash(policy),
+                AdjacencyUmiAssigner::new(self.edits, index_threshold).with_neighbour_hash(policy),
             )),
+            SweepStrategy::Identity | SweepStrategy::Paired => None,
+        }
+    }
+
+    /// The sequential assigner built as in [`Self::sequential_nh`], routed onto the shared
+    /// `pool` under `policy`, with neighbour-hash discovery forced to `nh` when given and
+    /// otherwise left at its default. `None` for shapes that never use the pool: paired,
+    /// identity, and anything below two edits.
+    fn pooled(
+        &self,
+        pool: &AssignerPool,
+        policy: ParallelDiscovery,
+        nh: Option<NeighbourHash>,
+    ) -> Option<Box<dyn UmiAssigner>> {
+        if self.edits < 2 {
+            return None;
+        }
+        let index_threshold = IndexThreshold::from(INDEX_THRESHOLD);
+        match self.strategy {
+            SweepStrategy::Edit => {
+                let mut assigner = SimpleErrorUmiAssigner::new_with_index_threshold(
+                    self.edits,
+                    index_threshold.floored_at(EDIT_INDEX_THRESHOLD),
+                )
+                .with_pool(pool.clone())
+                .with_parallel_discovery(policy);
+                if let Some(nh) = nh {
+                    assigner = assigner.with_neighbour_hash(nh);
+                }
+                Some(Box::new(assigner))
+            }
+            SweepStrategy::Adjacency => {
+                let mut assigner = AdjacencyUmiAssigner::new(self.edits, index_threshold)
+                    .with_pool(pool.clone())
+                    .with_parallel_discovery(policy);
+                if let Some(nh) = nh {
+                    assigner = assigner.with_neighbour_hash(nh);
+                }
+                Some(Box::new(assigner))
+            }
             SweepStrategy::Identity | SweepStrategy::Paired => None,
         }
     }
@@ -854,7 +965,46 @@ fn distinct_umis(umis: &[Umi]) -> usize {
     umis.iter().map(String::as_str).collect::<std::collections::HashSet<&str>>().len()
 }
 
+/// The `pooled_nh_always/t<N>` and `pooled_auto/t<N>` arms for one shape and size, each on
+/// a shared pool built and warmed outside the timed loop.
+fn bench_pooled_arms(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    shape: &SweepShape,
+    threads: &[usize],
+    n: usize,
+    umis: &[Umi],
+) {
+    for &t in threads {
+        let pool = AssignerPool::new(t);
+        for (arm, policy, nh) in [
+            ("pooled_nh_always", ParallelDiscovery::Always, Some(NeighbourHash::Always)),
+            ("pooled_auto", ParallelDiscovery::Auto, None),
+        ] {
+            let Some(assigner) = shape.pooled(&pool, policy, nh) else {
+                continue;
+            };
+            // Warm: the first routed call builds the pool's threads.
+            assigner.assign(umis).expect("assign should succeed");
+            // A forced arm that silently ran sequentially would corrupt the speedup S(t).
+            assert!(
+                t <= 1 || arm != "pooled_nh_always" || pool.is_built(),
+                "{arm}/t{t} at {n} never reached the pool"
+            );
+            group.bench_with_input(BenchmarkId::new(format!("{arm}/t{t}"), n), umis, |b, umis| {
+                b.iter(|| {
+                    assigner.reset();
+                    black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
+                });
+            });
+        }
+    }
+}
+
 fn bench_sweep(c: &mut Criterion) {
+    if pairs_enabled() {
+        print_adjacency_pairs(env_usize_list(SIZES_ENV).as_deref());
+        return;
+    }
     if !sweep_enabled() {
         return;
     }
@@ -949,6 +1099,7 @@ fn bench_sweep(c: &mut Criterion) {
                     },
                 );
             }
+            bench_pooled_arms(&mut group, shape, &threads, n, &umis);
         }
         group.finish();
     }

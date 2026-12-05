@@ -12,6 +12,7 @@ pub mod dash_layout;
 pub(crate) mod hashing;
 pub mod index_threshold;
 pub mod neighbour_hash;
+pub mod pool;
 
 // Re-export commonly used items
 pub use assigner::{
@@ -19,6 +20,7 @@ pub use assigner::{
     SimpleErrorUmiAssigner, Strategy, Umi, UmiAssigner,
 };
 pub use index_threshold::{DEFAULT_INDEX_THRESHOLD, IndexThreshold};
+pub use pool::AssignerPool;
 
 use std::collections::HashSet;
 
