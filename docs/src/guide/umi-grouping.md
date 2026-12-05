@@ -48,13 +48,12 @@ fgumi group \
 ```
 
 `--allow-unmapped` only controls which reads are kept; it does not choose the UMI assigner.
-Earlier releases also used it (like `--parallel-group-min-templates`) at `--threads` greater than 1
-to select a parallel UMI assigner, latterly only for `--strategy paired`. Every strategy now gives
-identical output at every `--threads` value, so the MI numbering of a multi-threaded run with
-either flag, `--strategy paired` included, can differ from an earlier release, and runs can be
-slower wherever a position group keeps the pairwise scan or is too small for the pool (see
-[Performance Tuning](performance-tuning.md#umi-assignment-threads-group-and-dedup)).
-`--parallel-group-min-templates` is deprecated: it is accepted, has no effect, and logs a warning.
+Earlier releases also used it, like the since-removed `--parallel-group-min-templates`, at
+`--threads` greater than 1 to select a parallel UMI assigner. Every strategy now gives identical
+output at every `--threads` value, so the MI numbering of a multi-threaded run that used either
+flag, `--strategy paired` included, can differ from an earlier release, and runs can be slower
+wherever a position group keeps the pairwise scan or is too small for the pool (see [Performance
+Tuning](performance-tuning.md#umi-assignment-threads-group-and-dedup)).
 
 ## Recording Windows for Re-alignment
 

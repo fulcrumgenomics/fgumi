@@ -80,13 +80,13 @@ exceed the entry cap also uses on-demand lookup. As described above, a one-edit 
 position considered only by the pooled override instead keeps the N-gram index if its retention
 sample or admission declines. These fallbacks change only speed, not molecule IDs or record order.
 
-`--allow-unmapped` and `--parallel-group-min-templates` no longer select a parallel assigner for
-any strategy; `--allow-unmapped` only controls which reads are kept, and
-`--parallel-group-min-templates` is deprecated, has no effect, and logs a warning. Every position
-group that does not take the pool route above is assigned on a single thread: every `identity`
-group, every `edit` or `adjacency` group that keeps the set-merge or pairwise scan, and every group too small
-for the pool. Because output is now identical at every `--threads` value, the MI numbering can differ
-from an earlier multi-threaded run that used either flag, `--strategy paired` included.
+`--allow-unmapped` no longer selects a parallel assigner for any strategy; it only controls which
+reads are kept. Every position group that does not take the pool route above is assigned on a
+single thread: every `identity` group, every `edit` or `adjacency` group that keeps the set-merge
+or pairwise scan, and every group too small for the pool. Because output is now identical at every
+`--threads` value, the MI numbering can differ from an earlier multi-threaded run that used
+`--allow-unmapped` or the since-removed `--parallel-group-min-templates`, both of which selected a
+parallel assigner, `--strategy paired` included.
 
 ## Memory Management
 

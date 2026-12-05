@@ -114,18 +114,6 @@ fn get_pair_orientation_impl(template: &Template) -> (bool, bool) {
     get_pair_orientation_raw(template)
 }
 
-/// The run-time warning for `--parallel-group-min-templates`, logged once per run whenever the
-/// flag is set, for every strategy and with `--no-umi`, because it no longer does anything
-/// (every strategy builds its sequential assigner on the run's shared pool). The chain's group
-/// stage logs it, and both `fgumi group` and `fgumi runall` build that stage.
-///
-/// The message names the option without its front-end spelling
-/// (`--parallel-group-min-templates` in `fgumi group`, `--group::parallel-group-min-templates`
-/// in `fgumi runall`), so it reads right in both.
-pub(crate) const PARALLEL_MIN_TEMPLATES_DEPRECATED: &str = "the group option \
-    parallel-group-min-templates is deprecated and has no effect; it will be removed in a future \
-    release";
-
 /// Assign UMI groups to templates (static implementation).
 ///
 /// Returns the number of templates whose UMI was too long to error-correct, so it was grouped
@@ -271,33 +259,6 @@ fn assign_umi_groups_for_indices_impl(
     Ok(assignment.too_long_to_correct)
 }
 
-/// CLI value for the deprecated `--parallel-group-min-templates`.
-///
-/// Either the literal `auto` or an explicit non-negative integer. Still parsed so existing
-/// command lines keep working, but no assigner consults it: setting it only logs the
-/// deprecation warning once per run.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ParallelMinTemplates {
-    /// The literal `auto`.
-    Auto,
-    /// An explicit template count.
-    Fixed(usize),
-}
-
-impl std::str::FromStr for ParallelMinTemplates {
-    type Err = String;
-
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        if s.eq_ignore_ascii_case("auto") {
-            Ok(Self::Auto)
-        } else {
-            s.parse::<usize>()
-                .map(Self::Fixed)
-                .map_err(|e| format!("expected 'auto' or a non-negative integer, got '{s}': {e}"))
-        }
-    }
-}
-
 /// Groups reads by UMI to identify reads from the same original molecule
 #[derive(Debug, Parser)]
 #[command(
@@ -418,11 +379,10 @@ rejected for paired, which never indexes, and for edit and adjacency at --edits 
 pool adds up to --threads threads on top of the pipeline's own (at --threads 8, 20 threads in all were measured, 8 of them the pool's). Output
 is identical at every --threads value.
 
-Note: --allow-unmapped and --parallel-group-min-templates no longer select a parallel UMI
-assigner. Earlier releases did so at --threads greater than 1 (latterly for --strategy paired
-only), so a multi-threaded run with either flag, --strategy paired included, now gets the MI
-numbering of a --threads 1 run, which can differ from what an earlier release produced.
---parallel-group-min-templates is deprecated, has no effect, and logs a warning.
+Note: --allow-unmapped no longer selects a parallel UMI assigner. Earlier releases did so at
+--threads greater than 1, as did the since-removed --parallel-group-min-templates, so a
+multi-threaded run that used either flag, --strategy paired included, now gets the MI numbering
+of a --threads 1 run, which can differ from what an earlier release produced.
 "#
 )]
 #[allow(clippy::struct_excessive_bools)] // CLI flags: each bool is a distinct user-facing option
@@ -505,27 +465,13 @@ pub struct GroupReadsByUmi {
     ///
     /// This flag only controls which reads are kept; it does not choose the UMI assigner.
     /// Earlier releases also used it, at `--threads` greater than 1, to select a parallel
-    /// assigner (for every strategy, later only for `--strategy paired`). Every strategy now
-    /// builds its sequential assigner, whose large neighbour discoveries run on the run's
-    /// shared pool (see the command help), and its output is identical at every `--threads`
-    /// value, so the MI numbering can differ from an earlier multi-threaded run with this
-    /// flag. Position groups too small for the pool, or that keep the pairwise scan, run
-    /// single-threaded.
+    /// assigner. Every strategy now builds its sequential assigner, whose large neighbour
+    /// discoveries run on the run's shared pool (see the command help), and its output is
+    /// identical at every `--threads` value, so the MI numbering can differ from an earlier
+    /// multi-threaded run with this flag. Position groups too small for the pool, or that keep
+    /// the pairwise scan, run single-threaded.
     #[arg(long = "allow-unmapped", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub allow_unmapped: bool,
-
-    /// Deprecated and ignored: accepted so existing command lines keep working, but it has
-    /// no effect, and giving it logs a warning once per run. It will be removed in a future
-    /// release.
-    ///
-    /// Earlier releases used it (with `auto` or a template count) to send large position
-    /// groups to a parallel UMI assigner, later only for `--strategy paired`. Every strategy
-    /// now builds its sequential assigner, whose large neighbour discoveries run on the
-    /// run's shared pool (see the command help), and its output is identical at every
-    /// `--threads` value, so the MI numbering can differ from an earlier multi-threaded run
-    /// with this flag.
-    #[arg(long = "parallel-group-min-templates", value_name = "N|auto")]
-    pub parallel_group_min_templates: Option<ParallelMinTemplates>,
 
     /// Developer option: write a census of the UMI assignment calls to
     /// `PREFIX.assign_calls.txt` and `PREFIX.position_groups.txt` (distinct UMIs and
@@ -650,9 +596,6 @@ pub struct GroupOptions {
     /// Skip UMI-based grouping entirely.
     #[arg(long = "no-umi", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub no_umi: bool,
-    /// Deprecated and ignored: giving it logs a warning once per run.
-    #[arg(long = "parallel-group-min-templates", value_name = "N|auto")]
-    pub parallel_group_min_templates: Option<ParallelMinTemplates>,
     /// The strategy actually used, after applying `--no-umi`.
     ///
     /// Placeholder in PR A: `Multi<Group>::validate()` leaves this at the skip
@@ -706,7 +649,6 @@ impl Default for GroupOptions {
             min_umi_length: None,
             index_threshold: IndexThreshold::default(),
             no_umi: false,
-            parallel_group_min_templates: None,
             effective_strategy: Strategy::Identity,
             effective_edits: 0,
             family_size_histogram: None,
@@ -806,7 +748,6 @@ impl GroupReadsByUmi {
             min_umi_length: self.min_umi_length,
             index_threshold: self.index_threshold,
             no_umi: self.no_umi,
-            parallel_group_min_templates: self.parallel_group_min_templates.clone(),
             effective_strategy,
             effective_edits,
             family_size_histogram: self.family_size_histogram.clone(),
@@ -1199,8 +1140,6 @@ mod tests {
             "--allow-unmapped=true",
             "--verify=true",
             "--realign-window",
-            "--parallel-group-min-templates",
-            "500",
         ])
         .expect("parses");
 
@@ -1215,7 +1154,6 @@ mod tests {
         assert_eq!(opts.edits, 2);
         assert_eq!(opts.min_umi_length, Some(8));
         assert_eq!(opts.index_threshold, IndexThreshold::MinUmis(250));
-        assert_eq!(opts.parallel_group_min_templates, Some(ParallelMinTemplates::Fixed(500)));
         assert!(!opts.no_umi);
         assert_eq!(opts.family_size_histogram, Some(std::path::PathBuf::from("fs.txt")));
         assert_eq!(opts.grouping_metrics, Some(std::path::PathBuf::from("gm.txt")));
@@ -1258,7 +1196,6 @@ mod tests {
         assert_eq!(opts.edits, 1);
         assert_eq!(opts.min_umi_length, None);
         assert_eq!(opts.index_threshold, IndexThreshold::MinUmis(100));
-        assert_eq!(opts.parallel_group_min_templates, None);
         assert!(!opts.no_umi);
         assert_eq!(opts.family_size_histogram, None);
         assert_eq!(opts.grouping_metrics, None);
@@ -1307,7 +1244,6 @@ mod tests {
         assert_eq!(multi.min_umi_length, base.min_umi_length);
         assert_eq!(multi.index_threshold, base.index_threshold);
         assert_eq!(multi.no_umi, base.no_umi);
-        assert_eq!(multi.parallel_group_min_templates, base.parallel_group_min_templates);
         assert_eq!(multi.family_size_histogram, base.family_size_histogram);
         assert_eq!(multi.grouping_metrics, base.grouping_metrics);
         assert_eq!(multi.metrics_prefix, base.metrics_prefix);
@@ -1363,8 +1299,6 @@ mod tests {
             "--group::index-threshold",
             "42",
             "--group::no-umi=true",
-            "--group::parallel-group-min-templates",
-            "16",
             "--group::family-size-histogram",
             "fs.txt",
             "--group::grouping-metrics",
@@ -1386,7 +1320,6 @@ mod tests {
         assert_eq!(multi.min_umi_length, Some(5));
         assert_eq!(multi.index_threshold, IndexThreshold::MinUmis(42));
         assert!(multi.no_umi, "--group::no-umi=true must round-trip");
-        assert_eq!(multi.parallel_group_min_templates, Some(ParallelMinTemplates::Fixed(16)));
         assert_eq!(multi.family_size_histogram, Some(PathBuf::from("fs.txt")));
         assert_eq!(multi.grouping_metrics, Some(PathBuf::from("gm.txt")));
         assert_eq!(multi.metrics_prefix, Some(PathBuf::from("mp")));
@@ -1421,7 +1354,6 @@ mod tests {
         assert_eq!(d.min_umi_length, parsed.min_umi_length);
         assert_eq!(d.index_threshold, parsed.index_threshold);
         assert_eq!(d.no_umi, parsed.no_umi);
-        assert_eq!(d.parallel_group_min_templates, parsed.parallel_group_min_templates);
         assert_eq!(d.family_size_histogram, parsed.family_size_histogram);
         assert_eq!(d.grouping_metrics, parsed.grouping_metrics);
         assert_eq!(d.metrics_prefix, parsed.metrics_prefix);
@@ -1444,43 +1376,36 @@ mod tests {
     use noodles::sam::alignment::io::Write as AlignmentWrite;
     use rstest::rstest;
     use std::num::NonZeroUsize;
-    use std::str::FromStr;
     use tempfile::{NamedTempFile, TempDir};
 
+    /// `--parallel-group-min-templates` was removed: `fgumi group` and `fgumi runall`
+    /// (`--group::parallel-group-min-templates`) reject it as an unknown argument.
     #[rstest]
-    #[case("auto")]
-    #[case("AUTO")]
-    #[case("Auto")]
-    #[case("aUtO")]
-    fn parallel_min_templates_parses_auto_case_insensitively(#[case] s: &str) {
-        assert_eq!(
-            ParallelMinTemplates::from_str(s).unwrap(),
-            ParallelMinTemplates::Auto,
-            "expected Auto for '{s}'"
-        );
-    }
-
-    #[test]
-    fn parallel_min_templates_parses_non_negative_integer() {
-        assert_eq!(ParallelMinTemplates::from_str("0").unwrap(), ParallelMinTemplates::Fixed(0));
-        assert_eq!(
-            ParallelMinTemplates::from_str("1536").unwrap(),
-            ParallelMinTemplates::Fixed(1536)
-        );
-    }
-
-    #[test]
-    fn parallel_min_templates_rejects_garbage() {
-        let err = ParallelMinTemplates::from_str("not-a-number").unwrap_err();
-        assert!(err.contains("expected 'auto' or a non-negative integer"), "got: {err}");
-        // Negative is rejected (usize parse fails).
-        assert!(ParallelMinTemplates::from_str("-1").is_err());
+    #[case::group(false)]
+    #[case::runall(true)]
+    fn parallel_group_min_templates_is_rejected(#[case] runall: bool) {
+        let err = if runall {
+            PrefixedGroup::try_parse_from(["x", "--group::parallel-group-min-templates", "0"])
+                .expect_err("the removed option must not parse")
+        } else {
+            GroupReadsByUmi::try_parse_from([
+                "group",
+                "-i",
+                "i.bam",
+                "-o",
+                "o.bam",
+                "--parallel-group-min-templates",
+                "0",
+            ])
+            .expect_err("the removed option must not parse")
+        };
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     /// Every strategy's assigner is the sequential type `Strategy::new_assigner_with_pool`
     /// builds: the chain's group step builds each batch's assigner that way, whatever
-    /// `--allow-unmapped` and `--parallel-group-min-templates` say. Paired is the
-    /// `PairedUmiAssigner` whose orientation prefixes `umi_for_read_impl` reads.
+    /// `--allow-unmapped` says. Paired is the `PairedUmiAssigner` whose orientation prefixes
+    /// `umi_for_read_impl` reads.
     #[rstest]
     fn pooled_assigner_is_the_sequential_type(
         #[values(Strategy::Identity, Strategy::Edit, Strategy::Adjacency, Strategy::Paired)]
@@ -1501,17 +1426,6 @@ mod tests {
             Strategy::Paired => any.is::<PairedUmiAssigner>(),
         };
         assert!(built, "expected the sequential assigner for {strategy:?}");
-    }
-
-    /// The `--parallel-group-min-templates` deprecation text, pinned: users and the
-    /// integration test read it.
-    #[test]
-    fn parallel_min_templates_deprecation_text() {
-        assert_eq!(
-            PARALLEL_MIN_TEMPLATES_DEPRECATED,
-            "the group option parallel-group-min-templates is deprecated and has no effect; it \
-             will be removed in a future release"
-        );
     }
 
     /// The group and dedup chains hand their process steps the pool that
@@ -1703,7 +1617,6 @@ mod tests {
             scheduler_opts: SchedulerOptions::default(),
             queue_memory: QueueMemoryOptions::default(),
             allow_unmapped: false,
-            parallel_group_min_templates: None,
             assign_census: None,
             #[cfg(feature = "memory-debug")]
             debug_memory: false,
@@ -2986,17 +2899,16 @@ mod tests {
     enum AssignerPath {
         /// No worker threads: the sequential assigners.
         Sequential,
-        /// Four threads and the deprecated `--parallel-group-min-templates 1`, which once
-        /// selected a separate threaded assigner: every strategy now runs its sequential
-        /// assigner with the run's shared pool attached, which ignores the flag.
+        /// Four threads: every strategy runs its sequential assigner with the run's shared
+        /// pool attached.
         Threaded,
     }
 
     impl AssignerPath {
-        fn threading(self) -> (ThreadingOptions, Option<ParallelMinTemplates>) {
+        fn threading(self) -> ThreadingOptions {
             match self {
-                Self::Sequential => (ThreadingOptions::none(), None),
-                Self::Threaded => (ThreadingOptions::new(4), Some(ParallelMinTemplates::Fixed(1))),
+                Self::Sequential => ThreadingOptions::none(),
+                Self::Threaded => ThreadingOptions::new(4),
             }
         }
     }
@@ -3033,7 +2945,7 @@ mod tests {
         }
         let input = create_test_bam(records)?;
         let paths = TestPaths::new()?;
-        let (threading, parallel_group_min_templates) = path.threading();
+        let threading = path.threading();
         let cmd = GroupReadsByUmi {
             io: BamIoOptions {
                 input: input.path().to_path_buf(),
@@ -3044,7 +2956,6 @@ mod tests {
             },
             min_umi_length,
             threading,
-            parallel_group_min_templates,
             ..test_group_cmd(strategy, edits)
         };
         cmd.execute("test")?;
@@ -4575,9 +4486,8 @@ mod tests {
     }
 
     /// The paired strategy must label strands by read orientation on both the single-thread
-    /// and the threaded path (with the deprecated `--parallel-group-min-templates`, which once
-    /// selected a separate threaded assigner): a template whose R1 is the genomically earlier read is
-    /// `/A`, the other strand of the same molecule is `/B` (fgbio's contract). The UMI
+    /// and the threaded (`--threads 4`) path: a template whose R1 is the genomically earlier read
+    /// is `/A`, the other strand of the same molecule is `/B` (fgbio's contract). The UMI
     /// spelling must not decide it, so this uses a molecule whose top-strand UMI sorts after
     /// its reverse (`TTTT-AAAA`) and one whose halves are identical (`ACGT-ACGT`), where the
     /// two strands' UMIs are the same string.
@@ -4613,7 +4523,6 @@ mod tests {
         };
         if threaded {
             cmd.threading = ThreadingOptions::new(4);
-            cmd.parallel_group_min_templates = Some(ParallelMinTemplates::Fixed(1));
         }
         cmd.execute("test")?;
 
@@ -4649,8 +4558,7 @@ mod tests {
     /// with an error rather than panic or silently under-group. fgbio's `Paired` / `edits=1`
     /// case (`ACT-ACT` vs `ACT-AC`) is the first case; `Edit` and `Adjacency` cover the
     /// non-paired assigners. Run with no worker threads, as a one-thread pipeline, and on the
-    /// threaded path (`--threads 4` with the deprecated `--parallel-group-min-templates 1`,
-    /// which is now ignored) since each path reaches the length guard separately.
+    /// threaded path (`--threads 4`) since each path reaches the length guard separately.
     ///
     /// fgbio only asserts that an exception is thrown; its message lists the UMIs
     /// (`Multiple UMI lengths: ACT-ACT, ACT-AC`). fgumi's lists the distinct base lengths
@@ -4662,7 +4570,6 @@ mod tests {
         "ACT-ACT",
         "ACT-AC",
         ThreadingOptions::none(),
-        None,
         "5, 6"
     )]
     #[case::paired_pipeline_1(
@@ -4670,7 +4577,6 @@ mod tests {
         "ACT-ACT",
         "ACT-AC",
         ThreadingOptions::new(1),
-        None,
         "5, 6"
     )]
     #[case::paired_threaded(
@@ -4678,7 +4584,6 @@ mod tests {
         "ACT-ACT",
         "ACT-AC",
         ThreadingOptions::new(4),
-        Some(ParallelMinTemplates::Fixed(1)),
         "5, 6"
     )]
     // Paired UMIs over 32 bases in total (17 + 17 vs 17 + 18), which do not fit in one
@@ -4688,7 +4593,6 @@ mod tests {
         "ACGTACGTACGTACGTA-TTGCATTGCATTGCATT",
         "ACGTACGTACGTACGTA-TTGCATTGCATTGCATTG",
         ThreadingOptions::none(),
-        None,
         "34, 35"
     )]
     #[case::paired_long_threaded(
@@ -4696,24 +4600,15 @@ mod tests {
         "ACGTACGTACGTACGTA-TTGCATTGCATTGCATT",
         "ACGTACGTACGTACGTA-TTGCATTGCATTGCATTG",
         ThreadingOptions::new(4),
-        Some(ParallelMinTemplates::Fixed(1)),
         "34, 35"
     )]
-    #[case::edit_sequential(Strategy::Edit, "AAAA", "AAA", ThreadingOptions::none(), None, "3, 4")]
-    #[case::edit_threaded(
-        Strategy::Edit,
-        "AAAA",
-        "AAA",
-        ThreadingOptions::new(4),
-        Some(ParallelMinTemplates::Fixed(1)),
-        "3, 4"
-    )]
+    #[case::edit_sequential(Strategy::Edit, "AAAA", "AAA", ThreadingOptions::none(), "3, 4")]
+    #[case::edit_threaded(Strategy::Edit, "AAAA", "AAA", ThreadingOptions::new(4), "3, 4")]
     #[case::adjacency_sequential(
         Strategy::Adjacency,
         "AAAA",
         "AAA",
         ThreadingOptions::none(),
-        None,
         "3, 4"
     )]
     #[case::adjacency_threaded(
@@ -4721,7 +4616,6 @@ mod tests {
         "AAAA",
         "AAA",
         ThreadingOptions::new(4),
-        Some(ParallelMinTemplates::Fixed(1)),
         "3, 4"
     )]
     #[case::edit_dash_vs_base_sequential(
@@ -4729,7 +4623,6 @@ mod tests {
         "ACGT-A",
         "ACGTAA",
         ThreadingOptions::none(),
-        None,
         "5, 6"
     )]
     #[case::edit_dash_vs_base_threaded(
@@ -4737,7 +4630,6 @@ mod tests {
         "ACGT-A",
         "ACGTAA",
         ThreadingOptions::new(4),
-        Some(ParallelMinTemplates::Fixed(1)),
         "5, 6"
     )]
     #[case::adjacency_dash_vs_base_sequential(
@@ -4745,7 +4637,6 @@ mod tests {
         "ACGT-A",
         "ACGTAA",
         ThreadingOptions::none(),
-        None,
         "5, 6"
     )]
     #[case::adjacency_dash_vs_base_threaded(
@@ -4753,7 +4644,6 @@ mod tests {
         "ACGT-A",
         "ACGTAA",
         ThreadingOptions::new(4),
-        Some(ParallelMinTemplates::Fixed(1)),
         "5, 6"
     )]
     fn group_with_mixed_umi_lengths_returns_error(
@@ -4761,7 +4651,6 @@ mod tests {
         #[case] umi_a: &str,
         #[case] umi_b: &str,
         #[case] threading: ThreadingOptions,
-        #[case] parallel_group_min_templates: Option<ParallelMinTemplates>,
         #[case] lengths: &str,
     ) -> Result<()> {
         let mut records = Vec::new();
@@ -4782,7 +4671,6 @@ mod tests {
                 no_check_crc: false,
             },
             threading,
-            parallel_group_min_templates,
             ..test_group_cmd(strategy, 1)
         };
 
