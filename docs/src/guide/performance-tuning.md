@@ -48,22 +48,26 @@ route. An `adjacency` or `paired` enumeration that exceeds the retained-neighbou
 looks neighbours up on demand on the calling thread, without building the pool when the
 sample predicts the limit would be exceeded. This remains enumeration, not the pairwise scan.
 At `--edits 1` a large `edit` or `adjacency` group that would otherwise use the single-threaded
-N-gram index enumerates instead when it can use the pool; an `adjacency` group predicted to
-exceed the retention limit keeps the index. A `paired` group
-that keeps the pairwise scan (halves of different lengths, a pair over 32 bases, mixed prefixes,
-or too few pairs to repay enumeration) splits each step of that scan over the pool
-instead, under its own size gate: at least 2^18 compared pairs in the group and 256 candidates in
-the step. It can use the pool where enumeration would not. At `--edits 0` a `paired` group runs no
-search, since no two of its UMIs can match. Groups too small for the pool, and `edit` or
-`adjacency` groups that keep the pairwise scan (for example dense pools of short UMIs), run on a
-single thread. `--index-threshold never` or `always` turns enumeration off: `edit` and `adjacency`
-groups then never use the pool, and under `never` a large `paired` group runs its pairwise scan
-on it. `--index-threshold always` is rejected for `paired`, which never indexes, and for `edit`
-and `adjacency` at `--edits 2` or more.
-The pool is built only when the first such group arrives, and it runs beside the
-pipeline's own threads, so it adds up to N threads to the process (at `--threads 8`, 20 threads
-in all were measured, 8 of them the pool's). Size a cgroup or a scheduler slot for that, not for
-N alone. Output is identical at every `--threads` value.
+N-gram index enumerates instead when it can use the pool. At `--edits 2` or more, a large `edit`
+group that would use the single-threaded set-merge, or `adjacency` group that would use the
+single-threaded pairwise scan, enumerates instead when enumeration on the pool is predicted to
+be cheaper, modelling a pool of N threads as min(N, 16) / 2 times faster than one. An adjacency
+pooled-only override keeps its index or scan if its retention sample or shared admission
+declines, or the pool cannot be built. A `paired` group that keeps the pairwise scan (halves of
+different lengths, a pair over 32 bases, mixed prefixes, or too few pairs to repay enumeration)
+splits each step of that scan over the pool instead, under its own size gate: at least 2^18
+compared pairs in the group and 256 unassigned candidates in the count-eligible step. It can
+use the pool where enumeration would not. At `--edits 0` a `paired` group runs no search, since
+no two of its UMIs can match. Groups too small for the pool, and `edit` or `adjacency` groups
+that keep the set-merge or pairwise scan even on the pool (for example dense pools of short
+UMIs, such as 8-base UMIs at `--edits 3`), run on a single thread. `--index-threshold never` or
+`always` turns enumeration off: `edit` and `adjacency` groups then never use the pool, and under
+`never` a large `paired` group runs its pairwise scan on it. `--index-threshold always` is
+rejected for `paired`, which never indexes, and for `edit` and `adjacency` at `--edits 2` or more.
+The pool is built only when the first such group arrives, and it runs beside the pipeline's
+own threads, so it adds up to N threads to the process (at `--threads 8`, 20 threads in all were
+measured, 8 of them the pool's). Size a cgroup or a scheduler slot for that, not for N alone.
+Output is identical at every `--threads` value.
 
 Adjacency and paired enumeration retain at most 2^24 neighbour entries across the shared pool:
 only one position may keep lists at a time, through its graph walk. Concurrent positions look
@@ -80,7 +84,7 @@ sample or admission declines. These fallbacks change only speed, not molecule ID
 any strategy; `--allow-unmapped` only controls which reads are kept, and
 `--parallel-group-min-templates` is deprecated, has no effect, and logs a warning. Every position
 group that does not take the pool route above is assigned on a single thread: every `identity`
-group, every `edit` or `adjacency` group that keeps the pairwise scan, and every group too small
+group, every `edit` or `adjacency` group that keeps the set-merge or pairwise scan, and every group too small
 for the pool. Because output is now identical at every `--threads` value, the MI numbering can differ
 from an earlier multi-threaded run that used either flag, `--strategy paired` included.
 

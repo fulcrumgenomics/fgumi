@@ -1612,14 +1612,19 @@ or paired enumeration that exceeds the retained-neighbour limit instead looks ne
 on demand on the calling thread; when the sample predicts this, it does not build the pool.
 This remains enumeration, not the pairwise scan. At --edits 1 a large edit or adjacency group
 that would otherwise use the single-threaded N-gram index enumerates instead when it can use
-the pool; an adjacency group predicted to exceed the retention limit keeps the index.
-A paired group that keeps the pairwise scan
-(halves of different lengths, a pair over 32 bases, mixed prefixes, or too few pairs to repay
-enumeration) splits each step of that scan over the pool instead, under its own size
-gate: at least 2^18 compared pairs in the group and 256 candidates in the step. It can use the
-pool where enumeration would not. At --edits 0 a paired group runs no search, since no two of
-its UMIs can match. Groups too small for the pool, and edit or adjacency groups that keep the
-pairwise scan (for example dense pools of short UMIs), run on a single thread.
+the pool. At --edits 2 or more, a large edit group that would use the single-threaded set-merge,
+or adjacency group that would use the single-threaded pairwise scan, enumerates instead when
+enumeration on the pool is predicted to be cheaper, modelling a pool of N threads as
+min(N, 16) / 2 times faster than one. An adjacency pooled-only override keeps its index or scan
+if its retention sample or shared admission declines, or the pool cannot be built. A paired
+group that keeps the pairwise scan (halves of different lengths, a pair over 32 bases, mixed
+prefixes, or too few pairs to repay enumeration) splits each step of that scan over the pool
+instead, under its own size gate: at least 2^18 compared pairs in the group and 256 unassigned
+candidates in the count-eligible step. It can use the pool where enumeration would not. At
+--edits 0 a paired group runs no search, since no two of its UMIs can match. Groups too small
+for the pool, and edit or adjacency groups that keep the set-merge or pairwise scan even on
+the pool (for example dense pools of short UMIs, such as 8-base UMIs at --edits 3), run on a
+single thread.
 --index-threshold never or always turns enumeration off: edit and adjacency groups then never
 use the pool, and under never a large paired group runs its pairwise scan on it. Always is
 rejected for paired, which never indexes, and for edit and adjacency at --edits 2 or more. The
