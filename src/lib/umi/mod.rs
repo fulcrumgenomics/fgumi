@@ -14,7 +14,6 @@ pub use fgumi_umi::assigner::{
 };
 
 pub(crate) mod census;
-pub mod parallel_assigner;
 pub mod read_name;
 
 use anyhow::{Result, bail};
@@ -370,37 +369,46 @@ mod tests {
         assert_eq!(result.err().map(|e| e.to_string()).as_deref(), expected_error);
     }
 
-    /// The assigners [`assign_umis`] is exercised with: every non-paired strategy, sequential
-    /// and parallel (two threads).
+    /// The assigners [`assign_umis`] is exercised with: every strategy as `Strategy` builds it,
+    /// and adjacency and paired pooled: on a 2-thread [`AssignerPool`] that every discovery is
+    /// sent to, with neighbour-hash forced. Identity has no discovery, and edit stays sequential
+    /// on any pool of at most 64 distinct UMIs per layout (every input here), so neither has a
+    /// pooled variant.
+    ///
+    /// These are small-input wiring checks: the discovery probe is private to `fgumi-umi`, whose
+    /// `assigner::tests::pooled` tests assert that the pool ran.
     #[derive(Debug, Clone, Copy)]
     enum TestAssigner {
         Identity,
-        ParallelIdentity,
         Edit(u32),
-        ParallelEdit(u32),
         Adjacency(u32),
-        ParallelAdjacency(u32),
+        PooledAdjacency(u32),
         Paired(u32),
-        ParallelPaired(u32),
+        PooledPaired(u32),
     }
 
     impl TestAssigner {
         fn build(self) -> Box<dyn UmiAssigner> {
-            use parallel_assigner::{
-                ParallelAdjacencyAssigner, ParallelEditAssigner, ParallelIdentityAssigner,
-                ParallelPairedAssigner,
-            };
+            use fgumi_umi::assigner::{NeighbourHash, ParallelDiscovery};
+            use fgumi_umi::{AssignerPool, DEFAULT_INDEX_THRESHOLD};
+            let pool = || AssignerPool::new(2);
             match self {
                 Self::Identity => Strategy::Identity.new_assigner(0),
-                Self::ParallelIdentity => Box::new(ParallelIdentityAssigner::new(2)),
                 Self::Edit(edits) => Strategy::Edit.new_assigner(edits),
-                Self::ParallelEdit(edits) => Box::new(ParallelEditAssigner::new(edits, 2)),
                 Self::Adjacency(edits) => Strategy::Adjacency.new_assigner(edits),
-                Self::ParallelAdjacency(edits) => {
-                    Box::new(ParallelAdjacencyAssigner::new(edits, 2))
-                }
+                Self::PooledAdjacency(edits) => Box::new(
+                    AdjacencyUmiAssigner::new(edits, DEFAULT_INDEX_THRESHOLD)
+                        .with_neighbour_hash(NeighbourHash::Always)
+                        .with_parallel_discovery(ParallelDiscovery::Always)
+                        .with_pool(pool()),
+                ),
                 Self::Paired(edits) => Strategy::Paired.new_assigner(edits),
-                Self::ParallelPaired(edits) => Box::new(ParallelPairedAssigner::new(edits, 2)),
+                Self::PooledPaired(edits) => Box::new(
+                    PairedUmiAssigner::new(edits)
+                        .with_neighbour_hash(NeighbourHash::Always)
+                        .with_parallel_discovery(ParallelDiscovery::Always)
+                        .with_pool(pool()),
+                ),
             }
         }
     }
@@ -450,11 +458,9 @@ mod tests {
     fn test_assign_umis_splits_identical_only_assigners_by_prefix(
         #[values(
             TestAssigner::Identity,
-            TestAssigner::ParallelIdentity,
             TestAssigner::Edit(0),
-            TestAssigner::ParallelEdit(0),
             TestAssigner::Adjacency(0),
-            TestAssigner::ParallelAdjacency(0)
+            TestAssigner::PooledAdjacency(0)
         )]
         assigner: TestAssigner,
         #[case] umis: &[&str],
@@ -487,9 +493,8 @@ mod tests {
     fn test_assign_umis_compares_bases_with_edits(
         #[values(
             TestAssigner::Edit(1),
-            TestAssigner::ParallelEdit(1),
             TestAssigner::Adjacency(1),
-            TestAssigner::ParallelAdjacency(1)
+            TestAssigner::PooledAdjacency(1)
         )]
         assigner: TestAssigner,
         #[case] umis: &[&str],
@@ -503,7 +508,7 @@ mod tests {
     /// truncate together to `ACGT`, `ACGT` and `TTTT`.
     #[rstest]
     fn test_assign_umis_does_not_split_with_edits(
-        #[values(TestAssigner::Edit(1), TestAssigner::ParallelEdit(1))] assigner: TestAssigner,
+        #[values(TestAssigner::Edit(1), TestAssigner::PooledAdjacency(1))] assigner: TestAssigner,
     ) {
         assert_eq!(
             partition(assigner, &["ACGTA", "ACGTC", "TTTT"], 4),
@@ -559,12 +564,10 @@ mod tests {
     /// strategies count the two long ones, and those that group only identical UMIs count none.
     #[rstest]
     #[case::identity(TestAssigner::Identity, 0)]
-    #[case::parallel_identity(TestAssigner::ParallelIdentity, 0)]
     #[case::edit_0(TestAssigner::Edit(0), 0)]
     #[case::edit_1(TestAssigner::Edit(1), 2)]
-    #[case::parallel_edit_1(TestAssigner::ParallelEdit(1), 2)]
     #[case::adjacency_1(TestAssigner::Adjacency(1), 2)]
-    #[case::parallel_adjacency_1(TestAssigner::ParallelAdjacency(1), 2)]
+    #[case::pooled_adjacency_1(TestAssigner::PooledAdjacency(1), 2)]
     fn test_assign_umis_counts_too_long_to_correct(
         #[case] assigner: TestAssigner,
         #[case] expected: u64,
@@ -588,8 +591,8 @@ mod tests {
         #[values(
             TestAssigner::Paired(0),
             TestAssigner::Paired(1),
-            TestAssigner::ParallelPaired(0),
-            TestAssigner::ParallelPaired(1)
+            TestAssigner::PooledPaired(0),
+            TestAssigner::PooledPaired(1)
         )]
         assigner: TestAssigner,
     ) {
@@ -623,7 +626,7 @@ mod tests {
         #[case] min_umi_length: Option<usize>,
         #[case] too_long: u64,
         #[case] grouped: bool,
-        #[values(TestAssigner::Edit(1), TestAssigner::ParallelAdjacency(1))] assigner: TestAssigner,
+        #[values(TestAssigner::Edit(1), TestAssigner::PooledAdjacency(1))] assigner: TestAssigner,
     ) {
         let umis = vec![format!("ACGT{}", "-".repeat(61)), "ACGA".to_string()];
         let assignment = assign_umis(assigner.build().as_ref(), umis, min_umi_length);

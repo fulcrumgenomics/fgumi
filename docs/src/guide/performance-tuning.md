@@ -41,36 +41,48 @@ For memory-constrained environments, pass `--max-memory auto` to detect (cgroup-
 
 ### UMI Assignment Threads (`group` and `dedup`)
 
-With `--strategy edit` or `adjacency` at `--edits 2` or more and `--threads N` greater than 1,
-`fgumi group` and `fgumi dedup` run the UMI neighbour enumeration of large position groups on
-one shared pool of N threads. Only groups that the assigner sends to enumeration take this route;
-groups that keep the pairwise scan or the index (for example dense pools of short UMIs) run on a
-single thread, and `--index-threshold never` turns enumeration off, so the pool is never used
-(`--index-threshold always` is rejected for these strategies at `--edits 2` or more).
+With `--strategy edit`, `adjacency` or `paired` at `--edits 1` or more and `--threads N` greater
+than 1, `fgumi group` and `fgumi dedup` run the UMI neighbour enumeration of large position groups
+on one shared pool of N threads. Only groups that the assigner sends to enumeration take this
+route. An `adjacency` or `paired` enumeration that exceeds the retained-neighbour limit instead
+looks neighbours up on demand on the calling thread, without building the pool when the
+sample predicts the limit would be exceeded. This remains enumeration, not the pairwise scan.
+At `--edits 1` a large `edit` or `adjacency` group that would otherwise use the single-threaded
+N-gram index enumerates instead when it can use the pool; an `adjacency` group predicted to
+exceed the retention limit keeps the index. A `paired` group
+that keeps the pairwise scan (halves of different lengths, a pair over 32 bases, mixed prefixes,
+or too few pairs to repay enumeration) splits each step of that scan over the pool
+instead, under its own size gate: at least 2^18 compared pairs in the group and 256 candidates in
+the step. It can use the pool where enumeration would not. At `--edits 0` a `paired` group runs no
+search, since no two of its UMIs can match. Groups too small for the pool, and `edit` or
+`adjacency` groups that keep the pairwise scan (for example dense pools of short UMIs), run on a
+single thread. `--index-threshold never` or `always` turns enumeration off: `edit` and `adjacency`
+groups then never use the pool, and under `never` a large `paired` group runs its pairwise scan
+on it. `--index-threshold always` is rejected for `paired`, which never indexes, and for `edit`
+and `adjacency` at `--edits 2` or more.
 The pool is built only when the first such group arrives, and it runs beside the
 pipeline's own threads, so it adds up to N threads to the process (at `--threads 8`, 20 threads
 in all were measured, 8 of them the pool's). Size a cgroup or a scheduler slot for that, not for
 N alone. Output is identical at every `--threads` value.
 
-Adjacency retains at most 2^24 neighbour entries across the shared pool: only one position may
-keep lists at a time, through its graph walk. Concurrent positions look neighbours up on demand
-without waiting. On 64-bit builds, list capacity is bounded by 512 MiB, including spare capacity
-(up to four slots for a one-entry list), plus 24 bytes per distinct UMI in that one position for
-list headers. The index, graph, temporary discovery chunks, and other working buffers are
-separate; these allocations are outside `--max-memory`, which budgets pipeline queues.
-A position that exceeds or is predicted to exceed the entry cap also uses on-demand lookup.
-These fallbacks change only speed, not molecule IDs or record order.
+Adjacency and paired enumeration retain at most 2^24 neighbour entries across the shared pool:
+only one position may keep lists at a time, through its graph walk. Concurrent positions look
+neighbours up on demand without waiting. On 64-bit builds, list capacity is bounded by 512 MiB,
+including spare capacity (up to four slots for a one-entry list), plus 24 bytes per distinct UMI
+in that one position for list headers. The index, graph, temporary discovery chunks, and other
+working buffers are separate; these allocations are outside `--max-memory`, which budgets
+pipeline queues. A position already selected for enumeration that exceeds or is predicted to
+exceed the entry cap also uses on-demand lookup. As described above, a one-edit `adjacency`
+position considered only by the pooled override instead keeps the N-gram index if its retention
+sample or admission declines. These fallbacks change only speed, not molecule IDs or record order.
 
-`--strategy paired` with `--allow-unmapped` or `--parallel-group-min-templates` uses its own
-parallel assigner, which builds a pool of N threads per assigner (see `fgumi group --help`).
-With `edit`, `adjacency` or `identity`, these two flags no longer select a parallel assigner.
-Those strategies now assign on a single thread every position group that does not take the
-pool route above: every group at `--edits 1`, every `identity` group, and every `edit` or
-`adjacency` group that keeps the pairwise scan or the index or is too small for the pool. In one
-measurement,
-`--strategy edit --edits 1 --allow-unmapped --threads 8` was about 23% slower than in earlier
-releases. Their output is now identical at every `--threads` value, so the MI
-numbering can differ from an earlier multi-threaded run that used either flag.
+`--allow-unmapped` and `--parallel-group-min-templates` no longer select a parallel assigner for
+any strategy; `--allow-unmapped` only controls which reads are kept, and
+`--parallel-group-min-templates` is deprecated, has no effect, and logs a warning. Every position
+group that does not take the pool route above is assigned on a single thread: every `identity`
+group, every `edit` or `adjacency` group that keeps the pairwise scan, and every group too small
+for the pool. Because output is now identical at every `--threads` value, the MI numbering can differ
+from an earlier multi-threaded run that used either flag, `--strategy paired` included.
 
 ## Memory Management
 

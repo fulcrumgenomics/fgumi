@@ -3173,12 +3173,10 @@ fn test_dedup_umi_grouping_correct_with_varied_rx_aux_offsets() {
 
     // Distinct UMIs are distinct molecules: the MI(s) the AAAAAAAA records carry
     // must be disjoint from the MI(s) the CCCCCCCC records carry, so no record of
-    // one UMI is grouped with the other. Assert cross-UMI disjointness rather than
-    // a fixed total MI count: the exact molecule-id integers -- and whether the two
-    // mate sides of one UMI happen to share an id -- are non-deterministic under
-    // `--threads` (the parallel assigner hands out molecule-id blocks in
-    // thread-completion order), so a "4 distinct MIs" count is flaky while the
-    // grouping contract this test exists to check is not.
+    // one UMI is grouped with the other. MI is per template, so both mate sides of a
+    // UMI carry the same id and there are 2 distinct MIs. Assert disjointness rather
+    // than pinning the two ids: the molecule-id integers are not part of the grouping
+    // contract this test exists to check.
     let aaaa_mis: std::collections::BTreeSet<&String> = partition_mis
         .iter()
         .filter(|((umi_class, _), _)| *umi_class == "AAAAAAAA")
@@ -3990,19 +3988,23 @@ fn test_dedup_warns_about_umis_too_long_to_correct(#[values("1", "4")] threads: 
 /// One position holds the planted families `test_group_pooled_discovery_matches_across_threads`
 /// uses (1,000 12-base centres with four templates each and about 4,000 one- and two-mismatch
 /// variants with one each), so the run makes many multi-template molecules; `pool_routing`
-/// checks on the real gates that at `--edits 2` the position reaches the pool and at
-/// `--edits 1` it does not.
+/// checks on the real gates that at `--edits 2` the position reaches the pool, and at
+/// `--edits 1` it does so only with 2,000 centres (about 10,000 distinct UMIs, past the k=1
+/// gate's 9,216), not with 1,000.
 #[rstest]
-#[case::edit_edits_2("edit", "2", true)]
-#[case::adjacency_edits_2("adjacency", "2", true)]
-#[case::edit_edits_1("edit", "1", false)]
-#[case::adjacency_edits_1("adjacency", "1", false)]
+#[case::edit_edits_2("edit", "2", 1_000, true)]
+#[case::adjacency_edits_2("adjacency", "2", 1_000, true)]
+#[case::edit_edits_1("edit", "1", 1_000, false)]
+#[case::adjacency_edits_1("adjacency", "1", 1_000, false)]
+#[case::edit_edits_1_routed("edit", "1", 2_000, true)]
+#[case::adjacency_edits_1_routed("adjacency", "1", 2_000, true)]
 fn test_dedup_pooled_discovery_matches_across_threads(
     #[case] strategy: &str,
     #[case] edits: &str,
+    #[case] centres: usize,
     #[case] routed: bool,
 ) {
-    let families = planted_umi_families(1_000, 4);
+    let families = planted_umi_families(centres, 4);
     let templates: usize = families.iter().map(|(_, templates)| templates).sum();
     let parsed_strategy = match strategy {
         "edit" => fgumi_umi::assigner::Strategy::Edit,
