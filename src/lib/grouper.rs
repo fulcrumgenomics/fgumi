@@ -322,6 +322,10 @@ pub struct ProcessedPositionGroup {
     /// template count) ensures the emitted MI tag integers are consecutive
     /// `0..N-1`, matching fgbio's `GroupReadsByUmi`.
     pub distinct_mi_count: u64,
+    /// The first global molecule id reserved for this group's molecules when it was read, if one
+    /// was (the half-mapped join reserves ids in input order); otherwise the molecule-id step
+    /// reserves `distinct_mi_count` ids from its counter in output order.
+    pub(crate) mi_base: Option<u64>,
     /// Per-segment realign windows (`group --realign-window`), keyed by the
     /// `MoleculeId` ids currently held in `templates`; `None` when the flag is off.
     pub(crate) windows: Option<crate::realign::window_group::SegmentWindows>,
@@ -463,6 +467,19 @@ impl OrderVerifier {
     }
 }
 
+/// The mixed-stamping check of a [`RecordPositionGrouper`], for the command that warns.
+#[derive(Debug)]
+struct MixedStampingWarning {
+    /// The command named in the warning.
+    command: &'static str,
+    check: fgumi_sort::MixedStampingCheck,
+    /// The mixes warned about (at most one per kind).
+    reported: Vec<fgumi_sort::MixedStamping>,
+    /// Set once the mix of half-mapped templates is warned about, so the end-of-run count of
+    /// unstamped half-mapped templates can refer to that warning.
+    half_mapped_warned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// A lightweight position grouper that compares per-record [`GroupKey::position_key`]
 /// values to detect group boundaries.
 ///
@@ -518,6 +535,11 @@ pub struct RecordPositionGrouper {
     /// matches the full `fgumi sort --order template-coordinate` output. `None`
     /// (default) disables verification.
     verifier: Option<OrderVerifier>,
+    /// When joining, separate coordinate-equal cross-contig templates with different placement.
+    cross_placement_boundaries: bool,
+    /// Warns on a stream that mixes stamped and unstamped half-mapped templates, or stamped and
+    /// unstamped pairs across contigs (see [`Self::warn_mixed_stamping`]); `None` disables it.
+    mixed_stamping: Option<MixedStampingWarning>,
     /// Half-mapped templates whose two primaries the input has apart, and the groups held back
     /// until they are joined (see [`rejoin`]).
     rejoin: Rejoin,
@@ -555,6 +577,8 @@ impl RecordPositionGrouper {
             current_records: Vec::new(),
             include_secondary_supplementary: false,
             verifier: None,
+            cross_placement_boundaries: false,
+            mixed_stamping: None,
             rejoin: Rejoin::new(),
             finished: VecDeque::new(),
         }
@@ -591,6 +615,53 @@ impl RecordPositionGrouper {
     /// the non-chain paths call it directly on a `let mut` grouper.
     pub fn enable_verify(&mut self, header: &noodles::sam::Header) {
         self.verifier = Some(OrderVerifier::from_header(header));
+    }
+
+    /// Keep cross-contig placement forms in separate position groups for the join when `on`;
+    /// otherwise position grouping is the ordinary one, for other consumers.
+    pub(crate) fn set_cross_placement_boundaries(&mut self, on: bool) {
+        self.cross_placement_boundaries = on;
+    }
+
+    /// Warn, once per kind, on a stream that mixes stamped and unstamped templates of one kind
+    /// (half-mapped templates, or pairs across contigs; see [`fgumi_sort::MixedStampingCheck`]),
+    /// naming `command` ([`fgumi_sort::MixedStamping::warning`]), and set `half_mapped_warned`
+    /// when warning about half-mapped templates. Such a stream (for example stamped output in
+    /// which `fgumi clip` unmapped a read of a pair, or stamped files merged with unstamped ones)
+    /// is processed as usual: each record is joined or not by its own `tc`, so the unstamped
+    /// templates are processed as with `--no-half-mapped-join`, apart from stamped copies of the
+    /// same template. `group` turns it on when it joins (passing `"group"`, the only command that
+    /// does); with `--no-half-mapped-join` nothing is joined, so there is nothing to warn about.
+    pub(crate) fn warn_mixed_stamping(
+        &mut self,
+        command: &'static str,
+        half_mapped_warned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.mixed_stamping = Some(MixedStampingWarning {
+            command,
+            check: fgumi_sort::MixedStampingCheck::default(),
+            reported: Vec::new(),
+            half_mapped_warned,
+        });
+    }
+
+    /// The mixes [`Self::warn_mixed_stamping`] warned about.
+    #[cfg(test)]
+    fn mixed_stamping_reported(&self) -> &[fgumi_sort::MixedStamping] {
+        self.mixed_stamping.as_ref().map_or(&[], |warning| &warning.reported)
+    }
+
+    /// The cross-first and carried placement markers, independent of biological coordinates.
+    fn cross_placement(decoded: &DecodedRecord) -> (bool, bool) {
+        let key = &decoded.key;
+        if !key.has_mate_position() || key.ref_id1 == key.ref_id2 {
+            return (false, false);
+        }
+        fgumi_raw_bam::TemplateCoordinateTag::from_aux_data(fgumi_raw_bam::aux_data_slice(
+            decoded.record(),
+        ))
+        .filter(|tc| tc.is_cross_first() || tc.is_carried())
+        .map_or((false, false), |tc| (tc.is_cross_first(), tc.is_carried()))
     }
 
     /// Validate that a paired primary record has a resolved mate position.
@@ -666,6 +737,16 @@ impl RecordPositionGrouper {
         // matching the full `fgumi sort --order template-coordinate` output.
         if let Some(verifier) = self.verifier.as_mut() {
             verifier.check(decoded.record())?;
+        }
+        if let Some(warning) = self.mixed_stamping.as_mut()
+            && let Some(mixed) = warning.check.check(decoded.record())
+        {
+            // Only a joining command checks the mix.
+            log::warn!("{}", mixed.warning(warning.command, true));
+            if mixed.kind == fgumi_sort::StampedKind::HalfMapped {
+                warning.half_mapped_warned.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            warning.reported.push(mixed);
         }
 
         // Skip secondary and supplementary reads unless configured to include them
@@ -861,7 +942,13 @@ impl RecordPositionGrouper {
         let record_pos_key = decoded.key.position_key();
 
         match self.current_position_key {
-            Some(current_pos) if current_pos == record_pos_key => {
+            Some(current_pos)
+                if current_pos == record_pos_key
+                    && (!self.cross_placement_boundaries
+                        || self.current_records.last().is_none_or(|last| {
+                            Self::cross_placement(last) == Self::cross_placement(&decoded)
+                        })) =>
+            {
                 // Same position — accumulate
                 self.current_records.push(decoded);
             }
@@ -1630,6 +1717,63 @@ mod tests {
         }
     }
 
+    /// A full pair's R1, forward at `(0, 100)` (0-based) with its mate reverse at `(0, 300)`.
+    fn make_full_pair_r1() -> DecodedRecord {
+        use fgumi_raw_bam::testutil::encode_op;
+        let mut b = RawSamBuilder::new();
+        b.read_name(b"full")
+            .sequence(b"ACGT")
+            .qualities(&[30; 4])
+            .flags(raw_flags::PAIRED | raw_flags::FIRST_SEGMENT | raw_flags::MATE_REVERSE)
+            .ref_id(0)
+            .pos(100)
+            .mate_ref_id(0)
+            .mate_pos(300)
+            .cigar_ops(&[encode_op(0, 4)])
+            .add_string_tag(SamTag::MC, b"4M");
+        let key = GroupKey::paired(0, 101, 0, 0, 304, 1, 0, 0, 1);
+        DecodedRecord::from_raw_bytes(b.build(), key)
+    }
+
+    /// The mapped read of a half-mapped pair without `tc`, forward at `(0, 100)` (0-based): the
+    /// lower end of the full pair of [`make_full_pair_r1`].
+    fn make_half_mapped_r1() -> DecodedRecord {
+        use fgumi_raw_bam::testutil::encode_op;
+        let mut b = RawSamBuilder::new();
+        b.read_name(b"half")
+            .sequence(b"ACGT")
+            .qualities(&[30; 4])
+            .flags(raw_flags::PAIRED | raw_flags::FIRST_SEGMENT | raw_flags::MATE_UNMAPPED)
+            .ref_id(0)
+            .pos(100)
+            .mate_ref_id(0)
+            .mate_pos(100)
+            .cigar_ops(&[encode_op(0, 4)]);
+        let key = GroupKey::single(0, 101, 0, 0, 0, 2);
+        DecodedRecord::from_raw_bytes(b.build(), key)
+    }
+
+    /// `--verify` checks the standard order, where a half-mapped pair without `tc` sorts after the
+    /// full pairs at its end.
+    #[rstest]
+    #[case::half_after(false, true)]
+    #[case::half_first(true, false)]
+    fn record_position_grouper_verify_places_unstamped_half_mapped_after_pairs(
+        #[case] half_first: bool,
+        #[case] should_pass: bool,
+    ) {
+        let header = noodles::sam::Header::default();
+        let mut grouper = RecordPositionGrouper::new();
+        grouper.enable_verify(&header);
+        let records = if half_first {
+            [make_half_mapped_r1(), make_full_pair_r1()]
+        } else {
+            [make_full_pair_r1(), make_half_mapped_r1()]
+        };
+        let result = records.into_iter().try_for_each(|r| grouper.add_record(r).map(|_| ()));
+        assert_eq!(result.is_ok(), should_pass, "{result:?}");
+    }
+
     /// Without `--verify`, an out-of-order stream is grouped without error — the
     /// verifier is the only thing that rejects it, proving the guard is what bites.
     #[test]
@@ -2025,6 +2169,237 @@ mod tests {
         let final_group =
             grouper.finish().expect("finish should succeed").expect("should emit final group");
         assert_eq!(final_group.records.len(), 1);
+    }
+
+    /// A record of template `name` on contig 0 at 0-based `pos` (`10M` unless unmapped), its mate
+    /// at 0-based `mate_pos`, with `MC` when its mate is mapped and `tc` if given, keyed by the
+    /// real decode path.
+    fn decoded_pair_record(
+        name: &[u8],
+        flags: u16,
+        pos: i32,
+        mate_pos: i32,
+        tc: Option<[i32; 6]>,
+    ) -> DecodedRecord {
+        use crate::read_info::LibraryIndex;
+        use fgumi_bam_io::compute_group_key_from_raw;
+        use fgumi_raw_bam::testutil::encode_op;
+
+        let mut b = RawSamBuilder::new();
+        b.read_name(name).flags(flags).ref_id(0).pos(pos).mate_ref_id(0).mate_pos(mate_pos);
+        if flags & raw_flags::UNMAPPED == 0 {
+            b.cigar_ops(&[encode_op(0, 10)]);
+        }
+        b.sequence(&[b'A'; 10]).qualities(&[30; 10]);
+        if flags & raw_flags::MATE_UNMAPPED == 0 {
+            b.add_string_tag(SamTag::MC, b"10M");
+        }
+        if let Some(tc) = tc {
+            b.add_array_i32(SamTag::TC, &tc);
+        }
+        let raw = b.build();
+        let key = compute_group_key_from_raw(&raw, &LibraryIndex::default(), None);
+        DecodedRecord::from_raw_bytes(raw, key)
+    }
+
+    /// A full pair named `name`: R1 forward at 1-based 501, R2 reverse with its 5' end at 801.
+    fn full_pair_records(name: &[u8]) -> [DecodedRecord; 2] {
+        use raw_flags::{FIRST_SEGMENT, LAST_SEGMENT, MATE_REVERSE, PAIRED, REVERSE};
+        [
+            decoded_pair_record(name, PAIRED | FIRST_SEGMENT | MATE_REVERSE, 500, 791, None),
+            decoded_pair_record(name, PAIRED | LAST_SEGMENT | REVERSE, 791, 500, None),
+        ]
+    }
+
+    /// A primary of template `name` for the mixed-stamping check: R1 (or R2 with `r2`) of a pair
+    /// whose mate is on contig `mate_tid` (`None`: R1 is mapped and R2 unmapped, a half-mapped
+    /// template), with `tc` if given, keyed by the real decode path.
+    fn stamping_record(
+        name: &[u8],
+        r2: bool,
+        mate_tid: Option<i32>,
+        tc: Option<[i32; 6]>,
+    ) -> DecodedRecord {
+        use crate::read_info::LibraryIndex;
+        use fgumi_bam_io::compute_group_key_from_raw;
+        use fgumi_raw_bam::testutil::encode_op;
+        use raw_flags::{FIRST_SEGMENT, LAST_SEGMENT, MATE_UNMAPPED, PAIRED, UNMAPPED};
+        let segment = if r2 { LAST_SEGMENT } else { FIRST_SEGMENT };
+        let mut b = RawSamBuilder::new();
+        b.read_name(name).sequence(&[b'A'; 10]).qualities(&[30; 10]);
+        match mate_tid {
+            Some(mate_tid) => {
+                let (tid, mate) = if r2 { (mate_tid, 0) } else { (0, mate_tid) };
+                b.flags(PAIRED | segment)
+                    .ref_id(tid)
+                    .pos(500)
+                    .mate_ref_id(mate)
+                    .mate_pos(500)
+                    .cigar_ops(&[encode_op(0, 10)])
+                    .add_string_tag(SamTag::MC, b"10M");
+            }
+            None if r2 => {
+                b.flags(PAIRED | segment | UNMAPPED)
+                    .ref_id(0)
+                    .pos(500)
+                    .mate_ref_id(0)
+                    .mate_pos(500);
+            }
+            None => {
+                b.flags(PAIRED | segment | MATE_UNMAPPED)
+                    .ref_id(0)
+                    .pos(500)
+                    .mate_ref_id(0)
+                    .mate_pos(500)
+                    .cigar_ops(&[encode_op(0, 10)]);
+            }
+        }
+        if let Some(tc) = tc {
+            b.add_array_i32(SamTag::TC, &tc);
+        }
+        let raw = b.build();
+        let key = compute_group_key_from_raw(&raw, &LibraryIndex::default(), None);
+        DecodedRecord::from_raw_bytes(raw, key)
+    }
+
+    /// The template-kind of a template for [`stamping_stream`].
+    #[derive(Debug, Clone, Copy)]
+    enum Stamping {
+        /// A half-mapped template stamped with the "first" `tc`.
+        HalfStamped,
+        /// A half-mapped template without `tc`.
+        HalfPlain,
+        /// A pair across contigs stamped with the "cross-first" `tc`.
+        CrossStamped,
+        /// A pair across contigs without `tc`.
+        CrossPlain,
+        /// The R1 of a pair across contigs without `tc` whose R2 is missing.
+        CrossLoneMate,
+    }
+
+    /// The primaries of the templates `kinds`, named `t0`, `t1`, ... in order.
+    fn stamping_stream(kinds: &[Stamping]) -> Vec<DecodedRecord> {
+        use fgumi_raw_bam::TemplateCoordinateTag as Tc;
+        let first = Tc::one_primary_first((0, 501, false)).to_values();
+        let cross = Tc::cross_first((0, 501, false), (1, 501, false)).to_values();
+        kinds
+            .iter()
+            .enumerate()
+            .flat_map(|(i, kind)| {
+                let name = format!("t{i}").into_bytes();
+                let pair = |mate_tid: Option<i32>, tc: Option<[i32; 6]>| {
+                    vec![
+                        stamping_record(&name, false, mate_tid, tc),
+                        stamping_record(&name, true, mate_tid, tc),
+                    ]
+                };
+                match kind {
+                    Stamping::HalfStamped => pair(None, Some(first)),
+                    Stamping::HalfPlain => pair(None, None),
+                    Stamping::CrossStamped => pair(Some(1), Some(cross)),
+                    Stamping::CrossPlain => pair(Some(1), None),
+                    Stamping::CrossLoneMate => vec![stamping_record(&name, false, Some(1), None)],
+                }
+            })
+            .collect()
+    }
+
+    /// With the warning on, a stream with both a stamped and an unstamped template of one kind
+    /// (half-mapped, or across contigs) is warned about once per kind, at the second of them,
+    /// naming the stamped and the unstamped read; stamped templates of one kind beside unstamped
+    /// ones of the other, and a lone mate across contigs (which zipper never stamps) beside stamped
+    /// pairs, are not. Without it nothing is. Every stream is grouped. The flag for the end-of-run
+    /// count is set exactly when half-mapped templates are warned about.
+    #[rstest]
+    #[case::all_stamped(&[Stamping::HalfStamped, Stamping::CrossStamped], &[])]
+    #[case::all_plain(&[Stamping::HalfPlain, Stamping::CrossPlain], &[])]
+    #[case::half_mixed(
+        &[Stamping::HalfStamped, Stamping::HalfPlain, Stamping::HalfPlain],
+        &[(fgumi_sort::StampedKind::HalfMapped, "t0", "t1")],
+    )]
+    #[case::half_mixed_plain_first(
+        &[Stamping::HalfPlain, Stamping::HalfStamped],
+        &[(fgumi_sort::StampedKind::HalfMapped, "t1", "t0")],
+    )]
+    #[case::cross_mixed(
+        &[Stamping::CrossStamped, Stamping::CrossPlain],
+        &[(fgumi_sort::StampedKind::Cross, "t0", "t1")],
+    )]
+    #[case::cross_mixed_plain_first(
+        &[Stamping::CrossPlain, Stamping::CrossStamped],
+        &[(fgumi_sort::StampedKind::Cross, "t1", "t0")],
+    )]
+    #[case::both_kinds_mixed(
+        &[Stamping::HalfStamped, Stamping::HalfPlain, Stamping::CrossPlain, Stamping::CrossStamped],
+        &[
+            (fgumi_sort::StampedKind::HalfMapped, "t0", "t1"),
+            (fgumi_sort::StampedKind::Cross, "t3", "t2"),
+        ],
+    )]
+    #[case::kinds_differ(&[Stamping::HalfStamped, Stamping::CrossPlain], &[])]
+    #[case::lone_cross_mate(&[Stamping::CrossStamped, Stamping::CrossLoneMate], &[])]
+    fn record_position_grouper_warns_on_mixed_stamping(
+        #[case] kinds: &[Stamping],
+        #[case] expected: &[(fgumi_sort::StampedKind, &str, &str)],
+        #[values(false, true)] check: bool,
+    ) {
+        let mut grouper = RecordPositionGrouper::with_secondary_supplementary();
+        let half_mapped_warned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if check {
+            grouper.warn_mixed_stamping("group", std::sync::Arc::clone(&half_mapped_warned));
+        }
+        for record in stamping_stream(kinds) {
+            grouper.add_record(record).expect("every stream is grouped");
+        }
+        let expected: Vec<_> = expected
+            .iter()
+            .filter(|_| check)
+            .map(|&(kind, stamped, unstamped)| fgumi_sort::MixedStamping {
+                kind,
+                stamped: stamped.as_bytes().to_vec(),
+                unstamped: unstamped.as_bytes().to_vec(),
+            })
+            .collect();
+        assert_eq!(grouper.mixed_stamping_reported(), expected.as_slice());
+        assert_eq!(
+            half_mapped_warned.load(std::sync::atomic::Ordering::Relaxed),
+            expected.iter().any(|mixed| mixed.kind == fgumi_sort::StampedKind::HalfMapped)
+        );
+    }
+
+    /// A joined half-mapped pair written inside a molecule by `group` (its `tc` the molecule's
+    /// coordinate) must not split the molecule's position group when that output is grouped
+    /// again. Without `tc` it is keyed on its own end and does split it, as before.
+    #[rstest]
+    #[case::joined_form_tc(Some([0, 501, 0, 0, 801, 3]), 1)]
+    #[case::no_tc(None, 3)]
+    fn test_record_position_grouper_keeps_joined_half_mapped_pair_in_its_molecule_group(
+        #[case] tc: Option<[i32; 6]>,
+        #[case] expected_groups: usize,
+    ) {
+        use raw_flags::{FIRST_SEGMENT, LAST_SEGMENT, MATE_UNMAPPED, PAIRED, UNMAPPED};
+        let mut records = Vec::new();
+        records.extend(full_pair_records(b"a"));
+        records.push(decoded_pair_record(
+            b"h",
+            PAIRED | FIRST_SEGMENT | MATE_UNMAPPED,
+            500,
+            500,
+            tc,
+        ));
+        records.push(decoded_pair_record(b"h", PAIRED | LAST_SEGMENT | UNMAPPED, 500, 500, tc));
+        records.extend(full_pair_records(b"b"));
+
+        let mut grouper = RecordPositionGrouper::new();
+        let mut groups = grouper.add_records(records).expect("add_records should succeed");
+        groups.extend(grouper.finish().expect("finish should succeed"));
+
+        assert_eq!(groups.len(), expected_groups);
+        let templates: Vec<usize> = groups
+            .into_iter()
+            .map(|group| build_templates_from_records(group.records).expect("templates").len())
+            .collect();
+        assert_eq!(templates.iter().sum::<usize>(), 3, "{templates:?}");
     }
 
     #[test]

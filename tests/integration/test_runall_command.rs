@@ -2036,6 +2036,535 @@ fn fused_chain_warns_exclude_missing_reads_is_inert() {
     assert_bams_record_equivalent_nonempty(&with, &without);
 }
 
+// ══════════════════════════ half-mapped join ══════════════════════════
+
+/// The warning `group` gives, for its half-mapped join, on input whose half-mapped templates are
+/// not stamped (after the count).
+#[cfg(feature = "simulate")]
+const UNSTAMPED_WARNING: &str =
+    "half-mapped templates were not joined (column half_mapped_late): they are not stamped";
+
+/// Requires `a` and `b` to carry the same `@CO` lines.
+/// [`assert_bam_headers_equivalent_ignoring_pg`] does not read `@CO`.
+#[cfg(feature = "simulate")]
+fn assert_same_comments(a: &Path, b: &Path) {
+    let (header_a, header_b) = (read_bam_output(a).0, read_bam_output(b).0);
+    assert_eq!(header_a.comments(), header_b.comments());
+}
+
+/// The template [`write_half_mapped_replay_bam`] leaves half-mapped (R1 mapped, R2 not).
+#[cfg(feature = "simulate")]
+const HALF_MAPPED_TEMPLATE: &str = "mol0_A_1";
+
+/// Writes a `fgumi simulate aligner` replay BAM over the [`write_correct_replay_bam`] kept
+/// output of a one-molecule duplex FASTQ (`mol0_A_0`, `mol0_B_0`, `mol0_A_1`, `mol0_B_1`; the
+/// fixture's second molecule is rejected by `correct`). Strand A templates map R1 forward at 501
+/// and R2 reverse at 651; strand B templates the other way round. [`HALF_MAPPED_TEMPLATE`] is
+/// half-mapped: its R1 maps forward at 501, sharing the end of `mol0_A_0` (same UMI), and its R2
+/// is unmapped. Returns `(kept, replay)`.
+#[cfg(feature = "simulate")]
+fn write_half_mapped_replay_bam(
+    dir: &Path,
+    r1: &Path,
+    r2: &Path,
+    sequence: &str,
+) -> (PathBuf, PathBuf) {
+    use noodles::core::Position;
+    use noodles::sam::alignment::io::Write as _;
+    use noodles::sam::alignment::record::Flags;
+    use noodles::sam::alignment::record::MappingQuality;
+    use noodles::sam::alignment::record::cigar::op::{Kind, Op};
+    use noodles::sam::alignment::record_buf::{Cigar, Sequence};
+    use noodles::sam::header::record::value::{Map, map::ReferenceSequence};
+
+    const NEAR: usize = 501;
+    const FAR: usize = 651;
+
+    let (kept, _) = write_correct_replay_bam(dir, r1, r2, sequence.len());
+    let (mut header, records) = read_bam_output(&kept);
+    header.reference_sequences_mut().insert(
+        bstr::BString::from("chr1"),
+        Map::<ReferenceSequence>::new(std::num::NonZeroUsize::new(sequence.len()).unwrap()),
+    );
+
+    let mapped =
+        |record: &noodles::sam::alignment::RecordBuf, pos: usize, mate_pos: usize, flags: Flags| {
+            let mut out = record.clone();
+            let len = record.sequence().len();
+            *out.flags_mut() = flags;
+            *out.reference_sequence_id_mut() = Some(0);
+            *out.alignment_start_mut() = Position::new(pos);
+            *out.cigar_mut() = Cigar::from(vec![Op::new(Kind::Match, len)]);
+            *out.mapping_quality_mut() = MappingQuality::new(60);
+            *out.sequence_mut() =
+                Sequence::from(sequence.as_bytes()[pos - 1..pos - 1 + len].to_vec());
+            *out.mate_reference_sequence_id_mut() = Some(0);
+            *out.mate_alignment_start_mut() = Position::new(mate_pos);
+            out
+        };
+
+    let replay = dir.join("half_mapped_replay.bam");
+    let mut writer = noodles::bam::io::Writer::new(std::fs::File::create(&replay).unwrap());
+    writer.write_header(&header).unwrap();
+    for pair in records.chunks(2) {
+        let [first, second] = pair else { panic!("kept BAM must hold R1/R2 pairs") };
+        let name = first.name().map(ToString::to_string).unwrap_or_default();
+        let paired = Flags::SEGMENTED;
+        let (r1_out, r2_out) = if name == HALF_MAPPED_TEMPLATE {
+            let r1_flags = paired | Flags::FIRST_SEGMENT | Flags::MATE_UNMAPPED;
+            let mut r2_out = second.clone();
+            *r2_out.flags_mut() = paired | Flags::LAST_SEGMENT | Flags::UNMAPPED;
+            *r2_out.reference_sequence_id_mut() = Some(0);
+            *r2_out.alignment_start_mut() = Position::new(NEAR);
+            *r2_out.mate_reference_sequence_id_mut() = Some(0);
+            *r2_out.mate_alignment_start_mut() = Position::new(NEAR);
+            (mapped(first, NEAR, NEAR, r1_flags), r2_out)
+        } else {
+            let proper = paired | Flags::PROPERLY_SEGMENTED;
+            let forward_reverse =
+                |segment: Flags| segment | proper | Flags::MATE_REVERSE_COMPLEMENTED;
+            let reverse_forward = |segment: Flags| segment | proper | Flags::REVERSE_COMPLEMENTED;
+            if name.starts_with("mol0_A") {
+                (
+                    mapped(first, NEAR, FAR, forward_reverse(Flags::FIRST_SEGMENT)),
+                    mapped(second, FAR, NEAR, reverse_forward(Flags::LAST_SEGMENT)),
+                )
+            } else {
+                (
+                    mapped(first, FAR, NEAR, reverse_forward(Flags::FIRST_SEGMENT)),
+                    mapped(second, NEAR, FAR, forward_reverse(Flags::LAST_SEGMENT)),
+                )
+            }
+        };
+        writer.write_alignment_record(&header, &r1_out).unwrap();
+        writer.write_alignment_record(&header, &r2_out).unwrap();
+    }
+    writer.try_finish().unwrap();
+    (kept, replay)
+}
+
+#[cfg(feature = "simulate")]
+impl MappedReplay {
+    /// The [`MappedReplay`] fixture over [`write_half_mapped_replay_bam`]'s replay: one duplex
+    /// molecule, one of whose strand-A templates is half-mapped.
+    fn half_mapped(dir: &Path) -> Self {
+        const REFERENCE_LEN: usize = 4000;
+        let (reference, sequence) = write_unique_reference(dir, REFERENCE_LEN);
+        let (r1, r2) = write_duplex_umi_fastq(
+            dir,
+            &sequence,
+            &[(500, "AAAA", "CCCC"), (2000, "GGGG", "TTTT")],
+        );
+        let (kept, replay) = write_half_mapped_replay_bam(dir, &r1, &r2, &sequence);
+        let aligner_cmd = format!(
+            "{} simulate aligner --replay-bam {} {{ref}}",
+            env!("CARGO_BIN_EXE_fgumi"),
+            replay.display()
+        );
+        Self { chain: (reference.clone(), r1, r2, aligner_cmd), reference, kept, replay }
+    }
+
+    /// `runall --start-from <start_from>` through `--stop-after <stop_after>` over this fixture,
+    /// for a start that runs a zipper merge (`extract`, `align` or `zipper`). Callers append
+    /// stage options and `-o`.
+    fn merging_chain_args<'a>(&'a self, start_from: &'a str, stop_after: &'a str) -> Vec<&'a str> {
+        let (reference, _, _, aligner_cmd) = &self.chain;
+        match start_from {
+            "extract" => correct_chain_args(stop_after, &self.chain),
+            "align" => vec![
+                "runall",
+                "--start-from",
+                "align",
+                "--stop-after",
+                stop_after,
+                "-i",
+                p(&self.kept),
+                "--ref",
+                p(reference),
+                "--aligner::command",
+                aligner_cmd,
+            ],
+            "zipper" => vec![
+                "runall",
+                "--start-from",
+                "zipper",
+                "--stop-after",
+                stop_after,
+                "-i",
+                p(&self.replay),
+                "--unmapped",
+                p(&self.kept),
+                "--ref",
+                p(reference),
+            ],
+            other => panic!("no merging chain for --start-from {other}"),
+        }
+    }
+}
+
+/// Runs `fgumi` with `args` at `RUST_LOG=info`, panicking if it fails; returns stderr.
+#[cfg(feature = "simulate")]
+fn run_logged(args: &[&str]) -> String {
+    let os: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    crate::helpers::cli::run_args_and_capture_logs(&os)
+}
+
+/// The base (strand suffix removed) `MI` of each record of template `name` in `records`.
+#[cfg(feature = "simulate")]
+fn base_mis_of(records: &[noodles::sam::alignment::RecordBuf], name: &str) -> Vec<String> {
+    use noodles::sam::alignment::record_buf::data::field::Value;
+    records
+        .iter()
+        .filter(|r| r.name().is_some_and(|n| *n == name))
+        .map(|r| match r.data().get(&fgumi_lib::sam::SamTag::MI.to_noodles_tag()) {
+            Some(Value::String(mi)) => {
+                let mi = mi.to_string();
+                mi.split('/').next().unwrap_or_default().to_string()
+            }
+            other => panic!("{name} has no string MI: {other:?}"),
+        })
+        .collect()
+}
+
+/// Asserts the half-mapped template of [`write_half_mapped_replay_bam`] was joined to the
+/// molecule of `mol0_A_0` in `path`, so an equivalence over it cannot pass vacuously.
+#[cfg(feature = "simulate")]
+fn assert_half_mapped_template_joined(path: &Path) {
+    let (_, records) = read_bam_output(path);
+    let half: Vec<_> =
+        records.iter().filter(|r| r.name().is_some_and(|n| *n == HALF_MAPPED_TEMPLATE)).collect();
+    assert_eq!(half.len(), 2, "{}: the half-mapped template's two records", path.display());
+    let full = base_mis_of(&records, "mol0_A_0");
+    let joined = base_mis_of(&records, HALF_MAPPED_TEMPLATE);
+    assert_eq!(joined, vec![full[0].clone(); 2], "{}: not joined", path.display());
+}
+
+/// Asserts the half-mapped template of [`write_half_mapped_replay_bam`] is in a molecule of its
+/// own in `path`, not `mol0_A_0`'s.
+#[cfg(feature = "simulate")]
+fn assert_half_mapped_template_not_joined(path: &Path) {
+    let (_, records) = read_bam_output(path);
+    let full = base_mis_of(&records, "mol0_A_0");
+    let half = base_mis_of(&records, HALF_MAPPED_TEMPLATE);
+    assert_eq!(half.len(), 2, "{}: the half-mapped template's two records", path.display());
+    assert!(half.iter().all(|mi| *mi != full[0]), "{}: joined: {half:?}", path.display());
+}
+
+/// Asserts neither primary of the half-mapped template of [`write_half_mapped_replay_bam`] in
+/// `path` has a `tc` that places it for the join: the "first" form (second end `(-1, 0, 0)`), or
+/// one whose last value has a marker above the strand bit.
+#[cfg(feature = "simulate")]
+fn assert_half_mapped_template_unstamped(path: &Path) {
+    use noodles::sam::alignment::record_buf::data::field::{Value, value::Array};
+    let (_, records) = read_bam_output(path);
+    let primaries: Vec<_> = records
+        .iter()
+        .filter(|r| r.name().is_some_and(|n| *n == HALF_MAPPED_TEMPLATE))
+        .filter(|r| !r.flags().is_secondary() && !r.flags().is_supplementary())
+        .collect();
+    assert_eq!(primaries.len(), 2, "{}: the template's two primaries", path.display());
+    for record in primaries {
+        match record.data().get(&fgumi_lib::sam::SamTag::TC.to_noodles_tag()) {
+            None => {}
+            Some(Value::Array(Array::Int32(tc))) => {
+                let placed = tc[3..] == [-1, 0, 0] || tc[5] & !1 != 0;
+                assert!(!placed, "{}: stamped: {tc:?}", path.display());
+            }
+            other => panic!("tc is not a B:i array: {other:?}"),
+        }
+    }
+}
+
+/// With the group stage's half-mapped join, a `runall` chain that merges (fused align from
+/// `extract` or `align`, or `--start-from zipper`) stamps half-mapped templates as `fgumi zipper`
+/// does by default, and its one sort places them first: its output is identical (`@PG` aside) to
+/// the standalone `zipper | sort | group`, the template is joined, and neither warns that the
+/// input is not stamped.
+#[cfg(feature = "simulate")]
+#[rstest::rstest]
+fn runall_half_mapped_join_stamps_in_the_merge(
+    #[values("extract", "align", "zipper")] start_from: &str,
+) {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let fixture = MappedReplay::half_mapped(dir);
+    let stop_after = "group";
+    let stage_args: &[&str] = &["--strategy", "paired"];
+
+    let zipped = dir.join("staged_zipped.bam");
+    fixture.run_standalone(&zipped, &[]);
+    let sorted = dir.join("staged_sorted.bam");
+    run_ok(["sort", "-i", p(&zipped), "-o", p(&sorted)], "staged sort");
+    let staged = dir.join("staged.bam");
+    let mut args = vec![stop_after, "-i", p(&sorted), "-o", p(&staged)];
+    args.extend_from_slice(stage_args);
+    let staged_log = run_logged(&args);
+    assert!(!staged_log.contains(UNSTAMPED_WARNING), "staged {stop_after}:\n{staged_log}");
+    assert_half_mapped_template_joined(&staged);
+
+    let runall_out = dir.join("runall.bam");
+    let prefixed: Vec<String> = stage_args
+        .iter()
+        .map(|a| {
+            a.strip_prefix("--")
+                .map_or_else(|| (*a).to_string(), |f| format!("--{stop_after}::{f}"))
+        })
+        .collect();
+    let mut args = fixture.merging_chain_args(start_from, stop_after);
+    args.extend(prefixed.iter().map(String::as_str));
+    args.extend(["-o", p(&runall_out)]);
+    let log = run_logged(&args);
+
+    assert!(!log.contains(UNSTAMPED_WARNING), "runall:\n{log}");
+    assert_half_mapped_template_joined(&runall_out);
+    assert_bams_record_equivalent_nonempty(&runall_out, &staged);
+    assert_bam_headers_equivalent_ignoring_pg(&runall_out, &staged);
+    assert_same_comments(&runall_out, &staged);
+}
+
+/// With `--group::no-half-mapped-join`, a `runall` chain that merges neither stamps nor joins:
+/// its output is identical (`@PG` aside) to standalone `zipper --no-half-mapped-join | sort |
+/// group --no-half-mapped-join`, and leaves the half-mapped template in a molecule of its own;
+/// neither warns that the input is not stamped.
+#[cfg(feature = "simulate")]
+#[rstest::rstest]
+fn runall_group_opt_out_neither_stamps_nor_joins(
+    #[values("extract", "align", "zipper")] start_from: &str,
+) {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let fixture = MappedReplay::half_mapped(dir);
+
+    let zipped = dir.join("staged_zipped.bam");
+    fixture.run_standalone(&zipped, &["--no-half-mapped-join"]);
+    let sorted = dir.join("staged_sorted.bam");
+    run_ok(["sort", "-i", p(&zipped), "-o", p(&sorted)], "staged sort");
+    let staged = dir.join("staged.bam");
+    let staged_log = run_logged(&[
+        "group",
+        "-i",
+        p(&sorted),
+        "-o",
+        p(&staged),
+        "--strategy",
+        "paired",
+        "--no-half-mapped-join",
+    ]);
+    assert!(!staged_log.contains(UNSTAMPED_WARNING), "standalone group:\n{staged_log}");
+
+    let runall_out = dir.join("runall.bam");
+    let mut args = fixture.merging_chain_args(start_from, "group");
+    args.extend([
+        "--group::strategy",
+        "paired",
+        "--group::no-half-mapped-join",
+        "-o",
+        p(&runall_out),
+    ]);
+    let log = run_logged(&args);
+
+    assert!(!log.contains(UNSTAMPED_WARNING), "runall:\n{log}");
+    assert_bams_record_equivalent_nonempty(&runall_out, &staged);
+    assert_bam_headers_equivalent_ignoring_pg(&runall_out, &staged);
+    assert_same_comments(&runall_out, &staged);
+    assert_half_mapped_template_not_joined(&runall_out);
+    // The group opt-out leaves a stamp in place, so the comparison alone would pass if both
+    // merges stamped.
+    assert_half_mapped_template_unstamped(&staged);
+    assert_half_mapped_template_unstamped(&runall_out);
+}
+
+/// A `runall` chain with no merge (`--start-from sort`) on unstamped input (zipped with
+/// `--no-half-mapped-join`) does not join: its one sort adds no stamp, so the group stage
+/// processes the half-mapped template as with `--no-half-mapped-join` and warns once. Its output
+/// is identical to standalone `sort | group`, which warns the same way.
+#[cfg(feature = "simulate")]
+#[test]
+fn runall_half_mapped_join_from_sort_on_unstamped_input_warns() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let fixture = MappedReplay::half_mapped(dir);
+
+    let zipped = dir.join("zipped.bam");
+    fixture.run_standalone(&zipped, &["--no-half-mapped-join"]);
+    let sorted = dir.join("staged_sorted.bam");
+    run_ok(["sort", "-i", p(&zipped), "-o", p(&sorted)], "staged sort");
+    let staged = dir.join("staged.bam");
+    let staged_log =
+        run_logged(&["group", "-i", p(&sorted), "-o", p(&staged), "--strategy", "paired"]);
+    assert_eq!(staged_log.matches(UNSTAMPED_WARNING).count(), 1, "standalone group:\n{staged_log}");
+    assert_half_mapped_template_not_joined(&staged);
+
+    let runall_out = dir.join("runall.bam");
+    let log = run_logged(&[
+        "runall",
+        "--start-from",
+        "sort",
+        "--stop-after",
+        "group",
+        "-i",
+        p(&zipped),
+        "--group::strategy",
+        "paired",
+        "-o",
+        p(&runall_out),
+    ]);
+    assert_eq!(log.matches(UNSTAMPED_WARNING).count(), 1, "runall:\n{log}");
+    assert_half_mapped_template_not_joined(&runall_out);
+    assert_bams_record_equivalent_nonempty(&runall_out, &staged);
+    assert_bam_headers_equivalent_ignoring_pg(&runall_out, &staged);
+    assert_same_comments(&runall_out, &staged);
+}
+
+/// Under `--zipper::skip-tc-tags` the merge stamps no `tc`, so a `runall` chain does not join:
+/// the group stage processes the half-mapped template as with `--no-half-mapped-join` and warns
+/// once. Its output is identical (`@PG` aside) to standalone `zipper --skip-tc-tags | sort |
+/// group`, which warns the same way.
+#[cfg(feature = "simulate")]
+#[test]
+fn runall_half_mapped_join_with_skip_tc_tags_warns() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let fixture = MappedReplay::half_mapped(dir);
+
+    let zipped = dir.join("staged_zipped.bam");
+    fixture.run_standalone(&zipped, &["--skip-tc-tags"]);
+    let sorted = dir.join("staged_sorted.bam");
+    run_ok(["sort", "-i", p(&zipped), "-o", p(&sorted)], "staged sort");
+    let staged = dir.join("staged.bam");
+    let staged_log =
+        run_logged(&["group", "-i", p(&sorted), "-o", p(&staged), "--strategy", "paired"]);
+    assert_eq!(staged_log.matches(UNSTAMPED_WARNING).count(), 1, "standalone group:\n{staged_log}");
+    assert_half_mapped_template_not_joined(&staged);
+
+    let runall_out = dir.join("runall.bam");
+    let mut args = fixture.merging_chain_args("extract", "group");
+    args.extend(["--zipper::skip-tc-tags", "--group::strategy", "paired", "-o", p(&runall_out)]);
+    let log = run_logged(&args);
+    assert_eq!(log.matches(UNSTAMPED_WARNING).count(), 1, "runall:\n{log}");
+    assert_half_mapped_template_not_joined(&runall_out);
+    assert_bams_record_equivalent_nonempty(&runall_out, &staged);
+    assert_bam_headers_equivalent_ignoring_pg(&runall_out, &staged);
+    assert_same_comments(&runall_out, &staged);
+}
+
+/// How [`consensus_depths`] orders the two `cD` values of a consensus template.
+#[cfg(all(feature = "simulate", feature = "consensus"))]
+#[derive(Debug, Clone, Copy)]
+enum DepthKey {
+    /// `(R1 cD, R2 cD)`, by the reads' segment flags.
+    Segment,
+    /// `(cD at 501, cD at 651)`, by end: the read at 501 is the one whose bases read the reference
+    /// forward from 501, the end the half-mapped pair maps. Duplex needs this: which strand group
+    /// names `/A`, and so which read is R1, is not fixed by the fixture.
+    End,
+}
+
+/// The two `cD` values of each consensus template in `path`, ordered by `key`, sorted by
+/// template. `reference` is the fixture's reference FASTA.
+#[cfg(all(feature = "simulate", feature = "consensus"))]
+fn consensus_depths(path: &Path, reference: &Path, key: DepthKey) -> Vec<(i64, i64)> {
+    use noodles::sam::alignment::RecordBuf;
+    let sequence: String = std::fs::read_to_string(reference)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with('>'))
+        .collect();
+    let (_, records) = read_bam_output(path);
+    let depth = |r: &RecordBuf| {
+        r.data()
+            .get(&fgumi_lib::sam::SamTag::CD.to_noodles_tag())
+            .and_then(noodles::sam::alignment::record_buf::data::field::Value::as_int)
+            .unwrap_or_else(|| panic!("consensus read without an integer cD: {r:?}"))
+    };
+    let at_501 = |r: &RecordBuf| {
+        let bases: &[u8] = r.sequence().as_ref();
+        sequence.as_bytes()[500..].starts_with(bases)
+    };
+    let mut depths: Vec<(i64, i64)> = records
+        .chunks(2)
+        .map(|pair| {
+            let [a, b] = pair else { panic!("consensus output must hold R1/R2 pairs") };
+            assert_eq!(a.name(), b.name(), "the two reads are one template's");
+            let (flags_a, flags_b) = (a.flags(), b.flags());
+            for flags in [flags_a, flags_b] {
+                assert!(flags.is_segmented() && !flags.is_secondary() && !flags.is_supplementary());
+                assert_ne!(flags.is_first_segment(), flags.is_last_segment(), "{flags:?}");
+            }
+            assert_ne!(flags_a.is_first_segment(), flags_b.is_first_segment(), "one R1, one R2");
+            let a_first = match key {
+                DepthKey::Segment => a.flags().is_first_segment(),
+                DepthKey::End => {
+                    assert_ne!(at_501(a), at_501(b), "exactly one read of {a:?} must be at 501");
+                    at_501(a)
+                }
+            };
+            if a_first { (depth(a), depth(b)) } else { (depth(b), depth(a)) }
+        })
+        .collect();
+    depths.sort_unstable();
+    depths
+}
+
+/// End to end: a half-mapped pair joined to its molecule contributes its mapped
+/// read, and not its unmapped read, to the molecule's consensus, through the standalone
+/// `zipper | sort | group | simplex/duplex` and the same
+/// through `runall`. The molecule's strand A holds `mol0_A_0` (full) and the half-mapped
+/// `mol0_A_1` (R1 only); strand B holds two full templates. A simplex strand-A consensus counts
+/// two R1s and one R2; the duplex consensus counts four reads on the end the half-mapped pair
+/// maps and three on the other. Simplex groups with `adjacency` (`runall` refuses `paired` for
+/// simplex), which keeps the two strands apart; duplex with `paired`.
+#[cfg(all(feature = "simulate", feature = "consensus"))]
+#[rstest::rstest]
+#[case::simplex_standalone("simplex", "adjacency", false, DepthKey::Segment, &[(2, 1), (2, 2)])]
+#[case::simplex_runall("simplex", "adjacency", true, DepthKey::Segment, &[(2, 1), (2, 2)])]
+#[case::duplex_standalone("duplex", "paired", false, DepthKey::End, &[(4, 3)])]
+#[case::duplex_runall("duplex", "paired", true, DepthKey::End, &[(4, 3)])]
+fn half_mapped_join_consensus_counts_only_the_mapped_read(
+    #[case] consensus: &str,
+    #[case] strategy: &str,
+    #[case] through_runall: bool,
+    #[case] key: DepthKey,
+    #[case] expected: &[(i64, i64)],
+) {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let fixture = MappedReplay::half_mapped(dir);
+    let out = dir.join("consensus.bam");
+
+    if through_runall {
+        let min_reads = format!("--{consensus}::min-reads");
+        let mut args = fixture.merging_chain_args("extract", "consensus");
+        args.extend([
+            "--consensus",
+            consensus,
+            "--group::strategy",
+            strategy,
+            min_reads.as_str(),
+            "1",
+            "-o",
+            p(&out),
+        ]);
+        run_ok(&args, &format!("runall ->{consensus}"));
+    } else {
+        let zipped = dir.join("zipped.bam");
+        fixture.run_standalone(&zipped, &[]);
+        let sorted = dir.join("sorted.bam");
+        run_ok(["sort", "-i", p(&zipped), "-o", p(&sorted)], "staged sort");
+        let grouped = dir.join("grouped.bam");
+        run_ok(
+            ["group", "-i", p(&sorted), "-o", p(&grouped), "--strategy", strategy],
+            "staged group",
+        );
+        run_ok(
+            [consensus, "-i", p(&grouped), "-o", p(&out), "--min-reads", "1"],
+            &format!("staged {consensus}"),
+        );
+    }
+
+    assert_eq!(consensus_depths(&out, &fixture.reference, key), expected);
+}
+
 // ══════════════════════════ dedup stage ══════════════════════════
 
 /// The dedup metrics outputs a run writes into `dir` under `tag`, in the order

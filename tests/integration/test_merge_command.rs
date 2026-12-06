@@ -282,6 +282,11 @@ fn merge_of_mixed_stamping(
                 ),
                 "{stderr}"
             );
+            // merge joins nothing itself, so it names the command that does not join them.
+            assert!(
+                stderr.contains("so 'fgumi group' does not join them to those copies"),
+                "{stderr}"
+            );
         }
         None => assert_eq!(warnings, 0, "{stderr}"),
     }
