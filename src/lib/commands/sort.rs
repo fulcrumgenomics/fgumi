@@ -175,8 +175,8 @@ SORT ORDERS:
 
   template-coordinate      Template-level position sort for UMI grouping.
                           Use for `fgumi group`, `fgumi dedup`, and `fgumi downsample` input.
-                          Also marks, in the `tc` tag of each pair across contigs that
-                          `fgumi zipper` stamped, whether the file has no stamped half-mapped
+                          Also marks, in its `tc` tag, each pair across contigs that `fgumi
+                          zipper` stamped if the file is known to have no stamped half-mapped
                           template at the pair's far end. Other records are written unchanged.
 
 PERFORMANCE:

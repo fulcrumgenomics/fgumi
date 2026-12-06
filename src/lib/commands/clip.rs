@@ -50,7 +50,8 @@ result through a separate `fgumi sort`.
 
 Any existing NM, UQ and MD tags are repaired, and mate-pair information is updated. Existing `tc` tags on
 secondary/supplementary records are refreshed when the post-clip primary placement is resolved, and
-preserved otherwise. A mapped secondary or supplementary record with no bases (SEQ `*`) keeps its NM,
+preserved otherwise. The `tc` tags that `fgumi zipper` writes on every record of a half-mapped or
+cross-contig pair are refreshed on every record; those `fgumi group` rewrote are preserved. A mapped secondary or supplementary record with no bases (SEQ `*`) keeps its NM,
 UQ and MD unchanged, where fgbio fails; a mapped primary record with no bases is an error. A record with
 bases but no qualities (QUAL `*`) keeps its UQ.
 
@@ -3067,6 +3068,60 @@ mod tests {
         assert_eq!(decoded_coordinates, vec![expected_tc, None], "ordinary tag round trip");
         assert!(records[..primary_count].iter().all(|r| !r.tags().contains(SamTag::TC)));
         assert!(records[primary_count..].iter().all(|r| r.pos() == 499));
+    }
+
+    /// A cross-contig pair (R1 forward at reference 0, 100; R2 reverse at reference 1, 309) whose
+    /// every record is stamped keeps one placement on all of them after clipping: a pair stays
+    /// cross-first, one left with a single mapped read becomes half-mapped, and one with none
+    /// loses the tag from its primaries. A placement `fgumi group` wrote is left alone.
+    #[rstest]
+    #[case::pair_moves([2, 2], [0, 100, 0, 1, 309, 5], Some([0, 102, 0, 1, 307, 5]), [0, 102, 0, 1, 307, 5])]
+    #[case::r2_unmapped([0, 10], [0, 100, 0, 1, 309, 5], Some([0, 100, 0, -1, 0, 0]), [0, 100, 0, -1, 0, 0])]
+    #[case::r1_unmapped([10, 0], [0, 100, 0, 1, 309, 5], Some([1, 309, 1, -1, 0, 0]), [1, 309, 1, -1, 0, 0])]
+    #[case::both_unmapped([10, 10], [0, 100, 0, 1, 309, 5], None, [i32::MAX, i32::MAX, 0, i32::MAX, i32::MAX, 0])]
+    #[case::joined([2, 2], [0, 100, 0, 1, 309, 3], Some([0, 100, 0, 1, 309, 3]), [0, 100, 0, 1, 309, 3])]
+    #[case::carried([2, 2], [0, 100, 0, 1, 309, 9], Some([0, 100, 0, 1, 309, 9]), [0, 100, 0, 1, 309, 9])]
+    fn test_clip_keeps_a_stamped_template_whole(
+        #[case] clips: [usize; 2],
+        #[case] input_tc: [i32; 6],
+        #[case] expected_primary: Option<[i32; 6]>,
+        #[case] expected_other: [i32; 6],
+        #[values(fgumi_raw_bam::flags::SECONDARY, fgumi_raw_bam::flags::SUPPLEMENTARY)]
+        non_primary_flag: u16,
+    ) {
+        use fgumi_raw_bam::{SamBuilder, flags, read_tc_template_coordinate};
+
+        let read = |first: bool, extra: u16| {
+            let (segment, strand) = if first {
+                (flags::FIRST_SEGMENT, flags::MATE_REVERSE)
+            } else {
+                (flags::LAST_SEGMENT, flags::REVERSE)
+            };
+            let mut record = SamBuilder::new()
+                .read_name(b"q")
+                .flags(flags::PAIRED | segment | strand | extra)
+                .ref_id(i32::from(!first))
+                .pos(if first { 99 } else { 299 })
+                .mate_ref_id(i32::from(first))
+                .mate_pos(if first { 299 } else { 99 })
+                .add_string_tag(SamTag::MC, b"10M")
+                .mapq(60)
+                .cigar_ops(&[10 << 4])
+                .sequence(b"AAAAAAAAAA")
+                .qualities(&[40; 10])
+                .build();
+            fgumi_raw_bam::append_i32_array_tag(record.as_mut_vec(), SamTag::TC, &input_tc);
+            record
+        };
+        let mut records = vec![read(true, 0), read(false, 0), read(true, non_primary_flag)];
+        ClipParams::from_clip(&make_clip(clips[0], 0, clips[1], 0))
+            .clip_template(&mut records, &RawRecordClipper::new(ClippingMode::Hard), None)
+            .expect("clip template");
+        let got: Vec<_> = records
+            .iter()
+            .map(|r| read_tc_template_coordinate(fgumi_raw_bam::aux_data_slice(r)))
+            .collect();
+        assert_eq!(got, [expected_primary, expected_primary, Some(expected_other)]);
     }
 
     /// An unpaired primary is a complete template, unlike one end of an incomplete pair.
