@@ -2740,28 +2740,9 @@ mod tests {
     ///
     /// Returns `None` if the `tc` tag is absent or malformed.
     fn tc_info_from_raw(rec: &RawRecord) -> Option<TemplateCoordinateInfo> {
-        let arr = rec.tags().find_array(SamTag::TC)?;
-        // tc tag is B:i with 6 int32 elements
-        if arr.elem_type != b'i' || arr.count != 6 {
-            return None;
-        }
-        let read_i32 = |idx: usize| -> i32 {
-            let off = idx * 4;
-            i32::from_le_bytes([
-                arr.data[off],
-                arr.data[off + 1],
-                arr.data[off + 2],
-                arr.data[off + 3],
-            ])
-        };
-        Some(TemplateCoordinateInfo {
-            tid1: read_i32(0),
-            pos1: read_i32(1),
-            neg1: read_i32(2) != 0,
-            tid2: read_i32(3),
-            pos2: read_i32(4),
-            neg2: read_i32(5) != 0,
-        })
+        TemplateCoordinateInfo::from_values(fgumi_raw_bam::read_tc_template_coordinate(
+            fgumi_raw_bam::aux_data_slice(rec),
+        )?)
     }
 
     /// Runs `zipper-bams` and returns the output records
