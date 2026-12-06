@@ -303,11 +303,15 @@ fgumi zipper ... | fgumi sort --order template-coordinate ... \
   | fgumi group ...
 ```
 
-`fgumi runall` stamps in its merge; a chain with no stamping merge does not join. Do not use
-`samtools sort` on stamped files or on the result: it ignores `tc`, moves joined pairs to the
-contig end and molecules across contigs back to their lower contig, and makes `group` fail on a
-stamped file. `fgumi sort`, `fgumi merge` and `--verify` keep the order. See
-[Half-Mapped Templates](umi-grouping.md#half-mapped-templates).
+`fgumi dedup` does the same for duplicate marking by default, marking the copies as duplicates,
+including copies at either end of a pair whose reads map to two contigs; `--no-half-mapped-join`
+(`--dedup::no-half-mapped-join` in `runall`) turns it off; it too needs stamped input, and
+deduplicates unstamped input as with `--no-half-mapped-join`, with the same warning. `fgumi runall`
+stamps in its merge; a chain with no stamping merge does not join. Do not use `samtools
+sort` on stamped files or on the result: it ignores `tc`, moves joined pairs to the contig end and
+molecules across contigs back to their lower contig, and makes `group` and `dedup` fail on a
+stamped file. `fgumi sort`, `fgumi merge` and `--verify` keep the order. See [Half-Mapped
+Templates](umi-grouping.md#half-mapped-templates).
 
 ### Step 1.3b: (Optional) Merging Multiple BAMs
 
