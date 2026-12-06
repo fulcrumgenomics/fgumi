@@ -45,6 +45,36 @@ pub use crate::sam::PairOrientation;
 // MoleculeId is now defined in fgumi-umi crate
 pub use fgumi_umi::MoleculeId;
 
+/// How a zipper merge stamps the `tc` (template-coordinate) tag
+/// (see `Template::add_template_coordinate_tags`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TcStamping {
+    /// Stamp nothing (`fgumi zipper --skip-tc-tags`).
+    Skip,
+    /// Stamp secondary and supplementary records from their primaries
+    /// (`fgumi zipper --no-half-mapped-join`).
+    Standard,
+    /// As [`Self::Standard`], and stamp every record of a half-mapped template with the
+    /// "first" form and every record of a pair whose primaries are on two references with
+    /// the "cross-first" form (`fgumi zipper`'s default).
+    SortFirst,
+}
+
+impl TcStamping {
+    /// The stamping `fgumi zipper`'s `--skip-tc-tags` and `--no-half-mapped-join` select.
+    /// `--skip-tc-tags` stamps nothing, so it implies `--no-half-mapped-join`.
+    #[must_use]
+    pub(crate) fn from_flags(skip_tc_tags: bool, no_half_mapped_join: bool) -> Self {
+        if skip_tc_tags {
+            Self::Skip
+        } else if no_half_mapped_join {
+            Self::Standard
+        } else {
+            Self::SortFirst
+        }
+    }
+}
+
 /// A template representing all reads with the same query name.
 ///
 /// In paired-end sequencing, this typically includes R1 and R2, plus any secondary
@@ -304,10 +334,7 @@ impl Template {
         if raw_records.len() == 2 {
             let f0 = RawRecordView::new(&raw_records[0]).flags();
             let f1 = RawRecordView::new(&raw_records[1]).flags();
-            let neither_sec_supp = (f0 | f1)
-                & (fgumi_raw_bam::flags::SECONDARY | fgumi_raw_bam::flags::SUPPLEMENTARY)
-                == 0;
-            if neither_sec_supp {
+            if fgumi_raw_bam::flags::is_primary(f0) && fgumi_raw_bam::flags::is_primary(f1) {
                 // Use same R1/R2 logic as general path: R1 = !paired || first_segment
                 let is_r1_0 = (f0 & fgumi_raw_bam::flags::PAIRED) == 0
                     || (f0 & fgumi_raw_bam::flags::FIRST_SEGMENT) != 0;
@@ -882,51 +909,129 @@ impl Template {
         Ok(())
     }
 
+    /// Whether the sort can use a placement tag on this primary, including a lone mate: the rule
+    /// the template key reads `tc` by ([`fgumi_sort::StampedKind::of_primary`]).
+    fn primary_uses_placement_tc(record: &RawRecord) -> bool {
+        fgumi_sort::StampedKind::of_primary(
+            record.flags(),
+            fgumi_raw_bam::ref_id(record),
+            fgumi_raw_bam::mate_ref_id(record),
+        )
+        .is_some()
+    }
+
+    /// Refuses Skip when removing inherited primary placement could separate nonprimaries.
+    /// Stripping their tags is insufficient: their own alignments can lie in another group.
+    pub(crate) fn validate_skip_tc_tags(&self) -> Result<()> {
+        let has_nonprimary =
+            self.records.iter().any(|r| !fgumi_raw_bam::flags::is_primary(r.flags()));
+        let cleans_primary = self.primary_reads().any(Self::primary_uses_placement_tc);
+        if has_nonprimary
+            && cleans_primary
+            && self.records.iter().any(|r| {
+                TemplateCoordinateTag::from_aux_data(fgumi_raw_bam::aux_data_slice(r))
+                    .is_some_and(|tc| tc.is_first() || tc.is_cross_first() || tc.is_carried())
+            })
+        {
+            bail!(
+                "Read '{}' has inherited tc placement that --skip-tc-tags cannot keep coherent \
+                 with its secondary/supplementary records; rerun zipper without --skip-tc-tags \
+                 to regenerate consistent tags (use --no-half-mapped-join for standard placement)",
+                String::from_utf8_lossy(self.name())
+            );
+        }
+        Ok(())
+    }
+
+    /// Removes inherited `tc` from half-mapped and cross-contig primaries, including lone
+    /// mates. Only the current run's stamping may leave a placement tag on those records.
+    pub(crate) fn remove_sort_first_primary_tc(&mut self) {
+        for (i, _) in [self.r1, self.r2].into_iter().flatten() {
+            if Self::primary_uses_placement_tc(&self.records[i]) {
+                fgumi_raw_bam::remove_tag(self.records[i].as_mut_vec(), SamTag::TC);
+            }
+        }
+    }
+
     /// Sets the `tc` (template-coordinate) tag of every secondary and
     /// supplementary record from the template's primaries, replacing any it
     /// carries, so a template-coordinate sort keeps them with their primaries.
-    /// Does nothing without a secondary or supplementary record, or when both
-    /// primaries are unself.
-    pub(crate) fn add_template_coordinate_tags(&mut self) {
+    /// Does nothing without a secondary or supplementary record, when both
+    /// primaries are unmapped, or with [`TcStamping::Skip`].
+    ///
+    /// With [`TcStamping::SortFirst`], two kinds of template are instead stamped
+    /// on every record, primaries included:
+    /// - a half-mapped template (both primaries present, paired, exactly one
+    ///   mapped), with the "first" form of the tag
+    ///   ([`TemplateCoordinateTag::one_primary_first`]) built from the mapped
+    ///   primary, so a template-coordinate sort places the whole template ahead
+    ///   of every full pair on its contig;
+    /// - a pair whose two primaries are mapped to different references, with the
+    ///   "cross-first" form ([`TemplateCoordinateTag::cross_first`]), so the sort
+    ///   places it right after the half-mapped templates of its lower reference.
+    ///
+    /// Other templates behave as with [`TcStamping::Standard`].
+    pub(crate) fn add_template_coordinate_tags(&mut self, stamping: TcStamping) {
+        let sort_first = match stamping {
+            TcStamping::Skip => return,
+            TcStamping::Standard => false,
+            TcStamping::SortFirst => true,
+        };
         let rr = &self.records;
+        let flags_of = |i: usize| RawRecordView::new(&rr[i]).flags();
 
-        // Fast path: check if there are any secondary/supplementary reads
-        let has_sec_supp = rr.iter().any(|r| {
-            let f = RawRecordView::new(r).flags();
-            (f & fgumi_raw_bam::flags::SECONDARY) != 0
-                || (f & fgumi_raw_bam::flags::SUPPLEMENTARY) != 0
-        });
-        if !has_sec_supp {
-            return;
+        // A half-mapped template: both primaries present, paired, exactly one mapped. A
+        // cross-contig pair: both present, paired, both mapped, on different references. Decided
+        // from the flags and reference IDs alone, before any primary's 5' end is computed.
+        let (first_form, cross_form) = match (self.r1, self.r2) {
+            (Some((i, _)), Some((j, _))) if sort_first => {
+                let (f1, f2) = (flags_of(i), flags_of(j));
+                let unmapped = |f: u16| (f & fgumi_raw_bam::flags::UNMAPPED) != 0;
+                let paired = (f1 & fgumi_raw_bam::flags::PAIRED) != 0;
+                let both_mapped = !unmapped(f1) && !unmapped(f2);
+                (
+                    paired && unmapped(f1) != unmapped(f2),
+                    paired
+                        && both_mapped
+                        && fgumi_raw_bam::ref_id(&rr[i]) != fgumi_raw_bam::ref_id(&rr[j]),
+                )
+            }
+            _ => (false, false),
+        };
+        let stamp_primaries = first_form || cross_form;
+
+        // Fast path: nothing to stamp without secondary/supplementary reads, unless the primaries
+        // are stamped.
+        if !stamp_primaries {
+            let has_sec_supp =
+                rr.iter().any(|r| !fgumi_raw_bam::flags::is_primary(RawRecordView::new(r).flags()));
+            if !has_sec_supp {
+                return;
+            }
         }
 
-        // Get R1 primary info
-        let r1_info: Option<(i32, i32, bool)> = self.r1.and_then(|(i, _)| {
-            let r = &rr[i];
-            let f = RawRecordView::new(r).flags();
-            if (f & fgumi_raw_bam::flags::UNMAPPED) != 0 {
-                return None;
-            }
-            let ref_id = fgumi_raw_bam::ref_id(r);
-            let pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(r);
-            let is_reverse = (f & fgumi_raw_bam::flags::REVERSE) != 0;
-            Some((ref_id, pos, is_reverse))
-        });
-
-        // Get R2 primary info
-        let r2_info: Option<(i32, i32, bool)> = self.r2.and_then(|(i, _)| {
-            let r = &rr[i];
-            let f = RawRecordView::new(r).flags();
-            if (f & fgumi_raw_bam::flags::UNMAPPED) != 0 {
-                return None;
-            }
-            let ref_id = fgumi_raw_bam::ref_id(r);
-            let pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(r);
-            let is_reverse = (f & fgumi_raw_bam::flags::REVERSE) != 0;
-            Some((ref_id, pos, is_reverse))
-        });
+        // Unclipped 5' position info of a mapped primary; `None` if unmapped.
+        let primary_info = |slot: Option<(usize, usize)>| -> Option<(i32, i32, bool)> {
+            slot.and_then(|(i, _)| {
+                let r = &rr[i];
+                let f = RawRecordView::new(r).flags();
+                if (f & fgumi_raw_bam::flags::UNMAPPED) != 0 {
+                    return None;
+                }
+                let ref_id = fgumi_raw_bam::ref_id(r);
+                let pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(r);
+                let is_reverse = (f & fgumi_raw_bam::flags::REVERSE) != 0;
+                Some((ref_id, pos, is_reverse))
+            })
+        };
+        let r1_info = primary_info(self.r1);
+        let r2_info = primary_info(self.r2);
 
         let tc = match (r1_info, r2_info) {
+            (Some(primary), None) | (None, Some(primary)) if first_form => {
+                TemplateCoordinateTag::one_primary_first(primary)
+            }
+            (Some(r1), Some(r2)) if cross_form => TemplateCoordinateTag::cross_first(r1, r2),
             (Some(r1), Some(r2)) => TemplateCoordinateTag::from_primaries(r1, r2),
             (Some(primary), None) | (None, Some(primary)) => {
                 TemplateCoordinateTag::one_primary(primary)
@@ -938,9 +1043,7 @@ impl Template {
 
         for record in &mut self.records {
             let f = RawRecordView::new(record.as_ref()).flags();
-            if (f & fgumi_raw_bam::flags::SECONDARY) != 0
-                || (f & fgumi_raw_bam::flags::SUPPLEMENTARY) != 0
-            {
+            if stamp_primaries || !fgumi_raw_bam::flags::is_primary(f) {
                 fgumi_raw_bam::remove_tag(record.as_mut_vec(), tc_tag);
                 fgumi_raw_bam::append_i32_array_tag(record.as_mut_vec(), tc_tag, &tc_values);
             }
@@ -1352,6 +1455,281 @@ mod tests {
     const FLAG_MATE_REVERSE: u16 = 0x20;
     const FLAG_UNMAPPED: u16 = 0x4;
     const FLAG_MATE_UNMAPPED: u16 = 0x8;
+    /// Builds one record for the `add_template_coordinate_tags` tests.
+    fn tc_test_record(flags: u16, ref_id: i32, pos0: i32) -> RawRecord {
+        let mut b = RawSamBuilder::new();
+        b.read_name(b"q1").flags(flags).sequence(b"ACGTACGT").qualities(&[30u8; 8]);
+        if flags & FLAG_UNMAPPED == 0 {
+            b.ref_id(ref_id).pos(pos0).mapq(60).cigar_ops(&[8 << 4]);
+        }
+        b.build()
+    }
+
+    /// Complete record bytes, ignoring only the tag stamping changes.
+    fn records_without_tc(records: &[RawRecord]) -> Vec<Vec<u8>> {
+        let mut bytes: Vec<_> = records
+            .iter()
+            .map(|r| {
+                let mut r = r.as_ref().to_vec();
+                fgumi_raw_bam::remove_tag(&mut r, SamTag::TC);
+                r
+            })
+            .collect();
+        bytes.sort();
+        bytes
+    }
+
+    fn tc_of(record: &RawRecord) -> Option<[i32; 6]> {
+        fgumi_raw_bam::read_tc_template_coordinate(fgumi_raw_bam::fields::aux_data_slice(record))
+    }
+
+    #[rstest]
+    #[case::lone_r1(FLAG_READ1)]
+    #[case::lone_r2(FLAG_READ2)]
+    fn lone_cross_contig_primary_loses_stale_tc(
+        #[case] segment: u16,
+        #[values(4, 8)] marker: i32,
+        #[values(TcStamping::Skip, TcStamping::Standard)] stamping: TcStamping,
+    ) {
+        let mut record = tc_test_record(FLAG_PAIRED | segment, 2, 500);
+        fgumi_raw_bam::set_mate_ref_id(&mut record, 3);
+        fgumi_raw_bam::set_mate_pos(&mut record, 700);
+        fgumi_raw_bam::append_i32_array_tag(
+            record.as_mut_vec(),
+            SamTag::TC,
+            &[0, 100, 0, 1, 200, marker],
+        );
+        let mut expected = record.clone();
+        fgumi_raw_bam::remove_tag(expected.as_mut_vec(), SamTag::TC);
+        let mut template = Template::from_records(vec![record]).unwrap();
+        template.remove_sort_first_primary_tc();
+        template.add_template_coordinate_tags(stamping);
+        assert_eq!(template.records()[0].as_ref(), expected.as_ref());
+    }
+
+    #[rstest]
+    #[case::half_mapped([2, 501, 0, -1, 0, 0], FLAG_MATE_UNMAPPED)]
+    #[case::cross_first([2, 501, 0, 3, 701, 4], 0)]
+    #[case::carried([2, 501, 0, 3, 701, 8], 0)]
+    fn skip_refuses_inherited_placement_with_lone_primary(
+        #[case] tc: [i32; 6],
+        #[case] mate_flag: u16,
+        #[values(FLAG_READ1, FLAG_READ2)] segment: u16,
+        #[values(FLAG_SECONDARY, FLAG_SUPPLEMENTARY)] nonprimary: u16,
+        #[values(false, true)] stamp_primary: bool,
+    ) {
+        let mut primary = tc_test_record(FLAG_PAIRED | segment | mate_flag, 2, 500);
+        fgumi_raw_bam::set_mate_ref_id(&mut primary, 3);
+        let mut other = tc_test_record(FLAG_PAIRED | segment | nonprimary | mate_flag, 2, 900);
+        let stamped = if stamp_primary { &mut primary } else { &mut other };
+        fgumi_raw_bam::append_i32_array_tag(stamped.as_mut_vec(), SamTag::TC, &tc);
+        let template = Template::from_records(vec![primary, other]).unwrap();
+        let error = template.validate_skip_tc_tags().unwrap_err().to_string();
+        assert!(
+            error.contains("q1")
+                && error.contains("--skip-tc-tags")
+                && error.contains("regenerate")
+        );
+    }
+
+    /// `remove_sort_first_primary_tc` clears `tc` from the primaries of a half-mapped template
+    /// and of a cross-contig pair only: a same-contig pair's primaries and any
+    /// secondary/supplementary record keep theirs.
+    #[rstest]
+    #[case::half_mapped(
+        FLAG_PAIRED | FLAG_READ1 | FLAG_MATE_UNMAPPED,
+        FLAG_PAIRED | FLAG_READ2 | FLAG_UNMAPPED,
+        2,
+        false
+    )]
+    #[case::full_pair(
+        FLAG_PAIRED | FLAG_READ1 | FLAG_MATE_REVERSE,
+        FLAG_PAIRED | FLAG_READ2 | FLAG_REVERSE,
+        2,
+        true
+    )]
+    #[case::cross_contig_pair(
+        FLAG_PAIRED | FLAG_READ1 | FLAG_MATE_REVERSE,
+        FLAG_PAIRED | FLAG_READ2 | FLAG_REVERSE,
+        3,
+        false
+    )]
+    fn remove_sort_first_primary_tc_clears_only_sort_first_primaries(
+        #[case] r1_flags: u16,
+        #[case] r2_flags: u16,
+        #[case] r2_ref: i32,
+        #[case] primaries_keep_tc: bool,
+    ) {
+        let stale = [0, 9001, 0, -1, 0, 0];
+        let with_tc = |flags: u16, ref_id: i32, pos0: i32| {
+            let mut record = tc_test_record(flags, ref_id, pos0);
+            fgumi_raw_bam::append_i32_array_tag(record.as_mut_vec(), SamTag::TC, &stale);
+            record
+        };
+        let mut template = Template::from_records(vec![
+            with_tc(r1_flags, 2, 500),
+            with_tc(r2_flags, r2_ref, 700),
+            with_tc(
+                FLAG_PAIRED | FLAG_READ1 | FLAG_SUPPLEMENTARY | r1_flags & FLAG_MATE_UNMAPPED,
+                5,
+                900,
+            ),
+        ])
+        .expect("template");
+        template.fix_mate_info().unwrap();
+        let before = records_without_tc(template.records());
+        template.remove_sort_first_primary_tc();
+        assert_eq!(records_without_tc(template.records()), before);
+        for record in template.records() {
+            let keeps = primaries_keep_tc || record.is_supplementary();
+            assert_eq!(tc_of(record), keeps.then_some(stale));
+        }
+    }
+
+    #[rstest]
+    #[case::no_supplementary(false)]
+    #[case::with_supplementary(true)]
+    fn half_mapped_first_stamps_every_record(#[case] with_supp: bool) {
+        let mut records = vec![
+            tc_test_record(FLAG_PAIRED | FLAG_READ1 | FLAG_MATE_UNMAPPED, 2, 500),
+            tc_test_record(FLAG_PAIRED | FLAG_READ2 | FLAG_UNMAPPED, -1, -1),
+        ];
+        if with_supp {
+            records.push(tc_test_record(
+                FLAG_PAIRED | FLAG_READ1 | FLAG_SUPPLEMENTARY | FLAG_MATE_UNMAPPED,
+                5,
+                900,
+            ));
+        }
+        let n = records.len();
+        let mut template = Template::from_records(records).expect("template");
+        let before = records_without_tc(template.records());
+        template.add_template_coordinate_tags(TcStamping::SortFirst);
+        assert_eq!(records_without_tc(template.records()), before);
+        assert_eq!(template.records().len(), n);
+        for record in template.records() {
+            assert_eq!(tc_of(record), Some([2, 501, 0, -1, 0, 0]));
+        }
+    }
+
+    /// With [`TcStamping::SortFirst`], every record of a cross-contig pair (primaries,
+    /// supplementary and secondary) takes the cross-first form from the two primaries, in
+    /// canonical order whichever segment is lower; with [`TcStamping::Standard`] only the
+    /// supplementary and secondary records are stamped, with the plain form.
+    #[rstest]
+    #[case::sort_first_r2_lower(
+        TcStamping::SortFirst, 5, 2, Some([2, 708, 1, 5, 501, 4]), Some([2, 708, 1, 5, 501, 4]),
+    )]
+    #[case::sort_first_r1_lower(
+        TcStamping::SortFirst, 1, 2, Some([1, 501, 0, 2, 708, 5]), Some([1, 501, 0, 2, 708, 5]),
+    )]
+    #[case::standard(TcStamping::Standard, 5, 2, None, Some([2, 708, 1, 5, 501, 0]))]
+    fn cross_contig_pair_stamping(
+        #[case] stamping: TcStamping,
+        #[case] r1_ref: i32,
+        #[case] r2_ref: i32,
+        #[case] expected_primary: Option<[i32; 6]>,
+        #[case] expected_other: Option<[i32; 6]>,
+    ) {
+        let mut template = Template::from_records(vec![
+            tc_test_record(FLAG_PAIRED | FLAG_READ1 | FLAG_MATE_REVERSE, r1_ref, 500),
+            tc_test_record(FLAG_PAIRED | FLAG_READ2 | FLAG_REVERSE, r2_ref, 700),
+            tc_test_record(FLAG_PAIRED | FLAG_READ1 | FLAG_SUPPLEMENTARY, 7, 900),
+            tc_test_record(FLAG_PAIRED | FLAG_READ2 | FLAG_SECONDARY, 8, 100),
+        ])
+        .expect("template");
+        let before = records_without_tc(template.records());
+        template.add_template_coordinate_tags(stamping);
+        assert_eq!(records_without_tc(template.records()), before);
+        for record in template.records() {
+            let is_primary = !record.is_supplementary() && !record.is_secondary();
+            let expected = if is_primary { expected_primary } else { expected_other };
+            assert_eq!(tc_of(record), expected);
+        }
+    }
+
+    #[test]
+    fn half_mapped_first_uses_mapped_primary_strand_and_position() {
+        // R2 mapped on the reverse strand: 5' end is the last aligned base (8M at 200 => 207).
+        let mut template = Template::from_records(vec![
+            tc_test_record(FLAG_PAIRED | FLAG_READ1 | FLAG_UNMAPPED, -1, -1),
+            tc_test_record(FLAG_PAIRED | FLAG_READ2 | FLAG_REVERSE | FLAG_MATE_UNMAPPED, 1, 199),
+        ])
+        .expect("template");
+        let before = records_without_tc(template.records());
+        template.add_template_coordinate_tags(TcStamping::SortFirst);
+        assert_eq!(records_without_tc(template.records()), before);
+        for record in template.records() {
+            assert_eq!(tc_of(record), Some([1, 207, 1, -1, 0, 0]));
+        }
+    }
+
+    #[rstest]
+    #[case::supplementary_only_gets_one_primary_form(
+        true, Some([2, 501, 0, i32::MAX, i32::MAX, 0]),
+    )]
+    #[case::no_supplementary_stamps_nothing(false, None)]
+    fn flag_off_leaves_primaries_untouched(
+        #[case] with_supp: bool,
+        #[case] expected_supp: Option<[i32; 6]>,
+    ) {
+        let mut records = vec![
+            tc_test_record(FLAG_PAIRED | FLAG_READ1 | FLAG_MATE_UNMAPPED, 2, 500),
+            tc_test_record(FLAG_PAIRED | FLAG_READ2 | FLAG_UNMAPPED, -1, -1),
+        ];
+        if with_supp {
+            records.push(tc_test_record(
+                FLAG_PAIRED | FLAG_READ1 | FLAG_SUPPLEMENTARY | FLAG_MATE_UNMAPPED,
+                5,
+                900,
+            ));
+        }
+        let mut template = Template::from_records(records).expect("template");
+        let before = records_without_tc(template.records());
+        template.add_template_coordinate_tags(TcStamping::Standard);
+        assert_eq!(records_without_tc(template.records()), before);
+        for record in template.records() {
+            let expected = if record.is_supplementary() { expected_supp } else { None };
+            assert_eq!(tc_of(record), expected);
+        }
+    }
+
+    #[rstest]
+    #[case::both_mapped_with_supp(true)]
+    #[case::both_mapped_no_supp(false)]
+    fn full_pair_is_never_stamped_on_primaries(#[case] with_supp: bool) {
+        let mut records = vec![
+            tc_test_record(FLAG_PAIRED | FLAG_READ1 | FLAG_MATE_REVERSE, 2, 500),
+            tc_test_record(FLAG_PAIRED | FLAG_READ2 | FLAG_REVERSE, 2, 700),
+        ];
+        if with_supp {
+            records.push(tc_test_record(FLAG_PAIRED | FLAG_READ1 | FLAG_SUPPLEMENTARY, 5, 900));
+        }
+        let mut template = Template::from_records(records).expect("template");
+        let before = records_without_tc(template.records());
+        template.add_template_coordinate_tags(TcStamping::SortFirst);
+        assert_eq!(records_without_tc(template.records()), before);
+        for record in template.records() {
+            assert_eq!(record.is_supplementary(), tc_of(record).is_some());
+            if let Some(tc) = tc_of(record) {
+                assert_ne!(tc[3], -1, "a full pair must not take the first form");
+            }
+        }
+    }
+
+    #[test]
+    fn half_mapped_first_leaves_fully_unmapped_template_alone() {
+        let mut template = Template::from_records(vec![
+            tc_test_record(FLAG_PAIRED | FLAG_READ1 | FLAG_UNMAPPED | FLAG_MATE_UNMAPPED, -1, -1),
+            tc_test_record(FLAG_PAIRED | FLAG_READ2 | FLAG_UNMAPPED | FLAG_MATE_UNMAPPED, -1, -1),
+        ])
+        .expect("template");
+        let before = records_without_tc(template.records());
+        template.add_template_coordinate_tags(TcStamping::SortFirst);
+        assert_eq!(records_without_tc(template.records()), before);
+        assert!(template.records().iter().all(|r| tc_of(r).is_none()));
+    }
+
     #[test]
     fn heap_size_counts_capacity_and_matches_memory_estimate() {
         let mut template = Template::new();

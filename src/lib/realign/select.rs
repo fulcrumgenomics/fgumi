@@ -321,7 +321,7 @@ pub(crate) fn select_primary(
             merged.fix_secondary_mate_info();
             set_proper_pair(merged, before);
         }
-        merged.add_template_coordinate_tags();
+        merged.add_template_coordinate_tags(crate::template::TcStamping::Standard);
     }
 
     for record in &mut merged.records {
@@ -1749,7 +1749,7 @@ mod tests {
             secondary(Seg::R2, true),
         ]);
         let mut template = Template::from_records(records).expect("template");
-        template.add_template_coordinate_tags();
+        template.add_template_coordinate_tags(crate::template::TcStamping::Standard);
         let stale_tc = fgumi_raw_bam::find_array_tag(aux(&template.records[2]), SamTag::TC)
             .map(|a| a.data.to_vec());
 
@@ -1782,7 +1782,7 @@ mod tests {
         let (r1_i, r2_i) = (template.r1.expect("r1").0, template.r2.expect("r2").0);
         let pos_of = |i: usize| RawRecordView::new(&template.records[i]).pos();
         let mut fresh = template.clone();
-        fresh.add_template_coordinate_tags();
+        fresh.add_template_coordinate_tags(crate::template::TcStamping::Standard);
         for (i, record) in template.records.iter().enumerate() {
             let view = RawRecordView::new(record);
             if view.flags() & (SECONDARY | SUPPLEMENTARY) == 0 {
@@ -2500,7 +2500,7 @@ mod tests {
         records.extend(r2.records(Seg::R2, proper_in));
         let mut merged = Template::from_records(records).expect("template");
         merged.fix_mate_info().expect("fix_mate_info");
-        merged.add_template_coordinate_tags();
+        merged.add_template_coordinate_tags(crate::template::TcStamping::Standard);
         let got = select_primary(&mut merged, &fx.reference, &fx.header, &BwaScoring::default())
             .expect("select_primary");
         assert_eq!(got.ends, expected);

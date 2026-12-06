@@ -216,6 +216,52 @@ Template-coordinate order sorts reads by:
 7. Library (from read group)
 8. Whether R1 has the lower coordinates of the pair
 
+A half-mapped template (a read pair with exactly one mapped primary read) is keyed by its mapped
+end, and a cross-contig pair (both primaries mapped, to different contigs) by its lower end; left
+alone, both sort after the same-contig pairs of that contig. By default, `fgumi zipper` stamps them
+so that they sort first on that contig instead:
+
+- both primaries of a half-mapped template, and its secondary and supplementary records, get a
+  "first" `tc` tag that sorts the whole template to the head of the mapped read's contig, ahead of
+  every full pair;
+- both primaries of a cross-contig pair, and its secondary and supplementary records, get a
+  "cross-first" `tc` tag that sorts the pair right after the half-mapped templates of its lower
+  contig.
+
+Same-contig pairs and unmapped templates are unaffected. Pass `--no-half-mapped-join` to stamp
+neither form; the output uses standard placement. `--skip-tc-tags` adds no `tc`, so it
+implies `--no-half-mapped-join` (zipper logs this; giving both is allowed). If inherited placement
+stamps would separate secondary or supplementary records from cleaned primaries, zipper rejects
+this combination: rerun without `--skip-tc-tags` to regenerate coherent tags. In `fgumi runall`, the
+zipper stage stamps the same way and opts out with `--zipper::no-half-mapped-join` or
+`--zipper::skip-tc-tags`.
+
+Nothing about the stamping is written to the header: each record's `tc` says how it was stamped,
+and the sort reads it. Stamping controls ordering, not molecule joining. Whether it stamps or not,
+zipper removes a `tc` its inputs carry on the primaries of a half-mapped template or a cross-contig
+pair, so a BAM reverted from stamped output and re-aligned sorts only as this run stamps it.
+`samtools sort` and fgbio ignore `tc`, so they place these templates back where they would sort
+unstamped, and such a file then fails `--verify` (in `fgumi sort`, `group` and `dedup`); sort it
+with `fgumi sort --order template-coordinate` instead.
+`fgumi merge --order template-coordinate` warns when its inputs mix stamping (a stamped and an
+unstamped half-mapped template, or a stamped and an unstamped cross-contig pair), once per kind,
+naming a read of each (not the input, which a merged record does not record), and merges as usual;
+the unstamped templates sort at their own positions, apart from stamped copies of the same
+template. Where they come from `fgumi zipper --no-half-mapped-join` or `--skip-tc-tags`, an older
+fgumi or another tool, running `fgumi zipper` without those options before sorting stamps them.
+Mixed stamping also arises within one file when a tool unmaps reads after zipper: for example,
+`fgumi clip` unmapping a fully clipped read of a pair leaves a half-mapped template that zipper
+never stamped beside stamped ones. The check is best-effort: it finds an unstamped template when no
+other unstamped primary read of its kind comes between its two primary reads, which
+template-coordinate order gives when each primary read whose mate is mapped has the `MC` tag (the
+unmapped read of a half-mapped template, both reads of a cross-contig pair). `fgumi sort` does not
+check.
+
+Stamping moves only pairs. An unpaired mapped read (a single-end fragment) at the same position
+and strand as a half-mapped template stays at the contig end, so in a library that mixes fragments
+and pairs, `fgumi group` no longer sees the two next to each other and gives them separate
+molecules, where without stamping they could share one.
+
 Reads grouped by `fgumi group` with the same MI will share the same outer start/stop coordinates.
 Because 5' coordinates are strand-aware, reads from opposite strands with the same UMI and
 position will not be grouped together (they belong to different strands of the same duplex

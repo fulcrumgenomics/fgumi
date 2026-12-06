@@ -370,9 +370,10 @@ impl MemoryEstimate for RawPositionGroup {
 /// pass). The exception: fgumi orders cell barcodes by `cb_hash` and MI values
 /// numerically, while samtools compares both as strings, so samtools-sorted input
 /// with several cell barcodes or MI values at one position can fail this check.
-/// So can samtools-sorted input whose half-mapped templates carry the "first" form
-/// of `tc` (`fgumi zipper --half-mapped-first`): the key places them at the head of
-/// their contig, while samtools ignores `tc` and leaves them at its end.
+/// So can samtools-sorted input whose half-mapped templates or cross-contig pairs
+/// carry the "first" or "cross-first" form of `tc` (stamped by `fgumi zipper` unless
+/// `--no-half-mapped-join`): the key places them at the head of their contig, while
+/// samtools ignores `tc` and leaves them later on it.
 /// A record whose key sorts strictly before its predecessor is a violation and
 /// aborts the run.
 ///
