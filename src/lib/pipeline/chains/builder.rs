@@ -846,6 +846,10 @@ pub struct ChainBuilder<'a> {
     /// shares one counter and nothing resolves the counts twice.
     sort_plan: Option<SortPlan>,
 
+    /// The queue budget left once the half-mapped join has taken its share out of `--max-memory`
+    /// (see [`half_mapped_budgets`]); `None` leaves the queues the whole total.
+    half_mapped_queue_budget: Option<u64>,
+
     /// Spill-run accounting of the standalone sort (runs written, consolidations,
     /// merge fan-in), shared by `add_sort`'s `SpillWrite` with the sort summary
     /// and the `=== Sort Phase Timing ===` roll-up. `None` for every other chain.
@@ -1079,6 +1083,7 @@ impl<'a> ChainBuilder<'a> {
             // based on whether sort is the first intermediate stage.
             chain_tail_kind: ChainTailKind::DecodedRecordBatch { closed_under_queryname: false },
             sort_plan: None,
+            half_mapped_queue_budget: None,
             sort_spill_stats: None,
             created_outputs: CreatedOutputs::default(),
             fastq_encoding,
@@ -2002,10 +2007,10 @@ impl<'a> ChainBuilder<'a> {
     ///
     /// Every arm below uses a DEFAULT `LibraryIndex`, never `from_header`:
     /// neither `name_hash_only` nor `no_key` reads `library_index` (see
-    /// `name_hash_key` / `key_for_mode` in `fgumi-bam-io`, which the decode
+    /// `fgumi_bam_io::key_and_umi_for_mode`, which the decode
     /// consumers — `DecodeRecords`, `DecodeFromRecords`, and
-    /// `parse_sam_chunk_into_decoded` — invoke for those modes without touching
-    /// `library_index` at all), so resolving it from the header is pure waste
+    /// `parse_sam_chunk_into_decoded` — call, and which for those modes never
+    /// touches `library_index`), so resolving it from the header is pure waste
     /// for these stages — and `LibraryIndex::from_header` errors on a header
     /// with more than 65,535 distinct `@RG` libraries, a needless failure this
     /// avoids.
@@ -3471,6 +3476,11 @@ impl<'a> ChainBuilder<'a> {
             &self.spec.scheduler,
             &self.spec.queue_memory,
         )?;
+        // The half-mapped join holds its templates within `--max-memory`, so the queues get what
+        // is left.
+        if let Some(queues) = self.half_mapped_queue_budget {
+            config.queue_memory_total = config.queue_memory_total.map(|total| total.min(queues));
+        }
         // Apply per-stage thread override, if set (currently only sort).
         if let Some(t) = self.override_pipeline_threads {
             config.threads = t;
@@ -3948,6 +3958,39 @@ impl<'a> ChainBuilder<'a> {
         Ok(())
     }
 
+    /// Where the half-mapped join spills: the chain's sort's temporary directories (runall's
+    /// `--sort::tmp-dir`), else `FGUMI_TMP_DIRS`, as the sort resolves them, spread across them as
+    /// the sort spreads its own files.
+    fn half_mapped_spill_dir(&self) -> crate::half_mapped::spill::SpillDir {
+        let cli = self.spec.stage_opts.sort.as_ref().map_or(&[][..], |sort| &sort.tmp_dirs[..]);
+        let env = std::env::var(crate::commands::sort::TMP_DIRS_ENV).ok();
+        crate::half_mapped::spill::SpillDir::new(crate::commands::sort::resolve_tmp_dirs(
+            cli,
+            env.as_deref(),
+        ))
+    }
+
+    /// The options of this chain's zipper merge (a `Zipper` stage, or the merge of a fused
+    /// `Align` stage): the bag's, or the defaults when it has none. Unless
+    /// `--zipper::no-half-mapped-join` or `--zipper::skip-tc-tags` turns it off, the merge stamps
+    /// half-mapped templates "first", so the chain's own sort places them ahead of their contig's
+    /// full pairs and `add_group` joins them. Without the stamping, the chain's group joins none
+    /// of them. A group stage that opts out of the join (`--group::no-half-mapped-join`) turns the
+    /// stamping off too, as `--zipper::no-half-mapped-join` does.
+    fn chain_zipper_options(&self) -> crate::commands::zipper::ZipperOptions {
+        let mut opts = self.spec.stage_opts.zipper.clone().unwrap_or_default();
+        if self
+            .spec
+            .stage_opts
+            .group
+            .as_ref()
+            .is_some_and(|g| g.half_mapped_mode() == crate::half_mapped::HalfMappedMode::Separate)
+        {
+            opts.no_half_mapped_join = true;
+        }
+        opts
+    }
+
     /// The zipper merge rules for `add_align`'s fused align-and-merge.
     ///
     /// They come from the bag's zipper options, which runall fills from
@@ -3956,7 +3999,7 @@ impl<'a> ChainBuilder<'a> {
     /// zipper does with no flags. `exclude_missing_reads` has nothing to act on
     /// here — a template the aligner drops fails the run — so it only warns.
     fn fused_merge_rules(&self) -> Result<crate::commands::zipper::ZipperMergeRules> {
-        let zipper_opts = self.spec.stage_opts.zipper.clone().unwrap_or_default();
+        let zipper_opts = self.chain_zipper_options();
         if zipper_opts.exclude_missing_reads {
             log::warn!(
                 "--zipper::exclude-missing-reads has no effect on a fused align stage: every \
@@ -4509,13 +4552,10 @@ impl<'a> ChainBuilder<'a> {
         use crate::pipeline::steps::serialize::SerializeBamRecords;
         use log::info;
 
-        let zipper_opts = self
-            .spec
-            .stage_opts
-            .zipper
-            .as_ref()
-            .ok_or_else(|| anyhow!("Stage::Zipper options missing from StageOptionsBag"))?
-            .clone();
+        if self.spec.stage_opts.zipper.is_none() {
+            bail!("Stage::Zipper options missing from StageOptionsBag");
+        }
+        let zipper_opts = self.chain_zipper_options();
 
         // Consume both source tails set by add_source for PairedBams.
         let unmapped_tail =
@@ -4668,6 +4708,7 @@ impl<'a> ChainBuilder<'a> {
             .as_ref()
             .ok_or_else(|| anyhow!("Stage::Sort options missing from StageOptionsBag"))?
             .clone();
+
         // The sort after `Realign` (`runall --realign`'s trailing sort) sorts the
         // re-aligned consensus reads by coordinate, whatever order the bag's sort
         // options carry for the raw-read sort earlier in the same chain. The
@@ -5803,10 +5844,12 @@ impl<'a> ChainBuilder<'a> {
         use crate::logging::OperationTimer;
         use crate::per_thread_accumulator::PerThreadAccumulator;
         use crate::pipeline::chains::commands::group::{
-            GroupFinalizeHook, build_group_mi_assign_step, build_group_process_step,
-            build_group_serialize_step,
+            GroupFinalizeHook, build_group_assign_step, build_group_finish_step,
+            build_group_mi_assign_step, build_group_process_step, build_group_serialize_step,
         };
+        use crate::pipeline::steps::group::join::JoinHalfMapped;
         use crate::pipeline::steps::group::position::GroupByPosition;
+        use crate::pipeline::steps::group::processor::GroupProcessor;
         use crate::sam::SamTag;
         use log::{info, warn};
 
@@ -5823,8 +5866,6 @@ impl<'a> ChainBuilder<'a> {
         // `min_umi_length` (not the derived `effective_*`), matching
         // `GroupReadsByUmi::execute`.
         crate::pipeline::chains::validate::validate_group_arguments(group)?;
-
-        let tail = self.current_tail.expect("add_group called before add_source");
 
         // Resolve source path for log messages only.
         let input_path = self.resolve_log_input_path();
@@ -5879,6 +5920,22 @@ impl<'a> ChainBuilder<'a> {
         // than inlined here) so a future second caller cannot drift on
         // accepted orders, error text, or logging.
         crate::commands::common::require_group_input_ordering(&self.header, group.allow_unmapped)?;
+
+        // The half-mapped join streams the input as it is sorted. It joins the half-mapped
+        // templates `fgumi zipper` stamped "first" (its default), deciding per record from `tc`;
+        // unstamped ones are left where they are, as `--no-half-mapped-join` leaves them. It keeps
+        // a quarter of `--max-memory` and the queues the rest (see `half_mapped_budgets`),
+        // spilling to disk past its share.
+        let join = group.half_mapped_mode() == crate::half_mapped::HalfMappedMode::Join;
+        let join_budget = if join {
+            let budgets =
+                half_mapped_budgets(self.spec.queue_memory.calculate_memory_limit(num_threads)?);
+            self.half_mapped_queue_budget = Some(budgets.queues);
+            budgets.join
+        } else {
+            0
+        };
+        let tail = self.current_tail.expect("add_group called before add_source");
 
         // Tag constants per SAM specification.
         let raw_tag: [u8; 2] = *SamTag::RX;
@@ -5981,28 +6038,45 @@ impl<'a> ChainBuilder<'a> {
         let assigner_pool = stage_assigner_pool(num_threads);
 
         // ── Step factories (see chains::commands::group) ──────────────────
-        let process_step = build_group_process_step(
-            self.tuning.per_step_byte_limit,
-            group.effective_strategy,
-            group.effective_edits,
-            group.index_threshold,
+        let processor = Arc::new(GroupProcessor {
+            strategy: group.effective_strategy,
+            effective_edits: group.effective_edits,
+            index_threshold: group.index_threshold,
             raw_tag,
-            group.no_umi,
+            no_umi: group.no_umi,
             assigner_pool,
             filter_config,
-            accumulators_for_process,
+            accumulators: accumulators_for_process,
             consensus_metrics,
-            header_arc,
-            library_index_arc,
-            group.realign_window.then(|| Arc::new(self.header.clone())),
-            group.assign_census.is_some(),
-        );
+            assign_census: group.assign_census.is_some(),
+            header: header_arc,
+            library_index: library_index_arc,
+            realign_contigs: group.realign_window.then(|| {
+                Arc::new(crate::realign::window_group::ContigNames::from_header(&self.header))
+            }),
+            half_mapped: group.half_mapped_mode(),
+            end_reader: crate::half_mapped::EndReader::for_strategy(
+                raw_tag,
+                group.no_umi,
+                group.effective_strategy,
+                group.effective_edits,
+                group.min_umi_length,
+            ),
+        });
         let mi_assign_step = build_group_mi_assign_step(self.tuning.per_step_byte_limit);
 
         // Wire GroupByPosition → ProcessOrdered → MiAssign (always appended).
         // With --verify, the position grouper strictly checks template-coordinate
-        // order as records stream through the serial step.
-        let mut group_by_position = GroupByPosition::new(self.tuning.per_step_byte_limit);
+        // order as records stream through the serial step. When it joins, it warns on input that
+        // mixes stamped and unstamped half-mapped templates or pairs across contigs (without the
+        // join nothing is joined, so the mix changes nothing).
+        let mixed_half_mapped_warned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut group_by_position = GroupByPosition::new(self.tuning.per_step_byte_limit)
+            .with_cross_placement_boundaries(join);
+        if join {
+            group_by_position = group_by_position
+                .warning_on_mixed_stamping("group", Arc::clone(&mixed_half_mapped_warned));
+        }
         if group.verify {
             group_by_position = match &self.pending_header_handle {
                 Some(header) => group_by_position.verifying_runtime(header.clone()),
@@ -6010,7 +6084,36 @@ impl<'a> ChainBuilder<'a> {
             };
         }
         let tail = self.pipeline.append_step(group_by_position, tail);
-        let tail = self.pipeline.append_step(process_step, tail);
+        let half_mapped_counts = if join {
+            // The half-mapped join: assign each group in parallel, then join the half-mapped
+            // templates to their molecules in input order, then finish the groups in parallel.
+            let budget = usize::try_from(join_budget).unwrap_or(usize::MAX);
+            let counts =
+                Arc::new(parking_lot::Mutex::new(crate::half_mapped::block::JoinCounts::default()));
+            let assign_step =
+                build_group_assign_step(self.tuning.per_step_byte_limit, Arc::clone(&processor));
+            let finish_step =
+                build_group_finish_step(self.tuning.per_step_byte_limit, Arc::clone(&processor));
+            let join_step = JoinHalfMapped::new(
+                processor,
+                budget,
+                &self.header,
+                self.half_mapped_spill_dir(),
+                Arc::clone(&counts),
+                self.tuning.per_step_byte_limit,
+            );
+            let tail = self.pipeline.append_step(assign_step, tail);
+            let tail = self.pipeline.append_step(join_step, tail);
+            let tail = self.pipeline.append_step(finish_step, tail);
+            self.current_tail = Some(tail);
+            Some(counts)
+        } else {
+            let process_step = build_group_process_step(self.tuning.per_step_byte_limit, processor);
+            let tail = self.pipeline.append_step(process_step, tail);
+            self.current_tail = Some(tail);
+            None
+        };
+        let tail = self.current_tail.expect("set above");
         let tail = self.pipeline.append_step(mi_assign_step, tail);
 
         // `--group::output`: tee the MI-assigned batches to the side writer.
@@ -6087,6 +6190,8 @@ impl<'a> ChainBuilder<'a> {
             assign_census: group.assign_census.clone(),
             side_output: side_output_path,
             timer,
+            half_mapped: half_mapped_counts,
+            mixed_half_mapped_warned,
         }));
 
         Ok(())
@@ -9002,6 +9107,22 @@ fn append_split<X: fgumi_pipeline_io::sort::ArenaKeyExtractor>(
     )
 }
 
+/// How the half-mapped join splits the resolved `--max-memory` total between the join and the
+/// queues between the pipeline's steps, so the two together stay within the total.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HalfMappedBudgets {
+    /// The bytes the join keeps in memory before it spills to disk: a quarter.
+    join: u64,
+    /// What is left for the queues between the pipeline's steps.
+    queues: u64,
+}
+
+/// Splits `total` (the resolved `--max-memory`) for the half-mapped join.
+fn half_mapped_budgets(total: u64) -> HalfMappedBudgets {
+    let join = total / 4;
+    HalfMappedBudgets { join, queues: total - join }
+}
+
 /// The sort's in-memory budget once the source's read buffer
 /// ([`ChainSpec::read_buffer`], as applied by [`ChainBuilder::source_read_buffer`])
 /// is taken out of `max_memory`.
@@ -9101,6 +9222,7 @@ mod step_settings {
 mod tests {
     use super::*;
     use crate::commands::common::PoolScheduler;
+    use crate::commands::sort::SortOrderArg;
     use crate::pipeline::chains::SideBoundary;
     use crate::pipeline::core::runtime::WalkDirection;
     use crate::pipeline::steps::align::subprocess::SubprocessBackend;
@@ -9208,6 +9330,7 @@ mod tests {
             align_index: Arc::new(crate::pipeline::steps::align::SharedIndex::new()),
             chain_tail_kind: ChainTailKind::DecodedRecordBatch { closed_under_queryname: false },
             sort_plan: None,
+            half_mapped_queue_budget: None,
             sort_spill_stats: None,
             created_outputs: CreatedOutputs::default(),
             fastq_encoding: None,
@@ -10181,14 +10304,16 @@ mod tests {
     }
 
     /// The steps of the `group → simplex` chain with no side output, captured
-    /// before stage tees existed.
+    /// before stage tees existed, updated for the default half-mapped join.
     const GROUP_SIMPLEX_STEPS: &[&str] = &[
         "ReadBgzfBlocks",
         "BgzfDecompress",
         "FindBamBoundaries",
         "DecodeRecords",
         "GroupByPosition",
-        "GroupProcess",
+        "GroupAssign",
+        "JoinHalfMapped",
+        "GroupFinish",
         "MiAssignGroups",
         "TemplatesToMiGroups",
         "SimplexConsensus",
@@ -10197,14 +10322,16 @@ mod tests {
     ];
 
     /// The steps of the `group → simplex → filter` chain with no side output,
-    /// captured on the builder before the consensus tee existed.
+    /// captured before the consensus tee existed, updated for the default half-mapped join.
     const GROUP_SIMPLEX_FILTER_STEPS: &[&str] = &[
         "ReadBgzfBlocks",
         "BgzfDecompress",
         "FindBamBoundaries",
         "DecodeRecords",
         "GroupByPosition",
-        "GroupProcess",
+        "GroupAssign",
+        "JoinHalfMapped",
+        "GroupFinish",
         "MiAssignGroups",
         "TemplatesToMiGroups",
         "SimplexConsensus",
@@ -10685,6 +10812,117 @@ mod tests {
             let err = got.unwrap_err().to_string();
             assert!(err.contains("read buffer"), "{err}");
         }
+    }
+
+    /// The half-mapped join takes a quarter of `--max-memory`; the queues get the rest, so the two
+    /// never exceed the total.
+    #[rstest::rstest]
+    #[case::gib(1 << 30, 1 << 28, (1 << 30) - (1 << 28))]
+    #[case::odd_total(7, 1, 6)]
+    #[case::zero(0, 0, 0)]
+    fn half_mapped_budgets_sum_to_max_memory(
+        #[case] total: u64,
+        #[case] join: u64,
+        #[case] queues: u64,
+    ) {
+        let budgets = half_mapped_budgets(total);
+        assert_eq!(budgets, HalfMappedBudgets { join, queues });
+        assert_eq!(budgets.join + budgets.queues, total);
+    }
+
+    /// A built `[stage]` chain's queue budget: the whole resolved `--max-memory` unless the
+    /// half-mapped join holds a quarter of it.
+    #[rstest::rstest]
+    #[case::group_opts_out(Stage::Group, false, 1 << 30)]
+    #[case::group_join(Stage::Group, true, (1 << 30) - (1 << 28))]
+    fn half_mapped_join_takes_its_share_out_of_the_queue_budget(
+        #[case] stage: Stage,
+        #[case] join: bool,
+        #[case] queues: u64,
+    ) {
+        use crate::commands::common::{MemoryLimit, QueueMemoryOptions};
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("in.bam");
+        let header = fgumi_sam::header_as_template_coordinate(
+            &noodles::sam::Header::builder()
+                .add_reference_sequence(
+                    bstr::BString::from("chr1"),
+                    noodles::sam::header::record::value::Map::<
+                        noodles::sam::header::record::value::map::ReferenceSequence,
+                    >::new(std::num::NonZeroUsize::new(1000).unwrap()),
+                )
+                .build(),
+        );
+        fgumi_bam_io::create_raw_bam_writer(&input, &header, 1, 1).unwrap().finish().unwrap();
+        let mut spec = half_mapped_spec(&[stage], join, false, SortOrderArg::TemplateCoordinate);
+        spec.stage_opts.sort = None;
+        spec.source = SourceSpec::Bam(input);
+        spec.sink = SinkSpec::Bam(tmp.path().join("out.bam"));
+        spec.command_line = "fgumi <half-mapped queue budget test>".to_string();
+        spec.threading = crate::commands::common::ThreadingOptions { threads: Some(2) };
+        spec.queue_memory = QueueMemoryOptions {
+            max_memory: MemoryLimit::Fixed(1 << 30),
+            memory_per_thread: false,
+            ..QueueMemoryOptions::default()
+        };
+        let built = crate::pipeline::chains::build_for(spec).unwrap();
+        assert_eq!(built.config.queue_memory_total, Some(queues));
+    }
+
+    /// A spec over `stages` whose group stage (if listed) joins half-mapped templates iff `join`
+    /// (else has `--no-half-mapped-join`), whose zipper options have `--skip-tc-tags` iff
+    /// `skip_tc`, and whose sort sorts by `order`.
+    fn half_mapped_spec(
+        stages: &[Stage],
+        join: bool,
+        skip_tc: bool,
+        order: SortOrderArg,
+    ) -> ChainSpec {
+        let mut spec = empty_spec(stages.to_vec());
+        spec.stage_opts.zipper = Some(crate::commands::zipper::ZipperOptions {
+            skip_tc_tags: skip_tc,
+            ..Default::default()
+        });
+        spec.stage_opts.sort =
+            Some(crate::commands::sort::SortOptions { order, ..Default::default() });
+        if stages.contains(&Stage::Group) {
+            spec.stage_opts.group = Some(crate::commands::group::GroupOptions {
+                no_half_mapped_join: !join,
+                ..Default::default()
+            });
+        }
+        spec
+    }
+
+    /// A chain's zipper merge (a `Zipper` stage or a fused `Align`'s) stamps half-mapped templates
+    /// "first" by default, unless `--zipper::skip-tc-tags`, `--zipper::no-half-mapped-join` or
+    /// `--group::no-half-mapped-join` turns the stamping off. A chain without a group stage stamps.
+    #[rstest::rstest]
+    #[case::align_group_join(&[Stage::Align, Stage::Sort, Stage::Group], true, false, false, true)]
+    #[case::zipper_group_join(
+        &[Stage::Zipper, Stage::Sort, Stage::Group], true, false, false, true,
+    )]
+    #[case::align_group_opts_out(
+        &[Stage::Align, Stage::Sort, Stage::Group], false, false, false, false,
+    )]
+    #[case::zipper_group_opts_out(
+        &[Stage::Zipper, Stage::Sort, Stage::Group], false, false, false, false,
+    )]
+    #[case::no_group_stage(&[Stage::Zipper, Stage::Sort], true, false, false, true)]
+    #[case::skip_tc_tags(&[Stage::Align, Stage::Sort, Stage::Group], true, true, false, false)]
+    #[case::zipper_opts_out(&[Stage::Align, Stage::Sort, Stage::Group], true, false, true, false)]
+    fn chain_zipper_options_stamp_unless_zipper_opts_out(
+        #[case] stages: &[Stage],
+        #[case] join: bool,
+        #[case] skip_tc: bool,
+        #[case] opt_out: bool,
+        #[case] stamps: bool,
+    ) {
+        let mut spec = half_mapped_spec(stages, join, skip_tc, SortOrderArg::TemplateCoordinate);
+        spec.stage_opts.zipper.as_mut().expect("zipper options").no_half_mapped_join = opt_out;
+        let builder = chain_builder_for_stages(&spec);
+        let rules = builder.chain_zipper_options().merge_rules().expect("merge rules");
+        assert_eq!(rules.tc_stamping == crate::template::TcStamping::SortFirst, stamps);
     }
 
     /// Only a streamed BAM/SAM source is read through the read buffer, so only

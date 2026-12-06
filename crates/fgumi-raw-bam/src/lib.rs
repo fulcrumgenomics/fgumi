@@ -136,8 +136,8 @@ pub use tags::{
     find_string_tag_in_record, find_string_tag_position, find_tag_type,
     find_two_string_tags_in_record, find_uint8_tag, normalize_int_tag_to_smallest_signed,
     read_tc_template_coordinate, remove_tag, reverse_array_tag_in_place,
-    reverse_complement_string_tag_in_place, reverse_string_tag_in_place, update_int_tag,
-    update_string_tag,
+    reverse_complement_string_tag_in_place, reverse_string_tag_in_place, update_i32_array_tag,
+    update_int_tag, update_string_tag,
 };
 
 #[cfg(any(test, feature = "test-utils"))]

@@ -21,7 +21,7 @@ use std::process::{Command, Stdio};
 use tempfile::TempDir;
 
 use crate::helpers::bam_generator::{create_minimal_header, create_test_reference, to_record_buf};
-use crate::helpers::cutover::decompressed_records_without_pg;
+use crate::helpers::cutover::{decompressed_records_without_pg, fnv1a};
 
 /// Create a queryname-sorted unmapped BAM with UMI tags (RX/QX).
 fn create_unmapped_bam(path: &Path, records: &[RawRecord]) {
@@ -1211,13 +1211,6 @@ fn pin_inputs(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf, std::path:
     }
     create_mapped_sam(&mapped_sam, &two_contig_header(), &mapped);
     (unmapped_bam, mapped_sam, ref_path)
-}
-
-/// FNV-1a over `bytes`, a stable digest for the committed expectation.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325, |hash, &b| (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 
 /// With `--no-half-mapped-join`, zipper's output (records and header, without `@PG`) is

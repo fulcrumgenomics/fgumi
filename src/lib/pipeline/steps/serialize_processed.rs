@@ -359,6 +359,7 @@ mod tests {
             filter_counts: fgumi_metrics::TemplateFilterCounts::default(),
             input_record_count,
             distinct_mi_count: 2,
+            mi_base: None,
             windows,
         }
     }

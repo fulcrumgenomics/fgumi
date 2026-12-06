@@ -669,7 +669,8 @@ pub fn read_tc_template_coordinate(aux_data: &[u8]) -> Option<[i32; 6]> {
 /// `(FIRST_REF, FIRST_POS, forward)` = `(-1, 0, 0)` instead (see
 /// [`Self::one_primary_first`]). That slot sorts before every real reference,
 /// so the template-coordinate sort places the template at the head of its
-/// contig, ahead of the full pairs that share its end. It
+/// contig, ahead of the full pairs that share its end, where
+/// `group`'s half-mapped join can hold it until those pairs arrive. It
 /// is the one exception to the ordering above: its second slot would order
 /// ahead of its first, and is kept in the second slot as written.
 ///
@@ -907,6 +908,20 @@ impl TemplateCoordinateTag {
             return None;
         }
         Some(Self { tid1, pos1, neg1: neg1 != 0, tid2, pos2, neg2: neg2 & 1 != 0, marker })
+    }
+
+    /// Decodes the `tc` tag of a half-mapped primary (paired, exactly one of the
+    /// pair unmapped) when it is in a form fgumi writes on one: the "first" form
+    /// (zipper's default stamping), the "carried" form, or the "joined" or
+    /// one-primary form (`group`'s half-mapped join, on a template it joins to a
+    /// molecule and on one it does not). Any other tag, such as a two-primary
+    /// coordinate carried over from elsewhere, gives `None`, and the record is
+    /// keyed from its own fields, as without a tag.
+    #[must_use]
+    pub fn from_half_mapped_aux(aux_data: &[u8]) -> Option<Self> {
+        let values = read_tc_template_coordinate(aux_data)?;
+        let tc = Self::from_values(values)?;
+        (tc.has_one_primary() || tc.is_carried() || values[5] & Self::JOINED != 0).then_some(tc)
     }
 
     /// Decodes the `tc` tag of a secondary or supplementary record, given the
@@ -1465,6 +1480,97 @@ pub fn append_i32_array_tag(record: &mut Vec<u8>, tag: impl AsTagBytes, values: 
     for &v in values {
         record.extend_from_slice(&v.to_le_bytes());
     }
+}
+
+/// Set an `i32` array (`B:i`-type) tag of a BAM record to `values`.
+///
+/// An existing `B:i` tag with as many elements is overwritten in place, so the tag keeps its
+/// place among the record's tags; any other value of the tag is removed and the new one
+/// appended, as is the tag when absent.
+///
+/// # Errors
+///
+/// Returns an [`std::io::ErrorKind::InvalidData`] error, leaving the record unchanged, if the
+/// record is too short to hold aux data or any of its aux entries cannot be read (a truncated or
+/// malformed record): an unreadable entry is no evidence that the tag is absent.
+///
+/// # Panics
+///
+/// Panics if `values.len()` exceeds `u32::MAX`.
+pub fn update_i32_array_tag(
+    record: &mut Vec<u8>,
+    tag: impl AsTagBytes,
+    values: &[i32],
+) -> std::io::Result<()> {
+    let tag = *tag.as_tag_bytes();
+    let aux_start = aux_data_offset_from_record(record).unwrap_or(record.len());
+    if update_i32_array_at(record, aux_start, tag, values) {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "cannot set the {}{} tag: the record's aux data cannot be read",
+                char::from(tag[0]),
+                char::from(tag[1]),
+            ),
+        ))
+    }
+}
+
+/// Rewrite an i32 array using the editor's cached aux offset, checking its extent before mutation.
+/// Returns whether the tag was written: `false`, with the record unchanged, if the record has no
+/// readable aux section or any aux entry cannot be read.
+fn update_i32_array_at(
+    record: &mut Vec<u8>,
+    aux_start: usize,
+    tag: [u8; 2],
+    values: &[i32],
+) -> bool {
+    if aux_start < crate::fields::MIN_BAM_RECORD_LEN {
+        return false;
+    }
+    let Some(aux) = record.get(aux_start..) else {
+        return false;
+    };
+    // Validate the whole aux section before replacing or appending anything. An unreadable
+    // entry is not evidence that the requested tag is absent.
+    let mut found = None;
+    let mut start = 0;
+    while start < aux.len() {
+        let Some(header) = aux.get(start..start + 3) else {
+            return false;
+        };
+        let val_type = header[2];
+        let Some(end) = tag_value_size(val_type, &aux[start + 3..])
+            .and_then(|size| (start + 3).checked_add(size))
+            .filter(|&end| end <= aux.len())
+        else {
+            return false;
+        };
+        if header[..2] == tag[..] && found.is_none() {
+            found = Some((start, end, val_type));
+        }
+        start = end;
+    }
+    if let Some((start, end, val_type)) = found {
+        let (abs_start, abs_end) = (aux_start + start, aux_start + end);
+        let same_shape = val_type == b'B'
+            && record[abs_start + 3] == b'i'
+            && abs_end - abs_start == 8 + 4 * values.len()
+            && u32::from_le_bytes(record[abs_start + 4..abs_start + 8].try_into().expect("4 bytes"))
+                as usize
+                == values.len();
+        if same_shape {
+            for (slot, value) in record[abs_start + 8..abs_end].chunks_exact_mut(4).zip(values) {
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
+            return true;
+        }
+        record.drain(abs_start..abs_end);
+    }
+    append_i32_array_tag(record, tag, values);
+    true
 }
 
 /// Append a `u16` array (`B:S`-type) tag to a BAM record.
@@ -2469,33 +2575,10 @@ impl<'a> RawTagsEditor<'a> {
     }
 
     /// Update an existing `B:i` (i32 array) tag in place if the length matches, else remove and
-    /// append.
+    /// append. A record whose aux data cannot be read (truncated or malformed) is left unchanged;
+    /// [`update_i32_array_tag`] reports that case as an error.
     pub fn update_array_i32(&mut self, tag: impl AsTagBytes, values: &[i32]) {
-        let tag = tag.as_tag_bytes();
-        let off = self.aux_offset.min(self.record.len());
-        if let Some((p, val_type)) = find_tag_position(&self.record[off..], *tag) {
-            let abs = off + p;
-            if val_type == b'B' && abs + 8 <= self.record.len() && self.record[abs + 3] == b'i' {
-                let count = u32::from_le_bytes([
-                    self.record[abs + 4],
-                    self.record[abs + 5],
-                    self.record[abs + 6],
-                    self.record[abs + 7],
-                ]) as usize;
-                if count == values.len() {
-                    let body = abs + 8;
-                    for (i, &v) in values.iter().enumerate() {
-                        let dst = body + i * 4;
-                        self.record[dst..dst + 4].copy_from_slice(&v.to_le_bytes());
-                    }
-                    return;
-                }
-            }
-            if let Some(size) = tag_value_size(val_type, &self.record[abs + 3..]) {
-                self.record.drain(abs..abs + 3 + size);
-            }
-        }
-        append_i32_array_tag(self.record, tag, values);
+        let _ = update_i32_array_at(self.record, self.aux_offset, *tag.as_tag_bytes(), values);
     }
 
     /// Update an existing `B:c` (i8 array) tag in place if the length matches, else remove and
@@ -4305,6 +4388,93 @@ mod tests {
         update_int_tag(&mut rec, SamTag::NM, 42);
         let aux = aux_data_slice(&rec);
         assert_eq!(find_int_tag(aux, SamTag::NM), Some(42));
+    }
+
+    // ========================================================================
+    // update_i32_array_tag tests
+    // ========================================================================
+
+    /// A record named `rea` with `tags` (raw aux bytes) appended.
+    fn record_with_aux(tags: &[u8]) -> Vec<u8> {
+        let mut rec = make_bam_bytes(0, 0, 0, b"rea", &[], 0, -1, -1, &[]);
+        rec.extend_from_slice(tags);
+        rec
+    }
+
+    #[rstest]
+    #[case::same_shape_in_place(
+        make_b_int_array_tag(SamTag::TC.into(), &[1, 2]), vec![3, -4], true,
+    )]
+    #[case::other_length(make_b_int_array_tag(SamTag::TC.into(), &[1]), vec![3, -4], false)]
+    #[case::empty_in_place(make_b_int_array_tag(SamTag::TC.into(), &[]), vec![], true)]
+    #[case::empty_replacement(make_b_int_array_tag(SamTag::TC.into(), &[1]), vec![], false)]
+    #[case::other_type(make_b_uint8_array_tag(SamTag::TC.into(), &[1, 2]), vec![3, -4], false)]
+    #[case::absent(Vec::new(), vec![3, -4], false)]
+    fn test_update_i32_array_tag(
+        #[case] existing: Vec<u8>,
+        #[case] values: Vec<i32>,
+        #[case] keeps_place: bool,
+        #[values(false, true)] editor: bool,
+    ) {
+        let other = [b"NMi".as_slice(), &7i32.to_le_bytes()].concat();
+        let mut aux = existing;
+        aux.extend_from_slice(&other);
+        let mut rec = record_with_aux(&aux);
+        if editor {
+            RawTagsEditor::from_vec(&mut rec).update_array_i32(SamTag::TC, &values);
+        } else {
+            update_i32_array_tag(&mut rec, SamTag::TC, &values).unwrap();
+        }
+        let new = make_b_int_array_tag(SamTag::TC.into(), &values);
+        let expected = if keeps_place { [new, other].concat() } else { [other, new].concat() };
+        assert_eq!(rec, record_with_aux(&expected));
+    }
+
+    /// Truncated counts and payloads are rejected before any byte is written; the free function
+    /// reports them as an error, the editor leaves the record as it was.
+    #[rstest]
+    #[case::same_count(&6u32.to_le_bytes(), 8)]
+    #[case::other_count(&3u32.to_le_bytes(), 4)]
+    #[case::count_cut_short(&[6, 0], 0)]
+    fn test_update_i32_array_tag_leaves_a_truncated_record_unchanged(
+        #[case] count: &[u8],
+        #[case] value_bytes: usize,
+        #[values(false, true)] editor: bool,
+    ) {
+        let mut aux = b"tcBi".to_vec();
+        aux.extend_from_slice(count);
+        aux.extend(std::iter::repeat_n(0u8, value_bytes));
+        let mut rec = record_with_aux(&aux);
+        let before = rec.clone();
+        if editor {
+            RawTagsEditor::from_vec(&mut rec).update_array_i32(SamTag::TC, &[0, 501, 0, 0, 710, 1]);
+        } else {
+            assert!(update_i32_array_tag(&mut rec, SamTag::TC, &[0, 501, 0, 0, 710, 1]).is_err());
+        }
+        assert_eq!(rec, before);
+    }
+
+    #[rstest]
+    #[case::short_record(vec![0; 12])]
+    #[case::missing_record_body({ let mut rec = vec![0; 32]; rec[8] = 10; rec })]
+    #[case::tag_header_cut_short(record_with_aux(SamTag::TC.as_tag_bytes()))]
+    #[case::other_tag_cut_short(record_with_aux(b"NMBi\x01\x00\x00\x00"))]
+    #[case::truncated_after_target({
+        let mut aux = make_b_int_array_tag(SamTag::TC.into(), &[1, 2]);
+        aux.extend_from_slice(b"NMZmissing-nul");
+        record_with_aux(&aux)
+    })]
+    fn i32_array_updates_leave_malformed_records_unchanged(
+        #[case] mut record: Vec<u8>,
+        #[values(false, true)] editor: bool,
+    ) {
+        let before = record.clone();
+        if editor {
+            RawTagsEditor::from_vec(&mut record).update_array_i32(SamTag::TC, &[3, 4]);
+        } else {
+            assert!(update_i32_array_tag(&mut record, SamTag::TC, &[3, 4]).is_err());
+        }
+        assert_eq!(record, before);
     }
 
     // ========================================================================
@@ -6561,6 +6731,26 @@ mod tests {
             ],
             [2, 4, 8]
         );
+    }
+
+    /// A half-mapped primary's `tc` is read in the forms fgumi writes on one (first, carried,
+    /// joined, one-primary); a plain two-primary tag is not.
+    #[rstest]
+    #[case::first([0, 501, 0, -1, 0, 0], true)]
+    #[case::one_primary([0, 501, 0, i32::MAX, i32::MAX, 0], true)]
+    #[case::joined([0, 501, 0, 0, 710, 3], true)]
+    #[case::joined_equal_slots([0, 501, 0, 0, 501, 2], true)]
+    #[case::carried([0, 501, 0, 3, 710, 9], true)]
+    #[case::carried_joined([0, 501, 0, 3, 710, 11], true)]
+    #[case::plain_two_primary([0, 501, 0, 0, 710, 1], false)]
+    #[case::plain_equal_slots([0, 501, 0, 0, 501, 0], false)]
+    fn test_template_coordinate_tag_from_half_mapped_aux(
+        #[case] values: [i32; 6],
+        #[case] read: bool,
+    ) {
+        let aux = tc_aux(&values);
+        let expected = read.then(|| TemplateCoordinateTag::from_aux_data(&aux).expect("tc tag"));
+        assert_eq!(TemplateCoordinateTag::from_half_mapped_aux(&aux), expected);
     }
 
     #[test]
