@@ -262,6 +262,14 @@ pub mod flags {
     pub const DUPLICATE: u16 = 0x400;
     /// Supplementary alignment.
     pub const SUPPLEMENTARY: u16 = 0x800;
+
+    /// Whether a record with flags `flag` is a primary record: neither secondary nor
+    /// supplementary. An unmapped record can be primary.
+    #[inline]
+    #[must_use]
+    pub const fn is_primary(flag: u16) -> bool {
+        flag & (SECONDARY | SUPPLEMENTARY) == 0
+    }
 }
 
 /// Fixed-size tag value sizes indexed by type byte.
@@ -785,6 +793,18 @@ impl<'a> RawRecordMut<'a> {
 mod tests {
     use super::*;
     use crate::testutil::*;
+
+    /// [`flags::is_primary`] is false exactly when the secondary or supplementary bit is set.
+    #[rstest::rstest]
+    #[case::mapped(0, true)]
+    #[case::unmapped_paired(flags::PAIRED | flags::UNMAPPED | flags::MATE_UNMAPPED, true)]
+    #[case::secondary(flags::SECONDARY, false)]
+    #[case::supplementary(flags::SUPPLEMENTARY, false)]
+    #[case::secondary_unmapped(flags::SECONDARY | flags::UNMAPPED, false)]
+    #[case::both(flags::SECONDARY | flags::SUPPLEMENTARY, false)]
+    fn is_primary(#[case] flag: u16, #[case] expected: bool) {
+        assert_eq!(flags::is_primary(flag), expected);
+    }
 
     // ========================================================================
     // extract_coordinate_fields tests
