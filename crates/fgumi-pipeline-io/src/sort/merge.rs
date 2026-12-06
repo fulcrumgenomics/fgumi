@@ -7,9 +7,10 @@ use std::sync::{Arc, OnceLock};
 #[cfg(test)]
 use fgumi_sort::RangeSizing;
 use fgumi_sort::{
-    CbKey32, InMemoryChunk, MergeDriver, MergeDriverDyn, MergeStep, QnClassTable, QnKey, QnLex,
-    QnMergeKey, QnNatural, QuerynameComparator, RECORD_LEN_BYTES, RawCoordinateKey, SortMergeSlot,
-    SortOrder, SpillKeyKind, TemplateKey, TemplateKey24, TemplateMemChunk, TertKey32,
+    CbKey32, FarEndMark, InMemoryChunk, MergeDriver, MergeDriverDyn, MergeStep, QnClassTable,
+    QnKey, QnLex, QnMergeKey, QnNatural, QuerynameComparator, RECORD_LEN_BYTES, RawCoordinateKey,
+    SortMergeSlot, SortOrder, SpillKeyKind, TemplateKey, TemplateKey24, TemplateMemChunk,
+    TertKey32,
 };
 
 use crate::output_compress::{OutputBlock, OutputCompressor, OutputDepth};
@@ -170,10 +171,17 @@ pub trait MergeBatchBuilder: Send + 'static {
     const FRAME_OVERHEAD_PER_RECORD: usize;
 
     /// Create a builder for batch `batch_serial`, reserving `bytes_cap` bytes of
-    /// payload and room for `records_cap` records.
-    fn with_capacity(batch_serial: u64, bytes_cap: usize, records_cap: usize) -> Self;
+    /// payload and room for `records_cap` records, that applies `mark` to every
+    /// record it appends.
+    fn with_capacity(
+        batch_serial: u64,
+        bytes_cap: usize,
+        records_cap: usize,
+        mark: &FarEndMark,
+    ) -> Self;
 
-    /// Append one merged winner record's raw BAM body.
+    /// Append one merged winner record's raw BAM body, with the builder's
+    /// [`FarEndMark`] applied (which never changes its length).
     ///
     /// # Errors
     ///
@@ -212,38 +220,53 @@ pub struct RecordBatchOutput;
 
 impl MergeOutput for RecordBatchOutput {
     type Item = RecordBatch;
-    type Builder = RecordBatchBuilder;
+    type Builder = MergedBatchBuilder;
 }
 
-impl MergeBatchBuilder for RecordBatchBuilder {
+/// [`RecordBatchBuilder`] as a merge output's accumulator.
+pub struct MergedBatchBuilder {
+    batch: RecordBatchBuilder,
+    mark: FarEndMark,
+}
+
+impl MergeBatchBuilder for MergedBatchBuilder {
     type Item = RecordBatch;
 
     // Bare bodies into a flat backing buffer — no per-record framing prefix.
     const FRAME_OVERHEAD_PER_RECORD: usize = 0;
 
-    fn with_capacity(batch_serial: u64, bytes_cap: usize, records_cap: usize) -> Self {
-        RecordBatchBuilder::with_capacity(batch_serial, bytes_cap, records_cap)
+    fn with_capacity(
+        batch_serial: u64,
+        bytes_cap: usize,
+        records_cap: usize,
+        mark: &FarEndMark,
+    ) -> Self {
+        Self {
+            batch: RecordBatchBuilder::with_capacity(batch_serial, bytes_cap, records_cap),
+            mark: mark.clone(),
+        }
     }
 
     fn push_record_bytes(&mut self, body: &[u8]) -> io::Result<()> {
-        RecordBatchBuilder::push_record_bytes(self, body);
+        self.batch.push_record_bytes(body);
+        self.mark.apply(self.batch.last_record_mut());
         Ok(())
     }
 
     fn len(&self) -> usize {
-        RecordBatchBuilder::len(self)
+        self.batch.len()
     }
 
     fn is_empty(&self) -> bool {
-        RecordBatchBuilder::is_empty(self)
+        self.batch.is_empty()
     }
 
     fn total_bytes(&self) -> usize {
-        RecordBatchBuilder::total_bytes(self)
+        self.batch.total_bytes()
     }
 
     fn build(self) -> RecordBatch {
-        RecordBatchBuilder::build(self)
+        self.batch.build()
     }
 }
 
@@ -283,8 +306,13 @@ impl MergeBatchBuilder for CompressibleBlockBuilder {
 
     const FRAME_OVERHEAD_PER_RECORD: usize = BlockBuilder::FRAME_OVERHEAD_PER_RECORD;
 
-    fn with_capacity(batch_serial: u64, bytes_cap: usize, records_cap: usize) -> Self {
-        Self(BlockBuilder::with_capacity(batch_serial, bytes_cap, records_cap))
+    fn with_capacity(
+        batch_serial: u64,
+        bytes_cap: usize,
+        records_cap: usize,
+        mark: &FarEndMark,
+    ) -> Self {
+        Self(BlockBuilder::with_capacity(batch_serial, bytes_cap, records_cap, mark))
     }
 
     fn push_record_bytes(&mut self, body: &[u8]) -> io::Result<()> {
@@ -335,6 +363,8 @@ pub struct BlockBuilder {
     /// Record count — tracked separately because the framed byte buffer mixes
     /// length prefixes with bodies, so it cannot be recovered from `bytes`.
     records: usize,
+    /// Applied to every record appended.
+    mark: FarEndMark,
 }
 
 impl MergeBatchBuilder for BlockBuilder {
@@ -343,10 +373,16 @@ impl MergeBatchBuilder for BlockBuilder {
     // `[u32 LE block_size][body]` framing adds a 4-byte length prefix per record.
     const FRAME_OVERHEAD_PER_RECORD: usize = RECORD_LEN_BYTES;
 
-    fn with_capacity(batch_serial: u64, bytes_cap: usize, _records_cap: usize) -> Self {
+    fn with_capacity(
+        batch_serial: u64,
+        bytes_cap: usize,
+        _records_cap: usize,
+        mark: &FarEndMark,
+    ) -> Self {
         // `_records_cap` sizes the `RecordBatch` ranges vector; the framed-block
         // builder has no separate per-record allocation to reserve.
-        Self { batch_serial, bytes: Vec::with_capacity(bytes_cap), records: 0 }
+        let bytes = Vec::with_capacity(bytes_cap);
+        Self { batch_serial, bytes, records: 0, mark: mark.clone() }
     }
 
     fn push_record_bytes(&mut self, body: &[u8]) -> io::Result<()> {
@@ -359,7 +395,9 @@ impl MergeBatchBuilder for BlockBuilder {
             )
         })?;
         self.bytes.extend_from_slice(&block_size.to_le_bytes());
+        let start = self.bytes.len();
         self.bytes.extend_from_slice(body);
+        self.mark.apply(&mut self.bytes[start..]);
         self.records += 1;
         Ok(())
     }
@@ -380,9 +418,12 @@ impl MergeBatchBuilder for BlockBuilder {
         DecompressedBlock { batch_serial: self.batch_serial, bytes: self.bytes }
     }
 
-    /// The span is already this builder's framing: check it holds whole
-    /// records, then copy it at once.
+    /// The span is already this builder's framing: unless its records are to
+    /// be marked, check it holds whole records, then copy it at once.
     fn push_framed_records(&mut self, framed: &[u8]) -> io::Result<u64> {
+        if self.mark.rewrites() {
+            return walk_framed_records(framed, |body| self.push_record_bytes(body));
+        }
         let records = walk_framed_records(framed, |_| Ok(()))?;
         self.bytes.extend_from_slice(framed);
         self.records += usize::try_from(records).expect("records of an in-memory span fit usize");
@@ -917,8 +958,9 @@ pub(crate) fn gather_fast_block<O: MergeOutput>(
     ordinal: u64,
     initial_bytes: usize,
     target_batch_count: usize,
+    mark: &FarEndMark,
 ) -> io::Result<O::Item> {
-    let mut builder = O::Builder::with_capacity(ordinal, initial_bytes, target_batch_count);
+    let mut builder = O::Builder::with_capacity(ordinal, initial_bytes, target_batch_count, mark);
     for i in block.start..block.end {
         builder.push_record_bytes(chunk.record_bytes(i))?;
     }
@@ -1186,6 +1228,13 @@ pub struct SortMerge<O: MergeOutput = RecordBatchOutput> {
     class_table: Option<Arc<QnClassTable>>,
     /// Merge `fgumi merge`'s BAM inputs, not spill runs (see [`MergeInputs`]).
     merge_inputs: Option<MergeInputs>,
+    /// For a template-coordinate merge of BAM inputs, the check that warns once per kind on a
+    /// stream mixing stamped and unstamped templates ([`fgumi_sort::MixedStamping::warning`]). A
+    /// merged record does not say which input it came from, so the warning names reads, not files.
+    stamping_check: Option<fgumi_sort::MixedStampingCheck>,
+    /// What every output record's `tc` says about its far end (see
+    /// [`Self::with_half_mapped_ends`]).
+    far_end_mark: FarEndMark,
     /// The merge inputs' slots, kept beside the driver for the completion
     /// check (`ensure_merge_inputs_read`); empty for a sort.
     merge_input_slots: Vec<Arc<SortMergeSlot>>,
@@ -1387,6 +1436,8 @@ impl<O: MergeOutput> SortMerge<O> {
             awaiting: false,
             class_table: None,
             merge_inputs: None,
+            stamping_check: None,
+            far_end_mark: FarEndMark::Keep,
             merge_input_slots: Vec::new(),
             episode: StallEpisode::default(),
             ledger: None,
@@ -1452,7 +1503,21 @@ impl<O: MergeOutput> SortMerge<O> {
     /// [`MergeInputs`]).
     #[must_use]
     pub fn with_merge_inputs(mut self, mode: MergeInputs) -> Self {
+        self.stamping_check =
+            mode.template_ctx.is_some().then(fgumi_sort::MixedStampingCheck::default);
+        // Each input was sorted alone, so its records say nothing of the other inputs.
+        self.far_end_mark = FarEndMark::Clear;
         self.merge_inputs = Some(mode);
+        self
+    }
+
+    /// Say on each pair across contigs whether the sort's input held a half-mapped
+    /// template at its far end: `ends` is the set the sort's front collects while it
+    /// keys the input (see [`fgumi_sort::HalfMappedEnds`]). Template-coordinate order
+    /// only.
+    #[must_use]
+    pub fn with_half_mapped_ends(mut self, ends: Arc<fgumi_sort::HalfMappedEnds>) -> Self {
+        self.far_end_mark = FarEndMark::From(ends);
         self
     }
 
@@ -1786,6 +1851,8 @@ impl<O: MergeOutput> SortMerge<O> {
         let demand = self.demand.as_deref();
         let awaiting = &mut self.awaiting;
         let episode = &mut self.episode;
+        let stamping_check = &mut self.stamping_check;
+        let mark = &self.far_end_mark;
         let mut serve = SelfServe {
             decomp: &mut self.decomp,
             ledger: self.ledger.as_deref(),
@@ -1804,7 +1871,7 @@ impl<O: MergeOutput> SortMerge<O> {
             // reserving the full byte budget for every (typically count-bound)
             // batch — see `INITIAL_OUTPUT_BUFFER_BYTES`.
             let hint = builder.total_bytes().clamp(buffer_floor, bytes_cap);
-            let next_builder = O::Builder::with_capacity(*next_ordinal, hint, target);
+            let next_builder = O::Builder::with_capacity(*next_ordinal, hint, target, mark);
             std::mem::replace(builder, next_builder).build()
         };
         let flush_partial = |builder: &mut O::Builder, next_ordinal: &mut u64| {
@@ -1817,6 +1884,11 @@ impl<O: MergeOutput> SortMerge<O> {
                 .map_err(|e| io::Error::other(format!("SortMerge: merge step failed: {e:#}")))?
             {
                 MergeStep::Produced(bytes) => {
+                    if let Some(mixed) =
+                        stamping_check.as_mut().and_then(|check| check.check(bytes))
+                    {
+                        log::warn!("{}", mixed.warning("merge"));
+                    }
                     builder.push_record_bytes(bytes)?;
                     *records_out += 1;
                     episode.end(demand);
@@ -2005,6 +2077,7 @@ impl<O: MergeOutput> SortMerge<O> {
         let byte_limit = self.output_byte_limit;
         let bytes_cap = usize::try_from(byte_limit).unwrap_or(usize::MAX);
         let buffer_floor = INITIAL_OUTPUT_BUFFER_BYTES.min(bytes_cap);
+        let mark = &self.far_end_mark;
         let SortMergeState::FastPath { chunk, cursor, total, builder, next_ordinal } =
             &mut self.state
         else {
@@ -2014,7 +2087,7 @@ impl<O: MergeOutput> SortMerge<O> {
         let flush = |builder: &mut O::Builder, next_ordinal: &mut u64| {
             *next_ordinal += 1;
             let hint = builder.total_bytes().clamp(buffer_floor, bytes_cap);
-            let next_builder = O::Builder::with_capacity(*next_ordinal, hint, target);
+            let next_builder = O::Builder::with_capacity(*next_ordinal, hint, target, mark);
             std::mem::replace(builder, next_builder).build()
         };
         let flush_partial = |builder: &mut O::Builder, next_ordinal: &mut u64| {
@@ -2179,6 +2252,7 @@ impl<O: MergeOutput> SortMerge<O> {
                 block: blocks[*next_to_post],
                 ordinal,
                 sizing,
+                mark: self.far_end_mark.clone(),
                 _output: std::marker::PhantomData,
             };
             *next_to_post += 1;
@@ -2269,6 +2343,18 @@ impl<O: MergeOutput> SortMerge<O> {
         StepOutcome::Progress
     }
 
+    /// The builder of the first output batch. Its buffer is seeded modestly; later buffers are
+    /// sized from the prior batch's actual byte length (see `next_batch`).
+    fn first_builder(&self) -> O::Builder {
+        let bytes_cap = usize::try_from(self.output_byte_limit).unwrap_or(usize::MAX);
+        O::Builder::with_capacity(
+            0,
+            INITIAL_OUTPUT_BUFFER_BYTES.min(bytes_cap),
+            self.target_batch_count,
+            &self.far_end_mark,
+        )
+    }
+
     fn transition_to_merging(&mut self) -> io::Result<()> {
         if !matches!(&self.state, SortMergeState::WaitingForSetup { .. }) {
             return Ok(());
@@ -2330,8 +2416,6 @@ impl<O: MergeOutput> SortMerge<O> {
             }
             gate.publish_merge_hold(mode.as_ref(), resident, runs);
         }
-        let bytes_cap_for_init = usize::try_from(self.output_byte_limit).unwrap_or(usize::MAX);
-        let initial_bytes_for_init = INITIAL_OUTPUT_BUFFER_BYTES.min(bytes_cap_for_init);
         // FAST PATH: zero spill slots + exactly one in-memory chunk → the chunk is
         // already globally sorted, so skip the (k = 1) loser-tree merge and gather
         // it directly. This is the in-memory regime's dominant cost.
@@ -2369,8 +2453,7 @@ impl<O: MergeOutput> SortMerge<O> {
                     return Ok(());
                 }
             }
-            let builder =
-                O::Builder::with_capacity(0, initial_bytes_for_init, self.target_batch_count);
+            let builder = self.first_builder();
             self.state =
                 SortMergeState::FastPath { chunk, cursor: 0, total, builder, next_ordinal: 0 };
             return Ok(());
@@ -2395,12 +2478,8 @@ impl<O: MergeOutput> SortMerge<O> {
                 self.class_table.as_ref(),
             )?,
         };
-        let bytes_cap = usize::try_from(self.output_byte_limit).unwrap_or(usize::MAX);
-        // Seed the first buffer modestly; subsequent buffers are sized from the
-        // prior batch's actual byte length (see `next_batch`).
-        let initial_bytes = INITIAL_OUTPUT_BUFFER_BYTES.min(bytes_cap);
-        let builder = O::Builder::with_capacity(0, initial_bytes, self.target_batch_count);
-        self.state = SortMergeState::Merging { driver, builder, next_ordinal: 0 };
+        self.state =
+            SortMergeState::Merging { driver, builder: self.first_builder(), next_ordinal: 0 };
         Ok(())
     }
 }

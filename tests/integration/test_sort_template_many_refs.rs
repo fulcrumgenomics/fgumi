@@ -261,8 +261,8 @@ fn verify(input: &Path) {
 }
 
 #[rstest]
-#[case::at_narrow_max(65_535)]
-#[case::one_past_narrow_max(65_536)]
+#[case::at_narrow_max(16_383)]
+#[case::one_past_narrow_max(16_384)]
 #[case::seventy_thousand(70_000)]
 fn sorts_template_coordinate_with_many_references(#[case] n_refs: usize) {
     let dir = TempDir::new().expect("tempdir");
@@ -278,8 +278,8 @@ fn sorts_template_coordinate_with_many_references(#[case] n_refs: usize) {
 }
 
 #[rstest]
-#[case::at_narrow_max(65_535)]
-#[case::one_past_narrow_max(65_536)]
+#[case::at_narrow_max(16_383)]
+#[case::one_past_narrow_max(16_384)]
 #[case::seventy_thousand(70_000)]
 fn merges_template_coordinate_with_many_references(#[case] n_refs: usize) {
     let dir = TempDir::new().expect("tempdir");

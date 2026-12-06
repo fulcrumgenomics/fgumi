@@ -80,7 +80,7 @@ Pipeline DAG (19 steps):
       wake: (sink)
   [15] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
-      .1: FixedByteBounded { limit_bytes: 5376 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6400 } None → MergeWork
       wake: .0 → BgzfCompress Pool, .1 → MergeWork Pool
   [16] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -160,7 +160,7 @@ Pipeline DAG (19 steps):
       wake: (sink)
   [15] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
-      .1: FixedByteBounded { limit_bytes: 5376 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6400 } None → MergeWork
       wake: .0 → BgzfCompress Pool, .1 → MergeWork Pool
   [16] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -240,7 +240,7 @@ Pipeline DAG (19 steps):
       wake: (sink)
   [15] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
-      .1: FixedByteBounded { limit_bytes: 5376 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6400 } None → MergeWork
       wake: .0 → BgzfCompress Pool, .1 → MergeWork Pool
   [16] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -320,7 +320,7 @@ Pipeline DAG (19 steps):
       wake: (sink)
   [15] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
-      .1: FixedByteBounded { limit_bytes: 5376 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6400 } None → MergeWork
       wake: .0 → BgzfCompress Pool, .1 → MergeWork Pool
   [16] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -391,7 +391,7 @@ Pipeline DAG (17 steps):
       wake: (sink)
   [13] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
-      .1: FixedByteBounded { limit_bytes: 5376 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6400 } None → MergeWork
       wake: .0 → BgzfCompress Pool, .1 → MergeWork Pool
   [14] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -462,7 +462,7 @@ Pipeline DAG (17 steps):
       wake: (sink)
   [13] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
-      .1: FixedByteBounded { limit_bytes: 5376 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6400 } None → MergeWork
       wake: .0 → BgzfCompress Pool, .1 → MergeWork Pool
   [14] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -533,7 +533,7 @@ Pipeline DAG (17 steps):
       wake: (sink)
   [13] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
-      .1: FixedByteBounded { limit_bytes: 5376 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6400 } None → MergeWork
       wake: .0 → BgzfCompress Pool, .1 → MergeWork Pool
   [14] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -604,7 +604,7 @@ Pipeline DAG (17 steps):
       wake: (sink)
   [13] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
-      .1: FixedByteBounded { limit_bytes: 5376 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6400 } None → MergeWork
       wake: .0 → BgzfCompress Pool, .1 → MergeWork Pool
   [14] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -669,7 +669,7 @@ Pipeline DAG (15 steps):
       wake: (sink)
   [11] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
-      .1: FixedByteBounded { limit_bytes: 5376 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6400 } None → MergeWork
       wake: .0 → BgzfCompress Pool, .1 → MergeWork Pool
   [12] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -749,7 +749,7 @@ Pipeline DAG (19 steps):
       wake: (sink)
   [15] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
-      .1: FixedByteBounded { limit_bytes: 5376 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6400 } None → MergeWork
       wake: .0 → BgzfCompress Pool, .1 → MergeWork Pool
   [16] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -829,7 +829,7 @@ Pipeline DAG (19 steps):
       wake: (sink)
   [15] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
-      .1: FixedByteBounded { limit_bytes: 5376 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6400 } None → MergeWork
       wake: .0 → BgzfCompress Pool, .1 → MergeWork Pool
   [16] MergeWork                Parallel sticky=false branches=0 cap=sort-phase2(4) (sink)
       wake: (sink) Pool
@@ -915,7 +915,7 @@ Pipeline DAG (21 steps):
       wake: (sink)
   [17] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
-      .1: FixedByteBounded { limit_bytes: 5376 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6400 } None → MergeWork
       wake: .0 → BgzfCompress Pool, .1 → MergeWork Pool
   [18] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -995,7 +995,7 @@ Pipeline DAG (19 steps):
       wake: (sink)
   [15] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
-      .1: FixedByteBounded { limit_bytes: 2688 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 3200 } None → MergeWork
       wake: .0 → BgzfCompress Pool, .1 → MergeWork Pool
   [16] MergeWork                Parallel sticky=false branches=0 cap=sort-phase2(2) (sink)
       wake: (sink) Pool
@@ -1075,7 +1075,7 @@ Pipeline DAG (19 steps):
       wake: (sink)
   [15] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
-      .1: FixedByteBounded { limit_bytes: 1344 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 1600 } None → MergeWork
       wake: .0 → BgzfCompress Worker(0), .1 → MergeWork Worker(0)
   [16] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink)
@@ -1155,7 +1155,7 @@ Pipeline DAG (19 steps):
       wake: (sink)
   [15] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
-      .1: FixedByteBounded { limit_bytes: 2688 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 3200 } None → MergeWork
       wake: .0 → BgzfCompress Pool, .1 → MergeWork Pool
   [16] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -1235,7 +1235,7 @@ Pipeline DAG (19 steps):
       wake: (sink)
   [15] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
-      .1: FixedByteBounded { limit_bytes: 5376 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6400 } None → MergeWork
       wake: .0 → BgzfCompress Pool, .1 → MergeWork Pool
   [16] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -1315,7 +1315,7 @@ Pipeline DAG (20 steps):
       wake: (sink)
   [15] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → CramPack
-      .1: FixedByteBounded { limit_bytes: 5376 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6400 } None → MergeWork
       wake: .0 → CramPack Pool, .1 → MergeWork Pool
   [16] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -1398,7 +1398,7 @@ Pipeline DAG (20 steps):
       wake: (sink)
   [15] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → CramPack
-      .1: FixedByteBounded { limit_bytes: 5376 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6400 } None → MergeWork
       wake: .0 → CramPack Pool, .1 → MergeWork Pool
   [16] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -1478,7 +1478,7 @@ Pipeline DAG (24 steps):
       wake: (sink)
   [15] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → DecodeFromRecords
-      .1: FixedByteBounded { limit_bytes: 5888 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6912 } None → MergeWork
       wake: .0 → DecodeFromRecords Pool, .1 → MergeWork Pool
   [16] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -1570,7 +1570,7 @@ Pipeline DAG (25 steps):
       wake: (sink)
   [15] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → DecodeFromRecords
-      .1: FixedByteBounded { limit_bytes: 5888 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6912 } None → MergeWork
       wake: .0 → DecodeFromRecords Pool, .1 → MergeWork Pool
   [16] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -1666,7 +1666,7 @@ Pipeline DAG (25 steps):
       wake: (sink)
   [15] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → DecodeFromRecords
-      .1: FixedByteBounded { limit_bytes: 5888 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6912 } None → MergeWork
       wake: .0 → DecodeFromRecords Pool, .1 → MergeWork Pool
   [16] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -1765,7 +1765,7 @@ Pipeline DAG (21 steps):
       wake: (sink)
   [17] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
-      .1: FixedByteBounded { limit_bytes: 2688 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 3200 } None → MergeWork
       wake: .0 → BgzfCompress Pool, .1 → MergeWork Pool
   [18] MergeWork                Parallel sticky=false branches=0 cap=sort-phase2(2) (sink)
       wake: (sink) Pool
@@ -1845,7 +1845,7 @@ Pipeline DAG (26 steps):
       wake: (sink)
   [17] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → DecodeFromRecords
-      .1: FixedByteBounded { limit_bytes: 5888 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6912 } None → MergeWork
       wake: .0 → DecodeFromRecords Pool, .1 → MergeWork Pool
   [18] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -1950,7 +1950,7 @@ Pipeline DAG (39 steps):
       wake: (sink)
   [15] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → DecodeFromRecords
-      .1: FixedByteBounded { limit_bytes: 5888 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6912 } None → MergeWork
       wake: .0 → DecodeFromRecords Pool, .1 → MergeWork Pool
   [16] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
@@ -2010,7 +2010,7 @@ Pipeline DAG (39 steps):
       wake: (sink)
   [35] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
-      .1: FixedByteBounded { limit_bytes: 5376 } None → MergeWork
+      .1: FixedByteBounded { limit_bytes: 6400 } None → MergeWork
       wake: .0 → BgzfCompress Pool, .1 → MergeWork Pool
   [36] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool

@@ -212,7 +212,7 @@ keeping templates from different cells at the same locus separate:
 fgumi sort --order template-coordinate --input aligned.bam --output sorted.bam
 ```
 
-With more than 65,535 reference sequences, the sort key holds only part of each cell barcode's
+With more than 16,383 reference sequences, the sort key holds only part of each cell barcode's
 hash, so on rare occasions the templates of two cells interleave at one position. `fgumi group`
 and `fgumi dedup` still group each cell separately, provided the input was sorted by the same
 build of `fgumi`: a build for a different CPU, or another version, may hash barcodes differently

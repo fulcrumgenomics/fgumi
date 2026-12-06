@@ -5014,7 +5014,7 @@ mod tests {
         )]
         which: NonPrimary,
     ) -> Result<()> {
-        use fgumi_sort::{LibraryLookup, cb_hasher, extract_template_key_inline};
+        use fgumi_sort::{LibraryLookup, TidLayout, cb_hasher, extract_template_key_inline};
 
         let (own_primary, tagged) = tc_tagged_template(layout, which)?;
         let lib_lookup = LibraryLookup::from_header(&noodles::sam::Header::default());
@@ -5024,7 +5024,7 @@ mod tests {
                 &lib_lookup,
                 None,
                 &cb_hasher(),
-                fgumi_sort::TidLayout::Narrow,
+                TidLayout::Narrow,
             )
         };
 
@@ -5189,7 +5189,7 @@ mod tests {
         #[values(false, true)] primary_has_cigar: bool,
     ) -> Result<()> {
         use fgumi_bam_io::{LibraryIndex, compute_group_key_from_raw};
-        use fgumi_sort::{LibraryLookup, cb_hasher, extract_template_key_inline};
+        use fgumi_sort::{LibraryLookup, TidLayout, cb_hasher, extract_template_key_inline};
 
         let (primary, tagged) =
             tc_tagged_one_primary_template(shape, kind_flag, legacy_tag, primary_has_cigar)?;
@@ -5201,7 +5201,7 @@ mod tests {
                 &lib_lookup,
                 None,
                 &cb_hasher(),
-                fgumi_sort::TidLayout::Narrow,
+                TidLayout::Narrow,
             )
         };
         // The full key, `is_upper` tiebreak included: a one-primary template's

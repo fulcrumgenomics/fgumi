@@ -19,7 +19,7 @@ use fgumi_pipeline_core::{
     Chain, Dispatched, FanoutWorker, HeapSize, Job, JobStep, OrderedInbox, SliceBudget,
     external_wait,
 };
-use fgumi_sort::{RangeOut, RangeStats, RangeTask, RecordSink};
+use fgumi_sort::{FarEndMark, RangeOut, RangeStats, RangeTask, RecordSink};
 
 use crate::sort::merge::claim::ClaimTable;
 use crate::sort::merge::{FastBlock, MergeBatchBuilder, MergeOutput, gather_fast_block};
@@ -87,6 +87,8 @@ pub enum MergeJob<O: MergeOutput> {
         ordinal: u64,
         /// The builder's sizing.
         sizing: GatherSizing,
+        /// The builder's mark.
+        mark: FarEndMark,
         /// Carries the output type `O` (zero-sized).
         _output: PhantomData<fn() -> O>,
     },
@@ -123,6 +125,8 @@ pub enum MergeJob<O: MergeOutput> {
         job: u64,
         /// Record capacity of each block's builder (the batch's record cap).
         target_batch_count: usize,
+        /// Each block's builder's mark (a `lead` has its own).
+        mark: FarEndMark,
         /// The builder holding the first batch's leading records, when that
         /// batch continues a fused range's open batch (`BatchPlan::lead`).
         lead: Option<O::Builder>,
@@ -363,13 +367,14 @@ impl<O: MergeOutput> Job for MergeJob<O> {
 
     fn run_slice(&mut self, budget: SliceBudget) -> io::Result<JobStep<Self::Output>> {
         match self {
-            Self::Gather { chunk, block, ordinal, sizing, .. } => {
+            Self::Gather { chunk, block, ordinal, sizing, mark, .. } => {
                 let item = gather_fast_block::<O>(
                     chunk,
                     *block,
                     *ordinal,
                     sizing.initial_bytes,
                     sizing.target_batch_count,
+                    mark,
                 )?;
                 Ok(JobStep::Done(MergeResult::Block(item)))
             }
@@ -393,7 +398,7 @@ impl<O: MergeOutput> Job for MergeJob<O> {
                     None => JobStep::Continue,
                 })
             }
-            Self::Assemble { batches, target_batch_count, lead, timing, recycle, .. } => {
+            Self::Assemble { batches, target_batch_count, mark, lead, timing, recycle, .. } => {
                 let items = batches
                     .iter()
                     .map(|batch| {
@@ -407,7 +412,7 @@ impl<O: MergeOutput> Job for MergeJob<O> {
                         } else {
                             None
                         };
-                        assemble_batch::<O>(batch, *target_batch_count, lead)
+                        assemble_batch::<O>(batch, *target_batch_count, mark, lead)
                     })
                     .collect::<io::Result<Vec<_>>>()?;
                 if let Some(pool) = recycle.as_ref() {
@@ -604,11 +609,12 @@ impl<O: MergeOutput> Job for MergeTicket<O> {
 pub(crate) fn assemble_batch<O: MergeOutput>(
     batch: &BatchPlan,
     target_batch_count: usize,
+    mark: &FarEndMark,
     lead: Option<O::Builder>,
 ) -> io::Result<O::Item> {
     let mut builder = lead.unwrap_or_else(|| {
         let bytes_cap = usize::try_from(batch.framed_bytes).unwrap_or(usize::MAX);
-        O::Builder::with_capacity(batch.ordinal, bytes_cap, target_batch_count)
+        O::Builder::with_capacity(batch.ordinal, bytes_cap, target_batch_count, mark)
     });
     for segment in &batch.segments {
         builder.push_framed_records(&segment.range.framed[segment.start..segment.end])?;
@@ -704,7 +710,7 @@ mod tests {
         let framed_bytes = segments.iter().map(|s| (s.end - s.start) as u64).sum();
 
         // The serial reference: the same bodies pushed into a fresh builder.
-        let mut serial = O::Builder::with_capacity(ordinal, 0, 16);
+        let mut serial = O::Builder::with_capacity(ordinal, 0, 16, &FarEndMark::Keep);
         for &(r, first, n) in spans {
             for (i, &len) in ranges[r].iter().enumerate().skip(first).take(n) {
                 serial.push_record_bytes(&body(r, i, len)).unwrap();
@@ -718,6 +724,7 @@ mod tests {
             framed_bytes,
             job: 99,
             target_batch_count: 16,
+            mark: FarEndMark::Keep,
             lead: None,
             timing: None,
             recycle: None,
@@ -768,7 +775,7 @@ mod tests {
             records: claimed,
             framed_bytes,
         };
-        let Err(err) = assemble_batch::<BlockOutput>(&batch, 16, None) else {
+        let Err(err) = assemble_batch::<BlockOutput>(&batch, 16, &FarEndMark::Keep, None) else {
             panic!("a mismatch is an error");
         };
         assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
@@ -952,7 +959,9 @@ mod tests {
             };
             let want: Vec<_> = plans()
                 .iter()
-                .map(|b| assemble_batch::<O>(b, 16, None).unwrap().bytes_and_ordinal())
+                .map(|b| {
+                    assemble_batch::<O>(b, 16, &FarEndMark::Keep, None).unwrap().bytes_and_ordinal()
+                })
                 .collect();
             let batches = plans();
             let records = batches.iter().map(|b| b.records).sum();
@@ -963,6 +972,7 @@ mod tests {
                 framed_bytes,
                 job: 3,
                 target_batch_count: 16,
+                mark: FarEndMark::Keep,
                 lead: None,
                 timing: None,
                 recycle: None,
@@ -1068,6 +1078,7 @@ mod tests {
             framed_bytes,
             job: 0,
             target_batch_count: 16,
+            mark: FarEndMark::Keep,
             lead: None,
             timing: None,
             recycle: Some(Arc::clone(&pool)),

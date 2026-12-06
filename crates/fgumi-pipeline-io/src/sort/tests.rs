@@ -3222,7 +3222,12 @@ impl crate::sort::merge::MergeBatchBuilder for FailingBuilder {
     type Item = RecordBatch;
     const FRAME_OVERHEAD_PER_RECORD: usize = 0;
 
-    fn with_capacity(batch_serial: u64, bytes_cap: usize, records_cap: usize) -> Self {
+    fn with_capacity(
+        batch_serial: u64,
+        bytes_cap: usize,
+        records_cap: usize,
+        _mark: &fgumi_sort::FarEndMark,
+    ) -> Self {
         Self {
             inner: crate::types::RecordBatchBuilder::with_capacity(
                 batch_serial,

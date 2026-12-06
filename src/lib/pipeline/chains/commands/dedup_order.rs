@@ -72,7 +72,9 @@ use std::sync::OnceLock;
 
 use fgumi_bam_io::{DecodedRecord, GroupKey, unknown_library};
 use fgumi_raw_bam::{RawRecordView, flags};
-use fgumi_sort::{LibraryLookup, TemplateKey, TidLayout, cb_hasher, extract_template_key_inline};
+use fgumi_sort::{
+    LibraryLookup, StampedKind, TemplateKey, TidLayout, cb_hasher, extract_template_key_inline,
+};
 use fgumi_umi::MoleculeId;
 use noodles::sam::Header;
 use noodles::sam::header::record::value::map::read_group::tag as rg_tag;
@@ -211,7 +213,11 @@ impl OrderKeys {
     pub(crate) fn position(&self, prefix: OrderPrefix) -> io::Result<(u64, u64)> {
         let (primary, secondary, _) = prefix;
         Ok(match self.libraries()?.layout {
-            // The strands and library are in the low half of `secondary`.
+            // The strands and library are the low 18 bits of `secondary`, below `pos2`, in the
+            // forms that sort at the head of a contig, which leave the second tid lane 0 (see
+            // `TemplateKey::with_form`).
+            TidLayout::Narrow if primary & 0xFFFF_0000_0000 == 0 => (primary, secondary >> 18),
+            // They are its low half in every other key.
             TidLayout::Narrow => (primary, secondary >> 32),
             TidLayout::Wide => (primary, secondary),
         })
@@ -224,16 +230,20 @@ impl OrderKeys {
     /// by the same rules, so equal resolved position keys imply equal prefixes.
     /// That needs a resolved key (one without a reference holds no coordinates), the
     /// mate position the grouper requires of a mapped pair, and a header whose
-    /// library indexes determine the sort's library ordinals. Secondary and
-    /// supplementary records are ignored; key those from their bytes.
+    /// library indexes determine the sort's library ordinals. It also needs a group
+    /// of templates `fgumi zipper` does not stamp: the sort keys a half-mapped or
+    /// cross-contig primary by its `tc` when it has one, and decode ignores that, so
+    /// a stamped and an unstamped one can share a position key but not a prefix.
+    /// Secondary and supplementary records are ignored; key those from their bytes.
     pub(crate) fn shares_prefix(&self, records: &[DecodedRecord]) -> io::Result<bool> {
-        let mut keys =
-            records.iter().filter(|r| is_primary(r.raw_bytes())).map(|r| r.key.position_key());
-        let Some(first) = keys.next() else { return Ok(false) };
+        let mut primaries = records.iter().filter(|r| is_primary(r.raw_bytes()));
+        let Some(first) = primaries.clone().next().map(|r| r.key.position_key()) else {
+            return Ok(false);
+        };
         let (ref_id, ..) = first;
         Ok(ref_id != GroupKey::UNKNOWN_REF
             && self.libraries()?.index_implies_ordinal
-            && keys.all(|key| key == first))
+            && primaries.all(|r| r.key.position_key() == first && !may_be_stamped(r.raw_bytes())))
     }
 }
 
@@ -241,6 +251,13 @@ impl std::fmt::Debug for OrderKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OrderKeys").finish_non_exhaustive()
     }
+}
+
+/// Whether a raw record is a primary of a template that `fgumi zipper` stamps with a `tc` form
+/// that the sort keys it by.
+fn may_be_stamped(raw: &[u8]) -> bool {
+    let view = RawRecordView::new(raw);
+    StampedKind::of_primary(view.flags(), view.ref_id(), view.mate_ref_id()).is_some()
 }
 
 /// Whether a raw record is neither secondary nor supplementary.
@@ -726,6 +743,7 @@ pub(super) mod tests {
     use super::*;
     use crate::sam::SamTag;
     use fgumi_pipeline_core::InputHandle;
+    use fgumi_sort::TemplateKeyForm;
     use proptest::prelude::*;
     use rstest::rstest;
 
@@ -1027,6 +1045,17 @@ pub(super) mod tests {
             .build()
     }
 
+    /// A header with `n` reference sequences.
+    fn header_with_references(n: usize) -> Header {
+        use noodles::sam::header::record::value::{Map, map::ReferenceSequence};
+        let mut header = Header::default();
+        for i in 0..n {
+            let reference = Map::<ReferenceSequence>::new(std::num::NonZero::new(1000).unwrap());
+            header.reference_sequences_mut().insert(format!("c{i}").into(), reference);
+        }
+        header
+    }
+
     /// A paired record at 100/200 on one reference, keyed as decode keys it.
     pub(crate) fn decoded(
         header: &Header,
@@ -1107,6 +1136,85 @@ pub(super) mod tests {
             let first = prefixes.next().unwrap();
             assert!(prefixes.all(|prefix| prefix == first));
         }
+    }
+
+    /// Pairs across contigs share a position key whether or not they are stamped, but a stamped
+    /// one is keyed at the head of its contig, so such a group never shares one prefix.
+    #[rstest]
+    fn cross_contig_pairs_do_not_share_a_prefix(
+        #[values(false, true)] first_stamped: bool,
+        #[values(false, true)] second_stamped: bool,
+    ) {
+        let header = header_with_references(3);
+        let keys = OrderKeys::new(HeaderHandle::from_header(header.clone()));
+        let index = fgumi_bam_io::LibraryIndex::from_header(&header).unwrap();
+        let record = |name: &[u8], stamped: bool| {
+            let mut builder = fgumi_raw_bam::SamBuilder::new();
+            builder
+                .read_name(name)
+                .sequence(&[b'A'; 20])
+                .qualities(&[40; 20])
+                .flags(flags::PAIRED | R1)
+                .ref_id(0)
+                .pos(99)
+                .cigar_ops(M20)
+                .mate_ref_id(2)
+                .mate_pos(199)
+                .add_string_tag(SamTag::MC, b"20M");
+            let mut raw = builder.build();
+            if stamped {
+                let tc = fgumi_raw_bam::TemplateCoordinateTag::cross_first(
+                    (0, 100, false),
+                    (2, 219, true),
+                );
+                fgumi_raw_bam::append_i32_array_tag(raw.as_mut_vec(), SamTag::TC, &tc.to_values());
+            }
+            let key = fgumi_bam_io::compute_group_key_from_raw(raw.as_ref(), &index, None);
+            DecodedRecord::from_raw_bytes(raw, key)
+        };
+        let records = [record(b"a", first_stamped), record(b"b", second_stamped)];
+        assert_eq!(records[0].key.position_key(), records[1].key.position_key());
+        let [a, b] = [0, 1].map(|i| keys.prefix(records[i].raw_bytes()).unwrap());
+        assert_eq!(a == b, first_stamped == second_stamped);
+        assert!(!keys.shares_prefix(&records).unwrap());
+    }
+
+    /// `position` keeps every bit of both ends' positions and drops the strands and library, for
+    /// every key form in both layouts.
+    #[rstest]
+    #[case::same_contig(TemplateKeyForm::Plain, 1)]
+    #[case::cross_contig(TemplateKeyForm::Plain, 2)]
+    #[case::cross_first(TemplateKeyForm::CrossFirst, 2)]
+    #[case::carried(TemplateKeyForm::Carried, 2)]
+    fn position_is_exact_in_every_form(
+        #[case] form: TemplateKeyForm,
+        #[case] tid2: i32,
+        #[values(1, TidLayout::NARROW_MAX_REFS + 1)] references: usize,
+    ) {
+        let layout = TidLayout::for_refs(references);
+        let keys = OrderKeys::new(HeaderHandle::from_header(header_with_references(references)));
+        let position = |pos1: i32, pos2: i32, strand: bool, library: u32| {
+            let key = TemplateKey::with_form(
+                form,
+                layout,
+                1,
+                pos1,
+                strand,
+                tid2,
+                pos2,
+                strand,
+                0,
+                library,
+                (0, true),
+                0,
+                false,
+            );
+            keys.position((key.primary, key.secondary, key.cb_hash)).unwrap()
+        };
+        let base = position(100, 200, false, 0);
+        assert_eq!(base, position(100, 200, true, 0xFFFF));
+        assert!(base < position(100, 201, true, 0));
+        assert!(base < position(101, 200, true, 0));
     }
 
     /// The lane computed from a molecule ID is the one extracted from its tag.

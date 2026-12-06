@@ -47,8 +47,8 @@ use anyhow::{Result, anyhow};
 use fgumi_bam_io::ProgressTracker;
 use fgumi_raw_bam::SamTag;
 use fgumi_sort::{
-    KeyTypesSpec, PooledSegmentedBuf, QnLex, QnNatural, QnSortState, QuerynameComparator,
-    SegmentedBuf, SortOrder, SpillKeyKind, TemplateArenaAccumulator,
+    HalfMappedEnds, KeyTypesSpec, PooledSegmentedBuf, QnLex, QnNatural, QnSortState,
+    QuerynameComparator, SegmentedBuf, SortOrder, SpillKeyKind, TemplateArenaAccumulator,
 };
 use noodles::sam::Header;
 
@@ -285,6 +285,13 @@ impl ChunkSorter {
             Self::QuerynameLex(s) => s.strategy.set_keys(keys),
             Self::QuerynameNatural(s) => s.strategy.set_keys(keys),
             Self::Coordinate(_) | Self::Template(_) => {}
+        }
+    }
+
+    /// Collect the sort's half-mapped templates' ends in `ends` (a no-op for the other orders).
+    fn set_half_mapped_ends(&mut self, ends: &Arc<HalfMappedEnds>) {
+        if let Self::Template(s) = self {
+            s.strategy.set_half_mapped_ends(Arc::clone(ends));
         }
     }
 
@@ -577,6 +584,8 @@ pub struct SortBuffer {
     sorter: Option<ChunkSorter>,
     /// Rebuild the template-library lookup before ingesting any records from an aligner.
     runtime_header: Option<(fgumi_pipeline_core::header::HeaderHandle, SortBufferConfig)>,
+    /// Kept for the sorter a runtime header builds (see [`Self::with_half_mapped_ends`]).
+    half_mapped_ends: Option<Arc<HalfMappedEnds>>,
     /// Sorted chunks awaiting output (spill chunks during ingest; the residual +
     /// `AllAnnounced` after finalize). Drained before the next batch is ingested.
     pending: VecDeque<SortChunkEvent>,
@@ -632,6 +641,7 @@ impl SortBuffer {
         Ok(Self {
             sorter: Some(chunk_sorter),
             runtime_header: None,
+            half_mapped_ends: None,
             pending: VecDeque::new(),
             next_seq: 0,
             failed: None,
@@ -718,6 +728,18 @@ impl SortBuffer {
         if let Some(sorter) = self.sorter.as_mut() {
             sorter.set_queryname_keys(keys);
         }
+        self
+    }
+
+    /// Collect the ends of the sort's half-mapped templates in `ends`, for its merge
+    /// ([`SortMerge::with_half_mapped_ends`](crate::sort::SortMerge::with_half_mapped_ends)). A
+    /// no-op for the other orders. Call before the step runs.
+    #[must_use]
+    pub fn with_half_mapped_ends(mut self, ends: Arc<HalfMappedEnds>) -> Self {
+        if let Some(sorter) = self.sorter.as_mut() {
+            sorter.set_half_mapped_ends(&ends);
+        }
+        self.half_mapped_ends = Some(ends);
         self
     }
 
@@ -978,6 +1000,9 @@ impl Step for SortBuffer {
             let mut sorter = ChunkSorter::new(*config, header?).map_err(io::Error::other)?;
             sorter.set_phase_cap(self.cap.clone());
             sorter.set_gate_reader(self.gate_reader.clone());
+            if let Some(ends) = &self.half_mapped_ends {
+                sorter.set_half_mapped_ends(ends);
+            }
             self.sorter = Some(sorter);
             self.runtime_header = None;
         }

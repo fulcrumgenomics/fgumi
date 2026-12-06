@@ -26,6 +26,11 @@
 //!   ranges whatever the ticket edge does, so the pool never paces posting.
 //! - Split-front key extraction reads only bytes below the boundary scan's
 //!   cursor (see `arena_split`).
+//! - Every path that writes a merged record goes through a `MergeBatchBuilder`
+//!   given the merge's `FarEndMark`, so a template-coordinate sort marks, and a
+//!   merge clears, each cross-first `tc` whichever path writes it. A sort's
+//!   `HalfMappedEnds` is complete before the first merged record: keying ends
+//!   with phase 1.
 
 /// `DetachedGroup::Shared` label for the sort's **coordination** driver thread:
 /// the serial phase-1 coordination steps (`ReadBlocks` admit, the split front's

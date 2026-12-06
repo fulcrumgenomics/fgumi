@@ -19,6 +19,9 @@
 //!   keys from the record body.
 //! - A merge slot's length is its frames' end (`FramesEnd`), never inferred
 //!   from the file's tail, which may hold a run-index footer.
+//! - A template-coordinate sort notes every half-mapped end (`HalfMappedEnds`)
+//!   before its merge writes a record, so the far-end mark it writes in a `tc`
+//!   (`FarEndMark`) speaks for the whole input. The mark is not part of the key.
 //!
 //! The sort pipeline steps' invariants are in `fgumi-pipeline-io`'s `sort`
 //! module docs.
@@ -44,6 +47,7 @@ pub mod arena_pool;
 pub(crate) mod chunk_sorter;
 pub mod codec;
 pub(crate) mod fd_limit;
+pub(crate) mod half_mapped_ends;
 pub(crate) mod inline;
 pub(crate) mod keys;
 pub(crate) mod loser_tree;
@@ -209,10 +213,11 @@ pub use fd_limit::{
     FALLBACK_MAX_TEMP_FILES, FD_RESERVE, SharedTempFileLimits, fits_nofile_budget,
     shared_temp_file_limits, shared_temp_file_peak, soft_nofile, temp_file_limit_from_nofile,
 };
+pub use half_mapped_ends::{FarEndMark, HalfMappedEnds};
 pub use inline::{
     CbKey32, ChunkRef, InMemoryChunk, PackedCoordinateKey, RecordBuffer, RecordRef,
-    SORT_SEGMENT_SIZE, TemplateKey, TemplateKey24, TemplateLaneKey, TemplateRecordRef, TertKey32,
-    TidLayout, extract_coordinate_key_inline, radix_sort_record_refs,
+    SORT_SEGMENT_SIZE, TemplateKey, TemplateKey24, TemplateKeyForm, TemplateLaneKey,
+    TemplateRecordRef, TertKey32, TidLayout, extract_coordinate_key_inline, radix_sort_record_refs,
     radix_sort_record_refs_with_max,
 };
 /// The template run sort's kernels, for the `seal_allocations` test.
@@ -271,8 +276,8 @@ pub use template_arena::{
     seal_template_refs_pieces, template_chunk_from_arena_refs,
 };
 pub use template_key::{
-    DroppedLaneViolation, KeyTypesSpec, LibraryLookup, TemplateKeyVariant, cb_hasher,
-    extract_template_key_inline,
+    DroppedLaneViolation, KeyTypesSpec, LibraryLookup, MixedStamping, MixedStampingCheck,
+    StampedKind, TemplateKeyVariant, cb_hasher, extract_template_key_inline,
 };
 pub use template_key::{ExtractedRefs, KeyViolation, TemplateKeyContext, TemplateKeySeed};
 pub use tmp_dir_alloc::TmpDirAllocator;

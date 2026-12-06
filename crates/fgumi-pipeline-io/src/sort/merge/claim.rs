@@ -326,6 +326,7 @@ mod tests {
             framed_bytes: 0,
             job,
             target_batch_count: 1,
+            mark: fgumi_sort::FarEndMark::Keep,
             lead: None,
             timing: None,
             recycle: None,

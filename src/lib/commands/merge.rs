@@ -46,6 +46,24 @@ Input files must all be sorted in the specified sort order.
 
 Every input must have the same reference names and lengths, in the same order.
 
+A template-coordinate merge warns when its inputs mix stamping: if the merged
+records hold both a half-mapped template that `fgumi zipper` stamped to sort
+first on its contig and one without that stamp, or both a stamped and an
+unstamped pair across contigs, it logs one warning per kind naming a read of
+each (not the input file: a merged record does not say which input it came
+from) and merges every record as usual. The unstamped templates sort at their
+own positions, apart from stamped copies of the same template; the warning says
+how to stamp them. The check is best-effort: it finds an unstamped template when
+no other unstamped primary read of its kind comes between its two primary
+reads, which template-coordinate order gives when each primary read whose mate
+is mapped has the `MC` tag (the unmapped read of a half-mapped template, both
+reads of a pair across contigs). `fgumi sort` does not check.
+
+A merge in any order also clears the mark `fgumi sort` leaves in the `tc`
+tag of a stamped pair across contigs when its file has no stamped half-mapped
+template at the pair's far end: another input may have one. A
+template-coordinate sort of the merged file sets the mark again.
+
 @RG and @PG records from all inputs are combined, as `fgumi sort` does for
 several inputs. A record that appears with identical content in several inputs
 is written once. @PG records that differ only in their command line (`CL`), as
