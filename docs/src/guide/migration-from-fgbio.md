@@ -179,6 +179,29 @@ same 5' start. `dedup` calls no consensus, so it needs no such split.
 > marks more duplicates (+~2 percentage points on a moderately duplicated panel). There is no flag
 > to restore the previous behavior; use the UMI grouping path if you need strand separation.
 
+### Half-Mapped Pairs in `dedup`
+
+A pair with one mapped and one unmapped read has a single known end, and template-coordinate order
+puts it after every fully mapped pair of its contig. fgbio marks duplicates among such pairs
+independently from fully mapped pairs. Picard `MarkDuplicates` marks the mapped read of one as a
+duplicate whenever a fully mapped pair has the same end.
+
+The `dedup` command marks a half-mapped pair as a duplicate when it is a copy of exactly one
+duplicate set of fully mapped pairs, as if its other read had been mapped when the sets were made,
+and never marks a fully mapped pair because of it:
+
+- The end (library, cell barcode, contig, unclipped 5' position and strand) must be one of the
+  set's, and read 1 in both or read 2 in both.
+- The whole UMI must be within `--edits` of the set's, each segment compared with the segment read
+  by the same read. A template as close to two sets is not marked.
+- Without UMIs (`--no-umi`), any fully mapped pair with that end makes it a duplicate, as in Picard.
+
+Every record of the half-mapped pair is marked, including its unmapped read, and it is counted in
+`duplicate_orphans`. The input may be sorted by fgumi, fgbio or samtools. Finding copies keeps the
+ends of each contig's fully mapped pairs in memory, outside `--max-memory`;
+`--no-half-mapped-copies` turns it off and deduplicates half-mapped pairs only among themselves, as
+fgbio does.
+
 ### Group Metrics
 
 fgumi's `group` command now produces a third metrics file beyond family sizes and grouping
