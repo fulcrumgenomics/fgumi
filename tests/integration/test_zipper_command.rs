@@ -21,6 +21,7 @@ use std::process::{Command, Stdio};
 use tempfile::TempDir;
 
 use crate::helpers::bam_generator::{create_minimal_header, create_test_reference, to_record_buf};
+use crate::helpers::cutover::decompressed_records_without_pg;
 
 /// Create a queryname-sorted unmapped BAM with UMI tags (RX/QX).
 fn create_unmapped_bam(path: &Path, records: &[RawRecord]) {
@@ -543,4 +544,801 @@ fn test_zipper_keep_aligner_qc_fail(
         ("read3".to_string(), false),
     ];
     assert_eq!(observed, expected);
+}
+
+/// Builds the inputs for the half-mapped stamping tests: a full pair ("full", ends at
+/// 100 and 307) and a half-mapped pair ("half", R1 mapped at 500, R2 unmapped), with `half_tc`
+/// (when given) on both unmapped records of "half", as an unmapped BAM reverted from earlier
+/// zipper output may carry. Returns `(unmapped_bam, mapped_sam, reference)`.
+fn half_mapped_inputs_with(
+    dir: &Path,
+    half_tc: Option<[i32; 6]>,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let unmapped_bam = dir.join("unmapped.bam");
+    let mapped_sam = dir.join("mapped.sam");
+    let ref_path = create_test_reference(dir);
+    let paired = flags::PAIRED;
+
+    let unmapped_rec = |name: &[u8], seg: u16, rx: &[u8]| {
+        let mut b = SamBuilder::new();
+        b.read_name(name)
+            .sequence(b"ACGTACGT")
+            .qualities(&[30; 8])
+            .flags(paired | seg | flags::UNMAPPED | flags::MATE_UNMAPPED)
+            .add_string_tag(SamTag::RX, rx);
+        if let Some(tc) = half_tc.filter(|_| name == b"half") {
+            b.add_array_i32(SamTag::TC, &tc);
+        }
+        b.build()
+    };
+    create_unmapped_bam(
+        &unmapped_bam,
+        &[
+            unmapped_rec(b"full", flags::FIRST_SEGMENT, b"AACC"),
+            unmapped_rec(b"full", flags::LAST_SEGMENT, b"AACC"),
+            unmapped_rec(b"half", flags::FIRST_SEGMENT, b"GGTT"),
+            unmapped_rec(b"half", flags::LAST_SEGMENT, b"GGTT"),
+        ],
+    );
+
+    let mapped = |name: &[u8], f: u16, pos: i32| {
+        let mut b = SamBuilder::new();
+        b.read_name(name).sequence(b"ACGTACGT").qualities(&[30; 8]).flags(f).ref_id(0).pos(pos);
+        if f & flags::UNMAPPED == 0 {
+            b.mapq(60).cigar_ops(&[8 << 4]);
+        }
+        b.build()
+    };
+    create_mapped_sam(
+        &mapped_sam,
+        &create_minimal_header("chr1", 10000),
+        &[
+            mapped(b"full", paired | flags::FIRST_SEGMENT | flags::MATE_REVERSE, 99),
+            mapped(b"full", paired | flags::LAST_SEGMENT | flags::REVERSE, 299),
+            mapped(b"half", paired | flags::FIRST_SEGMENT | flags::MATE_UNMAPPED, 499),
+            mapped(b"half", paired | flags::LAST_SEGMENT | flags::UNMAPPED, 499),
+        ],
+    );
+    (unmapped_bam, mapped_sam, ref_path)
+}
+
+/// A record's name and its `tc` array, if any.
+type NameTc = (String, Option<Vec<i32>>);
+
+/// Reads a BAM into its header and `(name, tc)` per record, in file order.
+fn read_name_tc(path: &Path) -> (sam::Header, Vec<NameTc>) {
+    use noodles::sam::alignment::record_buf::data::field::{Value, value::Array};
+    let mut reader = bam::io::Reader::new(fs::File::open(path).unwrap());
+    let header = reader.read_header().unwrap();
+    let tc_tag = Tag::from(SamTag::TC);
+    let records = reader
+        .record_bufs(&header)
+        .map(|r| {
+            let r = r.unwrap();
+            let tc = match r.data().get(&tc_tag) {
+                Some(Value::Array(Array::Int32(v))) => Some(v.clone()),
+                Some(other) => panic!("unexpected tc value {other:?}"),
+                None => None,
+            };
+            (r.name().unwrap().to_string(), tc)
+        })
+        .collect();
+    (header, records)
+}
+
+/// Compares complete decoded records, excluding only metadata zipper intentionally rewrites.
+fn assert_zipper_preserves_records(mapped_sam: &Path, output_bam: &Path) {
+    let expected: Vec<_> = if mapped_sam.extension().is_some_and(|ext| ext == "sam") {
+        let mut input =
+            sam::io::Reader::new(std::io::BufReader::new(fs::File::open(mapped_sam).unwrap()));
+        let header = input.read_header().unwrap();
+        input.record_bufs(&header).map(Result::unwrap).collect()
+    } else {
+        let mut input = bam::io::Reader::new(fs::File::open(mapped_sam).unwrap());
+        let header = input.read_header().unwrap();
+        input.record_bufs(&header).map(Result::unwrap).collect()
+    };
+    let mut output = bam::io::Reader::new(fs::File::open(output_bam).unwrap());
+    let header = output.read_header().unwrap();
+    let actual: Vec<_> = output.record_bufs(&header).map(Result::unwrap).collect();
+    let normalize = |mut record: sam::alignment::RecordBuf| {
+        for tag in [SamTag::TC, SamTag::RX, SamTag::MC, SamTag::MQ, SamTag::MS, SamTag::PG] {
+            record.data_mut().remove(&tag.to_noodles_tag());
+        }
+        *record.mate_reference_sequence_id_mut() = None;
+        *record.mate_alignment_start_mut() = None;
+        *record.template_length_mut() = 0;
+        let f = record.flags().bits() & !(flags::MATE_UNMAPPED | flags::MATE_REVERSE);
+        *record.flags_mut() = sam::alignment::record::Flags::from_bits_truncate(f);
+        if f & flags::UNMAPPED != 0 {
+            *record.reference_sequence_id_mut() = None;
+            *record.alignment_start_mut() = None;
+        }
+        record
+    };
+    let mut remaining: Vec<_> = expected.into_iter().map(normalize).collect();
+    for record in actual.into_iter().map(normalize) {
+        let index =
+            remaining.iter().position(|r| *r == record).expect("unexpected or duplicated record");
+        remaining.remove(index);
+    }
+    assert!(remaining.is_empty(), "lost records: {remaining:?}");
+}
+
+/// A two-contig reference (`chr1`, `chr2`, 10 kb each), with its `.fai` and `.dict`.
+fn create_two_contig_reference(dir: &Path) -> std::path::PathBuf {
+    let ref_path = dir.join("ref.fa");
+    let seq = "ACGTACGT".repeat(1250);
+    fs::write(&ref_path, format!(">chr1\n{seq}\n>chr2\n{seq}\n")).unwrap();
+    fs::write(
+        dir.join("ref.fa.fai"),
+        "chr1\t10000\t6\t10000\t10001\nchr2\t10000\t10013\t10000\t10001\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("ref.dict"),
+        "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr1\tLN:10000\n@SQ\tSN:chr2\tLN:10000\n",
+    )
+    .unwrap();
+    ref_path
+}
+
+/// A query-grouped mapped-input header with the contigs of [`create_two_contig_reference`].
+fn two_contig_header() -> sam::Header {
+    "@HD\tVN:1.6\tSO:unsorted\tGO:query\n@SQ\tSN:chr1\tLN:10000\n@SQ\tSN:chr2\tLN:10000\n"
+        .parse()
+        .unwrap()
+}
+
+/// Builds the inputs for the cross-contig stamping tests, on two contigs: a full pair ("full",
+/// chr1, ends at 100 and 307), a half-mapped pair ("half", R1 mapped at chr1:500, R2 unmapped)
+/// and a cross-contig pair ("cross": R1 forward at chr2:201, R2 reverse with its 5' end at
+/// chr1:807, and a supplementary R1 at chr1:3001). Returns `(unmapped_bam, mapped_sam,
+/// reference)`.
+fn cross_contig_inputs(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let unmapped_bam = dir.join("unmapped.bam");
+    let mapped_sam = dir.join("mapped.sam");
+    let ref_path = create_two_contig_reference(dir);
+    let paired = flags::PAIRED;
+
+    let unmapped_rec = |name: &[u8], seg: u16, rx: &[u8]| {
+        let mut b = SamBuilder::new();
+        b.read_name(name)
+            .sequence(b"ACGTACGT")
+            .qualities(&[30; 8])
+            .flags(paired | seg | flags::UNMAPPED | flags::MATE_UNMAPPED)
+            .add_string_tag(SamTag::RX, rx);
+        b.build()
+    };
+    let mut unmapped = Vec::new();
+    let templates: [(&[u8], &[u8]); 3] =
+        [(b"full", b"AACC"), (b"half", b"GGTT"), (b"cross", b"CATG")];
+    for (name, rx) in templates {
+        unmapped.push(unmapped_rec(name, flags::FIRST_SEGMENT, rx));
+        unmapped.push(unmapped_rec(name, flags::LAST_SEGMENT, rx));
+    }
+    create_unmapped_bam(&unmapped_bam, &unmapped);
+
+    let mapped = |name: &[u8], f: u16, ref_id: i32, pos: i32| {
+        let mut b = SamBuilder::new();
+        b.read_name(name)
+            .sequence(b"ACGTACGT")
+            .qualities(&[30; 8])
+            .flags(f)
+            .ref_id(ref_id)
+            .pos(pos);
+        if f & flags::UNMAPPED == 0 {
+            b.mapq(60).cigar_ops(&[8 << 4]);
+        }
+        b.build()
+    };
+    let (r1, r2) = (paired | flags::FIRST_SEGMENT, paired | flags::LAST_SEGMENT);
+    create_mapped_sam(
+        &mapped_sam,
+        &two_contig_header(),
+        &[
+            mapped(b"full", r1 | flags::MATE_REVERSE, 0, 99),
+            mapped(b"full", r2 | flags::REVERSE, 0, 299),
+            mapped(b"half", r1 | flags::MATE_UNMAPPED, 0, 499),
+            mapped(b"half", r2 | flags::UNMAPPED, 0, 499),
+            mapped(b"cross", r1 | flags::MATE_REVERSE, 1, 200),
+            mapped(b"cross", r2 | flags::REVERSE, 0, 799),
+            mapped(b"cross", r1 | flags::MATE_REVERSE | flags::SUPPLEMENTARY, 0, 3000),
+        ],
+    );
+    (unmapped_bam, mapped_sam, ref_path)
+}
+
+#[rstest::rstest]
+#[case::missing_mate(5)]
+#[case::missing_supplementary(6)]
+#[should_panic(expected = "unexpected or duplicated record")]
+fn zipper_record_identity_rejects_duplicated_primary(#[case] replaced: usize) {
+    let dir = TempDir::new().unwrap();
+    let inputs = cross_contig_inputs(dir.path());
+    let mut reader =
+        sam::io::Reader::new(std::io::BufReader::new(fs::File::open(&inputs.1).unwrap()));
+    let header = reader.read_header().unwrap();
+    let mut records: Vec<_> = reader.record_bufs(&header).map(Result::unwrap).collect();
+    records[replaced] = records[4].clone();
+    let output = dir.path().join("duplicated.bam");
+    let mut writer = bam::io::Writer::new(fs::File::create(&output).unwrap());
+    writer.write_header(&header).unwrap();
+    for record in &records {
+        writer.write_alignment_record(&header, record).unwrap();
+    }
+    writer.try_finish().unwrap();
+    assert_zipper_preserves_records(&inputs.1, &output);
+}
+
+/// The "first" `tc` of the half-mapped pair in [`cross_contig_inputs`].
+const HALF_FIRST_TC: [i32; 6] = [0, 500, 0, -1, 0, 0];
+/// The "cross-first" `tc` of the cross-contig pair in [`cross_contig_inputs`]: lower end
+/// chr1:807 reverse, far end chr2:201 forward, with the cross-first marker (4) on the far strand.
+const CROSS_FIRST_TC: [i32; 6] = [0, 807, 1, 1, 201, 4];
+/// The plain `tc` the cross-contig pair's supplementary carries without stamping.
+const CROSS_PLAIN_TC: [i32; 6] = [0, 807, 1, 1, 201, 0];
+
+/// The log line zipper writes when `--skip-tc-tags` turns stamping off.
+const SKIP_TC_LOG: &str =
+    "--skip-tc-tags writes no tc, so half-mapped templates and cross-contig pairs are not stamped";
+
+#[rstest::rstest]
+#[case::half_mapped_skip([0, 500, 0, -1, 0, 0], true, true)]
+#[case::half_mapped_regenerated([0, 500, 0, -1, 0, 0], true, false)]
+#[case::cross_first_skip([0, 500, 0, 1, 700, 4], false, true)]
+#[case::cross_first_regenerated([0, 500, 0, 1, 700, 4], false, false)]
+#[case::carried_skip([0, 500, 0, 1, 700, 8], false, true)]
+#[case::carried_regenerated([0, 500, 0, 1, 700, 8], false, false)]
+fn zipper_inherited_placement_skip_policy(
+    #[case] tc: [i32; 6],
+    #[case] half_mapped: bool,
+    #[case] skip: bool,
+    #[values(flags::FIRST_SEGMENT, flags::LAST_SEGMENT)] segment: u16,
+    #[values(flags::SUPPLEMENTARY, flags::SECONDARY)] nonprimary: u16,
+    #[values("1", "4")] threads: &str,
+    #[values(false, true)] redundant_opt_out: bool,
+) {
+    let dir = TempDir::new().unwrap();
+    let reference = create_two_contig_reference(dir.path());
+    let unmapped = dir.path().join("unmapped.bam");
+    let mapped = dir.path().join("mapped.bam");
+    let output = dir.path().join("out.bam");
+    let mate_segment =
+        if segment == flags::FIRST_SEGMENT { flags::LAST_SEGMENT } else { flags::FIRST_SEGMENT };
+    let record = |name: &[u8], f: u16, tid: i32, pos: i32, stamp: bool| {
+        let mut b = SamBuilder::new();
+        b.read_name(name)
+            .flags(flags::PAIRED | f)
+            .ref_id(tid)
+            .pos(pos)
+            .sequence(b"ACGTACGT")
+            .qualities(&[30; 8]);
+        if f & flags::UNMAPPED == 0 {
+            b.cigar_ops(&[8 << 4]).mapq(60);
+        }
+        if stamp {
+            b.add_array_i32(SamTag::TC, &tc);
+        }
+        b.build()
+    };
+    let mut u = Vec::new();
+    for name in [b"before".as_slice(), b"inherited", b"spacer"] {
+        for seg in [flags::FIRST_SEGMENT, flags::LAST_SEGMENT] {
+            u.push(record(name, seg | flags::UNMAPPED | flags::MATE_UNMAPPED, -1, -1, false));
+        }
+    }
+    create_unmapped_bam(&unmapped, &u);
+    let mate_unmapped = if half_mapped { flags::MATE_UNMAPPED } else { 0 };
+    let records = vec![
+        record(b"before", flags::FIRST_SEGMENT, 0, 99, false),
+        record(b"before", flags::LAST_SEGMENT, 0, 299, false),
+        record(b"inherited", segment | mate_unmapped, 0, 499, true),
+        record(
+            b"inherited",
+            mate_segment | if half_mapped { flags::UNMAPPED } else { 0 },
+            1,
+            699,
+            true,
+        ),
+        record(b"inherited", segment | mate_unmapped | nonprimary, 0, 899, true),
+        record(b"spacer", flags::FIRST_SEGMENT, 0, 599, false),
+        record(b"spacer", flags::LAST_SEGMENT, 0, 799, false),
+    ];
+    crate::helpers::bam_generator::write_bam(&mapped, &two_contig_header(), &records);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fgumi"));
+    cmd.args(["zipper", "-i"])
+        .arg(&mapped)
+        .arg("-u")
+        .arg(&unmapped)
+        .arg("-r")
+        .arg(&reference)
+        .arg("-o")
+        .arg(&output)
+        .args(["--threads", threads]);
+    if skip {
+        cmd.arg("--skip-tc-tags");
+    }
+    if redundant_opt_out {
+        cmd.arg("--no-half-mapped-join");
+    }
+    let result = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    if skip {
+        assert!(!result.status.success(), "incoherent placement accepted: {stderr}");
+        for text in ["inherited", "--skip-tc-tags", "regenerate"] {
+            assert!(stderr.contains(text), "missing {text}: {stderr}");
+        }
+    } else {
+        assert!(result.status.success(), "{stderr}");
+        assert_zipper_preserves_records(&mapped, &output);
+        // The inherited tc is replaced by this run's stamp on the primaries, or removed from them
+        // without stamping; the nonprimary's is regenerated either way.
+        let (plain_end, stamped_end) = if half_mapped {
+            ([i32::MAX, i32::MAX, 0], [-1, 0, 0])
+        } else {
+            ([1, 700, 0], [1, 700, 4])
+        };
+        let with_far_end = |far: [i32; 3]| Some([0, 500, 0, far[0], far[1], far[2]]);
+        let (primary_tc, nonprimary_tc) = if redundant_opt_out {
+            (None, with_far_end(plain_end))
+        } else {
+            (with_far_end(stamped_end), with_far_end(stamped_end))
+        };
+        let (_, emitted) = crate::helpers::read_bam_output(&output);
+        assert_eq!(emitted.len(), records.len());
+        for record in &emitted {
+            let expected = match record.name().map(ToString::to_string).as_deref() {
+                Some("inherited") if record.flags().bits() & nonprimary != 0 => nonprimary_tc,
+                Some("inherited") => primary_tc,
+                _ => None,
+            };
+            assert_emitted_tc(record, expected);
+        }
+        let sorted = dir.path().join("sorted.bam");
+        let dedup = dir.path().join("dedup.bam");
+        for (command, input, output, extra) in [
+            ("sort", &output, &sorted, vec!["--order", "template-coordinate"]),
+            ("dedup", &sorted, &dedup, vec!["--no-umi", "--verify"]),
+        ] {
+            let result = Command::new(env!("CARGO_BIN_EXE_fgumi"))
+                .arg(command)
+                .arg("-i")
+                .arg(input)
+                .arg("-o")
+                .arg(output)
+                .args(extra)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        }
+        let (_, before) = crate::helpers::merge_fixtures::read_raw(&output);
+        let (_, after) = crate::helpers::merge_fixtures::read_raw(&dedup);
+        let without_mi = |records: Vec<Vec<u8>>| {
+            let mut records: Vec<_> = records
+                .into_iter()
+                .map(|mut r| {
+                    fgumi_raw_bam::remove_tag(&mut r, SamTag::MI);
+                    r
+                })
+                .collect();
+            records.sort();
+            records
+        };
+        assert_eq!(without_mi(after), without_mi(before));
+    }
+}
+
+/// Runs `fgumi zipper` on the inputs at `dir` (from [`cross_contig_inputs`]) with `extra`,
+/// writing `output`, and returns its stderr.
+fn run_zipper_bin(
+    inputs: &(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf),
+    output: &Path,
+    extra: &[&str],
+) -> String {
+    let (unmapped_bam, mapped_sam, ref_path) = inputs;
+    let out = Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .env("RUST_LOG", "info")
+        .arg("zipper")
+        .arg("--input")
+        .arg(mapped_sam)
+        .arg("--unmapped")
+        .arg(unmapped_bam)
+        .arg("--reference")
+        .arg(ref_path)
+        .arg("--output")
+        .arg(output)
+        .args(["--compression-level", "1"])
+        .args(extra)
+        .output()
+        .expect("run fgumi zipper");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "fgumi zipper {extra:?} failed: {stderr}");
+    stderr
+}
+
+/// Checks the emitted tag against the requested array or absence.
+fn assert_emitted_tc(record: &RecordBuf, expected: Option<[i32; 6]>) {
+    use sam::alignment::record_buf::data::field::{Value, value::Array};
+    let actual = record.data().get(&SamTag::TC.to_noodles_tag());
+    let expected = expected.map(|tc| Value::Array(Array::Int32(tc.to_vec())));
+    assert_eq!(actual, expected.as_ref(), "emitted tc for {:?}", record.name());
+}
+
+#[rstest::rstest]
+#[case::malformed_is_not_absent([0, 500, 0, 1, 700, 16], None)]
+#[case::unexpected_joined_is_not_cross_first([0, 807, 1, 1, 201, 6], Some(CROSS_FIRST_TC))]
+#[should_panic(expected = "emitted tc")]
+fn emitted_tc_assertion_rejects_altered_tags(
+    #[case] actual: [i32; 6],
+    #[case] expected: Option<[i32; 6]>,
+) {
+    use sam::alignment::record_buf::data::field::{Value, value::Array};
+    let mut record = RecordBuf::default();
+    record
+        .data_mut()
+        .insert(SamTag::TC.to_noodles_tag(), Value::Array(Array::Int32(actual.to_vec())));
+    assert_emitted_tc(&record, expected);
+}
+
+/// zipper stamps by default: the half-mapped pair takes the "first" `tc` on both records, the
+/// cross-contig pair the "cross-first" `tc` on both primaries and its supplementary.
+/// `--no-half-mapped-join` stamps neither form (the supplementary keeps its plain `tc`);
+/// `--skip-tc-tags` writes no `tc` at all and says so, and with `--no-half-mapped-join` as well it
+/// is accepted, as the opt-out is then redundant. Covers the serial path (`--threads 1`) and the
+/// chain path (`--threads 4`).
+#[rstest::rstest]
+#[case::default(&[], Some(HALF_FIRST_TC), Some(CROSS_FIRST_TC), Some(CROSS_FIRST_TC), false)]
+#[case::opt_out(&["--no-half-mapped-join"], None, None, Some(CROSS_PLAIN_TC), false)]
+#[case::skip_tc_tags(&["--skip-tc-tags"], None, None, None, true)]
+#[case::skip_tc_tags_and_opt_out(
+    &["--skip-tc-tags", "--no-half-mapped-join"],
+    None,
+    None,
+    None,
+    true
+)]
+fn zipper_stamps_by_default(
+    #[case] extra: &[&str],
+    #[case] half_tc: Option<[i32; 6]>,
+    #[case] cross_primary_tc: Option<[i32; 6]>,
+    #[case] cross_supp_tc: Option<[i32; 6]>,
+    #[case] logs_skip: bool,
+    #[values("1", "4")] threads: &str,
+) {
+    let temp_dir = TempDir::new().unwrap();
+    let inputs = cross_contig_inputs(temp_dir.path());
+    let output_bam = temp_dir.path().join("output.bam");
+    let mut args = extra.to_vec();
+    args.extend(["--threads", threads]);
+    let stderr = run_zipper_bin(&inputs, &output_bam, &args);
+
+    assert_eq!(stderr.contains(SKIP_TC_LOG), logs_skip, "skip log line in stderr: {stderr}");
+    assert_zipper_preserves_records(&inputs.1, &output_bam);
+    let (header, records) = read_name_tc(&output_bam);
+    assert!(header.comments().is_empty(), "zipper added a header comment");
+    assert_eq!(records.len(), 7);
+    let mut reader = bam::io::Reader::new(fs::File::open(&output_bam).unwrap());
+    let header = reader.read_header().unwrap();
+    for record in reader.record_bufs(&header).map(Result::unwrap) {
+        let name = record.name().unwrap().to_string();
+        let expected = match name.as_str() {
+            "full" => None,
+            "half" => half_tc,
+            "cross" if record.flags().is_supplementary() => cross_supp_tc,
+            "cross" => cross_primary_tc,
+            other => panic!("unexpected read {other}"),
+        };
+        assert_emitted_tc(&record, expected);
+    }
+}
+
+/// After the default zipper and `fgumi sort --order template-coordinate`, chr1 holds the
+/// half-mapped pair first, then the cross-contig pair whose lower end is on chr1 (with its
+/// supplementary), then the full pair. Without stamping, the full pair would come first and the
+/// half-mapped pair last.
+#[test]
+fn cross_contig_pair_sorts_at_lower_contig_head() {
+    let temp_dir = TempDir::new().unwrap();
+    let inputs = cross_contig_inputs(temp_dir.path());
+    let zipped = temp_dir.path().join("zipped.bam");
+    let sorted = temp_dir.path().join("sorted.bam");
+    run_zipper_bin(&inputs, &zipped, &[]);
+
+    let status = Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .args(["sort", "-i"])
+        .arg(&zipped)
+        .arg("-o")
+        .arg(&sorted)
+        .args(["--order", "template-coordinate"])
+        .status()
+        .expect("run fgumi sort");
+    assert!(status.success(), "fgumi sort failed");
+
+    let (_, records) = read_name_tc(&sorted);
+    let names: Vec<&str> = records.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["half", "half", "cross", "cross", "cross", "full", "full"]);
+    assert_zipper_preserves_records(&inputs.1, &sorted);
+}
+
+/// A `tc` the unmapped input carries on a half-mapped template (here a stale "first" form placing
+/// it at 9001) never reaches the output's primaries: with `--no-half-mapped-join` or
+/// `--skip-tc-tags` they carry no `tc` and sort at the contig's end as they did before stamping;
+/// by default they carry this run's stamp and sort first.
+#[rstest::rstest]
+#[case::default(&[], Some(vec![0, 500, 0, -1, 0, 0]), ["half", "half", "full", "full"])]
+#[case::opt_out(&["--no-half-mapped-join"], None, ["full", "full", "half", "half"])]
+#[case::skip_tc_tags(&["--skip-tc-tags"], None, ["full", "full", "half", "half"])]
+fn test_zipper_replaces_a_stale_tc_on_half_mapped_primaries(
+    #[case] extra: &[&str],
+    #[case] expected_half_tc: Option<Vec<i32>>,
+    #[case] sorted_names: [&str; 4],
+) {
+    let temp_dir = TempDir::new().unwrap();
+    let (unmapped_bam, mapped_sam, ref_path) =
+        half_mapped_inputs_with(temp_dir.path(), Some([0, 9001, 0, -1, 0, 0]));
+    let zipped = temp_dir.path().join("zipped.bam");
+    let sorted = temp_dir.path().join("sorted.bam");
+    let mut args = vec![
+        "zipper",
+        "--input",
+        mapped_sam.to_str().unwrap(),
+        "--unmapped",
+        unmapped_bam.to_str().unwrap(),
+        "--reference",
+        ref_path.to_str().unwrap(),
+        "--output",
+        zipped.to_str().unwrap(),
+        "--compression-level",
+        "1",
+    ];
+    args.extend_from_slice(extra);
+    Zipper::try_parse_from(args).unwrap().execute("fgumi zipper").expect("zipper failed");
+
+    let (_, records) = read_name_tc(&zipped);
+    for (name, tc) in records.iter().filter(|(name, _)| name == "half") {
+        assert_eq!(tc, &expected_half_tc, "tc of {name}");
+    }
+
+    let status = Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .args(["sort", "-i"])
+        .arg(&zipped)
+        .arg("-o")
+        .arg(&sorted)
+        .args(["--order", "template-coordinate"])
+        .status()
+        .expect("run fgumi sort");
+    assert!(status.success(), "fgumi sort failed");
+    let (_, records) = read_name_tc(&sorted);
+    let names: Vec<&str> = records.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, sorted_names);
+    assert_zipper_preserves_records(&mapped_sam, &zipped);
+    assert_zipper_preserves_records(&mapped_sam, &sorted);
+}
+
+/// A pin template: its name, then each record's `(segment flags, ref ID, 0-based position)`.
+type PinTemplate = (&'static str, &'static [(u16, i32, i32)]);
+
+/// The cross-contig templates of [`pin_inputs`], R1 and R2 first. Both primaries are mapped;
+/// R1 is forward and R2 reverse, and a third record, when present, is a supplementary or
+/// secondary.
+const PIN_CROSS_CONTIG: [PinTemplate; 4] = [
+    ("x00", &[(flags::FIRST_SEGMENT, 0, 200), (flags::LAST_SEGMENT, 1, 400)]),
+    (
+        "x01",
+        &[
+            (flags::FIRST_SEGMENT, 1, 300),
+            (flags::LAST_SEGMENT, 0, 900),
+            (flags::FIRST_SEGMENT | flags::SUPPLEMENTARY, 0, 5000),
+        ],
+    ),
+    (
+        "x02",
+        &[
+            (flags::FIRST_SEGMENT, 0, 700),
+            (flags::LAST_SEGMENT, 1, 100),
+            (flags::LAST_SEGMENT | flags::SECONDARY, 0, 6000),
+        ],
+    ),
+    (
+        "x03",
+        &[
+            (flags::FIRST_SEGMENT, 1, 50),
+            (flags::LAST_SEGMENT, 0, 50),
+            (flags::LAST_SEGMENT | flags::SUPPLEMENTARY, 1, 7000),
+        ],
+    ),
+];
+
+/// Inputs for the opt-out pin, on two contigs: 40 templates on chr1 cycling through a full pair,
+/// a half-mapped pair with R1 mapped (and a secondary R1), one with R2 mapped, a full pair with a
+/// supplementary R1, and a pair with both reads unmapped; then the cross-contig pairs of
+/// [`PIN_CROSS_CONTIG`]. Returns `(unmapped_bam, mapped_sam, reference)`.
+fn pin_inputs(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let unmapped_bam = dir.join("unmapped.bam");
+    let mapped_sam = dir.join("mapped.sam");
+    let ref_path = create_two_contig_reference(dir);
+    let paired = flags::PAIRED;
+    let umis: [&[u8]; 3] = [b"AACC-GGTT", b"ACGT-TTGA", b"CATG-GACT"];
+    let names: Vec<String> = (0..40)
+        .map(|i| format!("t{i:02}"))
+        .chain(PIN_CROSS_CONTIG.iter().map(|(name, _)| (*name).to_string()))
+        .collect();
+
+    let mut unmapped = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        for seg in [flags::FIRST_SEGMENT, flags::LAST_SEGMENT] {
+            let mut b = SamBuilder::new();
+            b.read_name(name.as_bytes())
+                .sequence(b"ACGTACGT")
+                .qualities(&[30; 8])
+                .flags(paired | seg | flags::UNMAPPED | flags::MATE_UNMAPPED)
+                .add_string_tag(SamTag::RX, umis[i % 3]);
+            unmapped.push(b.build());
+        }
+    }
+    create_unmapped_bam(&unmapped_bam, &unmapped);
+
+    let record = |name: &str, f: u16, pos: i32| {
+        let mut b = SamBuilder::new();
+        b.read_name(name.as_bytes()).sequence(b"ACGTACGT").qualities(&[30; 8]).flags(f);
+        if f & flags::UNMAPPED == 0 {
+            b.ref_id(0).pos(pos).mapq(60).cigar_ops(&[8 << 4]);
+        }
+        b.build()
+    };
+    let (r1, r2) = (paired | flags::FIRST_SEGMENT, paired | flags::LAST_SEGMENT);
+    let mut mapped = Vec::new();
+    for (i, name) in names.iter().take(40).enumerate() {
+        let lower = 100 + 50 * i32::try_from(i).unwrap();
+        let upper = lower + 200;
+        match i % 5 {
+            0 | 3 => {
+                mapped.push(record(name, r1 | flags::MATE_REVERSE, lower));
+                mapped.push(record(name, r2 | flags::REVERSE, upper));
+                if i % 5 == 3 {
+                    let supp = r1 | flags::MATE_REVERSE | flags::SUPPLEMENTARY;
+                    mapped.push(record(name, supp, upper + 3000));
+                }
+            }
+            1 => {
+                mapped.push(record(name, r1 | flags::MATE_UNMAPPED, lower));
+                mapped.push(record(name, r2 | flags::UNMAPPED, lower));
+                mapped.push(record(name, r1 | flags::MATE_UNMAPPED | flags::SECONDARY, upper));
+            }
+            2 => {
+                mapped.push(record(name, r1 | flags::UNMAPPED, upper));
+                mapped.push(record(name, r2 | flags::REVERSE | flags::MATE_UNMAPPED, upper));
+            }
+            _ => {
+                mapped.push(record(name, r1 | flags::UNMAPPED | flags::MATE_UNMAPPED, 0));
+                mapped.push(record(name, r2 | flags::UNMAPPED | flags::MATE_UNMAPPED, 0));
+            }
+        }
+    }
+    for (name, records) in PIN_CROSS_CONTIG {
+        for &(seg, ref_id, pos) in records {
+            let strand =
+                if seg & flags::LAST_SEGMENT == 0 { flags::MATE_REVERSE } else { flags::REVERSE };
+            let mut b = SamBuilder::new();
+            b.read_name(name.as_bytes())
+                .sequence(b"ACGTACGT")
+                .qualities(&[30; 8])
+                .flags(paired | seg | strand)
+                .ref_id(ref_id)
+                .pos(pos)
+                .mapq(60)
+                .cigar_ops(&[8 << 4]);
+            mapped.push(b.build());
+        }
+    }
+    create_mapped_sam(&mapped_sam, &two_contig_header(), &mapped);
+    (unmapped_bam, mapped_sam, ref_path)
+}
+
+/// FNV-1a over `bytes`, a stable digest for the committed expectation.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325, |hash, &b| (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+
+/// With `--no-half-mapped-join`, zipper's output (records and header, without `@PG`) is
+/// byte-identical to the output before stamping was added (`fa142b46f`), on the serial path and
+/// the chain path. The expected digest was produced once by that build of `fgumi zipper` on these
+/// exact inputs.
+#[rstest::rstest]
+#[case::serial("1")]
+#[case::chain("4")]
+fn opt_out_output_is_byte_identical_to_the_pre_join_fixture(#[case] threads: &str) {
+    let temp_dir = TempDir::new().unwrap();
+    let (unmapped_bam, mapped_sam, ref_path) = pin_inputs(temp_dir.path());
+    let output_bam = temp_dir.path().join("output.bam");
+    Zipper::try_parse_from([
+        "zipper",
+        "--input",
+        mapped_sam.to_str().unwrap(),
+        "--unmapped",
+        unmapped_bam.to_str().unwrap(),
+        "--reference",
+        ref_path.to_str().unwrap(),
+        "--output",
+        output_bam.to_str().unwrap(),
+        "--threads",
+        threads,
+        "--no-half-mapped-join",
+    ])
+    .unwrap()
+    .execute("fgumi zipper")
+    .expect("zipper failed");
+    let bytes = decompressed_records_without_pg(&output_bam);
+    assert_eq!(
+        (bytes.len(), fnv1a(&bytes)),
+        BASE_ZIPPER_DIGEST,
+        "output differs from the output before stamping was added (fa142b46f)"
+    );
+}
+
+/// `(length, FNV-1a)` of the base (`fa142b46f`) zipper's decompressed output (without
+/// `@PG`) for the inputs above.
+const BASE_ZIPPER_DIGEST: (usize, u64) = (8_626, 0xaa71_6655_01ff_d13d);
+
+/// Returns `header` with the `@CO` lines `comments` appended.
+fn with_comments(header: &sam::Header, comments: &[&str]) -> sam::Header {
+    let mut header = header.clone();
+    for comment in comments {
+        header.comments_mut().push((*comment).into());
+    }
+    header
+}
+
+/// zipper copies the unmapped input's `@CO` lines, then the mapped input's, unchanged and in
+/// order, and adds none of its own, with or without stamping. A leftover
+/// `fgumi:half-mapped-first` line (written by earlier builds of this feature) passes through like
+/// any other comment.
+#[rstest::rstest]
+fn zipper_passes_header_comments_through(
+    #[values(&[][..], &["--no-half-mapped-join"][..])] extra: &[&str],
+    #[values("1", "4")] threads: &str,
+) {
+    let temp_dir = TempDir::new().unwrap();
+    let (unmapped_bam, mapped_sam, ref_path) = half_mapped_inputs_with(temp_dir.path(), None);
+    let unmapped_comments = ["unmapped one", "fgumi:half-mapped-first"];
+    let mapped_comments = ["mapped one", "mapped two"];
+
+    let mut reader = bam::io::Reader::new(fs::File::open(&unmapped_bam).unwrap());
+    let header = reader.read_header().unwrap();
+    let records: Vec<RecordBuf> = reader.record_bufs(&header).map(Result::unwrap).collect();
+    let header = with_comments(&header, &unmapped_comments);
+    let mut writer = bam::io::Writer::new(fs::File::create(&unmapped_bam).unwrap());
+    writer.write_header(&header).unwrap();
+    for record in &records {
+        writer.write_alignment_record(&header, record).unwrap();
+    }
+    // Close the file before zipper reads it.
+    writer.finish(&header).unwrap();
+    drop(writer);
+
+    let mut reader =
+        sam::io::Reader::new(std::io::BufReader::new(fs::File::open(&mapped_sam).unwrap()));
+    let header = reader.read_header().unwrap();
+    let records: Vec<RecordBuf> = reader.record_bufs(&header).map(Result::unwrap).collect();
+    let header = with_comments(&header, &mapped_comments);
+    let mut writer = sam::io::Writer::new(fs::File::create(&mapped_sam).unwrap());
+    writer.write_header(&header).unwrap();
+    for record in &records {
+        writer.write_alignment_record(&header, record).unwrap();
+    }
+    drop(writer);
+
+    let output_bam = temp_dir.path().join("output.bam");
+    run_zipper_bin(
+        &(unmapped_bam, mapped_sam, ref_path),
+        &output_bam,
+        &[extra, &["--threads", threads][..]].concat(),
+    );
+    let (header, records) = read_name_tc(&output_bam);
+    let comments: Vec<String> = header.comments().iter().map(ToString::to_string).collect();
+    assert_eq!(comments, [unmapped_comments, mapped_comments].concat());
+    assert_eq!(records.len(), 4);
 }

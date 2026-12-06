@@ -1086,7 +1086,7 @@ fn zipper_split_matches_zippermergestep_bytes(
     // exclude branch this case exercises.
     let make_cfg = || ZipperMergeConfig {
         tag_info: Arc::new(crate::umi::TagInfo::new(vec![], vec![], vec![])),
-        skip_tc_tags: true,
+        tc_stamping: crate::template::TcStamping::Skip,
         keep_aligner_qc_fail: false,
         exclude_missing_reads: exclude_missing,
         pg_renames: Arc::default(),
@@ -1258,7 +1258,7 @@ fn zipper_split_cfg(
 ) -> crate::commands::zipper::merge_step::ZipperMergeConfig {
     crate::commands::zipper::merge_step::ZipperMergeConfig {
         tag_info: Arc::new(crate::umi::TagInfo::new(vec![], vec![], vec![])),
-        skip_tc_tags: true,
+        tc_stamping: crate::template::TcStamping::Skip,
         keep_aligner_qc_fail: false,
         exclude_missing_reads,
         pg_renames: Arc::default(),
@@ -2965,4 +2965,125 @@ fn assemble_templates_fails_closed_on_unmarked_batches() {
         .expect("chain builds")
         .run(PipelineConfig { threads: 1, ..Default::default() });
     assert!(result.is_err(), "AssembleTemplates must fail on batches not closed under queryname");
+}
+
+/// `runall`'s zipper stage options, parsed as `runall` parses its `--zipper::` flags.
+#[derive(clap::Parser, Debug)]
+struct RunallZipperStage {
+    #[command(flatten)]
+    opts: crate::commands::zipper::MultiZipperOptions,
+}
+
+/// A paired template named `name`: R1 and R2 as `(flags, ref_id, 0-based pos)`, each `4M` when
+/// mapped.
+fn zipper_pair_template(name: &str, ends: [(u16, i32, i32); 2]) -> Template {
+    let records = ends
+        .into_iter()
+        .map(|(flags, ref_id, pos)| {
+            let mut b = SamBuilder::new();
+            b.read_name(name.as_bytes())
+                .flags(fgumi_raw_bam::flags::PAIRED | flags)
+                .ref_id(ref_id)
+                .pos(pos)
+                .sequence(b"ACGT")
+                .qualities(&[30u8; 4]);
+            if flags & fgumi_raw_bam::flags::UNMAPPED == 0 {
+                b.mapq(60).cigar_ops(&[4u32 << 4]);
+            }
+            b.build()
+        })
+        .collect();
+    Template::from_records(records).expect("paired template")
+}
+
+/// `runall`'s zipper stage stamps unless it opts out: with no `--zipper::` flag its merge writes
+/// the "first" `tc` on both records of a half-mapped pair and the "cross-first" `tc` on both
+/// primaries of a cross-contig pair; with `--zipper::no-half-mapped-join` or
+/// `--zipper::skip-tc-tags` the primaries carry no `tc`.
+#[rstest]
+#[case::default(&[], true)]
+#[case::zipper_opts_out(&["--zipper::no-half-mapped-join"], false)]
+#[case::skip_tc_tags(&["--zipper::skip-tc-tags"], false)]
+fn runall_zipper_stage_stamps_unless_it_opts_out(#[case] flags: &[&str], #[case] stamps: bool) {
+    use clap::Parser;
+    use fgumi_raw_bam::flags::{FIRST_SEGMENT, LAST_SEGMENT, MATE_UNMAPPED, REVERSE, UNMAPPED};
+
+    use crate::commands::zipper::merge_step::{ZipperMerge, ZipperZipStep};
+
+    let opts =
+        RunallZipperStage::try_parse_from(std::iter::once("runall").chain(flags.iter().copied()))
+            .expect("parses")
+            .opts
+            .validate()
+            .expect("valid");
+    let rules = opts.merge_rules().expect("merge rules");
+    assert_eq!(rules.tc_stamping == crate::template::TcStamping::SortFirst, stamps);
+    let mut cfg = zipper_split_cfg(false, 4, 16 * 1024);
+    cfg.tc_stamping = rules.tc_stamping;
+
+    let unmapped_flags = |seg: u16| (seg | UNMAPPED | MATE_UNMAPPED, -1, -1);
+    let unmapped = zipper_batchify(
+        ["half", "xcon"]
+            .into_iter()
+            .map(|name| {
+                zipper_pair_template(
+                    name,
+                    [unmapped_flags(FIRST_SEGMENT), unmapped_flags(LAST_SEGMENT)],
+                )
+            })
+            .collect(),
+        4,
+    );
+    let mapped = zipper_batchify(
+        vec![
+            zipper_pair_template(
+                "half",
+                [(FIRST_SEGMENT | MATE_UNMAPPED, 0, 99), (LAST_SEGMENT | UNMAPPED, 0, 99)],
+            ),
+            zipper_pair_template(
+                "xcon",
+                [(FIRST_SEGMENT, 1, 199), (LAST_SEGMENT | REVERSE, 0, 499)],
+            ),
+        ],
+        4,
+    );
+
+    let sink: Arc<Mutex<Vec<BamTemplateBatch>>> = Arc::new(Mutex::new(Vec::new()));
+    let builder = Pipeline::builder();
+    let a = builder.append_source(ReplaySource::new(unmapped));
+    let b = builder.append_source(ReplaySource::new(mapped));
+    let zip = builder.append_step2(ZipperZipStep::new(cfg.clone()), a, b);
+    let merge = builder.append_step(ZipperMerge::new(cfg), zip);
+    builder.append_step(CollectSink { collected: Arc::clone(&sink) }, merge);
+    builder
+        .build()
+        .expect("chain builds")
+        .run(PipelineConfig { threads: 4, ..Default::default() })
+        .expect("chain runs");
+
+    let tcs: Vec<(Vec<u8>, Option<[i32; 6]>)> = sink
+        .lock()
+        .expect("sink mutex")
+        .iter()
+        .flat_map(|batch| batch.templates().iter())
+        .flat_map(|t| t.records.iter())
+        .map(|r| {
+            let name = fgumi_raw_bam::read_name(r).to_vec();
+            let tc = fgumi_raw_bam::read_tc_template_coordinate(
+                fgumi_raw_bam::fields::aux_data_slice(r),
+            );
+            (name, tc)
+        })
+        .collect();
+    // half: R1's 5' end is chr1:100. xcon: R1 forward at tid 1, 5' end 200; R2 reverse at tid 0,
+    // 5' end 503, the lower end; the far strand value carries the cross-first marker (4).
+    let half = stamps.then_some([0, 100, 0, -1, 0, 0]);
+    let cross = stamps.then_some([0, 503, 1, 1, 200, 4]);
+    let expected: Vec<(Vec<u8>, Option<[i32; 6]>)> = vec![
+        (b"half".to_vec(), half),
+        (b"half".to_vec(), half),
+        (b"xcon".to_vec(), cross),
+        (b"xcon".to_vec(), cross),
+    ];
+    assert_eq!(tcs, expected);
 }

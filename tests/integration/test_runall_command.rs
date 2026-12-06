@@ -258,19 +258,30 @@ fn pseudo_random_sequence(n: usize, seed: u64) -> String {
 /// read that maps uniquely, unlike a substring of `create_test_reference`'s
 /// periodic sequence).
 pub(crate) fn write_unique_reference(dir: &Path, len: usize) -> (PathBuf, String) {
+    write_unique_reference_contigs(dir, len, 1)
+}
+
+/// [`write_unique_reference`] with `contigs` contigs (`chr1`, `chr2`, ...), each holding the same
+/// `len`-bp sequence, which is returned.
+fn write_unique_reference_contigs(dir: &Path, len: usize, contigs: usize) -> (PathBuf, String) {
     let sequence = pseudo_random_sequence(len, 0x5eed_1234_5678_9abc);
     let ref_path = dir.join("unique_ref.fa");
     let mut fasta = std::fs::File::create(&ref_path).expect("create unique reference fasta");
-    writeln!(fasta, ">chr1").expect("write fasta header");
-    writeln!(fasta, "{sequence}").expect("write fasta sequence");
+    let mut fai: Vec<String> = Vec::new();
+    let mut dict = vec!["@HD\tVN:1.6\tSO:unsorted".to_string()];
+    let mut offset = 0;
+    for c in 1..=contigs {
+        let name_line = format!(">chr{c}\n");
+        offset += name_line.len();
+        write!(fasta, "{name_line}").expect("write fasta header");
+        writeln!(fasta, "{sequence}").expect("write fasta sequence");
+        fai.push(format!("chr{c}\t{len}\t{offset}\t{len}\t{}\n", len + 1));
+        dict.push(format!("@SQ\tSN:chr{c}\tLN:{len}"));
+        offset += len + 1;
+    }
     drop(fasta);
-
-    std::fs::write(dir.join("unique_ref.fa.fai"), format!("chr1\t{len}\t6\t{len}\t{}\n", len + 1))
-        .expect("write fai");
-
-    let mut dict = std::fs::File::create(dir.join("unique_ref.dict")).expect("create dict");
-    writeln!(dict, "@HD\tVN:1.6\tSO:unsorted").expect("write dict @HD");
-    writeln!(dict, "@SQ\tSN:chr1\tLN:{len}").expect("write dict @SQ");
+    std::fs::write(dir.join("unique_ref.fa.fai"), fai.concat()).expect("write fai");
+    std::fs::write(dir.join("unique_ref.dict"), dict.join("\n") + "\n").expect("write dict");
 
     (ref_path, sequence)
 }
@@ -1590,7 +1601,11 @@ fn extract_to_zipper_writes_correct_rejects_like_self_pair() {
 /// gives every `--zipper::*` merge rule something to change: tags on a
 /// reverse-strand read for reverse/revcomp and a supplementary read for `tc`.
 /// A `slot_of` that maps several templates to one slot places them at the same
-/// coordinates, giving dedup duplicates to mark. Returns `(kept, replay)`.
+/// coordinates, giving dedup duplicates to mark. Template `half_mapped`, when given, is
+/// written half-mapped instead: its R2 unmapped, placed at R1. Template `cross_contig`, when
+/// given, is written with its R2 on `chr2` (same position) instead, a cross-contig pair whose
+/// lower end is R1 on `chr1`; the header then has `chr2` too, so the reference must as well.
+/// Returns `(kept, replay)`.
 #[cfg(feature = "simulate")]
 fn write_mapped_replay_bam(
     dir: &Path,
@@ -1598,6 +1613,8 @@ fn write_mapped_replay_bam(
     r2: &Path,
     sequence: &str,
     slot_of: fn(usize) -> usize,
+    half_mapped: Option<usize>,
+    cross_contig: Option<usize>,
 ) -> (PathBuf, PathBuf) {
     use noodles::core::Position;
     use noodles::sam::alignment::io::Write as _;
@@ -1615,22 +1632,36 @@ fn write_mapped_replay_bam(
         bstr::BString::from("chr1"),
         Map::<ReferenceSequence>::new(std::num::NonZeroUsize::new(sequence.len()).unwrap()),
     );
+    if cross_contig.is_some() {
+        header.reference_sequences_mut().insert(
+            bstr::BString::from("chr2"),
+            Map::<ReferenceSequence>::new(std::num::NonZeroUsize::new(sequence.len()).unwrap()),
+        );
+    }
 
-    let place =
-        |record: &noodles::sam::alignment::RecordBuf, pos: usize, mate_pos: usize, flags: Flags| {
-            let mut out = record.clone();
-            let len = record.sequence().len();
-            let bases = sequence.as_bytes()[pos - 1..pos - 1 + len].to_vec();
-            *out.flags_mut() = flags;
-            *out.reference_sequence_id_mut() = Some(0);
-            *out.alignment_start_mut() = Position::new(pos);
-            *out.cigar_mut() = Cigar::from(vec![Op::new(Kind::Match, len)]);
-            *out.mapping_quality_mut() = noodles::sam::alignment::record::MappingQuality::new(60);
-            *out.sequence_mut() = Sequence::from(bases);
-            *out.mate_reference_sequence_id_mut() = Some(0);
-            *out.mate_alignment_start_mut() = Position::new(mate_pos);
-            out
-        };
+    // Places `record` at `(tid, pos)` with its mate at `(mate_tid, mate_pos)`; every contig holds
+    // `sequence`.
+    let place_on = |record: &noodles::sam::alignment::RecordBuf,
+                    (tid, pos): (usize, usize),
+                    (mate_tid, mate_pos): (usize, usize),
+                    flags: Flags| {
+        let mut out = record.clone();
+        let len = record.sequence().len();
+        let bases = sequence.as_bytes()[pos - 1..pos - 1 + len].to_vec();
+        *out.flags_mut() = flags;
+        *out.reference_sequence_id_mut() = Some(tid);
+        *out.alignment_start_mut() = Position::new(pos);
+        *out.cigar_mut() = Cigar::from(vec![Op::new(Kind::Match, len)]);
+        *out.mapping_quality_mut() = noodles::sam::alignment::record::MappingQuality::new(60);
+        *out.sequence_mut() = Sequence::from(bases);
+        *out.mate_reference_sequence_id_mut() = Some(mate_tid);
+        *out.mate_alignment_start_mut() = Position::new(mate_pos);
+        out
+    };
+    let place = |record: &noodles::sam::alignment::RecordBuf,
+                 pos: usize,
+                 mate_pos: usize,
+                 flags: Flags| place_on(record, (0, pos), (0, mate_pos), flags);
 
     let replay = dir.join("mapped_replay.bam");
     let mut writer = noodles::bam::io::Writer::new(std::fs::File::create(&replay).unwrap());
@@ -1643,9 +1674,34 @@ fn write_mapped_replay_bam(
         let paired = Flags::SEGMENTED | Flags::PROPERLY_SEGMENTED;
         let r1_flags = paired | Flags::FIRST_SEGMENT | Flags::MATE_REVERSE_COMPLEMENTED;
         let r2_flags = paired | Flags::LAST_SEGMENT | Flags::REVERSE_COMPLEMENTED;
-        let out_r1 = place(first, r1_pos, r2_pos, r1_flags);
-        let out_r2 = place(second, r2_pos, r1_pos, r2_flags);
-        let out_supp = place(first, 3000, r2_pos, r1_flags | Flags::SUPPLEMENTARY);
+        let (out_r1, out_r2, out_supp) = if half_mapped == Some(t) {
+            let r1_flags = Flags::SEGMENTED | Flags::FIRST_SEGMENT | Flags::MATE_UNMAPPED;
+            let mut out_r2 = second.clone();
+            *out_r2.flags_mut() = Flags::SEGMENTED | Flags::LAST_SEGMENT | Flags::UNMAPPED;
+            *out_r2.reference_sequence_id_mut() = Some(0);
+            *out_r2.alignment_start_mut() = Position::new(r1_pos);
+            *out_r2.mate_reference_sequence_id_mut() = Some(0);
+            *out_r2.mate_alignment_start_mut() = Position::new(r1_pos);
+            (
+                place(first, r1_pos, r1_pos, r1_flags),
+                out_r2,
+                place(first, 3000, r1_pos, r1_flags | Flags::SUPPLEMENTARY),
+            )
+        } else if cross_contig == Some(t) {
+            let r1_flags =
+                Flags::SEGMENTED | Flags::FIRST_SEGMENT | Flags::MATE_REVERSE_COMPLEMENTED;
+            (
+                place_on(first, (0, r1_pos), (1, r2_pos), r1_flags),
+                place_on(second, (1, r2_pos), (0, r1_pos), r2_flags),
+                place_on(first, (0, 3000), (1, r2_pos), r1_flags | Flags::SUPPLEMENTARY),
+            )
+        } else {
+            (
+                place(first, r1_pos, r2_pos, r1_flags),
+                place(second, r2_pos, r1_pos, r2_flags),
+                place(first, 3000, r2_pos, r1_flags | Flags::SUPPLEMENTARY),
+            )
+        };
         for mut record in [out_r1, out_r2, out_supp] {
             // The aligner flags the first template QC-fail (as bwameth.py and
             // `bwa-mem3 mem --meth --chimera-qc` flag a whole suspected chimera); the
@@ -1676,20 +1732,37 @@ struct MappedReplay {
 #[cfg(feature = "simulate")]
 impl MappedReplay {
     fn new(dir: &Path) -> Self {
-        Self::with_slots(dir, |t| t)
+        Self::build(dir, |t| t, None, None)
     }
 
     /// [`Self::new`], placing template `t` at slot `slot_of(t)` (see
     /// [`write_mapped_replay_bam`]).
     fn with_slots(dir: &Path, slot_of: fn(usize) -> usize) -> Self {
+        Self::build(dir, slot_of, None, None)
+    }
+
+    /// [`Self::new`] on a two-contig reference, with the second template half-mapped (its R2
+    /// unmapped) and the third a cross-contig pair (its R2 on `chr2`).
+    fn with_half_mapped_and_cross_contig(dir: &Path) -> Self {
+        Self::build(dir, |t| t, Some(1), Some(2))
+    }
+
+    fn build(
+        dir: &Path,
+        slot_of: fn(usize) -> usize,
+        half_mapped: Option<usize>,
+        cross_contig: Option<usize>,
+    ) -> Self {
         const REFERENCE_LEN: usize = 4000;
-        let (reference, sequence) = write_unique_reference(dir, REFERENCE_LEN);
+        let contigs = if cross_contig.is_some() { 2 } else { 1 };
+        let (reference, sequence) = write_unique_reference_contigs(dir, REFERENCE_LEN, contigs);
         let (r1, r2) = write_duplex_umi_fastq(
             dir,
             &sequence,
             &[(500, "AAAA", "CCCC"), (2000, "GGGG", "TTTT")],
         );
-        let (kept, replay) = write_mapped_replay_bam(dir, &r1, &r2, &sequence, slot_of);
+        let (kept, replay) =
+            write_mapped_replay_bam(dir, &r1, &r2, &sequence, slot_of, half_mapped, cross_contig);
         let aligner_cmd = format!(
             "{} simulate aligner --replay-bam {} {{ref}}",
             env!("CARGO_BIN_EXE_fgumi"),
@@ -1702,8 +1775,9 @@ impl MappedReplay {
     /// correct) or, when `start_from_align`, from the kept unmapped BAM, with
     /// `flags` given their `--zipper::` prefix. Returns stderr.
     fn run_chain(&self, start_from_align: bool, out: &Path, flags: &[&str]) -> String {
-        let output = run_ok(
+        let output = run_ok_with_env(
             self.chain_args(start_from_align, out, flags),
+            &[("RUST_LOG", "info")],
             &format!("runall ->zipper (align start: {start_from_align}) {flags:?}"),
         );
         String::from_utf8_lossy(&output.stderr).into_owned()
@@ -1799,6 +1873,97 @@ fn fused_chain_honors_zipper_merge_flags(
         default_records, flagged_records,
         "{flags:?} must change the fused chain's output on this fixture"
     );
+}
+
+/// The chain's zipper merge stamps by default; `--zipper::no-half-mapped-join` and
+/// `--zipper::skip-tc-tags` turn it off. From `extract` and from `align` (the fused align stage's
+/// merge) and from `zipper` (the zipper chain's own merge), the chain's records match standalone
+/// `fgumi zipper` with the same flags on the same aligner output. Only when stamping do the
+/// fixture's half-mapped template carry the "first" `tc` and its cross-contig pair the
+/// "cross-first" `tc` on all three of their records (so the setting cannot be dropped unnoticed).
+/// Without stamping the cross-contig pair's supplementary keeps the plain `tc`, except under
+/// `--skip-tc-tags`, which writes no `tc` at all and logs why.
+#[cfg(feature = "simulate")]
+#[rstest::rstest]
+#[case::default(&[])]
+#[case::opt_out(&["--no-half-mapped-join"])]
+#[case::skip_tc_tags(&["--skip-tc-tags"])]
+fn chain_stamps_half_mapped_by_default(
+    #[case] flags: &[&str],
+    #[values("extract", "align", "zipper")] start: &str,
+) {
+    use noodles::sam::alignment::record_buf::data::field::{Value, value::Array};
+
+    let tmp = TempDir::new().unwrap();
+    let fixture = MappedReplay::with_half_mapped_and_cross_contig(tmp.path());
+    let stamps = flags.is_empty();
+    let skip_tc = flags == ["--skip-tc-tags"];
+
+    let chain = tmp.path().join("chain.bam");
+    let stderr = if start == "zipper" {
+        let mut args = vec![
+            "runall".to_string(),
+            "--start-from".to_string(),
+            "zipper".to_string(),
+            "--stop-after".to_string(),
+            "zipper".to_string(),
+            "-i".to_string(),
+            p(&fixture.replay).to_string(),
+            "--unmapped".to_string(),
+            p(&fixture.kept).to_string(),
+            "--ref".to_string(),
+            p(&fixture.reference).to_string(),
+            "-o".to_string(),
+            p(&chain).to_string(),
+        ];
+        args.extend(flags.iter().map(|f| f.replacen("--", "--zipper::", 1)));
+        let output = run_ok_with_env(
+            args,
+            &[("RUST_LOG", "info")],
+            &format!("runall --start-from zipper {flags:?}"),
+        );
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    } else {
+        fixture.run_chain(start == "align", &chain, flags)
+    };
+    let oracle = tmp.path().join("oracle.bam");
+    fixture.run_standalone(&oracle, flags);
+
+    assert_bams_record_equivalent_nonempty(&chain, &oracle);
+    assert_eq!(
+        stderr.contains(
+            "--skip-tc-tags writes no tc, so half-mapped templates and cross-contig pairs are not \
+             stamped"
+        ),
+        skip_tc,
+        "the --skip-tc-tags info log: {stderr}"
+    );
+    let (_, records) = read_bam_output(&chain);
+    let tc_tag =
+        noodles::sam::alignment::record::data::field::Tag::from(fgumi_lib::sam::SamTag::TC);
+    let tc_of = |r: &noodles::sam::alignment::RecordBuf| match r.data().get(&tc_tag) {
+        Some(Value::Array(Array::Int32(v))) => Some(v.clone()),
+        _ => None,
+    };
+    let first_form =
+        records.iter().filter(|r| tc_of(r).is_some_and(|v| v.len() == 6 && v[3..] == [-1, 0, 0]));
+    assert_eq!(first_form.count(), if stamps { 3 } else { 0 }, "records with the first form");
+    // The cross-contig pair: tids 0 and 1, with the cross-first marker (4) on the far strand.
+    let cross: Vec<Vec<i32>> = records
+        .iter()
+        .filter_map(&tc_of)
+        .filter(|v| v.len() == 6 && v[0] == 0 && v[3] == 1)
+        .collect();
+    // Stamped: both primaries and the supplementary. Opt-out: the supplementary's plain tc.
+    let expected_cross = if stamps { 3 } else { usize::from(!skip_tc) };
+    assert_eq!(cross.len(), expected_cross, "cross-contig records with a tc: {cross:?}");
+    assert!(
+        cross.iter().all(|v| (v[5] & 4 != 0) == stamps),
+        "cross-first marker only when stamping: {cross:?}"
+    );
+    if skip_tc {
+        assert!(records.iter().all(|r| tc_of(r).is_none()), "--skip-tc-tags writes no tc");
+    }
 }
 
 /// `runall --start-from zipper` merges an aligned BAM with its unmapped BAM through
