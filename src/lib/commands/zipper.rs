@@ -5014,12 +5014,18 @@ mod tests {
         )]
         which: NonPrimary,
     ) -> Result<()> {
-        use fgumi_sort::{LibraryLookup, cb_hasher, extract_template_key_inline};
+        use fgumi_sort::{LibraryLookup, TidLayout, cb_hasher, extract_template_key_inline};
 
         let (own_primary, tagged) = tc_tagged_template(layout, which)?;
         let lib_lookup = LibraryLookup::from_header(&noodles::sam::Header::default());
         let key = |rec: &RawRecord| {
-            extract_template_key_inline(rec.as_ref(), &lib_lookup, None, &cb_hasher())
+            extract_template_key_inline(
+                rec.as_ref(),
+                &lib_lookup,
+                None,
+                &cb_hasher(),
+                TidLayout::Narrow,
+            )
         };
 
         // `core_cmp` covers every positional lane; the last tiebreak (`is_upper`,
@@ -5179,13 +5185,19 @@ mod tests {
         #[values(false, true)] legacy_tag: bool,
     ) -> Result<()> {
         use fgumi_bam_io::{LibraryIndex, compute_group_key_from_raw};
-        use fgumi_sort::{LibraryLookup, cb_hasher, extract_template_key_inline};
+        use fgumi_sort::{LibraryLookup, TidLayout, cb_hasher, extract_template_key_inline};
 
         let (primary, tagged) = tc_tagged_one_primary_template(shape, kind_flag, legacy_tag)?;
 
         let lib_lookup = LibraryLookup::from_header(&noodles::sam::Header::default());
         let sort_key = |rec: &RawRecord| {
-            extract_template_key_inline(rec.as_ref(), &lib_lookup, None, &cb_hasher())
+            extract_template_key_inline(
+                rec.as_ref(),
+                &lib_lookup,
+                None,
+                &cb_hasher(),
+                TidLayout::Narrow,
+            )
         };
         // The full key, `is_upper` tiebreak included: a one-primary template's
         // primary is always the lower lane, whichever segment it is.

@@ -63,6 +63,7 @@ pub fn order_keys<R: AsRef<[u8]>>(
 ) -> Vec<OrderKey> {
     let ctx = fgumi_sort::SortContext::from_header(header);
     let lib = fgumi_sort::LibraryLookup::from_header(header);
+    let layout = fgumi_sort::TidLayout::for_refs(header.reference_sequences().len());
     let hasher = fgumi_sort::cb_hasher();
     records
         .iter()
@@ -79,7 +80,7 @@ pub fn order_keys<R: AsRef<[u8]>>(
                     OrderKey::QuerynameNatural(fgumi_sort::RawQuerynameKey::extract(r, &ctx))
                 }
                 SortOrder::TemplateCoordinate => OrderKey::Template(
-                    fgumi_sort::extract_template_key_inline(r, &lib, cell_tag, &hasher),
+                    fgumi_sort::extract_template_key_inline(r, &lib, cell_tag, &hasher, layout),
                 ),
             }
         })

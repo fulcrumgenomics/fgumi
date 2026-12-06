@@ -505,6 +505,7 @@ fn test_sort_multithreaded_does_not_truncate_output() {
 // ---------------------------------------------------------------------------
 
 use crate::helpers::cutover::decompressed_records_without_pg;
+use fgumi_raw_bam::{RawRecord, RawRecordView, flags as raw_flags};
 use fgumi_sam::SamBuilder;
 use noodles::sam::header::record::value::Map;
 use noodles::sam::header::record::value::map::{ReadGroup, ReferenceSequence};
@@ -1055,4 +1056,172 @@ fn the_output_level_reaches_the_bam_and_the_temp_level_does_not(
     assert!(stored_records == packed_records, "the level changed the records");
     assert!(packed < stored / 2, "level 9 ({packed}) did not shrink level 0 ({stored})");
     assert_eq!(stored, stored_hot_temp, "the temp level reached the output");
+}
+
+// ---------------------------------------------------------------------------
+// Contig blocks of the `tc` forms
+// ---------------------------------------------------------------------------
+
+/// One end of a template for [`form_record`]: `(tid, 0-based position)`; every read is a
+/// forward `10M`, so its unclipped 5' end is its position.
+type At = (i32, i32);
+
+/// A record named `name` with flags `flag` at `me`, its mate at `mate`, with `MC` when the mate
+/// is mapped and `tc` when given.
+fn form_record(name: &str, flag: u16, me: At, mate: At, tc: Option<[i32; 6]>) -> RawRecord {
+    let mut b = fgumi_raw_bam::SamBuilder::new();
+    b.read_name(name.as_bytes())
+        .ref_id(me.0)
+        .pos(me.1)
+        .mapq(60)
+        .flags(flag)
+        .mate_ref_id(mate.0)
+        .mate_pos(mate.1)
+        .sequence(b"ACGTACGTAC")
+        .qualities(&[30u8; 10]);
+    if flag & raw_flags::UNMAPPED == 0 {
+        b.cigar_ops(&[10 << 4]);
+    }
+    if flag & raw_flags::PAIRED != 0 && flag & raw_flags::MATE_UNMAPPED == 0 {
+        b.add_string_tag(fgumi_raw_bam::SamTag::MC, b"10M");
+    }
+    if let Some(tc) = tc {
+        b.add_array_i32(fgumi_raw_bam::SamTag::TC, &tc);
+    }
+    b.build()
+}
+
+/// Both primaries of a pair named `name`, R1 at `r1` and R2 at `r2`, each carrying `tc`.
+fn pair_of(name: &str, r1: At, r2: At, tc: Option<[i32; 6]>) -> [RawRecord; 2] {
+    let paired = raw_flags::PAIRED;
+    [
+        form_record(name, paired | raw_flags::FIRST_SEGMENT, r1, r2, tc),
+        form_record(name, paired | raw_flags::LAST_SEGMENT, r2, r1, tc),
+    ]
+}
+
+/// The records of one template per block of contig `c` (see [`blocks_in_order`]), as zipper
+/// stamps them: a half-mapped template in the "first" form at 500; a cross-first pair from `c` at
+/// 600 to contig 5; a same-contig pair at 200 and 300; a carried molecule from contig 1 at 700 to
+/// `c` at 800; and an unpaired read at 50. The cross-first pair, the same-contig pair and the
+/// carried molecule each have a supplementary record aligned elsewhere.
+fn stamped_contig_blocks(c: i32) -> Vec<RawRecord> {
+    use fgumi_raw_bam::TemplateCoordinateTag as Tc;
+    let first = Tc::one_primary_first((c, 501, false)).to_values();
+    let cross = Tc::cross_first((c, 601, false), (5, 101, false)).to_values();
+    let carried = Tc::from_primaries((1, 701, false), (c, 801, false)).to_carried_values();
+    let pair = Tc::from_primaries((c, 201, false), (c, 301, false)).to_values();
+    let half = raw_flags::PAIRED | raw_flags::FIRST_SEGMENT | raw_flags::MATE_UNMAPPED;
+    let unmapped = raw_flags::PAIRED | raw_flags::LAST_SEGMENT | raw_flags::UNMAPPED;
+    let supplementary = raw_flags::PAIRED | raw_flags::LAST_SEGMENT | raw_flags::SUPPLEMENTARY;
+    let mut out = vec![
+        form_record(&format!("c{c}_first"), half, (c, 500), (c, 500), Some(first)),
+        form_record(&format!("c{c}_first"), unmapped, (c, 500), (c, 500), Some(first)),
+    ];
+    out.extend(pair_of(&format!("c{c}_cross"), (c, 600), (5, 100), Some(cross)));
+    out.push(form_record(&format!("c{c}_cross"), supplementary, (6, 8_000), (c, 600), Some(cross)));
+    out.extend(pair_of(&format!("c{c}_pair"), (c, 200), (c, 300), None));
+    out.push(form_record(&format!("c{c}_pair"), supplementary, (6, 9_000), (c, 200), Some(pair)));
+    out.extend(pair_of(&format!("c{c}_carried"), (1, 700), (c, 800), Some(carried)));
+    out.push(form_record(
+        &format!("c{c}_carried"),
+        supplementary,
+        (0, 7_000),
+        (1, 700),
+        Some(carried),
+    ));
+    out.push(form_record(&format!("c{c}_tail"), 0, (c, 50), (-1, -1), None));
+    out
+}
+
+/// The names of [`stamped_contig_blocks`] of contigs 2, 3 and 4, in template-coordinate order.
+fn blocks_in_order() -> Vec<String> {
+    [2, 3, 4]
+        .into_iter()
+        .flat_map(|c| {
+            [
+                "first", "first", "cross", "cross", "cross", "pair", "pair", "pair", "carried",
+                "carried", "carried", "tail",
+            ]
+            .map(|block| format!("c{c}_{block}"))
+        })
+        .collect()
+}
+
+/// A header with `n` 1 Mb reference sequences.
+fn header_with_n_refs(n: usize) -> noodles::sam::Header {
+    let mut builder = noodles::sam::Header::builder();
+    for i in 0..n {
+        builder = builder.add_reference_sequence(
+            format!("chr{i}"),
+            Map::<ReferenceSequence>::new(std::num::NonZeroUsize::new(1_000_000).unwrap()),
+        );
+    }
+    builder.build()
+}
+
+/// The read names of `path`'s records, in file order.
+fn names_of(path: &Path) -> Vec<String> {
+    let (_, records) = crate::helpers::merge_fixtures::read_raw(path);
+    records
+        .iter()
+        .map(|r| String::from_utf8(RawRecordView::new(r).read_name().to_vec()).unwrap())
+        .collect()
+}
+
+/// Stamped templates sort, verify and merge in the five blocks of each contig, under the narrow
+/// key layout and (past its reference limit) the wide one.
+#[rstest]
+fn stamped_forms_sort_and_merge_in_contig_blocks(
+    #[values(8, 70_000)] n_refs: usize,
+    #[values(1, 4)] threads: usize,
+) {
+    let dir = TempDir::new().unwrap();
+    let header = header_with_n_refs(n_refs);
+    let mut records: Vec<RawRecord> =
+        [3, 4, 2].into_iter().flat_map(stamped_contig_blocks).collect();
+    records.reverse();
+    let input = dir.path().join("in.bam");
+    crate::helpers::bam_generator::write_bam(&input, &header, &records);
+
+    let sorted = dir.path().join("sorted.bam");
+    try_sort(&input, &sorted, "template-coordinate", threads, &[]).unwrap();
+    assert_eq!(names_of(&sorted), blocks_in_order());
+    let (_, mut expected_records) = crate::helpers::merge_fixtures::read_raw(&input);
+    expected_records.sort();
+    let (_, mut sorted_records) = crate::helpers::merge_fixtures::read_raw(&sorted);
+    sorted_records.sort();
+    assert_eq!(sorted_records, expected_records);
+    let verify: Vec<OsString> = vec![
+        "sort".into(),
+        "-i".into(),
+        sorted.as_os_str().to_owned(),
+        "--order".into(),
+        "template-coordinate".into(),
+        "--verify".into(),
+    ];
+    fgumi_sort_in_process(&verify).unwrap();
+
+    // Each half sorted on its own, then merged.
+    let mut halves = Vec::new();
+    for part in 0..2 {
+        let half: Vec<RawRecord> = records.iter().skip(part).step_by(2).cloned().collect();
+        let unsorted = dir.path().join(format!("in{part}.bam"));
+        let half_sorted = dir.path().join(format!("sorted{part}.bam"));
+        crate::helpers::bam_generator::write_bam(&unsorted, &header, &half);
+        try_sort(&unsorted, &half_sorted, "template-coordinate", threads, &[]).unwrap();
+        halves.push(half_sorted);
+    }
+    let merged = dir.path().join("merged.bam");
+    let status = Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .args(["merge", "--order", "template-coordinate", "-o"])
+        .arg(&merged)
+        .args(&halves)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(names_of(&merged), blocks_in_order());
+    let (_, mut merged_records) = crate::helpers::merge_fixtures::read_raw(&merged);
+    merged_records.sort();
+    assert_eq!(merged_records, expected_records);
 }

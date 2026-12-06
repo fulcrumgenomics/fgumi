@@ -18,8 +18,8 @@ use std::collections::HashMap;
 
 use crate::arena_pool::PooledSegmentedBuf;
 use crate::inline::{
-    CbKey32, TemplateKey, TemplateKey24, TemplateKey40, TemplateLaneKey, TemplateRecordRef,
-    TertKey32,
+    CbKey32, TemplateKey, TemplateKey24, TemplateKey40, TemplateKeyForm, TemplateLaneKey,
+    TemplateRecordRef, TertKey32, TidLayout,
 };
 use crate::prefetch::{KEY_PREFETCH_DISTANCE, prefetch_read_l1};
 
@@ -109,23 +109,33 @@ pub struct TemplateKeySeed {
     /// Fixed seed — feeds the sort key. Never reseed (byte identity).
     cb_hasher: ahash::RandomState,
     key_types: KeyTypesSpec,
+    /// How keys pack tids, from the header's reference count.
+    layout: TidLayout,
 }
 
 impl TemplateKeySeed {
     /// Derive the seed from the BAM header: the library lookup from its read
-    /// groups and the fixed-seed CB hasher, so every front keys records
-    /// identically.
+    /// groups, the tid layout from its reference count, and the fixed-seed CB
+    /// hasher, so every front keys records identically.
     #[must_use]
     pub fn from_header(header: &Header, cell_tag: Option<SamTag>, key_types: KeyTypesSpec) -> Self {
         let lib_lookup = LibraryLookup::from_header(header);
-        Self { lib_lookup, cell_tag, cb_hasher: cb_hasher(), key_types }
+        let layout = TidLayout::for_refs(header.reference_sequences().len());
+        Self { lib_lookup, cell_tag, cb_hasher: cb_hasher(), key_types, layout }
     }
 
-    /// The seed's parts: library lookup, cell tag, CB hasher, and `--key-types`.
+    /// The tid layout every key of this sort is packed in.
+    #[must_use]
+    pub fn layout(&self) -> TidLayout {
+        self.layout
+    }
+
+    /// The seed's parts: library lookup, cell tag, CB hasher, `--key-types`, and
+    /// the tid layout.
     pub(crate) fn into_parts(
         self,
-    ) -> (LibraryLookup, Option<SamTag>, ahash::RandomState, KeyTypesSpec) {
-        (self.lib_lookup, self.cell_tag, self.cb_hasher, self.key_types)
+    ) -> (LibraryLookup, Option<SamTag>, ahash::RandomState, KeyTypesSpec, TidLayout) {
+        (self.lib_lookup, self.cell_tag, self.cb_hasher, self.key_types, self.layout)
     }
 
     /// The lanes `--key-types` fixes before any record is seen; `None` under
@@ -133,7 +143,7 @@ impl TemplateKeySeed {
     #[must_use]
     pub fn known_variant(&self) -> Option<TemplateKeyVariant> {
         (self.key_types != KeyTypesSpec::Auto)
-            .then(|| select_template_variant(None, self.key_types))
+            .then(|| select_template_variant(None, self.key_types, self.layout))
     }
 
     /// Extract the sort's FIRST record's full key, choose the lane variant from
@@ -164,8 +174,9 @@ impl TemplateKeySeed {
             lib_lookup: self.lib_lookup.clone(),
             cell_tag: self.cell_tag,
             cb_hasher: self.cb_hasher.clone(),
+            layout: self.layout,
             first_key: TemplateKey::default(),
-            variant: select_template_variant(None, KeyTypesSpec::Full),
+            variant: select_template_variant(None, KeyTypesSpec::Full, self.layout),
         })
     }
 
@@ -175,12 +186,14 @@ impl TemplateKeySeed {
             &self.lib_lookup,
             self.cell_tag,
             &self.cb_hasher,
+            self.layout,
         );
-        let variant = select_template_variant(Some(&first_key), self.key_types);
+        let variant = select_template_variant(Some(&first_key), self.key_types, self.layout);
         Arc::new(TemplateKeyContext {
             lib_lookup: self.lib_lookup.clone(),
             cell_tag: self.cell_tag,
             cb_hasher: self.cb_hasher.clone(),
+            layout: self.layout,
             first_key,
             variant,
         })
@@ -193,6 +206,8 @@ pub struct TemplateKeyContext {
     pub(crate) lib_lookup: LibraryLookup,
     pub(crate) cell_tag: Option<SamTag>,
     pub(crate) cb_hasher: ahash::RandomState,
+    /// How keys pack tids, from the header's reference count.
+    pub layout: TidLayout,
     /// The first record's full key: the dropped-lane verify baseline.
     pub first_key: TemplateKey,
     /// The lanes the narrowed key retains.
@@ -265,8 +280,13 @@ impl TemplateKeyContext {
     #[inline]
     #[must_use]
     pub fn extract_one(&self, body: &[u8]) -> (TemplateKey, Option<DroppedLaneViolation>) {
-        let full =
-            extract_template_key_inline(body, &self.lib_lookup, self.cell_tag, &self.cb_hasher);
+        let full = extract_template_key_inline(
+            body,
+            &self.lib_lookup,
+            self.cell_tag,
+            &self.cb_hasher,
+            self.layout,
+        );
         let violation = verify_dropped_lanes(&self.first_key, &full, self.variant);
         (full, violation)
     }
@@ -543,12 +563,15 @@ impl LibraryLookup {
 ///
 /// When `cell_tag` is `Some`, the CB (cellular barcode) tag value is hashed
 /// and included in the sort key between library and MI, matching samtools' order.
+/// `layout` packs the tids; it must be [`TidLayout::for_refs`] of the header the
+/// record belongs to, as every key it is compared with is.
 #[must_use]
 pub fn extract_template_key_inline(
     bam_bytes: &[u8],
     lib_lookup: &LibraryLookup,
     cell_tag: Option<SamTag>,
     cb_hasher: &ahash::RandomState,
+    layout: TidLayout,
 ) -> TemplateKey {
     use fgumi_raw_bam;
     use fgumi_raw_bam::{
@@ -597,11 +620,20 @@ pub fn extract_template_key_inline(
     // template coordinate into the `tc` tag, key on it so the read sorts at its
     // primary pair's coordinate — a placement per-record keying (samtools/fgbio)
     // cannot achieve. Falls through to the position-based computation when absent.
-    let is_secondary = (flag & flags::SECONDARY) != 0;
-    let is_supplementary = (flag & flags::SUPPLEMENTARY) != 0;
-    if is_secondary || is_supplementary {
+    // A half-mapped primary (paired, exactly one of the pair unmapped) may carry the "first" form
+    // of `tc`, when `fgumi zipper` stamped it (its default), so the pair sorts at the head of its
+    // contig, or the "carried" form. A primary of a pair on two contigs may carry the "cross-first"
+    // or "carried" form. Any other `tc` on a primary is ignored, so a primary keys from its own
+    // fields unless it carries one of these forms. Only those primaries and secondary/supplementary
+    // records pay the aux lookup; same-contig and unpaired primaries never do.
+    let stamped_kind = StampedKind::of_primary(flag, tid, mate_tid);
+    let is_half_mapped_primary = stamped_kind == Some(StampedKind::HalfMapped);
+    let is_cross_contig_primary = stamped_kind == Some(StampedKind::Cross);
+    if !fgumi_raw_bam::flags::is_primary(flag) || is_half_mapped_primary || is_cross_contig_primary
+    {
         let aux_slice = fgumi_raw_bam::aux_data_slice(bam_bytes);
-        if let Some(tc) = TemplateCoordinateTag::from_record_aux(aux_slice, flag) {
+        let tc = keying_tc(aux_slice, flag, is_half_mapped_primary, is_cross_contig_primary);
+        if let Some(tc) = tc {
             // `tc` positions are 1-based; this key is 0-based like the per-record
             // path below (#1088). The decoder orders the two primaries as the
             // per-record path does, forward first on an equal (tid, pos), so the
@@ -629,10 +661,23 @@ pub fn extract_template_key_inline(
             // so it cannot affect co-location or dedup grouping. A template with
             // one mapped primary has no upper lane: its primary is keyed
             // `is_upper = false` whichever segment it is, so this read is too.
-            let is_upper = (flag & 0x80) != 0 && !tc.has_one_primary();
-            return TemplateKey::new(
-                tc.tid1, pos1, tc.neg1, tc.tid2, pos2, tc.neg2, cb_hash, library, mi, name_hash,
-                is_upper,
+            //
+            // A stamped half-mapped primary is keyed on the same coordinate as its mapped mate,
+            // with the unmapped record as the upper (lane-2) end, as in the untagged path below.
+            //
+            // A primary of a pair on two contigs is the upper end when it is on the higher contig,
+            // as in the per-record path below.
+            let is_upper = if is_half_mapped_primary {
+                is_unmapped
+            } else if is_cross_contig_primary {
+                tid > mate_tid
+            } else {
+                (flag & 0x80) != 0 && !tc.has_one_primary()
+            };
+            let form = TemplateKeyForm::of(&tc);
+            return TemplateKey::with_form(
+                form, layout, tc.tid1, pos1, tc.neg1, tc.tid2, pos2, tc.neg2, cb_hash, library, mi,
+                name_hash, is_upper,
             );
         }
     }
@@ -644,8 +689,12 @@ pub fn extract_template_key_inline(
             let mate_unclipped =
                 aux.mc.map_or(mate_pos, |mc| mate_unclipped_5prime(mate_pos, mate_reverse, mc));
 
+            // Keyed from the record's own fields (no `tc`): a raw -1 mate ref shares contig 0's
+            // lane, as it always has. Only a decoded `tc` may carry the -1 "first" sentinel below
+            // contig 0.
             return TemplateKey::new(
-                mate_tid,
+                layout,
+                mate_tid.max(0),
                 mate_unclipped,
                 mate_reverse,
                 TemplateCoordinateTag::UNKNOWN_REF,
@@ -663,7 +712,7 @@ pub fn extract_template_key_inline(
         // `secondary`) and MI (in `tertiary`) exactly as `TemplateKey::new` does, so
         // unmapped templates still order by library and MI (#375).
         let is_read2 = (flag & 0x80) != 0; // is_last_segment flag
-        return TemplateKey::unmapped(name_hash, cb_hash, library, mi, is_read2);
+        return TemplateKey::unmapped(layout, name_hash, cb_hash, library, mi, is_read2);
     }
 
     // Calculate unclipped 5' position for this read (zero-alloc: reads cigar directly)
@@ -696,7 +745,195 @@ pub fn extract_template_key_inline(
         (tid, no_tid, this_pos, no_pos, is_reverse, false, false)
     };
 
-    TemplateKey::new(tid1, pos1, neg1, tid2, pos2, neg2, cb_hash, library, mi, name_hash, is_upper)
+    // Own-field tids: a raw -1 (e.g. a mate ref of -1) shares contig 0's lane, as it always has.
+    // The `is_upper` comparison above used the raw values; only the packed lanes are clamped.
+    let (tid1, tid2) = (tid1.max(0), tid2.max(0));
+    TemplateKey::new(
+        layout, tid1, pos1, neg1, tid2, pos2, neg2, cb_hash, library, mi, name_hash, is_upper,
+    )
+}
+
+/// The `tc` [`extract_template_key_inline`] keys a record from, given its aux data and flags: on a
+/// half-mapped primary only the "first" or "carried" form, on a primary of a pair on two contigs
+/// only the "cross-first" or "carried" form, and on a secondary or supplementary record any tag
+/// (see [`fgumi_raw_bam::TemplateCoordinateTag::from_record_aux`]).
+fn keying_tc(
+    aux_slice: &[u8],
+    flag: u16,
+    is_half_mapped_primary: bool,
+    is_cross_contig_primary: bool,
+) -> Option<fgumi_raw_bam::TemplateCoordinateTag> {
+    use fgumi_raw_bam::TemplateCoordinateTag;
+    if is_half_mapped_primary {
+        TemplateCoordinateTag::from_aux_data(aux_slice)
+            .filter(|tc| tc.is_first() || tc.is_carried())
+    } else if is_cross_contig_primary {
+        TemplateCoordinateTag::from_aux_data(aux_slice)
+            .filter(|tc| tc.is_cross_first() || tc.is_carried())
+    } else {
+        TemplateCoordinateTag::from_record_aux(aux_slice, flag)
+    }
+}
+
+/// The kind of template whose primaries [`extract_template_key_inline`] keys from a sort-first `tc`
+/// form when they carry one, so that a stamped and an unstamped copy of it sort apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StampedKind {
+    /// A half-mapped template: a paired primary with exactly one of the pair unmapped.
+    HalfMapped,
+    /// A pair whose two primaries are mapped to different references.
+    Cross,
+}
+
+impl StampedKind {
+    /// The kind of template a record with `flag`, reference `tid` and mate reference `mate_tid`
+    /// is a primary of, or `None` for any other record (a secondary, supplementary, unpaired or
+    /// same-contig primary, or one of an unmapped pair).
+    #[must_use]
+    pub fn of_primary(flag: u16, tid: i32, mate_tid: i32) -> Option<Self> {
+        use fgumi_raw_bam::flags;
+        if !flags::is_primary(flag) || flag & flags::PAIRED == 0 {
+            return None;
+        }
+        let (unmapped, mate_unmapped) =
+            (flag & flags::UNMAPPED != 0, flag & flags::MATE_UNMAPPED != 0);
+        if unmapped != mate_unmapped {
+            Some(Self::HalfMapped)
+        } else if !unmapped && tid != mate_tid {
+            Some(Self::Cross)
+        } else {
+            None
+        }
+    }
+
+    /// The templates of this kind, for messages.
+    fn noun(self) -> &'static str {
+        match self {
+            Self::HalfMapped => "half-mapped templates",
+            Self::Cross => "pairs across contigs",
+        }
+    }
+}
+
+/// A stream with both a stamped and an unstamped template of one kind, by read name: the first of
+/// each that [`MixedStampingCheck`] saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MixedStamping {
+    /// The kind of template.
+    pub kind: StampedKind,
+    /// The name of a template one of whose primaries carries a form of `tc` the key reads (a
+    /// sort-first or the carried form).
+    pub stamped: Vec<u8>,
+    /// The name of a template neither of whose primaries carries one.
+    pub unstamped: Vec<u8>,
+}
+
+impl MixedStamping {
+    /// The whole warning `fgumi {command}` logs for this mix: what the stream mixes, naming the
+    /// two reads, where the unstamped templates sort, and the causes and the remedy.
+    #[must_use]
+    pub fn warning(&self, command: &str) -> String {
+        format!(
+            "fgumi {command}: the input mixes stamped and unstamped {noun}: '{stamped}' has a tc \
+             form that fgumi writes on such templates, '{unstamped}' has none. The unstamped ones \
+             sort at their own positions, apart from stamped copies of the same template. If they \
+             come from 'fgumi zipper --no-half-mapped-join' or '--skip-tc-tags', an older fgumi \
+             or another tool, run 'fgumi zipper' without those options before sorting to stamp \
+             them; a tool that unmaps reads after zipper, such as 'fgumi clip', also leaves \
+             templates unstamped",
+            noun = self.kind.noun(),
+            stamped = String::from_utf8_lossy(&self.stamped),
+            unstamped = String::from_utf8_lossy(&self.unstamped),
+        )
+    }
+}
+
+/// What [`MixedStampingCheck`] has seen of one [`StampedKind`].
+#[derive(Debug, Default)]
+struct StampingSeen {
+    /// The first stamped template's name.
+    stamped: Option<Vec<u8>>,
+    /// The first unstamped template's name.
+    unstamped: Option<Vec<u8>>,
+    /// Whether the mix was reported; the kind is not checked after that.
+    reported: bool,
+    /// Whether the last unstamped primary of this kind was R1 (`Some(true)`) or R2, if it was not
+    /// paired with its mate yet; its name is in `prev_name`, a buffer reused so no record
+    /// allocates.
+    prev_first: Option<bool>,
+    prev_name: Vec<u8>,
+}
+
+/// Finds a template-coordinate stream that mixes stamped and unstamped templates of one
+/// [`StampedKind`], to warn about it. In such a stream the stamped templates and the unstamped
+/// ones sort in different places, so identical templates of the two kinds are not next to each
+/// other: a primary is stamped when [`extract_template_key_inline`] keys it from its `tc`, and
+/// unstamped when it keys it from its own fields.
+///
+/// Feed it every record of the stream in order ([`Self::check`]). Only primaries of half-mapped
+/// templates and of pairs across contigs pay a `tc` lookup. One primary with a stamped form is
+/// enough to count its template stamped. The check is best-effort for unstamped templates: one
+/// counts only when its R1 and R2 primaries are read with no other unstamped primary of its kind
+/// between them (other records may be), so a lone mate (whose other primary is missing, which
+/// zipper never stamps) is not taken for unstamped input. Template-coordinate order keeps the two
+/// primaries of an unstamped template together when the key can read the mate's position, which
+/// needs the `MC` tag on each primary whose mate is mapped (the unmapped read of a half-mapped
+/// template, both reads of a pair across contigs); without it, an unstamped template may go
+/// unseen.
+#[derive(Debug, Default)]
+pub struct MixedStampingCheck {
+    half_mapped: StampingSeen,
+    cross: StampingSeen,
+}
+
+impl MixedStampingCheck {
+    /// Records the stamping of the BAM record `bam`. Returns the mix the first time the stream has
+    /// both a stamped and an unstamped template of `bam`'s kind, and `None` otherwise, so each
+    /// kind is reported at most once.
+    pub fn check(&mut self, bam: &[u8]) -> Option<MixedStamping> {
+        let view = fgumi_raw_bam::RawRecordView::new(bam);
+        let flag = view.flags();
+        let kind = StampedKind::of_primary(flag, view.ref_id(), view.mate_ref_id())?;
+        let seen = match kind {
+            StampedKind::HalfMapped => &mut self.half_mapped,
+            StampedKind::Cross => &mut self.cross,
+        };
+        if seen.reported {
+            return None;
+        }
+        let stamped = keying_tc(
+            fgumi_raw_bam::aux_data_slice(bam),
+            flag,
+            kind == StampedKind::HalfMapped,
+            kind == StampedKind::Cross,
+        )
+        .is_some();
+        let name = view.read_name();
+        let first = flag & fgumi_raw_bam::flags::FIRST_SEGMENT != 0;
+        if stamped {
+            if seen.stamped.is_none() {
+                seen.stamped = Some(name.to_vec());
+            }
+        } else if seen.prev_first == Some(!first) && seen.prev_name == name {
+            // The other primary of the last unstamped one: a whole unstamped template. Names are
+            // unique to a template, so no other record matches; no reset on the records between
+            // is needed, and one would only miss templates whose primaries sort apart.
+            seen.prev_first = None;
+            if seen.unstamped.is_none() {
+                seen.unstamped = Some(name.to_vec());
+            }
+        } else {
+            seen.prev_first = Some(first);
+            seen.prev_name.clear();
+            seen.prev_name.extend_from_slice(name);
+        }
+        let (Some(stamped), Some(unstamped)) = (&seen.stamped, &seen.unstamped) else {
+            return None;
+        };
+        let mixed = MixedStamping { kind, stamped: stamped.clone(), unstamped: unstamped.clone() };
+        seen.reported = true;
+        Some(mixed)
+    }
 }
 
 // ============================================================================
@@ -761,16 +998,20 @@ pub enum KeyTypesSpec {
 /// parsed `--key-types` override.
 ///
 /// Selection only *provisions* the variant; the decode-time verify (fill loop)
-/// still *guarantees* the dropped lanes are constant. The library ordinal lives in
-/// the always-retained `secondary` lane, so it never needs a lane of its own.
+/// still *guarantees* the dropped lanes are constant. Under [`TidLayout::Narrow`]
+/// the library ordinal lives in the always-retained `secondary` lane, so it never
+/// needs a lane of its own.
 /// Under `Auto`, the CB lane is kept when the first record carries a CB tag and
-/// the tertiary (MI) lane when it carries an MI tag.
+/// the tertiary (MI) lane when it carries an MI tag. Under [`TidLayout::Wide`] the
+/// `cb_hash` lane also holds the strands and library, so it is always kept,
+/// whatever `spec` says.
 #[must_use]
 pub fn select_template_variant(
     first_key: Option<&TemplateKey>,
     spec: KeyTypesSpec,
+    layout: TidLayout,
 ) -> TemplateKeyVariant {
-    match spec {
+    let variant = match spec {
         KeyTypesSpec::Full => TemplateKeyVariant { cb: true, tertiary: true },
         KeyTypesSpec::None => TemplateKeyVariant { cb: false, tertiary: false },
         KeyTypesSpec::Explicit { cb, tertiary } => TemplateKeyVariant { cb, tertiary },
@@ -778,6 +1019,10 @@ pub fn select_template_variant(
             None => TemplateKeyVariant { cb: false, tertiary: false },
             Some(k) => TemplateKeyVariant { cb: k.cb_hash != 0, tertiary: k.tertiary != 0 },
         },
+    };
+    match layout {
+        TidLayout::Narrow => variant,
+        TidLayout::Wide => TemplateKeyVariant { cb: true, ..variant },
     }
 }
 
@@ -944,6 +1189,7 @@ mod tests {
                         &ctx.lib_lookup,
                         ctx.cell_tag,
                         &ctx.cb_hasher,
+                        ctx.layout,
                     );
                     assert_eq!(r.key, <$k as TemplateLaneKey>::from_full(&direct));
                     assert_eq!((r.offset, r.len as usize), (off, body.len()));
@@ -958,8 +1204,13 @@ mod tests {
             (true, true) => check!(TemplateKey40),
         }
         for r in &records {
-            let direct =
-                extract_template_key_inline(r, &ctx.lib_lookup, ctx.cell_tag, &ctx.cb_hasher);
+            let direct = extract_template_key_inline(
+                r,
+                &ctx.lib_lookup,
+                ctx.cell_tag,
+                &ctx.cb_hasher,
+                ctx.layout,
+            );
             assert_eq!(ctx.extract_one(r).0, direct, "extract_one is exactly the inline extractor");
         }
     }
@@ -1198,6 +1449,7 @@ mod moved_key_tests {
     use super::*;
     use bstr::BString;
     use fgumi_raw_bam::flags;
+    use fgumi_raw_bam::testutil::make_bam_bytes;
     use noodles::sam::header::record::value::Map;
     use noodles::sam::header::record::value::map::ReadGroup;
     use rstest::rstest;
@@ -1373,7 +1625,7 @@ mod moved_key_tests {
         let lib_lookup = LibraryLookup::from_header(&Header::builder().build());
         let aux = mi.map(|v| [b"MIZ".as_slice(), v.as_bytes(), b"\0"].concat()).unwrap_or_default();
         let bam = build_mapped_bam(0, 100, b"read1", &aux);
-        extract_template_key_inline(&bam, &lib_lookup, None, &test_cb_hasher())
+        extract_template_key_inline(&bam, &lib_lookup, None, &test_cb_hasher(), TidLayout::Narrow)
     }
 
     /// The MI lane orders an absent MI first (as samtools' empty MI string does), then
@@ -1399,7 +1651,8 @@ mod moved_key_tests {
     #[case::mi_zero_a(Some("0/A"), true)]
     #[case::mi_absent(None, false)]
     fn test_auto_keeps_mi_lane_for_any_mi(#[case] mi: Option<&str>, #[case] tertiary: bool) {
-        let variant = select_template_variant(Some(&mi_key(mi)), KeyTypesSpec::Auto);
+        let variant =
+            select_template_variant(Some(&mi_key(mi)), KeyTypesSpec::Auto, TidLayout::Narrow);
         assert_eq!(variant.tertiary, tertiary);
     }
 
@@ -1410,8 +1663,13 @@ mod moved_key_tests {
         let aux = cb_aux(b"ACGTACGT");
         let bam = build_mapped_bam(0, 100, b"read1", &aux);
 
-        let key =
-            extract_template_key_inline(&bam, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
+        let key = extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
         assert_ne!(key.cb_hash, 0, "CB present should produce non-zero cb_hash");
     }
 
@@ -1422,8 +1680,13 @@ mod moved_key_tests {
         // No CB tag in aux data
         let bam = build_mapped_bam(0, 100, b"read1", &[]);
 
-        let key =
-            extract_template_key_inline(&bam, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
+        let key = extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
         assert_eq!(key.cb_hash, 0, "missing CB tag should produce cb_hash=0");
     }
 
@@ -1434,7 +1697,13 @@ mod moved_key_tests {
         let aux = cb_aux(b"ACGTACGT");
         let bam = build_mapped_bam(0, 100, b"read1", &aux);
 
-        let key = extract_template_key_inline(&bam, &lib_lookup, None, &test_cb_hasher());
+        let key = extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            None,
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
         assert_eq!(key.cb_hash, 0, "cell_tag=None should produce cb_hash=0");
     }
 
@@ -1445,13 +1714,23 @@ mod moved_key_tests {
 
         let aux1 = cb_aux(b"ACGTACGT");
         let bam1 = build_mapped_bam(0, 100, b"read1", &aux1);
-        let key1 =
-            extract_template_key_inline(&bam1, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
+        let key1 = extract_template_key_inline(
+            &bam1,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
 
         let aux2 = cb_aux(b"TGCATGCA");
         let bam2 = build_mapped_bam(0, 100, b"read1", &aux2);
-        let key2 =
-            extract_template_key_inline(&bam2, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
+        let key2 = extract_template_key_inline(
+            &bam2,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
 
         assert_ne!(
             key1.cb_hash, key2.cb_hash,
@@ -1466,10 +1745,20 @@ mod moved_key_tests {
         let aux = cb_aux(b"ACGTACGT");
         let bam = build_mapped_bam(0, 100, b"read1", &aux);
 
-        let key1 =
-            extract_template_key_inline(&bam, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
-        let key2 =
-            extract_template_key_inline(&bam, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
+        let key1 = extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
+        let key2 = extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
         assert_eq!(key1.cb_hash, key2.cb_hash, "same input should produce same cb_hash");
     }
 
@@ -1549,13 +1838,25 @@ mod moved_key_tests {
         // coordinate (pos1) is 1000, carried in `tc` 1-based as zipper writes it.
         let tc = tc_aux(&[0, 1001, 0, 0, 1401, 1]);
         let supp = build_secondary_or_supplementary_bam(9000, 1400, sec_supp_flag, b"tmpl", &tc);
-        let supp_key = extract_template_key_inline(&supp, &lib_lookup, None, &test_cb_hasher());
+        let supp_key = extract_template_key_inline(
+            &supp,
+            &lib_lookup,
+            None,
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
 
         // A different template whose true coordinate (pos1) is 1200 — between the
         // read's exact coordinate (1000, from tc) and the mate-only approximation
         // (1400).
         let filler = build_mapped_bam(0, 1200, b"fillr", &[]);
-        let filler_key = extract_template_key_inline(&filler, &lib_lookup, None, &test_cb_hasher());
+        let filler_key = extract_template_key_inline(
+            &filler,
+            &lib_lookup,
+            None,
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
 
         assert!(
             supp_key < filler_key,
@@ -1579,12 +1880,24 @@ mod moved_key_tests {
 
         // Same geometry as the tc test, but no `tc` tag.
         let supp = build_secondary_or_supplementary_bam(9000, 1400, sec_supp_flag, b"tmpl", &[]);
-        let supp_key = extract_template_key_inline(&supp, &lib_lookup, None, &test_cb_hasher());
+        let supp_key = extract_template_key_inline(
+            &supp,
+            &lib_lookup,
+            None,
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
 
         // Fallback keys off the mate coordinate (1400), so it sorts AFTER the
         // pos1=1200 template — the unchanged, pre-tc behavior.
         let filler = build_mapped_bam(0, 1200, b"fillr", &[]);
-        let filler_key = extract_template_key_inline(&filler, &lib_lookup, None, &test_cb_hasher());
+        let filler_key = extract_template_key_inline(
+            &filler,
+            &lib_lookup,
+            None,
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
 
         assert!(
             supp_key > filler_key,
@@ -1618,8 +1931,15 @@ mod moved_key_tests {
 
         let header = Header::builder().build();
         let lib_lookup = LibraryLookup::from_header(&header);
-        let key =
-            |bam: &[u8]| extract_template_key_inline(bam, &lib_lookup, None, &test_cb_hasher());
+        let key = |bam: &[u8]| {
+            extract_template_key_inline(
+                bam,
+                &lib_lookup,
+                None,
+                &test_cb_hasher(),
+                TidLayout::Narrow,
+            )
+        };
 
         // Primaries through the per-record path. R1 (forward, lower) is lane 1;
         // R2 (reverse, upper) is lane 2. Both canonicalize to the same coordinate.
@@ -1672,6 +1992,653 @@ mod moved_key_tests {
         );
     }
 
+    /// The CIGAR string of BAM-encoded `ops`, for an `MC` tag.
+    fn cigar_string(ops: &[u32]) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        for op in ops {
+            write!(out, "{}{}", op >> 4, b"MIDNSHP=X"[(op & 0xf) as usize] as char).unwrap();
+        }
+        out
+    }
+
+    /// Whether the unmapped record of [`half_mapped_pair`] carries its mate's `MC`.
+    #[derive(Clone, Copy, Debug)]
+    enum Mc {
+        With,
+        Without,
+    }
+
+    /// A half-mapped pair on `chr0`: a mapped R1 at 0-based `pos0` and an unmapped R2 placed at
+    /// R1's position. The unmapped record carries `MC` with [`Mc::With`], and both carry `tc` when
+    /// given.
+    fn half_mapped_pair(
+        pos0: i32,
+        cigar: &[u32],
+        reverse: bool,
+        mc: Mc,
+        tc: Option<[i32; 6]>,
+    ) -> [Vec<u8>; 2] {
+        let mapped_flags = flags::PAIRED
+            | flags::FIRST_SEGMENT
+            | flags::MATE_UNMAPPED
+            | if reverse { flags::REVERSE } else { 0 };
+        let unmapped_flags = flags::PAIRED
+            | flags::LAST_SEGMENT
+            | flags::UNMAPPED
+            | if reverse { flags::MATE_REVERSE } else { 0 };
+
+        let mut builder = fgumi_raw_bam::SamBuilder::new();
+        builder
+            .read_name(b"tmpl")
+            .ref_id(0)
+            .pos(pos0)
+            .mate_ref_id(0)
+            .mate_pos(pos0)
+            .flags(mapped_flags)
+            .cigar_ops(cigar);
+        if let Some(tc) = tc {
+            builder.add_array_i32(SamTag::TC, &tc);
+        }
+        let mapped = builder.build().as_ref().to_vec();
+
+        builder.clear();
+        builder
+            .read_name(b"tmpl")
+            .ref_id(0)
+            .pos(pos0)
+            .mate_ref_id(0)
+            .mate_pos(pos0)
+            .flags(unmapped_flags);
+        if matches!(mc, Mc::With) {
+            builder.add_string_tag(SamTag::MC, cigar_string(cigar).as_bytes());
+        }
+        if let Some(tc) = tc {
+            builder.add_array_i32(SamTag::TC, &tc);
+        }
+        let unmapped = builder.build().as_ref().to_vec();
+        [mapped, unmapped]
+    }
+
+    fn key_of(bam: &[u8]) -> TemplateKey {
+        let lib_lookup = LibraryLookup::from_header(&Header::builder().build());
+        extract_template_key_inline(bam, &lib_lookup, None, &test_cb_hasher(), TidLayout::Narrow)
+    }
+
+    /// A half-mapped pair stamped with the "first" `tc` form keys both records at the mapped read's
+    /// unclipped 5' position, ahead of every full pair there, with the unmapped record upper.
+    #[rstest]
+    #[case::forward(&[10 << 4], false, Mc::With, 501)]
+    #[case::soft_clipped(&[3 << 4 | 4, 7 << 4], false, Mc::With, 498)]
+    #[case::reverse(&[10 << 4], true, Mc::With, 510)]
+    #[case::no_mc_on_unmapped(&[3 << 4 | 4, 7 << 4], false, Mc::Without, 498)]
+    fn stamped_half_mapped_pair_sorts_first_and_together(
+        #[case] cigar: &[u32],
+        #[case] reverse: bool,
+        #[case] mc: Mc,
+        #[case] pos1: i32,
+    ) {
+        let tc = [0, pos1, i32::from(reverse), -1, 0, 0];
+        let [mapped, unmapped] = half_mapped_pair(500, cigar, reverse, mc, Some(tc));
+        let (m, u) = (key_of(&mapped), key_of(&unmapped));
+        assert_eq!((m.primary, m.secondary), (u.primary, u.secondary));
+        assert!(m < u, "the mapped record sorts ahead of its unmapped mate");
+
+        let first = |is_upper| {
+            TemplateKey::with_form(
+                TemplateKeyForm::First,
+                TidLayout::Narrow,
+                0,
+                pos1 - 1,
+                reverse,
+                -1,
+                0,
+                false,
+                0,
+                0,
+                (0, true),
+                tmpl_hash(),
+                is_upper,
+            )
+        };
+        assert_eq!(m, first(false));
+        assert_eq!(u, first(true));
+
+        // Ahead of every full pair on the contig, even one at the same position and strand.
+        let pair = TemplateKey::new(
+            TidLayout::Narrow,
+            0,
+            pos1 - 1,
+            reverse,
+            0,
+            900,
+            true,
+            0,
+            0,
+            (0, true),
+            0,
+            false,
+        );
+        assert!(u < pair);
+    }
+
+    /// A record keyed from its own fields (no `tc`) with a raw -1 tid keys on contig 0's lane,
+    /// exactly as it did before the template-key tid lanes shifted to make room for the `tc`
+    /// "first" sentinel. The expected keys are spelled with contig 0 where the record has -1;
+    /// `is_upper` still follows the raw comparison.
+    #[rstest]
+    #[case::unmapped_mate_ref_minus_one(
+        flags::PAIRED | flags::LAST_SEGMENT | flags::UNMAPPED, 0, 100, -1, 100,
+        TemplateKey::new(
+            TidLayout::Narrow, 0, 100, false, i32::MAX, i32::MAX, false, 0, 0, (0, true),
+            tmpl_hash(), true,
+        ),
+    )]
+    #[case::mapped_paired_mate_ref_minus_one(
+        flags::PAIRED | flags::FIRST_SEGMENT, 0, 100, -1, 200,
+        TemplateKey::new(
+            TidLayout::Narrow, 0, 200, false, 0, 100, false, 0, 0, (0, true), tmpl_hash(), true,
+        ),
+    )]
+    #[case::mapped_unpaired_ref_minus_one(
+        0, -1, 100, -1, 0,
+        TemplateKey::new(
+            TidLayout::Narrow, 0, 100, false, i32::MAX, i32::MAX, false, 0, 0, (0, true),
+            tmpl_hash(), false,
+        ),
+    )]
+    fn own_field_minus_one_tid_keys_on_contig_zero_lane(
+        #[case] flag: u16,
+        #[case] tid: i32,
+        #[case] pos: i32,
+        #[case] mate_tid: i32,
+        #[case] mate_pos: i32,
+        #[case] expected: TemplateKey,
+    ) {
+        let bam = make_bam_bytes(tid, pos, flag, b"tmpl", &[10 << 4], 10, mate_tid, mate_pos, &[]);
+        assert_eq!(key_of(&bam), expected);
+    }
+
+    /// The "first" `tc` form (`tid2 = -1`) is the one place -1 keeps its own lane: below contig 0's
+    /// full pairs.
+    #[test]
+    fn first_form_tc_still_sorts_below_contig_zero_pair() {
+        let [mapped, _] =
+            half_mapped_pair(500, &[10 << 4], false, Mc::Without, Some([0, 501, 0, -1, 0, 0]));
+        let pair = TemplateKey::new(
+            TidLayout::Narrow,
+            0,
+            500,
+            false,
+            0,
+            900,
+            false,
+            0,
+            0,
+            (0, true),
+            0,
+            false,
+        );
+        assert!(key_of(&mapped) < pair);
+    }
+
+    /// The name hash a key carries for the record named `tmpl`.
+    fn tmpl_hash() -> u64 {
+        LibraryLookup::from_header(&Header::builder().build()).hash_name(b"tmpl")
+    }
+
+    /// A secondary or supplementary record stamped with the "first" form keys at
+    /// `tid2 = -1, pos2 = 0`, not the `i32::MAX` second slot of the older one-primary form.
+    #[rstest]
+    #[case::secondary(flags::SECONDARY)]
+    #[case::supplementary(flags::SUPPLEMENTARY)]
+    fn secondary_supplementary_with_first_form_tc_keys_first(#[case] sec_supp_flag: u16) {
+        let tc = tc_aux(&[0, 501, 0, -1, 0, 0]);
+        let bam = build_secondary_or_supplementary_bam(9000, 9000, sec_supp_flag, b"tmpl", &tc);
+        assert_eq!(
+            key_of(&bam),
+            TemplateKey::with_form(
+                TemplateKeyForm::First,
+                TidLayout::Narrow,
+                0,
+                500,
+                false,
+                -1,
+                0,
+                false,
+                0,
+                0,
+                (0, true),
+                tmpl_hash(),
+                false
+            )
+        );
+    }
+
+    /// Without `tc`, a half-mapped pair keys exactly as it always has: the mapped read with an
+    /// unknown second slot, the unmapped read at its mate's position.
+    #[rstest]
+    #[case::forward(&[10 << 4], false, 500)]
+    #[case::soft_clipped(&[3 << 4 | 4, 7 << 4], false, 497)]
+    #[case::reverse(&[10 << 4], true, 509)]
+    fn unstamped_half_mapped_pair_keys_as_today(
+        #[case] cigar: &[u32],
+        #[case] reverse: bool,
+        #[case] unclipped: i32,
+    ) {
+        let [mapped, unmapped] = half_mapped_pair(500, cigar, reverse, Mc::With, None);
+        let name = tmpl_hash();
+        let (no_tid, no_pos) = (
+            fgumi_raw_bam::TemplateCoordinateTag::UNKNOWN_REF,
+            fgumi_raw_bam::TemplateCoordinateTag::UNKNOWN_POS,
+        );
+        assert_eq!(
+            key_of(&mapped),
+            TemplateKey::new(
+                TidLayout::Narrow,
+                0,
+                unclipped,
+                reverse,
+                no_tid,
+                no_pos,
+                false,
+                0,
+                0,
+                (0, true),
+                name,
+                false
+            )
+        );
+        assert_eq!(
+            key_of(&unmapped),
+            TemplateKey::new(
+                TidLayout::Narrow,
+                0,
+                unclipped,
+                reverse,
+                no_tid,
+                no_pos,
+                false,
+                0,
+                0,
+                (0, true),
+                name,
+                true
+            )
+        );
+    }
+
+    /// A half-mapped primary keys from a "first" or "carried" `tc`. Other tags (the
+    /// `i32::MAX` one-primary form, or a two-primary tag), whether or not it agrees with the
+    /// record's own fields, is ignored: the pair keys exactly as the same records without `tc`.
+    #[rstest]
+    #[case::max_form_forward(&[10 << 4], false, [0, 501, 0, i32::MAX, i32::MAX, 0])]
+    #[case::max_form_soft_clipped(&[3 << 4 | 4, 7 << 4], false, [0, 498, 0, i32::MAX, i32::MAX, 0])]
+    #[case::max_form_reverse(&[10 << 4], true, [0, 510, 1, i32::MAX, i32::MAX, 0])]
+    #[case::max_form_elsewhere(&[10 << 4], false, [0, 9001, 0, i32::MAX, i32::MAX, 0])]
+    #[case::two_primary(&[10 << 4], false, [0, 501, 0, 0, 801, 1])]
+    #[case::two_primary_equal_slots(&[10 << 4], false, [0, 501, 0, 0, 501, 0])]
+    #[case::first_form_reversed_slots(&[10 << 4], false, [-1, 0, 0, 0, 501, 0])]
+    fn half_mapped_with_other_tc_keys_as_without_tc(
+        #[case] cigar: &[u32],
+        #[case] reverse: bool,
+        #[case] tc: [i32; 6],
+    ) {
+        let [m_tc, u_tc] = half_mapped_pair(500, cigar, reverse, Mc::With, Some(tc));
+        let [m_plain, u_plain] = half_mapped_pair(500, cigar, reverse, Mc::With, None);
+        assert_eq!(key_of(&m_tc), key_of(&m_plain));
+        assert_eq!(key_of(&u_tc), key_of(&u_plain));
+    }
+
+    /// One end of a template for [`form_record`]: `(tid, 0-based position)`; every read is a
+    /// forward `10M`, so its unclipped 5' end is its position.
+    type At = (i32, i32);
+
+    /// A mapped record named `name` with flags `flag` at `me`, its mate at `mate` (unmapped when
+    /// the flags say so), with `MC` when the mate is mapped and `tc` when given.
+    fn form_record(name: &str, flag: u16, me: At, mate: At, tc: Option<[i32; 6]>) -> Vec<u8> {
+        let mut builder = fgumi_raw_bam::SamBuilder::new();
+        builder
+            .read_name(name.as_bytes())
+            .ref_id(me.0)
+            .pos(me.1)
+            .mate_ref_id(mate.0)
+            .mate_pos(mate.1)
+            .flags(flag);
+        if flag & flags::UNMAPPED == 0 {
+            builder.cigar_ops(&[10 << 4]);
+        }
+        if flag & flags::PAIRED != 0 && flag & flags::MATE_UNMAPPED == 0 {
+            builder.add_string_tag(SamTag::MC, b"10M");
+        }
+        if let Some(tc) = tc {
+            builder.add_array_i32(SamTag::TC, &tc);
+        }
+        builder.build().as_ref().to_vec()
+    }
+
+    /// Both primaries of a pair named `name` with R1 at `r1` and R2 at `r2`, each carrying `tc`.
+    fn pair_records(name: &str, r1: At, r2: At, tc: Option<[i32; 6]>) -> [Vec<u8>; 2] {
+        [
+            form_record(name, flags::PAIRED | flags::FIRST_SEGMENT, r1, r2, tc),
+            form_record(name, flags::PAIRED | flags::LAST_SEGMENT, r2, r1, tc),
+        ]
+    }
+
+    /// The `tc` values of a pair with ends `a` and `b`, 1-based as zipper writes them.
+    fn tc_of(a: At, b: At) -> fgumi_raw_bam::TemplateCoordinateTag {
+        fgumi_raw_bam::TemplateCoordinateTag::from_primaries(
+            (a.0, a.1 + 1, false),
+            (b.0, b.1 + 1, false),
+        )
+    }
+
+    /// Complete records in template-coordinate order, with byte identity as a tie breaker.
+    fn sorted_records(records: &[Vec<u8>], layout: TidLayout) -> Vec<Vec<u8>> {
+        let lib_lookup = LibraryLookup::from_header(&Header::builder().build());
+        let mut keyed: Vec<_> = records
+            .iter()
+            .map(|r| {
+                (
+                    extract_template_key_inline(r, &lib_lookup, None, &test_cb_hasher(), layout),
+                    r.clone(),
+                )
+            })
+            .collect();
+        keyed.sort();
+        keyed.into_iter().map(|(_, record)| record).collect()
+    }
+
+    /// The records of one template per block of contig `c`, each named `c{c}_{block}`: a
+    /// half-mapped template in the "first" form at 500; a cross-first pair from `c` at 600 to
+    /// contig 5; a same-contig pair at 200 and 300; a carried molecule from contig 1 at 700 to `c`
+    /// at 800; and an unpaired read at 50. Their positions alone would order them otherwise.
+    fn contig_blocks(c: i32) -> Vec<Vec<u8>> {
+        use fgumi_raw_bam::TemplateCoordinateTag as Tc;
+        let first = Tc::one_primary_first((c, 501, false)).to_values();
+        let mapped = flags::PAIRED | flags::FIRST_SEGMENT | flags::MATE_UNMAPPED;
+        let unmapped = flags::PAIRED | flags::LAST_SEGMENT | flags::UNMAPPED;
+        let cross = Tc::cross_first((c, 601, false), (5, 101, false)).to_values();
+        let carried = tc_of((1, 700), (c, 800)).to_carried_values();
+        let mut out = vec![
+            form_record(&format!("c{c}_first"), mapped, (c, 500), (c, 500), Some(first)),
+            form_record(&format!("c{c}_first"), unmapped, (c, 500), (c, 500), Some(first)),
+        ];
+        out.extend(pair_records(&format!("c{c}_cross"), (c, 600), (5, 100), Some(cross)));
+        out.extend(pair_records(&format!("c{c}_pair"), (c, 200), (c, 300), None));
+        out.extend(pair_records(&format!("c{c}_carried"), (1, 700), (c, 800), Some(carried)));
+        out.push(form_record(&format!("c{c}_tail"), 0, (c, 50), (-1, -1), None));
+        out
+    }
+
+    /// On every contig, stamped templates sort in the five blocks: "first", cross-first from the
+    /// contig, same-contig pairs, carried to the contig, then the one-primary tail. A pair's far
+    /// record sorts with it on its lower contig, and a carried molecule's lower record with it on
+    /// its far contig.
+    #[rstest]
+    #[case::stamped(contig_blocks as fn(i32) -> Vec<Vec<u8>>)]
+    fn contig_blocks_sort_in_order(
+        #[case] blocks: fn(i32) -> Vec<Vec<u8>>,
+        #[values(TidLayout::Narrow, TidLayout::Wide)] layout: TidLayout,
+    ) {
+        let mut records: Vec<Vec<u8>> = [4, 2, 3].into_iter().flat_map(blocks).collect();
+        records.reverse();
+        let expected: Vec<String> = [2, 3, 4]
+            .into_iter()
+            .flat_map(|c| {
+                ["first", "first", "cross", "cross", "pair", "pair", "carried", "carried", "tail"]
+                    .map(|block| format!("c{c}_{block}"))
+            })
+            .collect();
+        let sorted = sorted_records(&records, layout);
+        let expected_records: Vec<_> = [2, 3, 4].into_iter().flat_map(blocks).collect();
+        assert_eq!(sorted, expected_records);
+        let names: Vec<_> = sorted
+            .iter()
+            .map(|r| {
+                String::from_utf8(fgumi_raw_bam::RawRecordView::new(r).read_name().to_vec())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(names, expected);
+    }
+
+    /// Within the cross-first block, pairs keep their natural template-coordinate order: by far
+    /// tid, then lower position. The whole block sorts ahead of the contig's pairs, even one at a
+    /// lower position.
+    #[rstest]
+    fn cross_first_block_keeps_natural_order(
+        #[values(TidLayout::Narrow, TidLayout::Wide)] layout: TidLayout,
+    ) {
+        use fgumi_raw_bam::TemplateCoordinateTag as Tc;
+        let cross = |name: &str, far: i32, pos: i32| {
+            let tc = Tc::cross_first((3, pos + 1, false), (far, 1_001, false)).to_values();
+            pair_records(name, (3, pos), (far, 1_000), Some(tc))
+        };
+        let records: Vec<Vec<u8>> = [
+            pair_records("pair_at20", (3, 20), (3, 30), None),
+            cross("to5_at100", 5, 100),
+            cross("to4_at200", 4, 200),
+            cross("to4_at50", 4, 50),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let sorted = sorted_records(&records, layout);
+        let expected_records: Vec<_> = [
+            cross("to4_at50", 4, 50),
+            cross("to4_at200", 4, 200),
+            cross("to5_at100", 5, 100),
+            pair_records("pair_at20", (3, 20), (3, 30), None),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        assert_eq!(sorted, expected_records);
+        let names: Vec<_> = sorted
+            .iter()
+            .map(|r| {
+                String::from_utf8(fgumi_raw_bam::RawRecordView::new(r).read_name().to_vec())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "to4_at50",
+                "to4_at50",
+                "to4_at200",
+                "to4_at200",
+                "to5_at100",
+                "to5_at100",
+                "pair_at20",
+                "pair_at20"
+            ]
+        );
+    }
+
+    /// A cross-contig primary keys from `tc` only in the cross-first or carried form; with no `tc`,
+    /// or any other form, it keys from its own fields as a plain pair.
+    #[rstest]
+    #[case::no_tc(None)]
+    #[case::two_primary(Some(tc_of((3, 600), (5, 100)).to_values()))]
+    #[case::one_primary(
+        Some(fgumi_raw_bam::TemplateCoordinateTag::one_primary((3, 601, false)).to_values()),
+    )]
+    fn cross_contig_primary_without_a_form_keys_as_a_plain_pair(#[case] tc: Option<[i32; 6]>) {
+        let [r1, r2] = pair_records("tmpl", (3, 600), (5, 100), tc);
+        let plain = |is_upper| {
+            TemplateKey::new(
+                TidLayout::Narrow,
+                3,
+                600,
+                false,
+                5,
+                100,
+                false,
+                0,
+                0,
+                (0, true),
+                tmpl_hash(),
+                is_upper,
+            )
+        };
+        assert_eq!((key_of(&r1), key_of(&r2)), (plain(false), plain(true)));
+    }
+
+    #[rstest]
+    #[case::mapped_mate(flags::PAIRED | flags::FIRST_SEGMENT | flags::MATE_UNMAPPED, false)]
+    #[case::unmapped_mate(flags::PAIRED | flags::LAST_SEGMENT | flags::UNMAPPED, true)]
+    fn carried_half_mapped_primary_keys_on_far_contig(
+        #[case] flag: u16,
+        #[case] upper: bool,
+        #[values(TidLayout::Narrow, TidLayout::Wide)] layout: TidLayout,
+    ) {
+        let record = form_record("tmpl", flag, (3, 800), (3, 800), Some([1, 701, 0, 3, 801, 10]));
+        let lookup = LibraryLookup::from_header(&Header::builder().build());
+        let key = extract_template_key_inline(&record, &lookup, None, &test_cb_hasher(), layout);
+        let expected = TemplateKey::with_form(
+            TemplateKeyForm::Carried,
+            layout,
+            1,
+            700,
+            false,
+            3,
+            800,
+            false,
+            0,
+            0,
+            (0, true),
+            tmpl_hash(),
+            upper,
+        );
+        assert_eq!(key, expected);
+        let pair = TemplateKey::new(
+            layout,
+            3,
+            900,
+            false,
+            3,
+            950,
+            false,
+            0,
+            0,
+            (0, true),
+            tmpl_hash(),
+            false,
+        );
+        let tail = TemplateKey::new(
+            layout,
+            3,
+            10,
+            false,
+            i32::MAX,
+            i32::MAX,
+            false,
+            0,
+            0,
+            (0, true),
+            tmpl_hash(),
+            false,
+        );
+        assert!(pair < key && key < tail);
+    }
+
+    #[rstest]
+    #[case::cross_first([3, -50, 0, 5, 900_000, 4], TemplateKeyForm::CrossFirst)]
+    #[case::cross_reversed_joined([5, 900_000, 0, 3, -50, 6], TemplateKeyForm::CrossFirst)]
+    #[case::carried_joined([3, -50, 0, 5, 900_000, 10], TemplateKeyForm::Carried)]
+    #[case::carried_reversed([5, 900_000, 0, 3, -50, 8], TemplateKeyForm::Carried)]
+    fn marked_tc_keeps_unclipped_positions(
+        #[case] tc: [i32; 6],
+        #[case] form: TemplateKeyForm,
+        #[values(TidLayout::Narrow, TidLayout::Wide)] layout: TidLayout,
+    ) {
+        let record =
+            form_record("tmpl", flags::PAIRED | flags::FIRST_SEGMENT, (3, 600), (5, 100), Some(tc));
+        let lookup = LibraryLookup::from_header(&Header::builder().build());
+        let key = extract_template_key_inline(&record, &lookup, None, &test_cb_hasher(), layout);
+        let expected = TemplateKey::with_form(
+            form,
+            layout,
+            3,
+            -51,
+            false,
+            5,
+            899_999,
+            false,
+            0,
+            0,
+            (0, true),
+            tmpl_hash(),
+            false,
+        );
+        assert_eq!(key, expected);
+    }
+
+    #[rstest]
+    #[case::equal_references([3, 601, 0, 3, 101, 4])]
+    #[case::negative_lower([-2, 601, 0, 5, 101, 4])]
+    #[case::negative_far([3, 601, 0, -2, 101, 8])]
+    #[case::unknown_lower([i32::MAX, 601, 0, 5, 101, 8])]
+    #[case::unsupported_bits([3, 601, 0, 5, 101, 16])]
+    fn invalid_marked_tc_keys_from_record_fields(
+        #[case] tc: [i32; 6],
+        #[values(TidLayout::Narrow, TidLayout::Wide)] layout: TidLayout,
+        #[values(0, flags::SECONDARY, flags::SUPPLEMENTARY)] kind: u16,
+    ) {
+        let flags = flags::PAIRED | flags::FIRST_SEGMENT | kind;
+        let record = form_record("tmpl", flags, (3, 600), (5, 100), Some(tc));
+        let plain = form_record("tmpl", flags, (3, 600), (5, 100), None);
+        let lookup = LibraryLookup::from_header(&Header::builder().build());
+        let key =
+            |r: &[u8]| extract_template_key_inline(r, &lookup, None, &test_cb_hasher(), layout);
+        assert_eq!(key(&record), key(&plain));
+    }
+
+    /// A secondary or supplementary record keys at its template's block, exactly as its lower
+    /// primary does.
+    #[rstest]
+    fn secondary_supplementary_key_with_their_form(
+        #[values(flags::SECONDARY, flags::SUPPLEMENTARY)] sec_supp_flag: u16,
+        #[values(TemplateKeyForm::CrossFirst, TemplateKeyForm::Carried)] form: TemplateKeyForm,
+        #[values(TidLayout::Narrow, TidLayout::Wide)] layout: TidLayout,
+    ) {
+        let (lower, far) = if form == TemplateKeyForm::Carried { (1, 3) } else { (3, 5) };
+        let tc = if form == TemplateKeyForm::Carried {
+            tc_of((lower, 700), (far, 800)).to_carried_values()
+        } else {
+            fgumi_raw_bam::TemplateCoordinateTag::cross_first(
+                (lower, 701, false),
+                (far, 801, false),
+            )
+            .to_values()
+        };
+        let [r1, _] = pair_records("tmpl", (lower, 700), (far, 800), Some(tc));
+        let flag = flags::PAIRED | flags::FIRST_SEGMENT | sec_supp_flag;
+        let other = form_record("tmpl", flag, (7, 9_000), (7, 9_000), Some(tc));
+        let expected = TemplateKey::with_form(
+            form,
+            layout,
+            lower,
+            700,
+            false,
+            far,
+            800,
+            false,
+            0,
+            0,
+            (0, true),
+            tmpl_hash(),
+            false,
+        );
+        let key = |bam: &[u8]| {
+            let lib_lookup = LibraryLookup::from_header(&Header::builder().build());
+            extract_template_key_inline(bam, &lib_lookup, None, &test_cb_hasher(), layout)
+        };
+        assert_eq!((key(&other), key(&r1)), (expected, expected));
+    }
+
     #[test]
     fn test_extract_template_key_unmapped_with_cb() {
         let header = Header::builder().build();
@@ -1690,8 +2657,13 @@ mod moved_key_tests {
         bam.extend_from_slice(b"read1\0");
         bam.extend_from_slice(&aux);
 
-        let key =
-            extract_template_key_inline(&bam, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
+        let key = extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
         assert_ne!(key.cb_hash, 0, "unmapped read with CB should have non-zero cb_hash");
         assert_eq!(key.primary, u64::MAX, "unmapped both-mates should have MAX primary");
     }
@@ -1724,8 +2696,34 @@ mod moved_key_tests {
     /// change of library is never a dropped-lane violation.
     #[test]
     fn verify_ignores_library_change() {
-        let first = TemplateKey::new(0, 100, false, 0, 200, false, 0, 1, (0, true), 0, false);
-        let cur = TemplateKey::new(0, 100, false, 0, 200, false, 0, 2, (0, true), 0, false);
+        let first = TemplateKey::new(
+            TidLayout::Narrow,
+            0,
+            100,
+            false,
+            0,
+            200,
+            false,
+            0,
+            1,
+            (0, true),
+            0,
+            false,
+        );
+        let cur = TemplateKey::new(
+            TidLayout::Narrow,
+            0,
+            100,
+            false,
+            0,
+            200,
+            false,
+            0,
+            2,
+            (0, true),
+            0,
+            false,
+        );
         assert_ne!(first.secondary, cur.secondary, "library must be carried by secondary");
         assert_eq!(verify_dropped_lanes(&first, &cur, LITE), None);
     }
@@ -1768,7 +2766,9 @@ mod moved_key_tests {
     )]
     #[case::auto_full_when_cb_and_mi(Some(key(7, 9)), KeyTypesSpec::Auto, true, true)]
     #[case::auto_lite_for_any_library(
-        Some(TemplateKey::new(0, 100, false, 0, 200, false, 0, 5, (0, true), 0, false)),
+        Some(TemplateKey::new(
+            TidLayout::Narrow, 0, 100, false, 0, 200, false, 0, 5, (0, true), 0, false
+        )),
         KeyTypesSpec::Auto,
         false,
         false
@@ -1788,9 +2788,51 @@ mod moved_key_tests {
         #[case] cb: bool,
         #[case] tertiary: bool,
     ) {
-        let v = select_template_variant(first_key.as_ref(), spec);
+        let v = select_template_variant(first_key.as_ref(), spec, TidLayout::Narrow);
         assert_eq!(v, TemplateKeyVariant { cb, tertiary });
         assert_eq!(v.lanes(), 3 + usize::from(cb) + usize::from(tertiary));
+    }
+
+    /// Under the wide layout the `cb_hash` lane carries the strands and library, so every
+    /// spec keeps it; the tertiary lane is chosen as under the narrow layout.
+    #[rstest]
+    #[case::auto_no_cb_no_mi(Some(key(0, 0)), KeyTypesSpec::Auto, false)]
+    #[case::auto_mi(Some(key(0, 0xABCD)), KeyTypesSpec::Auto, true)]
+    #[case::none(Some(key(99, 99)), KeyTypesSpec::None, false)]
+    #[case::explicit_without_cb(None, KeyTypesSpec::Explicit { cb: false, tertiary: true }, true)]
+    #[case::full(None, KeyTypesSpec::Full, true)]
+    #[case::empty_input(None, KeyTypesSpec::Auto, false)]
+    fn wide_layout_keeps_the_cb_lane(
+        #[case] first_key: Option<TemplateKey>,
+        #[case] spec: KeyTypesSpec,
+        #[case] tertiary: bool,
+    ) {
+        let v = select_template_variant(first_key.as_ref(), spec, TidLayout::Wide);
+        assert_eq!(v, TemplateKeyVariant { cb: true, tertiary });
+    }
+
+    /// The seed takes its layout from the header's reference count, and a wide seed's known
+    /// variant keeps the `cb_hash` lane even under `--key-types none`.
+    #[rstest]
+    #[case::at_narrow_max(TidLayout::NARROW_MAX_REFS, TidLayout::Narrow, false)]
+    #[case::one_past_narrow_max(TidLayout::NARROW_MAX_REFS + 1, TidLayout::Wide, true)]
+    fn seed_layout_follows_the_reference_count(
+        #[case] n_refs: usize,
+        #[case] layout: TidLayout,
+        #[case] cb: bool,
+    ) {
+        use noodles::sam::header::record::value::Map;
+        use noodles::sam::header::record::value::map::ReferenceSequence;
+        let mut builder = Header::builder();
+        for i in 0..n_refs {
+            builder = builder.add_reference_sequence(
+                format!("c{i}"),
+                Map::<ReferenceSequence>::new(std::num::NonZeroUsize::new(100).expect("nonzero")),
+            );
+        }
+        let seed = TemplateKeySeed::from_header(&builder.build(), None, KeyTypesSpec::None);
+        assert_eq!(seed.layout(), layout);
+        assert_eq!(seed.known_variant(), Some(TemplateKeyVariant { cb, tertiary: false }));
     }
 
     /// `ref_width` is the bytes one accumulated template ref occupies for the
@@ -1807,5 +2849,282 @@ mod moved_key_tests {
         #[case] size: usize,
     ) {
         assert_eq!(TemplateKeyVariant { cb, tertiary }.ref_width(), size);
+    }
+}
+
+#[cfg(test)]
+mod mixed_stamping_tests {
+    use super::*;
+    use fgumi_raw_bam::{SamTag, TemplateCoordinateTag as Tc, flags};
+    use rstest::rstest;
+
+    /// A template for [`stream`].
+    #[derive(Debug, Clone, Copy)]
+    enum Shape {
+        /// A half-mapped template stamped with the "first" `tc`.
+        HalfStamped,
+        /// A half-mapped template whose R1 has the "first" `tc` and whose R2 has none.
+        HalfStampedR1Only,
+        /// A half-mapped template without `tc`.
+        HalfPlain,
+        /// The mapped R1 of a half-mapped template without `tc` whose unmapped R2 is missing.
+        HalfLoneMate,
+        /// A half-mapped template with a stale two-primary `tc`, which the key ignores.
+        HalfOtherTc,
+        /// A pair across contigs stamped with the "cross-first" `tc`.
+        CrossStamped,
+        /// A pair across contigs stamped with the "carried" `tc`.
+        CrossCarried,
+        /// A pair across contigs without `tc`.
+        CrossPlain,
+        /// A pair across contigs without `tc`, with R1's supplementary between its primaries.
+        CrossPlainWithSupplementary,
+        /// The R1 of a pair across contigs without `tc` whose R2 is missing.
+        CrossLoneMate,
+        /// The R2 of a pair across contigs without `tc` whose R1 is missing.
+        CrossLoneMateR2,
+        /// [`Shape::CrossLoneMate`] twice, as when two inputs hold the same lone mate.
+        CrossLoneMateTwice,
+        /// A template of the kind without `tc` whose R1 and R2 have the whole template of the
+        /// shape between them, named with a suffix `x`, as when its primaries are keyed apart.
+        PlainAround(StampedKind, &'static Shape),
+        /// A pair on one contig without `tc`.
+        SameContig,
+    }
+
+    /// One record of template `name`: R1 (or R2 with `r2`) of a pair whose R1 maps at 0:500 and
+    /// whose R2 maps on `r2_tid` (`None`: unmapped), with `extra` flags and `tc` if given.
+    fn record(
+        name: &[u8],
+        r2: bool,
+        r2_tid: Option<i32>,
+        extra: u16,
+        tc: Option<[i32; 6]>,
+    ) -> Vec<u8> {
+        let segment = if r2 { flags::LAST_SEGMENT } else { flags::FIRST_SEGMENT };
+        let (own, mate, unmapped) = match (r2_tid, r2) {
+            (Some(tid), false) => (0, tid, 0),
+            (Some(tid), true) => (tid, 0, 0),
+            (None, false) => (0, 0, flags::MATE_UNMAPPED),
+            (None, true) => (0, 0, flags::UNMAPPED),
+        };
+        let mut b = fgumi_raw_bam::SamBuilder::new();
+        b.read_name(name)
+            .flags(flags::PAIRED | segment | unmapped | extra)
+            .ref_id(own)
+            .pos(499)
+            .mate_ref_id(mate)
+            .mate_pos(499)
+            .sequence(&[b'A'; 10])
+            .qualities(&[30; 10]);
+        if unmapped != flags::UNMAPPED {
+            b.cigar_ops(&[10 << 4]);
+        }
+        if let Some(tc) = tc {
+            b.add_array_i32(SamTag::TC, &tc);
+        }
+        b.build().as_ref().to_vec()
+    }
+
+    /// The records of the templates `shapes`, named `t0`, `t1`, ... in order.
+    fn stream(shapes: &[Shape]) -> Vec<Vec<u8>> {
+        let mut records = Vec::new();
+        for (i, &shape) in shapes.iter().enumerate() {
+            template(format!("t{i}").as_bytes(), shape, &mut records);
+        }
+        records
+    }
+
+    /// Appends the records of the template `name` of `shape` to `records`.
+    fn template(name: &[u8], shape: Shape, records: &mut Vec<Vec<u8>>) {
+        let first = Tc::one_primary_first((0, 500, false)).to_values();
+        let other = Tc::from_primaries((0, 500, false), (0, 900, true)).to_values();
+        let cross = Tc::cross_first((0, 500, false), (1, 500, false)).to_values();
+        let carried = Tc::from_primaries((0, 500, false), (1, 500, false)).to_carried_values();
+        let pair = |r2_tid: Option<i32>, tc: Option<[i32; 6]>| {
+            [record(name, false, r2_tid, 0, tc), record(name, true, r2_tid, 0, tc)]
+        };
+        match shape {
+            Shape::HalfStamped => records.extend(pair(None, Some(first))),
+            Shape::HalfStampedR1Only => records.extend([
+                record(name, false, None, 0, Some(first)),
+                record(name, true, None, 0, None),
+            ]),
+            Shape::HalfPlain => records.extend(pair(None, None)),
+            Shape::HalfLoneMate => records.push(record(name, false, None, 0, None)),
+            Shape::HalfOtherTc => records.extend(pair(None, Some(other))),
+            Shape::CrossStamped => records.extend(pair(Some(1), Some(cross))),
+            Shape::CrossCarried => records.extend(pair(Some(1), Some(carried))),
+            Shape::CrossPlain => records.extend(pair(Some(1), None)),
+            Shape::CrossPlainWithSupplementary => {
+                let [r1, r2] = pair(Some(1), None);
+                let supplementary = record(name, false, Some(1), flags::SUPPLEMENTARY, None);
+                records.extend([r1, supplementary, r2]);
+            }
+            Shape::CrossLoneMate => records.push(record(name, false, Some(1), 0, None)),
+            Shape::CrossLoneMateR2 => records.push(record(name, true, Some(1), 0, None)),
+            Shape::CrossLoneMateTwice => {
+                let lone = record(name, false, Some(1), 0, None);
+                records.extend([lone.clone(), lone]);
+            }
+            Shape::PlainAround(kind, inner) => {
+                let r2_tid = match kind {
+                    StampedKind::HalfMapped => None,
+                    StampedKind::Cross => Some(1),
+                };
+                records.push(record(name, false, r2_tid, 0, None));
+                template(&[name, b"x"].concat(), *inner, records);
+                records.push(record(name, true, r2_tid, 0, None));
+            }
+            Shape::SameContig => records.extend(pair(Some(0), None)),
+        }
+    }
+
+    /// A stream with both a stamped and an unstamped template of one kind is reported once per
+    /// kind, at the second of them, naming the first of each (stamped first); a stamped form is one
+    /// the key reads (a stale two-primary `tc` on a half-mapped primary is unstamped, one primary
+    /// with a stamped form is enough). Stamped templates of one kind beside unstamped ones of the
+    /// other, lone mates beside stamped pairs (an R1 and an R2 adjacent with different names, or
+    /// one lone mate twice), and same-contig pairs are not reported. An unstamped template is found
+    /// with another template between its primaries: a same-contig pair, a template of the other
+    /// kind (each kind pairs its own primaries), or a stamped template of its kind (a stamped
+    /// primary does not break the pairing); an unstamped lone mate of its kind between them does
+    /// break it, so the template is not found.
+    #[rstest]
+    #[case::all_stamped(&[Shape::HalfStamped, Shape::CrossStamped, Shape::SameContig], &[])]
+    #[case::all_plain(&[Shape::HalfPlain, Shape::CrossPlain, Shape::SameContig], &[])]
+    #[case::half_mixed(&[Shape::HalfStamped, Shape::HalfPlain], &[(StampedKind::HalfMapped, "t0", "t1")])]
+    #[case::half_mixed_plain_first(
+        &[Shape::HalfPlain, Shape::HalfStamped], &[(StampedKind::HalfMapped, "t1", "t0")],
+    )]
+    #[case::half_other_tc_is_plain(
+        &[Shape::HalfStamped, Shape::HalfOtherTc], &[(StampedKind::HalfMapped, "t0", "t1")],
+    )]
+    #[case::half_stamped_r1_only(
+        &[Shape::HalfStampedR1Only, Shape::HalfPlain], &[(StampedKind::HalfMapped, "t0", "t1")],
+    )]
+    #[case::cross_mixed(&[Shape::CrossStamped, Shape::CrossPlain], &[(StampedKind::Cross, "t0", "t1")])]
+    #[case::cross_mixed_plain_first(
+        &[Shape::CrossPlain, Shape::CrossStamped], &[(StampedKind::Cross, "t1", "t0")],
+    )]
+    #[case::carried_is_stamped(
+        &[Shape::CrossCarried, Shape::CrossPlain], &[(StampedKind::Cross, "t0", "t1")],
+    )]
+    #[case::supplementary_between_primaries(
+        &[Shape::CrossStamped, Shape::CrossPlainWithSupplementary],
+        &[(StampedKind::Cross, "t0", "t1")],
+    )]
+    #[case::other_template_between_primaries(
+        &[Shape::CrossStamped, Shape::PlainAround(StampedKind::Cross, &Shape::SameContig)],
+        &[(StampedKind::Cross, "t0", "t1")],
+    )]
+    #[case::cross_primaries_around_half_plain(
+        &[Shape::CrossStamped, Shape::PlainAround(StampedKind::Cross, &Shape::HalfPlain)],
+        &[(StampedKind::Cross, "t0", "t1")],
+    )]
+    #[case::cross_primaries_around_half_stamped(
+        &[Shape::CrossStamped, Shape::PlainAround(StampedKind::Cross, &Shape::HalfStamped)],
+        &[(StampedKind::Cross, "t0", "t1")],
+    )]
+    #[case::half_primaries_around_cross_plain(
+        &[Shape::HalfStamped, Shape::PlainAround(StampedKind::HalfMapped, &Shape::CrossPlain)],
+        &[(StampedKind::HalfMapped, "t0", "t1")],
+    )]
+    #[case::cross_primaries_around_cross_stamped(
+        &[Shape::PlainAround(StampedKind::Cross, &Shape::CrossStamped)],
+        &[(StampedKind::Cross, "t0x", "t0")],
+    )]
+    #[case::half_primaries_around_half_stamped(
+        &[Shape::PlainAround(StampedKind::HalfMapped, &Shape::HalfStamped)],
+        &[(StampedKind::HalfMapped, "t0x", "t0")],
+    )]
+    #[case::cross_primaries_around_cross_lone_mate(
+        &[Shape::CrossStamped, Shape::PlainAround(StampedKind::Cross, &Shape::CrossLoneMate)],
+        &[],
+    )]
+    #[case::half_primaries_around_half_lone_mate(
+        &[Shape::HalfStamped, Shape::PlainAround(StampedKind::HalfMapped, &Shape::HalfLoneMate)],
+        &[],
+    )]
+    #[case::reported_once_per_kind(
+        &[
+            Shape::HalfStamped,
+            Shape::HalfPlain,
+            Shape::HalfPlain,
+            Shape::CrossPlain,
+            Shape::CrossStamped,
+            Shape::CrossPlain,
+        ],
+        &[(StampedKind::HalfMapped, "t0", "t1"), (StampedKind::Cross, "t4", "t3")],
+    )]
+    #[case::kinds_differ(&[Shape::HalfStamped, Shape::CrossPlain], &[])]
+    #[case::lone_cross_mate(&[Shape::CrossStamped, Shape::CrossLoneMate], &[])]
+    #[case::adjacent_lone_mates(
+        &[Shape::CrossStamped, Shape::CrossLoneMate, Shape::CrossLoneMateR2], &[],
+    )]
+    #[case::one_lone_mate_twice(&[Shape::CrossStamped, Shape::CrossLoneMateTwice], &[])]
+    #[case::lone_mates_apart(
+        &[Shape::CrossStamped, Shape::CrossLoneMate, Shape::SameContig, Shape::CrossLoneMate],
+        &[],
+    )]
+    fn mixed_stamping_check(
+        #[case] shapes: &[Shape],
+        #[case] expected: &[(StampedKind, &str, &str)],
+    ) {
+        let mut check = MixedStampingCheck::default();
+        let reported: Vec<_> = stream(shapes).iter().filter_map(|bam| check.check(bam)).collect();
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|&(kind, stamped, unstamped)| MixedStamping {
+                kind,
+                stamped: stamped.as_bytes().to_vec(),
+                unstamped: unstamped.as_bytes().to_vec(),
+            })
+            .collect();
+        assert_eq!(reported, expected);
+    }
+
+    /// The warning names the command, the kind, which read is stamped and which is not, where
+    /// the unstamped templates sort, and the causes and the remedy.
+    #[rstest]
+    #[case::half_mapped(StampedKind::HalfMapped, "merge", "half-mapped templates")]
+    #[case::cross(StampedKind::Cross, "merge", "pairs across contigs")]
+    fn mixed_stamping_warning(
+        #[case] kind: StampedKind,
+        #[case] command: &str,
+        #[case] noun: &str,
+    ) {
+        let mixed = MixedStamping { kind, stamped: b"s".to_vec(), unstamped: b"u".to_vec() };
+        assert_eq!(
+            mixed.warning(command),
+            format!(
+                "fgumi {command}: the input mixes stamped and unstamped {noun}: 's' has a tc form \
+                 that fgumi writes on such templates, 'u' has none. The unstamped ones sort at \
+                 their own positions, apart from stamped copies of the same template. If they come \
+                 from 'fgumi zipper --no-half-mapped-join' or '--skip-tc-tags', an older fgumi or \
+                 another tool, run 'fgumi zipper' without those options before sorting to stamp \
+                 them; a tool that unmaps reads after zipper, such as 'fgumi clip', also leaves \
+                 templates unstamped"
+            )
+        );
+    }
+
+    /// [`StampedKind::of_primary`] names the primaries the key may read a sort-first `tc` on.
+    #[rstest]
+    #[case::half_mapped_mapped(flags::PAIRED | flags::MATE_UNMAPPED, 0, 0, Some(StampedKind::HalfMapped))]
+    #[case::half_mapped_unmapped(flags::PAIRED | flags::UNMAPPED, 0, 0, Some(StampedKind::HalfMapped))]
+    #[case::cross(flags::PAIRED, 0, 1, Some(StampedKind::Cross))]
+    #[case::same_contig(flags::PAIRED, 0, 0, None)]
+    #[case::unmapped_pair(flags::PAIRED | flags::UNMAPPED | flags::MATE_UNMAPPED, -1, -1, None)]
+    #[case::unpaired(0, 0, 1, None)]
+    #[case::supplementary(flags::PAIRED | flags::SUPPLEMENTARY, 0, 1, None)]
+    #[case::secondary(flags::PAIRED | flags::SECONDARY | flags::MATE_UNMAPPED, 0, 0, None)]
+    fn stamped_kind_of_primary(
+        #[case] flag: u16,
+        #[case] tid: i32,
+        #[case] mate_tid: i32,
+        #[case] expected: Option<StampedKind>,
+    ) {
+        assert_eq!(StampedKind::of_primary(flag, tid, mate_tid), expected);
     }
 }

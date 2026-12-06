@@ -48,6 +48,19 @@ Similar to `samtools merge`, but supports template-coordinate order.
 
 Input files must all be sorted in the specified sort order.
 
+A template-coordinate merge warns when its inputs mix stamping: if the merged
+records hold both a half-mapped template that `fgumi zipper` stamped to sort
+first on its contig and one without that stamp, or both a stamped and an
+unstamped pair across contigs, it logs one warning per kind naming a read of
+each (not the input file: a merged record does not say which input it came
+from) and merges every record as usual. The unstamped templates sort at their
+own positions, apart from stamped copies of the same template; the warning says
+how to stamp them. The check is best-effort: it finds an unstamped template when
+no other unstamped primary read of its kind comes between its two primary
+reads, which template-coordinate order gives when each primary read whose mate
+is mapped has the `MC` tag (the unmapped read of a half-mapped template, both
+reads of a pair across contigs). `fgumi sort` does not check.
+
 @RG and @PG records from all inputs are combined. A record that appears with
 identical content in several inputs is written once; records count as identical
 only if the @PG their `PP` (@PG) or `PG` (@RG) names is identical too. When
