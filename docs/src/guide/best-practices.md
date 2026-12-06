@@ -282,6 +282,33 @@ fgumi sort \
   --threads 8
 ```
 
+### Step 1.3a: Joining Half-Mapped Templates
+
+By default `group` gives half-mapped pairs (one read mapped) the molecule of the full pair they
+copy, including molecules whose reads map to two contigs, which it writes on their far contig. The
+closest molecule wins, its whole UMI within `--edits`: with `--strategy paired`, fewest
+mismatches in the UMI segment of the mapped end, then in the whole UMI; with any other strategy,
+fewest in the whole UMI. When two molecules are as close, the pair joins neither (see
+[Matching rule](umi-grouping.md#matching-rule)). Run it on output that `fgumi zipper` stamped (its
+default), then sorted with `fgumi sort --order template-coordinate`. Unstamped input (from
+`fgumi zipper --no-half-mapped-join`, or `fgumi zipper --skip-tc-tags`, which implies it) is not
+joined: `group` groups it as with `--no-half-mapped-join` and warns once, naming the count and the
+fix (re-run `fgumi zipper`, then `fgumi sort --order template-coordinate`). Pass
+`--no-half-mapped-join` to `group` to skip the join and keep the earlier output. The grouping
+metrics gain half-mapped columns, including `half_mapped_joined_cross` for pairs joined to a
+molecule across contigs.
+
+```bash
+fgumi zipper ... | fgumi sort --order template-coordinate ... \
+  | fgumi group ...
+```
+
+`fgumi runall` stamps in its merge; a chain with no stamping merge does not join. Do not use
+`samtools sort` on stamped files or on the result: it ignores `tc`, moves joined pairs to the
+contig end and molecules across contigs back to their lower contig, and makes `group` fail on a
+stamped file. `fgumi sort`, `fgumi merge` and `--verify` keep the order. See
+[Half-Mapped Templates](umi-grouping.md#half-mapped-templates).
+
 ### Step 1.3b: (Optional) Merging Multiple BAMs
 
 When processing multiple lanes or flowcells separately, merge the sorted BAMs before grouping.
