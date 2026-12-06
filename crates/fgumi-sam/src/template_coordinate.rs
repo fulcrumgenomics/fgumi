@@ -31,7 +31,8 @@ pub const TC_TAG: Tag = SamTag::TC.to_noodles_tag();
 ///
 /// Stored as a `B:i` (int32 array) BAM tag with 6 elements:
 /// `[tid1, pos1, neg1, tid2, pos2, neg2]`
-/// where `neg1`/`neg2` are 0 for forward, 1 for reverse strand.
+/// where the strand is bit 0; `neg2` also holds placement markers as defined by
+/// `fgumi_raw_bam::TemplateCoordinateTag`. Decoding drops `JOINED` but retains placement.
 ///
 /// `pos1`/`pos2` are **1-based** unclipped 5' positions. zipper writes the tag,
 /// and the sort and grouper read it, through `fgumi_raw_bam::TemplateCoordinateTag`,
@@ -58,13 +59,15 @@ pub struct TemplateCoordinateInfo {
     /// True if later mate is on reverse strand; `false` when the template has
     /// only one mapped primary.
     pub neg2: bool,
+    /// Placement bits retained from the second strand value.
+    marker: i32,
 }
 
 impl TemplateCoordinateInfo {
     /// Creates a new `TemplateCoordinateInfo`.
     #[must_use]
     pub const fn new(tid1: i32, pos1: i32, neg1: bool, tid2: i32, pos2: i32, neg2: bool) -> Self {
-        Self { tid1, pos1, neg1, tid2, pos2, neg2 }
+        Self { tid1, pos1, neg1, tid2, pos2, neg2, marker: 0 }
     }
 
     /// Serializes to a BAM tag value (B:i array with 6 elements).
@@ -79,7 +82,7 @@ impl TemplateCoordinateInfo {
             i32::from(self.neg1),
             self.tid2,
             self.pos2,
-            i32::from(self.neg2),
+            i32::from(self.neg2) | self.marker,
         ];
         Value::Array(Array::Int32(values))
     }
@@ -100,14 +103,7 @@ impl TemplateCoordinateInfo {
                 // Fast path: Int32 array (expected format from zipper) - no allocation
                 if let Array::Int32(v) = arr {
                     if v.len() == 6 {
-                        return Some(Self {
-                            tid1: v[0],
-                            pos1: v[1],
-                            neg1: v[2] != 0,
-                            tid2: v[3],
-                            pos2: v[4],
-                            neg2: v[5] != 0,
-                        });
+                        return Self::from_values(v.as_slice().try_into().ok()?);
                     }
                     return None;
                 }
@@ -135,17 +131,25 @@ impl TemplateCoordinateInfo {
                     return None;
                 }
 
-                Some(Self {
-                    tid1: values[0],
-                    pos1: values[1],
-                    neg1: values[2] != 0,
-                    tid2: values[3],
-                    pos2: values[4],
-                    neg2: values[5] != 0,
-                })
+                Self::from_values(values.as_slice().try_into().ok()?)
             }
             _ => None,
         }
+    }
+
+    /// Validates a tag while preserving its supplied slot order and placement form.
+    #[must_use]
+    pub fn from_values(values: [i32; 6]) -> Option<Self> {
+        let tc = fgumi_raw_bam::TemplateCoordinateTag::from_values_preserving_order(values)?;
+        Some(Self {
+            tid1: tc.tid1,
+            pos1: tc.pos1,
+            neg1: tc.neg1,
+            tid2: tc.tid2,
+            pos2: tc.pos2,
+            neg2: tc.neg2,
+            marker: tc.to_values()[5] & !1,
+        })
     }
 
     /// Extracts from a BAM record's TC tag.
@@ -159,6 +163,68 @@ impl TemplateCoordinateInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::cross_forward([0, 10, 0, 1, 20, 4], Some([0, 10, 0, 1, 20, 4]))]
+    #[case::cross_reverse_joined([0, 10, 1, 1, 20, 7], Some([0, 10, 1, 1, 20, 5]))]
+    #[case::carried_forward_joined([0, 10, 1, 1, 20, 10], Some([0, 10, 1, 1, 20, 8]))]
+    #[case::carried_reversed_slots([1, 10, 0, 0, 20, 9], Some([1, 10, 0, 0, 20, 9]))]
+    #[case::ordinary_reversed_slots([1, 10, 0, 0, 20, 1], Some([1, 10, 0, 0, 20, 1]))]
+    #[case::unknown_bit([0, 10, 0, 1, 20, 16], None)]
+    #[case::equal_references([0, 10, 0, 0, 20, 4], None)]
+    #[case::both_markers([0, 10, 0, 1, 20, 12], None)]
+    fn typed_tc_retains_placement(
+        #[case] values: [i32; 6],
+        #[case] expected: Option<[i32; 6]>,
+        #[values("i8", "u8", "i16", "u16", "i32", "u32")] subtype: &str,
+    ) {
+        use noodles::sam::alignment::record_buf::data::field::{Value, value::Array};
+        let array = match subtype {
+            "i8" => Array::Int8(values.map(|x| i8::try_from(x).unwrap()).to_vec()),
+            "u8" => Array::UInt8(values.map(|x| u8::try_from(x).unwrap()).to_vec()),
+            "i16" => Array::Int16(values.map(|x| i16::try_from(x).unwrap()).to_vec()),
+            "u16" => Array::UInt16(values.map(|x| u16::try_from(x).unwrap()).to_vec()),
+            "i32" => Array::Int32(values.to_vec()),
+            "u32" => Array::UInt32(values.map(|x| u32::try_from(x).unwrap()).to_vec()),
+            _ => unreachable!(),
+        };
+        let decoded = TemplateCoordinateInfo::from_tag_value(&Value::Array(array));
+        assert_eq!(
+            decoded.map(|tc| tc.to_tag_value()),
+            expected.map(|v| Value::Array(Array::Int32(v.to_vec())))
+        );
+        if let Some(tc) = decoded {
+            assert_eq!((tc.neg1, tc.neg2), (values[2] & 1 != 0, values[5] & 1 != 0));
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::first([2, -50, 1, -1, 0, 2], Some([2, -50, 1, -1, 0, 0]))]
+    #[case::one_primary(
+        [2, 900_000, 0, i32::MAX, i32::MAX, 2], Some([2, 900_000, 0, i32::MAX, i32::MAX, 0]),
+    )]
+    #[case::reversed_cross([7, -50, 1, 2, 900_000, 6], Some([7, -50, 1, 2, 900_000, 4]))]
+    #[case::negative_first_primary([-2, 500, 0, -1, 0, 0], None)]
+    #[case::negative_cross_primary([-2, 500, 0, 2, 700, 4], None)]
+    #[case::unknown_carried_primary([i32::MAX, 500, 0, 2, 700, 8], None)]
+    fn typed_tc_validates_sentinels_and_unclipped_positions(
+        #[case] values: [i32; 6],
+        #[case] expected: Option<[i32; 6]>,
+    ) {
+        use noodles::sam::alignment::record_buf::data::field::{Value, value::Array};
+        let value = Value::Array(Array::Int32(values.to_vec()));
+        let decoded = TemplateCoordinateInfo::from_tag_value(&value);
+        assert_eq!(
+            decoded.map(|tc| tc.to_tag_value()),
+            expected.map(|v| Value::Array(Array::Int32(v.to_vec())))
+        );
+        let raw = fgumi_raw_bam::TemplateCoordinateTag::from_values(values);
+        let typed_as_raw = decoded.and_then(|tc| {
+            let Value::Array(Array::Int32(values)) = tc.to_tag_value() else { unreachable!() };
+            fgumi_raw_bam::TemplateCoordinateTag::from_values(values.try_into().unwrap())
+        });
+        assert_eq!(typed_as_raw, raw);
+    }
 
     #[test]
     fn test_template_coordinate_info_roundtrip() {
