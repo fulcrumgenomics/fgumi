@@ -1036,3 +1036,432 @@ fn group_with_flag_stamps_rw() {
         }
     }
 }
+
+// ============================================================================
+// Hidden `--assign-census PREFIX`
+// ============================================================================
+
+/// Writes `create_test_input_bam`'s three families (30 single-end reads, three distinct
+/// UMIs, one position) followed by a 4-read family at a second position, then `unmapped`
+/// unmapped reads carrying two distinct UMIs.
+fn create_census_input_bam(path: &std::path::Path, unmapped: usize) {
+    let header = create_minimal_header("chr1", 10000);
+    let mut writer =
+        bam::io::Writer::new(fs::File::create(path).expect("Failed to create BAM file"));
+    writer.write_header(&header).expect("Failed to write header");
+    let mut records = create_umi_family("AAAAAAAA", 10, "family1", "ACGTACGT", 30);
+    records.extend(create_umi_family("CCCCCCCC", 5, "family2", "TGCATGCA", 30));
+    records.extend(create_umi_family("GGGGGGGG", 15, "family3", "ATCGATCG", 30));
+    records.extend(create_umi_family_at_pos("TTTTTTTT", 4, "family4", "ACGTACGT", 30, 500));
+    for i in 0..unmapped {
+        let umi: &[u8] = if i % 2 == 0 { b"ACACACAC" } else { b"GTGTGTGT" };
+        let mut b = SamBuilder::new();
+        b.read_name(format!("unmapped_{i}").as_bytes())
+            .ref_id(-1)
+            .pos(-1)
+            .flags(flags::UNMAPPED)
+            .sequence(b"ACGTACGT")
+            .qualities(&[30; 8]);
+        b.add_string_tag(SamTag::RX, umi);
+        records.push(b.build());
+    }
+    for record in &records {
+        writer
+            .write_alignment_record(&header, &to_record_buf(record))
+            .expect("Failed to write record");
+    }
+    writer.try_finish().expect("Failed to finish BAM");
+}
+
+/// [`create_census_input_bam`] with six unmapped reads.
+fn census_input_with_unmapped(path: &std::path::Path) {
+    create_census_input_bam(path, 6);
+}
+
+/// One proper pair (`8M` each, `MC` tags as `group` requires) with UMI `umi`, its reads
+/// at 200 (forward) and 400 (reverse). With `r1_first` R1 is the forward read at 200
+/// (an FR pair); otherwise R1 is the reverse read at 400 (an RF pair). Both shapes have
+/// the same template-coordinate key, so they share one position group, but differ in
+/// `(r1_positive, r2_positive)`, so `group` assigns them in separate orientation
+/// subgroups.
+fn census_pair(name: &str, umi: &str, r1_first: bool) -> Vec<RawRecord> {
+    let read = |first_segment: bool, at_200: bool| -> RawRecord {
+        let (pos, mate_pos) = if at_200 { (199, 399) } else { (399, 199) };
+        let segment = if first_segment { flags::FIRST_SEGMENT } else { flags::LAST_SEGMENT };
+        let strand = if at_200 { flags::MATE_REVERSE } else { flags::REVERSE };
+        let mut b = SamBuilder::new();
+        b.read_name(name.as_bytes())
+            .ref_id(0)
+            .pos(pos)
+            .mapq(60)
+            .flags(flags::PAIRED | segment | strand)
+            .mate_ref_id(0)
+            .mate_pos(mate_pos)
+            .cigar_ops(&[8u32 << 4])
+            .sequence(b"ACGTACGT")
+            .qualities(&[30u8; 8])
+            .add_string_tag(SamTag::RX, umi.as_bytes())
+            .add_string_tag(SamTag::MC, b"8M");
+        b.build()
+    };
+    // The read at 200 is written first, so each template is in coordinate order.
+    vec![read(r1_first, true), read(!r1_first, false)]
+}
+
+/// Writes one position group of FR pairs with UMIs `fr_umis` followed by RF pairs with
+/// UMIs `rf_umis` (see [`census_pair`]).
+fn create_fr_rf_pairs_bam(path: &std::path::Path, fr_umis: &[&str], rf_umis: &[&str]) {
+    let header = create_minimal_header("chr1", 10000);
+    let mut writer =
+        bam::io::Writer::new(fs::File::create(path).expect("Failed to create BAM file"));
+    writer.write_header(&header).expect("Failed to write header");
+    let fr = fr_umis.iter().enumerate().map(|(i, umi)| census_pair(&format!("fr{i}"), umi, true));
+    let rf = rf_umis.iter().enumerate().map(|(i, umi)| census_pair(&format!("rf{i}"), umi, false));
+    for record in fr.chain(rf).flatten() {
+        writer
+            .write_alignment_record(&header, &to_record_buf(&record))
+            .expect("Failed to write record");
+    }
+    writer.try_finish().expect("Failed to finish BAM");
+}
+
+/// FR pairs with four templates and three distinct UMIs, RF pairs with two templates and
+/// one distinct UMI, all in one position group.
+fn fr_rf_pairs(path: &std::path::Path) {
+    create_fr_rf_pairs_bam(
+        path,
+        &["AAAAAAAA", "AAAAAAAA", "CCCCCCCC", "GGGGGGGG"],
+        &["TTTTTTTT", "TTTTTTTT"],
+    );
+}
+
+/// As [`fr_rf_pairs`], with the two-segment UMIs `--strategy paired` requires. The RF
+/// pairs' UMI is the swapped form of an FR pair's: the paired strategy's keys for the two
+/// differ (halves in swapped order), so the census counts four distinct UMIs, which the
+/// assigner then joins.
+fn fr_rf_dashed_pairs(path: &std::path::Path) {
+    create_fr_rf_pairs_bam(
+        path,
+        &["AAAA-CCCC", "AAAA-CCCC", "GGGG-TTTT", "ACGT-ACGT"],
+        &["CCCC-AAAA", "CCCC-AAAA"],
+    );
+}
+
+/// Reads a census TSV as its header line plus the rows, each cell parsed as an integer.
+fn read_census(path: &std::path::Path) -> (String, Vec<Vec<u64>>) {
+    let text = fs::read_to_string(path).expect("read census file");
+    let mut lines = text.lines();
+    let header = lines.next().expect("census header").to_string();
+    let rows = lines
+        .map(|line| line.split('\t').map(|v| v.parse().expect("integer cell")).collect())
+        .collect();
+    (header, rows)
+}
+
+/// Both census tables of one run, each row's cells in file column order.
+struct Census {
+    /// `templates, distinct_umis, calls, assign_ns` rows.
+    calls: Vec<Vec<u64>>,
+    /// `templates, max_distinct_umis, groups, calls, assign_ns, process_ns` rows.
+    groups: Vec<Vec<u64>>,
+}
+
+impl Census {
+    /// The `(templates, distinct_umis, calls)` of each call row.
+    fn call_counts(&self) -> Vec<[u64; 3]> {
+        self.calls.iter().map(|r| [r[0], r[1], r[2]]).collect()
+    }
+
+    /// The `(templates, max_distinct_umis, groups, calls)` of each group row.
+    fn group_counts(&self) -> Vec<[u64; 4]> {
+        self.groups.iter().map(|r| [r[0], r[1], r[2], r[3]]).collect()
+    }
+
+    /// Checks the machine-dependent time columns for consistency. Totals, not single
+    /// rows, are required to be nonzero, so a coarse clock cannot fail the check.
+    fn assert_times_consistent(&self) {
+        let call_assign: u64 = self.calls.iter().map(|r| r[3]).sum();
+        let group_assign: u64 = self.groups.iter().map(|r| r[4]).sum();
+        let group_process: u64 = self.groups.iter().map(|r| r[5]).sum();
+        assert_eq!(call_assign, group_assign, "call and group assign times disagree");
+        assert!(call_assign > 0, "no assign time recorded: {:?}", self.calls);
+        assert!(group_process > 0, "no processing time recorded: {:?}", self.groups);
+        for row in &self.groups {
+            assert!(row[4] <= row[5], "assign time exceeds the group's processing time: {row:?}");
+        }
+    }
+}
+
+/// Runs `group` on `input` with `args`, writing `DIR/<tag>.bam`, and with `census` also
+/// `--assign-census DIR/<tag>`. Returns both census tables (`None` without `census`) and
+/// the output records.
+fn run_census(
+    dir: &std::path::Path,
+    tag: &str,
+    input: &std::path::Path,
+    args: &[&str],
+    census: bool,
+) -> (Option<Census>, Vec<noodles::sam::alignment::RecordBuf>) {
+    let output = dir.join(format!("{tag}.bam"));
+    let prefix = dir.join(tag);
+    let mut command_line = vec![
+        "group",
+        "--input",
+        input.to_str().unwrap(),
+        "--output",
+        output.to_str().unwrap(),
+        "--compression-level",
+        "1",
+    ];
+    if census {
+        command_line.extend_from_slice(&["--assign-census", prefix.to_str().unwrap()]);
+    }
+    command_line.extend_from_slice(args);
+    GroupReadsByUmi::try_parse_from(command_line)
+        .expect("failed to parse group args")
+        .execute("fgumi group")
+        .unwrap_or_else(|e| panic!("group ({tag}) failed: {e:#}"));
+    let census = census.then(|| {
+        let (calls_header, calls) = read_census(&dir.join(format!("{tag}.assign_calls.txt")));
+        assert_eq!(calls_header, "templates\tdistinct_umis\tcalls\tassign_ns");
+        let (groups_header, groups) = read_census(&dir.join(format!("{tag}.position_groups.txt")));
+        assert_eq!(
+            groups_header,
+            "templates\tmax_distinct_umis\tgroups\tcalls\tassign_ns\tprocess_ns"
+        );
+        Census { calls, groups }
+    });
+    (census, read_group_records(&output))
+}
+
+/// `--assign-census` records each `assign` call `group` makes, and each position group,
+/// after filtering: fully unmapped templates count only under `--allow-unmapped`, where
+/// they form one position group. One position group of FR and RF pairs makes one call per
+/// orientation subgroup, and its group row takes the larger subgroup's distinct count.
+/// Times are machine-dependent, so the table pins the counts and the time columns are
+/// only checked for consistency.
+#[rstest]
+#[case::adjacency(
+    census_input_with_unmapped,
+    &["--strategy", "adjacency"],
+    &[[4, 1, 1], [30, 3, 1]],
+    &[[4, 1, 1, 1], [30, 3, 1, 1]]
+)]
+#[case::edit(
+    census_input_with_unmapped,
+    &["--strategy", "edit"],
+    &[[4, 1, 1], [30, 3, 1]],
+    &[[4, 1, 1, 1], [30, 3, 1, 1]]
+)]
+#[case::identity(
+    census_input_with_unmapped,
+    &["--strategy", "identity", "--edits", "0"],
+    &[[4, 1, 1], [30, 3, 1]],
+    &[[4, 1, 1, 1], [30, 3, 1, 1]]
+)]
+#[case::allow_unmapped(
+    census_input_with_unmapped,
+    &["--strategy", "adjacency", "--allow-unmapped"],
+    &[[4, 1, 1], [6, 2, 1], [30, 3, 1]],
+    &[[4, 1, 1, 1], [6, 2, 1, 1], [30, 3, 1, 1]]
+)]
+#[case::allow_unmapped_threaded(
+    census_input_with_unmapped,
+    &["--strategy", "adjacency", "--allow-unmapped", "--threads", "2"],
+    &[[4, 1, 1], [6, 2, 1], [30, 3, 1]],
+    &[[4, 1, 1, 1], [6, 2, 1, 1], [30, 3, 1, 1]]
+)]
+#[case::orientation_split(
+    fr_rf_pairs,
+    &["--strategy", "adjacency"],
+    &[[2, 1, 1], [4, 3, 1]],
+    &[[6, 3, 1, 2]]
+)]
+#[case::orientation_split_threaded(
+    fr_rf_pairs,
+    &["--strategy", "adjacency", "--parallel-group-min-templates", "0", "--threads", "2"],
+    &[[2, 1, 1], [4, 3, 1]],
+    &[[6, 3, 1, 2]]
+)]
+#[case::paired_one_call(
+    fr_rf_dashed_pairs,
+    &["--strategy", "paired"],
+    &[[6, 4, 1]],
+    &[[6, 4, 1, 1]]
+)]
+fn test_group_assign_census(
+    #[case] fixture: fn(&std::path::Path),
+    #[case] args: &[&str],
+    #[case] expected_calls: &[[u64; 3]],
+    #[case] expected_groups: &[[u64; 4]],
+) {
+    let dir = TempDir::new().expect("temp dir");
+    let input = dir.path().join("input.bam");
+    fixture(&input);
+    let (census, _) = run_census(dir.path(), "census", &input, args, true);
+    let census = census.expect("census requested");
+    assert_eq!(census.call_counts(), expected_calls);
+    assert_eq!(census.group_counts(), expected_groups);
+    census.assert_times_consistent();
+}
+
+/// Writes one position group whose UMIs differ in length: `ACGTACGTAA` x2, `ACGTACGT` x3
+/// and `TTTTTTTT` x1, so `--min-umi-length 8` truncates them (edit/adjacency) or splits
+/// them by prefix (identity).
+fn create_mixed_length_umi_bam(path: &std::path::Path) {
+    let header = create_minimal_header("chr1", 10000);
+    let mut writer =
+        bam::io::Writer::new(fs::File::create(path).expect("Failed to create BAM file"));
+    writer.write_header(&header).expect("Failed to write header");
+    let mut records = create_umi_family("ACGTACGTAA", 2, "long", "ACGTACGT", 30);
+    records.extend(create_umi_family("ACGTACGT", 3, "short", "ACGTACGT", 30));
+    records.extend(create_umi_family("TTTTTTTT", 1, "other", "ACGTACGT", 30));
+    for record in &records {
+        writer
+            .write_alignment_record(&header, &to_record_buf(record))
+            .expect("Failed to write record");
+    }
+    writer.try_finish().expect("Failed to finish BAM");
+}
+
+/// The census counts what each `assign` call receives: after `--min-umi-length`
+/// truncation (edit/adjacency: one call, `ACGTACGTAA` now equals `ACGTACGT`), and one
+/// call per prefix split for an identity-only assigner, both splits counted against the
+/// one position group.
+#[rstest]
+#[case::adjacency_truncates(&["--strategy", "adjacency"], &[[6, 2, 1]], &[[6, 2, 1, 1]])]
+#[case::edit_truncates(&["--strategy", "edit"], &[[6, 2, 1]], &[[6, 2, 1, 1]])]
+#[case::identity_splits_by_prefix(
+    &["--strategy", "identity", "--edits", "0"],
+    &[[1, 1, 1], [5, 1, 1]],
+    &[[6, 1, 1, 2]]
+)]
+fn test_group_assign_census_counts_after_min_umi_length(
+    #[case] strategy: &[&str],
+    #[case] expected_calls: &[[u64; 3]],
+    #[case] expected_groups: &[[u64; 4]],
+) {
+    let dir = TempDir::new().expect("temp dir");
+    let input = dir.path().join("input.bam");
+    create_mixed_length_umi_bam(&input);
+    let mut args = strategy.to_vec();
+    args.extend_from_slice(&["--min-umi-length", "8"]);
+    let (census, _) = run_census(dir.path(), "census", &input, &args, true);
+    let census = census.expect("census requested");
+    assert_eq!(census.call_counts(), expected_calls);
+    assert_eq!(census.group_counts(), expected_groups);
+}
+
+/// `--assign-census` only observes: the output records (MI values and order included)
+/// are identical with and without it, on the sequential assigners, the batch-wide and
+/// the per-group parallel assigners, and the paired strategy.
+#[rstest]
+#[case::adjacency(census_input_with_unmapped, &["--strategy", "adjacency"])]
+#[case::identity(census_input_with_unmapped, &["--strategy", "identity", "--edits", "0"])]
+#[case::edit_threaded(census_input_with_unmapped, &["--strategy", "edit", "--threads", "2"])]
+#[case::allow_unmapped_parallel(
+    census_input_with_unmapped,
+    &["--strategy", "adjacency", "--allow-unmapped", "--threads", "2"]
+)]
+#[case::per_group_parallel(
+    census_input_with_unmapped,
+    &["--strategy", "adjacency", "--parallel-group-min-templates", "0", "--threads", "2"]
+)]
+#[case::min_umi_length(
+    census_input_with_unmapped,
+    &["--strategy", "identity", "--edits", "0", "--min-umi-length", "6"]
+)]
+#[case::orientation_split(fr_rf_pairs, &["--strategy", "adjacency"])]
+#[case::paired(fr_rf_dashed_pairs, &["--strategy", "paired"])]
+#[case::paired_per_group_parallel(
+    fr_rf_dashed_pairs,
+    &["--strategy", "paired", "--parallel-group-min-templates", "0", "--threads", "2"]
+)]
+fn test_group_assign_census_does_not_change_output(
+    #[case] fixture: fn(&std::path::Path),
+    #[case] args: &[&str],
+) {
+    let dir = TempDir::new().expect("temp dir");
+    let input = dir.path().join("input.bam");
+    fixture(&input);
+    let (census, with_census) = run_census(dir.path(), "on", &input, args, true);
+    assert!(census.is_some());
+    let (census, without_census) = run_census(dir.path(), "off", &input, args, false);
+    assert!(census.is_none());
+    assert!(!without_census.is_empty());
+    assert_eq!(with_census, without_census);
+}
+
+/// Without `--assign-census`, `group` writes no census files.
+#[test]
+fn test_group_without_assign_census_writes_no_census() {
+    let dir = TempDir::new().expect("temp dir");
+    let input = dir.path().join("input.bam");
+    let output = dir.path().join("output.bam");
+    create_census_input_bam(&input, 0);
+    GroupReadsByUmi::try_parse_from(group_args(
+        input.to_str().unwrap(),
+        output.to_str().unwrap(),
+        &[],
+    ))
+    .expect("failed to parse group args")
+    .execute("fgumi group")
+    .expect("group failed");
+    let mut names: Vec<String> = fs::read_dir(dir.path())
+        .expect("list temp dir")
+        .map(|e| e.expect("dir entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["input.bam", "output.bam"], "unexpected output files");
+}
+
+/// A census file landing on the input BAM is rejected before anything is read or written,
+/// so the census cannot overwrite the input.
+#[rstest]
+#[case::assign_calls("assign_calls.txt")]
+#[case::position_groups("position_groups.txt")]
+fn test_group_assign_census_rejects_collision_with_input(#[case] suffix: &str) {
+    let dir = TempDir::new().expect("temp dir");
+    let prefix = dir.path().join("run");
+    let input = dir.path().join(format!("run.{suffix}"));
+    let output = dir.path().join("output.bam");
+    create_census_input_bam(&input, 0);
+    let before = fs::read(&input).expect("read input");
+    let err = GroupReadsByUmi::try_parse_from(group_args(
+        input.to_str().unwrap(),
+        output.to_str().unwrap(),
+        &["--assign-census", prefix.to_str().unwrap()],
+    ))
+    .expect("failed to parse group args")
+    .execute("fgumi group")
+    .expect_err("a census file on --input must be rejected");
+    let message = format!("{err:#}");
+    assert!(message.contains("--assign-census"), "{message}");
+    assert!(message.contains("--input"), "{message}");
+    assert!(!output.exists(), "nothing may be written on a rejected collision");
+    assert_eq!(fs::read(&input).expect("re-read input"), before, "the input must be untouched");
+}
+
+/// A census file landing on `--output` is rejected before anything is written, like the
+/// `--metrics` files.
+#[rstest]
+#[case::assign_calls("assign_calls.txt")]
+#[case::position_groups("position_groups.txt")]
+fn test_group_assign_census_rejects_collision_with_output(#[case] suffix: &str) {
+    let dir = TempDir::new().expect("temp dir");
+    let input = dir.path().join("input.bam");
+    create_census_input_bam(&input, 0);
+    let prefix = dir.path().join("run");
+    let output = dir.path().join(format!("run.{suffix}"));
+    let err = GroupReadsByUmi::try_parse_from(group_args(
+        input.to_str().unwrap(),
+        output.to_str().unwrap(),
+        &["--assign-census", prefix.to_str().unwrap()],
+    ))
+    .expect("failed to parse group args")
+    .execute("fgumi group")
+    .expect_err("a census file on --output must be rejected");
+    let message = format!("{err:#}");
+    assert!(message.contains("--assign-census"), "{message}");
+    assert!(!output.exists(), "nothing may be written on a rejected collision");
+}
