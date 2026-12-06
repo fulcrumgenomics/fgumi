@@ -108,7 +108,9 @@ pub use duplex::{
     FamilySizeMetric,
 };
 pub use filter_stats::FilterStatsMetrics;
-pub use group::{FamilySizeMetrics, PositionGroupSizeMetrics, UmiGroupingMetrics};
+pub use group::{
+    FamilySizeMetrics, PositionGroupSizeMetrics, UmiGroupingHalfMappedMetrics, UmiGroupingMetrics,
+};
 pub use rejection::{RejectionReason, format_count};
 pub use shared::UmiMetric;
 pub use simplex::{SimplexFamilySizeMetric, SimplexMetricsCollector, SimplexYieldMetric};
