@@ -180,11 +180,55 @@ impl TemplateFilterCounts {
     pub fn total_primary_reads(&self) -> u64 {
         self.accepted_primary_reads + self.total_rejected_primary_reads()
     }
+
+    /// The number of counts [`Self::to_words`] gives.
+    pub const WORDS: usize = 2 + 2 * TemplateFilterReason::COUNT;
+
+    /// Every count, in a fixed order: accepted templates and primary reads, then the rejected
+    /// templates and the rejected primary reads of each reason. [`Self::from_words`] reads them
+    /// back, for a caller that stores the counts outside memory.
+    #[must_use]
+    pub fn to_words(&self) -> [u64; Self::WORDS] {
+        let mut words = [0; Self::WORDS];
+        words[0] = self.accepted_templates;
+        words[1] = self.accepted_primary_reads;
+        let reasons = TemplateFilterReason::COUNT;
+        words[2..2 + reasons].copy_from_slice(&self.rejected_templates);
+        words[2 + reasons..].copy_from_slice(&self.rejected_primary_reads);
+        words
+    }
+
+    /// The counts [`Self::to_words`] gave.
+    #[must_use]
+    pub fn from_words(words: [u64; Self::WORDS]) -> Self {
+        let reasons = TemplateFilterReason::COUNT;
+        let mut counts = Self {
+            accepted_templates: words[0],
+            accepted_primary_reads: words[1],
+            ..Self::default()
+        };
+        counts.rejected_templates.copy_from_slice(&words[2..2 + reasons]);
+        counts.rejected_primary_reads.copy_from_slice(&words[2 + reasons..]);
+        counts
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `from_words` reads back exactly what `to_words` gave.
+    #[test]
+    fn words_round_trip() {
+        let mut counts = TemplateFilterCounts::new();
+        counts.record_accepted(2);
+        for (i, reason) in TemplateFilterReason::ALL.into_iter().enumerate() {
+            for _ in 0..=i {
+                counts.record_rejected(reason, 1 + i as u64);
+            }
+        }
+        assert_eq!(TemplateFilterCounts::from_words(counts.to_words()), counts);
+    }
     use strum::IntoEnumIterator;
 
     /// `TemplateFilterCounts` indexes its arrays by `reason as usize`, so `ALL`

@@ -162,6 +162,20 @@
     "discarded_ns_in_umi",
     "discarded_umis_to_short"
   ],
+  "group.grouping_metrics_half_mapped_join": [
+    "accepted_sam_records",
+    "discarded_non_pf",
+    "discarded_poor_alignment",
+    "discarded_ns_in_umi",
+    "discarded_umis_to_short",
+    "half_mapped_seen",
+    "half_mapped_joined_lower",
+    "half_mapped_joined_upper",
+    "half_mapped_ambiguous",
+    "half_mapped_no_match",
+    "half_mapped_late",
+    "half_mapped_joined_cross"
+  ],
   "group.position_group_sizes": [
     "position_group_size",
     "count",
