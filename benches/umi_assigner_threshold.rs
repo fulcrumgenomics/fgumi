@@ -27,10 +27,16 @@
 //!   Unset, one count is used: the one every other group uses (available
 //!   parallelism clamped to 2..=8).
 //! - `FGUMI_BENCH_SWEEP=1`: run the `umi_assigner_sweep/<shape>` groups. Each UMI shape
-//!   (8-mer and 12-mer with one, two or three edits, 9+9 paired with the
-//!   orientation-prefixed keys `group` builds, identity) is measured at each size with
+//!   (8-mer and 12-mer with one, two or three edits; one edit at 6, 9, 10 and 16 bases;
+//!   the dense 8-mer k=2 and k=3 and 10-mer k=3 shapes the neighbour-hash density guard
+//!   targets; two deep-pool 12-mer k=2 adjacency shapes, singleton-heavy and low-singleton
+//!   (`make_deep_umis`); 9+9 paired with
+//!   the orientation-prefixed keys `group` builds; identity) is measured at each size with
 //!   these arms:
 //!   - `sequential`: the assigner `group` uses by default.
+//!   - `sequential_nh_always` / `sequential_nh_never` (edit and adjacency shapes only):
+//!     the `sequential` assigner with neighbour-hash discovery forced on or off, to fit
+//!     the crossover between the two. Capped by `FGUMI_BENCH_SEQ_MAX` like `sequential`.
 //!   - `parallel/t<N>`: construct + assign, as `--parallel-group-min-templates` does
 //!     per position group today.
 //!   - `parallel_reused/t<N>`: built once outside the timed loop, then `reset` +
@@ -42,7 +48,8 @@
 //!   templates, replacing each shape's own cap (paired is quadratic).
 //!
 //! Every input prints one `<label>: <n> templates -> <d> distinct UMIs` line, because
-//! assignment cost follows distinct UMIs, not templates.
+//! assignment cost follows distinct UMIs, not templates. The deep-pool shapes add the share
+//! of distinct UMIs seen once (`, <s>% singletons`).
 
 #![allow(clippy::cast_possible_truncation)]
 
@@ -56,12 +63,14 @@ use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
 
 use fgumi_lib::umi::assigner::{
-    EDIT_INDEX_THRESHOLD, PairedUmiAssigner, SimpleErrorUmiAssigner, Strategy, Umi, UmiAssigner,
+    AdjacencyUmiAssigner, EDIT_INDEX_THRESHOLD, NeighbourHash, PairedUmiAssigner,
+    SimpleErrorUmiAssigner, Strategy, Umi, UmiAssigner,
 };
 use fgumi_lib::umi::parallel_assigner::{
     ParallelAdjacencyAssigner, ParallelEditAssigner, ParallelIdentityAssigner,
     ParallelPairedAssigner,
 };
+use fgumi_umi::IndexThreshold;
 
 /// Group sizes with extra resolution around expected cross-over regions:
 ///   - Paired: ~128-256 (per earlier coarse bench)
@@ -122,6 +131,59 @@ fn make_umis_of_len(n_templates: usize, umi_len: usize) -> Vec<Umi> {
         }
     }
     umis
+}
+
+/// Templates per true UMI in [`make_deep_umis`].
+const DEEP_COPIES_PER_UMI: usize = 50;
+
+/// Per-base substitution rate of the singleton-heavy deep pool, in parts per million (1.5%).
+///
+/// At 12 bases about 17% of templates carry an error (`1 - 0.985^12`); after repeated
+/// one-base errors collide, about 80% of the distinct UMIs are singletons (measured 79.8 to
+/// 80.4% at 16,384 to 262,144 templates; 42% in the standard pool). In the count-gated
+/// adjacency scan every count-1 root walks the whole count-1 tail, so this pool *widens* the
+/// scan, to a span near `0.8 * U^2` pairs.
+const SINGLETON_HEAVY_ERROR_PER_MILLION: u32 = 15_000;
+
+/// Per-base substitution rate of the low-singleton deep pool, in parts per million (about
+/// 0.017%, i.e. about 0.2% of 12-base templates carry an error).
+///
+/// With ~50 copies per true UMI that is about 0.1 erroneous templates per true UMI, so about
+/// 9% of the distinct UMIs are singletons (measured 8.5 to 9.5% at 16,384 to 262,144
+/// templates). Only ~0.022 distinct UMIs per template, so its sizes reach 1,048,576 templates
+/// (~23,000 distinct), past 12,600 distinct, where a `20 * N < U` adjacency k=2 gate would
+/// have chosen neighbour-hash. Few low-count UMIs, so the count-gated scan spans far fewer
+/// pairs than on the standard pool: the case that showed no rule in `U` alone fits every
+/// pool, so `Auto` keeps the scan for adjacency at k>=2 and this shape measures the two
+/// discovery paths forced on and off. (A 0.2% *per-base*
+/// rate would not do it: at 12 bases 2.4% of templates carry an error, ~1.2 per true UMI,
+/// which leaves about 54% of the distinct UMIs as singletons.)
+const LOW_SINGLETON_ERROR_PER_MILLION: u32 = 167;
+
+/// A deep pool: `n_templates` UMIs of `umi_len` bases drawn from
+/// `n_templates / DEEP_COPIES_PER_UMI` true UMIs (uniform random sequences), each template a
+/// uniformly chosen true UMI whose every base is independently replaced, with probability
+/// `error_per_million / 1_000_000`, by one of the other three bases. Seeded, so reproducible.
+/// True UMIs have ~50 copies, so the error rate alone sets how many count-1 UMIs there are.
+fn make_deep_umis(n_templates: usize, umi_len: usize, error_per_million: u32) -> Vec<Umi> {
+    let mut rng = StdRng::seed_from_u64(SEED ^ 0xDEE9_D00D);
+    let bases = [b'A', b'C', b'G', b'T'];
+    let n_unique = n_templates.div_ceil(DEEP_COPIES_PER_UMI).max(1);
+    let unique: Vec<Vec<u8>> = (0..n_unique)
+        .map(|_| (0..umi_len).map(|_| bases[rng.random_range(0..4)]).collect())
+        .collect();
+    (0..n_templates)
+        .map(|_| {
+            let mut bytes = unique[rng.random_range(0..n_unique)].clone();
+            for base in &mut bytes {
+                if rng.random_range(0..1_000_000) < error_per_million {
+                    let others: Vec<u8> = bases.iter().copied().filter(|&b| b != *base).collect();
+                    *base = others[rng.random_range(0..others.len())];
+                }
+            }
+            String::from_utf8(bytes).expect("ASCII bases")
+        })
+        .collect()
 }
 
 /// Generate paired UMIs in the `AAAAAAAA-CCCCCCCC` format that the Paired
@@ -449,13 +511,28 @@ struct SweepShape {
     sizes: &'static [usize],
     /// Largest template count the `sequential` arm runs at.
     sequential_max: usize,
+    /// How the shape's UMIs are drawn (paired shapes ignore it).
+    pool: SweepPool,
+}
+
+/// How a sweep shape draws its UMIs.
+#[derive(Clone, Copy, Debug)]
+enum SweepPool {
+    /// [`make_umis_of_len`]: ~`COPIES_PER_UMI` templates per true UMI, 10% of templates
+    /// with one substituted base.
+    Standard,
+    /// [`make_deep_umis`]: ~`DEEP_COPIES_PER_UMI` templates per true UMI, with per-base
+    /// errors at this rate in parts per million.
+    Deep { error_per_million: u32 },
 }
 
 /// Sizes reach 262,144 templates where enumeration is cheap. Neighbours per UMI are
 /// `sum_i C(L,i) 3^i` for `i <= k`: 24 (8-mer, k=1), 36 (12-mer, k=1), 630 (12-mer,
 /// k=2), 6,570 (12-mer, k=3) and 54 (9+9 paired, k=1), so the k=2 and k=3 shapes stop
-/// earlier, and the k=3 shape places the enumeration-versus-index crossover. Sequential
-/// paired is quadratic in distinct UMIs, hence its lower cap.
+/// earlier, and the k=3 shape places the enumeration-versus-index crossover. The extra k=1
+/// lengths enumerate 18 (6-mer), 27 (9-mer), 30 (10-mer) and 48 (16-mer); the dense shapes
+/// 276 (8-mer, k=2), 1,788 (8-mer, k=3) and 3,675 (10-mer, k=3), whose `N^2 / 4^L` is 1.2,
+/// 49 and 13. Sequential paired is quadratic in distinct UMIs, hence its lower cap.
 const SWEEP_SHAPES: &[SweepShape] = &[
     SweepShape {
         name: "edit_len8_k1",
@@ -464,6 +541,7 @@ const SWEEP_SHAPES: &[SweepShape] = &[
         edits: 1,
         sizes: &[64, 256, 1024, 4096, 16384, 65536, 262_144],
         sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
     },
     SweepShape {
         name: "adjacency_len8_k1",
@@ -472,6 +550,7 @@ const SWEEP_SHAPES: &[SweepShape] = &[
         edits: 1,
         sizes: &[64, 256, 1024, 4096, 16384, 65536, 262_144],
         sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
     },
     SweepShape {
         name: "edit_len12_k1",
@@ -480,6 +559,7 @@ const SWEEP_SHAPES: &[SweepShape] = &[
         edits: 1,
         sizes: &[1024, 4096, 16384, 65536, 262_144],
         sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
     },
     SweepShape {
         name: "adjacency_len12_k1",
@@ -488,6 +568,7 @@ const SWEEP_SHAPES: &[SweepShape] = &[
         edits: 1,
         sizes: &[1024, 4096, 16384, 65536, 262_144],
         sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
     },
     SweepShape {
         name: "edit_len12_k2",
@@ -496,6 +577,7 @@ const SWEEP_SHAPES: &[SweepShape] = &[
         edits: 2,
         sizes: &[1024, 4096, 16384, 65536],
         sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
     },
     SweepShape {
         name: "adjacency_len12_k2",
@@ -504,6 +586,7 @@ const SWEEP_SHAPES: &[SweepShape] = &[
         edits: 2,
         sizes: &[1024, 4096, 16384, 65536],
         sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
     },
     SweepShape {
         name: "edit_len12_k3",
@@ -512,6 +595,141 @@ const SWEEP_SHAPES: &[SweepShape] = &[
         edits: 3,
         sizes: &[1024, 4096, 16384],
         sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
+    },
+    // One edit at more lengths, to test the `4^(L/2)` term of the k=1 gate (L6 holds only
+    // 4,096 distinct UMIs, so it stops earlier).
+    SweepShape {
+        name: "edit_len6_k1",
+        strategy: SweepStrategy::Edit,
+        umi_len: 6,
+        edits: 1,
+        sizes: &[256, 1024, 4096, 16384],
+        sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
+    },
+    SweepShape {
+        name: "adjacency_len6_k1",
+        strategy: SweepStrategy::Adjacency,
+        umi_len: 6,
+        edits: 1,
+        sizes: &[256, 1024, 4096, 16384],
+        sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
+    },
+    SweepShape {
+        name: "edit_len9_k1",
+        strategy: SweepStrategy::Edit,
+        umi_len: 9,
+        edits: 1,
+        sizes: &[1024, 4096, 16384, 65536, 262_144],
+        sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
+    },
+    SweepShape {
+        name: "adjacency_len9_k1",
+        strategy: SweepStrategy::Adjacency,
+        umi_len: 9,
+        edits: 1,
+        sizes: &[1024, 4096, 16384, 65536, 262_144],
+        sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
+    },
+    SweepShape {
+        name: "edit_len10_k1",
+        strategy: SweepStrategy::Edit,
+        umi_len: 10,
+        edits: 1,
+        sizes: &[1024, 4096, 16384, 65536, 262_144],
+        sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
+    },
+    SweepShape {
+        name: "adjacency_len10_k1",
+        strategy: SweepStrategy::Adjacency,
+        umi_len: 10,
+        edits: 1,
+        sizes: &[1024, 4096, 16384, 65536, 262_144],
+        sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
+    },
+    SweepShape {
+        name: "edit_len16_k1",
+        strategy: SweepStrategy::Edit,
+        umi_len: 16,
+        edits: 1,
+        sizes: &[1024, 4096, 16384, 65536, 262_144],
+        sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
+    },
+    SweepShape {
+        name: "adjacency_len16_k1",
+        strategy: SweepStrategy::Adjacency,
+        umi_len: 16,
+        edits: 1,
+        sizes: &[1024, 4096, 16384, 65536, 262_144],
+        sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
+    },
+    // Dense pools (`N^2` near or past `3 * 4^L`), which the k>=2 density guard targets.
+    SweepShape {
+        name: "edit_len8_k2",
+        strategy: SweepStrategy::Edit,
+        umi_len: 8,
+        edits: 2,
+        sizes: &[4096, 16384, 65536, 262_144],
+        sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
+    },
+    SweepShape {
+        name: "edit_len8_k3",
+        strategy: SweepStrategy::Edit,
+        umi_len: 8,
+        edits: 3,
+        sizes: &[4096, 16384, 65536, 262_144],
+        sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
+    },
+    SweepShape {
+        name: "adjacency_len8_k2",
+        strategy: SweepStrategy::Adjacency,
+        umi_len: 8,
+        edits: 2,
+        sizes: &[4096, 16384, 65536, 262_144],
+        sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
+    },
+    SweepShape {
+        name: "edit_len10_k3",
+        strategy: SweepStrategy::Edit,
+        umi_len: 10,
+        edits: 3,
+        sizes: &[4096, 16384, 65536, 262_144],
+        sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
+    },
+    // Deep pools (few true UMIs, ~50 copies each) measuring adjacency k>=2 neighbour-hash
+    // forced on vs off, for the deferred pair-count gate. The
+    // singleton-heavy one (1.5% per-base errors, ~80% of distinct UMIs count-1) widens the
+    // count-gated scan; the low-singleton one (~9% count-1) narrows it, where a `U`-only
+    // gate is early.
+    SweepShape {
+        name: "adjacency_len12_k2_singleton_heavy",
+        strategy: SweepStrategy::Adjacency,
+        umi_len: 12,
+        edits: 2,
+        sizes: &[16384, 65536, 131_072, 262_144],
+        sequential_max: usize::MAX,
+        pool: SweepPool::Deep { error_per_million: SINGLETON_HEAVY_ERROR_PER_MILLION },
+    },
+    SweepShape {
+        name: "adjacency_len12_k2_low_singleton",
+        strategy: SweepStrategy::Adjacency,
+        umi_len: 12,
+        edits: 2,
+        sizes: &[65536, 262_144, 524_288, 1_048_576],
+        sequential_max: usize::MAX,
+        pool: SweepPool::Deep { error_per_million: LOW_SINGLETON_ERROR_PER_MILLION },
     },
     SweepShape {
         name: "paired_len9x2_k1",
@@ -520,6 +738,7 @@ const SWEEP_SHAPES: &[SweepShape] = &[
         edits: 1,
         sizes: &[256, 1024, 4096, 16384, 65536],
         sequential_max: 16384,
+        pool: SweepPool::Standard,
     },
     SweepShape {
         name: "identity_len8",
@@ -528,6 +747,7 @@ const SWEEP_SHAPES: &[SweepShape] = &[
         edits: 0,
         sizes: &[1024, 16384, 65536],
         sequential_max: usize::MAX,
+        pool: SweepPool::Standard,
     },
 ];
 
@@ -538,7 +758,12 @@ impl SweepShape {
             SweepStrategy::Paired => {
                 make_prefixed_paired_umis(n_templates, self.umi_len, self.edits)
             }
-            _ => make_umis_of_len(n_templates, self.umi_len),
+            _ => match self.pool {
+                SweepPool::Standard => make_umis_of_len(n_templates, self.umi_len),
+                SweepPool::Deep { error_per_million } => {
+                    make_deep_umis(n_templates, self.umi_len, error_per_million)
+                }
+            },
         }
     }
 
@@ -551,6 +776,32 @@ impl SweepShape {
             SweepStrategy::Paired => Strategy::Paired,
         };
         strategy.new_assigner_full(self.edits, 1, INDEX_THRESHOLD)
+    }
+
+    /// Whether this shape has a neighbour-hash arm (edit and adjacency only).
+    fn supports_nh(&self) -> bool {
+        matches!(self.strategy, SweepStrategy::Edit | SweepStrategy::Adjacency)
+    }
+
+    /// The sequential assigner `group` builds for this shape, with neighbour-hash
+    /// discovery forced to `policy`. `None` for shapes without that knob (paired,
+    /// identity). Built exactly as `Strategy::new_assigner_full` builds `sequential`.
+    fn sequential_nh(&self, policy: NeighbourHash) -> Option<Box<dyn UmiAssigner>> {
+        let index_threshold = IndexThreshold::from(INDEX_THRESHOLD);
+        match self.strategy {
+            SweepStrategy::Edit => Some(Box::new(
+                SimpleErrorUmiAssigner::new_with_index_threshold(
+                    self.edits,
+                    index_threshold.floored_at(EDIT_INDEX_THRESHOLD),
+                )
+                .with_neighbour_hash(policy),
+            )),
+            SweepStrategy::Adjacency => Some(Box::new(
+                AdjacencyUmiAssigner::new(self.edits, 1, index_threshold)
+                    .with_neighbour_hash(policy),
+            )),
+            SweepStrategy::Identity | SweepStrategy::Paired => None,
+        }
     }
 
     /// The parallel assigner for this shape, with its own `threads`-thread pool.
@@ -589,6 +840,15 @@ fn make_prefixed_paired_umis(n_templates: usize, half_len: usize, edits: u32) ->
         .collect()
 }
 
+/// Number of distinct strings in `umis` seen exactly once (count-1 UMIs).
+fn singleton_umis(umis: &[Umi]) -> usize {
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for umi in umis {
+        *counts.entry(umi.as_str()).or_default() += 1;
+    }
+    counts.values().filter(|&&count| count == 1).count()
+}
+
 /// Number of distinct strings in `umis`, which is what assignment cost follows.
 fn distinct_umis(umis: &[Umi]) -> usize {
     umis.iter().map(String::as_str).collect::<std::collections::HashSet<&str>>().len()
@@ -619,7 +879,19 @@ fn bench_sweep(c: &mut Criterion) {
         let sequential_max = sequential_max_override.unwrap_or(shape.sequential_max);
         for &n in sizes {
             let umis = shape.make_umis(n);
-            println!("{}: {n} templates -> {} distinct UMIs", shape.name, distinct_umis(&umis));
+            let distinct = distinct_umis(&umis);
+            if matches!(shape.pool, SweepPool::Deep { .. }) {
+                // Tenths of a percent, in integers.
+                let tenths = singleton_umis(&umis) * 1000 / distinct.max(1);
+                println!(
+                    "{}: {n} templates -> {distinct} distinct UMIs, {}.{}% singletons",
+                    shape.name,
+                    tenths / 10,
+                    tenths % 10
+                );
+            } else {
+                println!("{}: {n} templates -> {distinct} distinct UMIs", shape.name);
+            }
             group.throughput(Throughput::Elements(n as u64));
 
             if n <= sequential_max {
@@ -629,6 +901,23 @@ fn bench_sweep(c: &mut Criterion) {
                         black_box(assigner.assign(black_box(umis)).expect("assign should succeed"))
                     });
                 });
+                for (arm, policy) in [
+                    ("sequential_nh_always", NeighbourHash::Always),
+                    ("sequential_nh_never", NeighbourHash::Never),
+                ] {
+                    if !shape.supports_nh() {
+                        continue;
+                    }
+                    group.bench_with_input(BenchmarkId::new(arm, n), &umis, |b, umis| {
+                        b.iter(|| {
+                            let assigner =
+                                shape.sequential_nh(policy).expect("shape supports the policy");
+                            black_box(
+                                assigner.assign(black_box(umis)).expect("assign should succeed"),
+                            )
+                        });
+                    });
+                }
             }
             for &t in &threads {
                 group.bench_with_input(
