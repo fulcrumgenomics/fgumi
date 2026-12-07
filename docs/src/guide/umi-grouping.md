@@ -47,6 +47,13 @@ fgumi group \
   --allow-unmapped
 ```
 
+With `--threads` greater than 1, `--allow-unmapped` (like `--parallel-group-min-templates`) also
+selects a parallel UMI assigner, but only for `--strategy paired`. Earlier releases also did so for
+`edit`, `adjacency` and `identity`; those strategies now give identical output at every
+`--threads` value, so their MI numbering can differ from an earlier multi-threaded run, and
+runs can be slower, at `--edits 1` and wherever a position group keeps the pairwise scan (see
+[Performance Tuning](performance-tuning.md#umi-assignment-threads-group-and-dedup)).
+
 ## Recording Windows for Re-alignment
 
 `--realign-window` stamps each mapped primary read with an `rw` tag: the reference window

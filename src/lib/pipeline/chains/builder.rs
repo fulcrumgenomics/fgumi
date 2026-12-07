@@ -5297,6 +5297,19 @@ impl<'a> ChainBuilder<'a> {
             }
         }
 
+        // Only `--strategy paired` has a parallel assigner: say once per run that the flag
+        // does nothing for this strategy (or under `--no-umi`). The strategy is the one the
+        // user gave, so the message never names the identity strategy `--no-umi` resolves to.
+        // `--allow-unmapped` still controls unmapped filtering for every strategy, so it
+        // gets no such warning.
+        if let Some(message) = crate::commands::group::ignored_min_templates_warning(
+            group.strategy,
+            group.no_umi,
+            group.parallel_group_min_templates.as_ref(),
+        ) {
+            warn!("{message}");
+        }
+
         warn_unwired_pipeline_flags(&self.spec.scheduler);
         let num_threads = self.spec.threading.num_threads();
         info!("{}", self.spec.threading.log_message());
@@ -5408,6 +5421,8 @@ impl<'a> ChainBuilder<'a> {
             (None, None)
         };
 
+        let assigner_pool = stage_assigner_pool(num_threads);
+
         // ── Step factories (see chains::commands::group) ──────────────────
         let process_step = build_group_process_step(
             self.tuning.per_step_byte_limit,
@@ -5419,6 +5434,7 @@ impl<'a> ChainBuilder<'a> {
             group.allow_unmapped,
             group.parallel_group_min_templates.clone(),
             num_threads,
+            assigner_pool,
             filter_config,
             accumulators_for_process,
             consensus_metrics,
@@ -7708,6 +7724,8 @@ impl<'a> ChainBuilder<'a> {
             PerThreadAccumulator::<crate::commands::dedup::CollectedDedupMetrics>::new(num_threads);
         let accumulators_for_process = Arc::clone(&accumulators);
 
+        let assigner_pool = stage_assigner_pool(num_threads);
+
         // ── Step factories (see chains::commands::dedup) ──────────────────
         let process_step = build_process_step(
             self.tuning.per_step_byte_limit,
@@ -7723,6 +7741,7 @@ impl<'a> ChainBuilder<'a> {
                 include_invalid_umis: dedup.include_invalid_umis,
             },
             accumulators_for_process,
+            assigner_pool,
         );
         // Duplication ladder recorder (`--duplication-ladder`).
         // `Some` only when the flag is set; shared (via `Arc`) between the serial
@@ -8182,12 +8201,57 @@ fn sort_budget_net_of_read_buffer(max_memory: usize, read_buffer: usize) -> Resu
     Ok(max_memory - read_buffer)
 }
 
+/// The one `--threads`-sized assigner pool of a group or dedup stage: built lazily, on the
+/// first position that routes discovery to it, and shared by every batch's assigner.
+fn stage_assigner_pool(num_threads: usize) -> fgumi_umi::AssignerPool {
+    let pool = fgumi_umi::AssignerPool::new(num_threads);
+    #[cfg(test)]
+    assigner_pool_probe::record(&pool);
+    pool
+}
+
+/// Test-only record of the pool [`stage_assigner_pool`] last made on this thread, so a test
+/// can run a whole group or dedup chain and then check that its steps used that pool.
+#[cfg(test)]
+pub(crate) mod assigner_pool_probe {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LAST: RefCell<Option<fgumi_umi::AssignerPool>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn record(pool: &fgumi_umi::AssignerPool) {
+        LAST.with(|last| *last.borrow_mut() = Some(pool.clone()));
+    }
+
+    /// The pool the last chain built on this thread made, clearing the record.
+    pub(crate) fn take() -> Option<fgumi_umi::AssignerPool> {
+        LAST.with(|last| last.borrow_mut().take())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::commands::common::PoolScheduler;
     use crate::pipeline::core::runtime::WalkDirection;
     use crate::pipeline::steps::align::subprocess::SubprocessBackend;
+
+    /// A group or dedup stage's assigner pool is sized by `--threads`, unbuilt until a
+    /// position routes discovery to it, and recorded for the chain-level wiring test
+    /// (`commands::group`'s `chain_steps_use_the_runs_assigner_pool`).
+    #[rstest::rstest]
+    #[case::single(1)]
+    #[case::four(4)]
+    #[case::eight(8)]
+    fn stage_assigner_pool_is_sized_by_threads(#[case] threads: usize) {
+        assigner_pool_probe::take();
+        let pool = stage_assigner_pool(threads);
+        assert_eq!(pool.threads(), threads);
+        assert!(!pool.is_built(), "the pool is built lazily, on first use");
+        let recorded = assigner_pool_probe::take().expect("the pool is recorded");
+        assert_eq!(recorded.threads(), threads);
+    }
 
     /// A `ChainSpec` with the given stages and every other field at its
     /// simplest valid default. Mirrors `validate::tests::empty_spec` — kept as

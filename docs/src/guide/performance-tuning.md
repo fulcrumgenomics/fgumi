@@ -39,6 +39,39 @@ For memory-constrained environments, pass `--max-memory auto` to detect (cgroup-
 - **Behavior**: Uses the declarative chain pipeline with N worker threads (the same engine as `--threads 1`, scaled out); the legacy `--scheduler` flag is inert on the chain — it selects no dispatch policy. `fgumi merge` is the exception: it runs up to N more workers that read and decompress its inputs (see [Merge](#merge))
 - **Best for**: Large files, high-performance systems, production workloads
 
+### UMI Assignment Threads (`group` and `dedup`)
+
+With `--strategy edit` or `adjacency` at `--edits 2` or more and `--threads N` greater than 1,
+`fgumi group` and `fgumi dedup` run the UMI neighbour enumeration of large position groups on
+one shared pool of N threads. Only groups that the assigner sends to enumeration take this route;
+groups that keep the pairwise scan or the index (for example dense pools of short UMIs) run on a
+single thread, and `--index-threshold never` turns enumeration off, so the pool is never used
+(`--index-threshold always` is rejected for these strategies at `--edits 2` or more).
+The pool is built only when the first such group arrives, and it runs beside the
+pipeline's own threads, so it adds up to N threads to the process (at `--threads 8`, 20 threads
+in all were measured, 8 of them the pool's). Size a cgroup or a scheduler slot for that, not for
+N alone. Output is identical at every `--threads` value.
+
+Adjacency retains at most 2^24 neighbour entries across the shared pool: only one position may
+keep lists at a time, through its graph walk. Concurrent positions look neighbours up on demand
+without waiting. On 64-bit builds, list capacity is bounded by 512 MiB, including spare capacity
+(up to four slots for a one-entry list), plus 24 bytes per distinct UMI in that one position for
+list headers. The index, graph, temporary discovery chunks, and other working buffers are
+separate; these allocations are outside `--max-memory`, which budgets pipeline queues.
+A position that exceeds or is predicted to exceed the entry cap also uses on-demand lookup.
+These fallbacks change only speed, not molecule IDs or record order.
+
+`--strategy paired` with `--allow-unmapped` or `--parallel-group-min-templates` uses its own
+parallel assigner, which builds a pool of N threads per assigner (see `fgumi group --help`).
+With `edit`, `adjacency` or `identity`, these two flags no longer select a parallel assigner.
+Those strategies now assign on a single thread every position group that does not take the
+pool route above: every group at `--edits 1`, every `identity` group, and every `edit` or
+`adjacency` group that keeps the pairwise scan or the index or is too small for the pool. In one
+measurement,
+`--strategy edit --edits 1 --allow-unmapped --threads 8` was about 23% slower than in earlier
+releases. Their output is now identical at every `--threads` value, so the MI
+numbering can differ from an earlier multi-threaded run that used either flag.
+
 ## Memory Management
 
 fgumi's unified memory management controls pipeline queue memory to prevent out-of-memory conditions while maintaining throughput.
