@@ -1355,9 +1355,9 @@ fn test_group_assign_census_counts_after_min_umi_length(
 }
 
 /// `--assign-census` only observes: the output records (MI values and order included)
-/// are identical with and without it, on the sequential assigners (including adjacency
-/// with the paired-only parallel flags, which it ignores), and on the paired strategy's
-/// sequential, batch-wide parallel (`--allow-unmapped`) and per-group parallel assigners.
+/// are identical with and without it, for every strategy, single-threaded and threaded,
+/// including with `--allow-unmapped` and the deprecated `--parallel-group-min-templates`
+/// (which once selected a separate threaded assigner, batch-wide or per group).
 #[rstest]
 #[case::adjacency(census_input_with_unmapped, &["--strategy", "adjacency"])]
 #[case::identity(census_input_with_unmapped, &["--strategy", "identity", "--edits", "0"])]
@@ -1376,11 +1376,11 @@ fn test_group_assign_census_counts_after_min_umi_length(
 )]
 #[case::orientation_split(fr_rf_pairs, &["--strategy", "adjacency"])]
 #[case::paired(fr_rf_dashed_pairs, &["--strategy", "paired"])]
-#[case::paired_per_group_parallel(
+#[case::paired_min_templates_threaded(
     fr_rf_dashed_pairs,
     &["--strategy", "paired", "--parallel-group-min-templates", "0", "--threads", "2"]
 )]
-#[case::paired_allow_unmapped_parallel(
+#[case::paired_allow_unmapped_threaded(
     fr_rf_dashed_pairs,
     &["--strategy", "paired", "--allow-unmapped", "--threads", "2"]
 )]
@@ -1511,26 +1511,48 @@ fn create_unmapped_umi_bam(path: &std::path::Path, families: &[(String, usize)])
 /// strategies' sequential gates choose neighbour-hash (edit needs `U > 2 * 630`; adjacency's
 /// scan visits about `U_variants * U` pairs, above `5 * 630 * U` once there are more than
 /// 3,150 variants) and the probes (`U * 630`) pass the pool's 2^18 threshold; `pool_routing`
-/// checks both on the real gates rather than trusting that arithmetic. The `--edits 1` and
-/// `--parallel-group-min-templates 0` cases pin that edit's MI numbering no longer depends on
-/// `--threads` where the pool is never used or the flag used to select a parallel assigner.
+/// checks both on the real gates rather than trusting that arithmetic. At `--edits 1` the
+/// gate needs `uses_index && 36 * 4^6 < 16 * U`, i.e. more than 9,216 distinct UMIs: 1,000
+/// centres (about 5,000 distinct) stay off the pool, and 2,000 centres (about 10,000 distinct,
+/// 360,000 probes) reach it. The unrouted `--edits 1` and `--parallel-group-min-templates 0`
+/// cases pin that edit's MI numbering no longer depends on `--threads` where the pool is never
+/// used or the flag used to select a parallel assigner.
+///
+/// The paired case splits each UMI into `6-6` halves, which `group` prefixes by orientation
+/// (`aa:...-bb:...`). Under `--allow-unmapped` it used to select a separate threaded assigner;
+/// it now builds the sequential one on the shared pool. With 2,000 centres (about 10,000
+/// distinct keys of 12 stripped bases, above the 7,282 that `36 * U >= 2^18` needs), the
+/// count-gated scan visits about `U * U_variants`, roughly 8 * 10^7 pairs, above the
+/// `5 * 36 * U` neighbour-hash cost, so the gate picks neighbour-hash and the probes reach the
+/// pool; `pool_routing` checks that on the real gates. A third paired run at `--threads 4` with
+/// `--index-threshold never` takes the reverse-aware scan instead (on the pool) and must match.
 #[rstest]
-#[case::edit_edits_2("edit", "2", &[], true)]
-#[case::adjacency_edits_2("adjacency", "2", &[], true)]
-#[case::edit_edits_1("edit", "1", &[], false)]
-#[case::adjacency_edits_1("adjacency", "1", &[], false)]
-#[case::edit_min_templates_0("edit", "2", &["--parallel-group-min-templates", "0"], true)]
+#[case::edit_edits_2("edit", "2", 1_000, &[], true)]
+#[case::adjacency_edits_2("adjacency", "2", 1_000, &[], true)]
+#[case::edit_edits_1("edit", "1", 1_000, &[], false)]
+#[case::adjacency_edits_1("adjacency", "1", 1_000, &[], false)]
+#[case::edit_edits_1_routed("edit", "1", 2_000, &[], true)]
+#[case::adjacency_edits_1_routed("adjacency", "1", 2_000, &[], true)]
+#[case::edit_min_templates_0("edit", "2", 1_000, &["--parallel-group-min-templates", "0"], true)]
+#[case::paired_edits_1_routed("paired", "1", 2_000, &[], true)]
 fn test_group_pooled_discovery_matches_across_threads(
     #[case] strategy: &str,
     #[case] edits: &str,
+    #[case] centres: usize,
     #[case] extra: &[&str],
     #[case] routed: bool,
 ) {
-    let families = planted_umi_families(1_000, 4);
+    let mut families = planted_umi_families(centres, 4);
+    if strategy == "paired" {
+        for (umi, _) in &mut families {
+            umi.insert(umi.len() / 2, '-');
+        }
+    }
     let reads: usize = families.iter().map(|(_, templates)| templates).sum();
     let parsed_strategy = match strategy {
         "edit" => fgumi_umi::assigner::Strategy::Edit,
         "adjacency" => fgumi_umi::assigner::Strategy::Adjacency,
+        "paired" => fgumi_umi::assigner::Strategy::Paired,
         other => panic!("no case uses --strategy {other}"),
     };
     let (pooled, molecules) = pool_routing(parsed_strategy, edits.parse().unwrap(), &families);
@@ -1540,8 +1562,8 @@ fn test_group_pooled_discovery_matches_across_threads(
     let dir = TempDir::new().expect("temp dir");
     let input = dir.path().join("input.bam");
     create_unmapped_umi_bam(&input, &families);
-    let run = |threads: &str| {
-        let output = dir.path().join(format!("threads{threads}.bam"));
+    let run = |threads: &str, more: &[&str]| {
+        let output = dir.path().join(format!("threads{threads}{}.bam", more.len()));
         let mut args = vec![
             "group",
             "--input",
@@ -1559,14 +1581,15 @@ fn test_group_pooled_discovery_matches_across_threads(
             "1",
         ];
         args.extend_from_slice(extra);
+        args.extend_from_slice(more);
         GroupReadsByUmi::try_parse_from(args)
             .expect("failed to parse group args")
             .execute("fgumi group")
             .unwrap_or_else(|e| panic!("group (--threads {threads}) failed: {e:#}"));
         read_group_records(&output)
     };
-    let threads1 = run("1");
-    let threads4 = run("4");
+    let threads1 = run("1", &[]);
+    let threads4 = run("4", &[]);
     assert_eq!(threads1.len(), reads, "every read is grouped");
     let mi = SamTag::MI.to_noodles_tag();
     let distinct_mi: std::collections::HashSet<String> = threads1
@@ -1580,28 +1603,38 @@ fn test_group_pooled_discovery_matches_across_threads(
         distinct_mi.len()
     );
     assert_eq!(threads1, threads4, "--threads 4 output must match --threads 1 record for record");
+    if strategy == "paired" {
+        // Both runs above take neighbour-hash; `--index-threshold never` turns it off, so the
+        // reverse-aware scan (on the pool at `--threads 4`) must give the same records.
+        let scan = run("4", &["--index-threshold", "never"]);
+        assert_eq!(threads1, scan, "the paired scan must match neighbour-hash record for record");
+    }
 }
 
-/// The group chain logs the ignored-`parallel-group-min-templates` warning exactly once per
-/// run where the flag changes nothing (a strategy with no parallel assigner, or `--no-umi`),
-/// and not for `--strategy paired`, in both `fgumi group` and `fgumi runall` (which spells
-/// the group options `--group::*`). The message names the strategy or `--no-umi` as given,
-/// never the identity strategy `--no-umi` resolves to.
+/// The group chain logs the `parallel-group-min-templates` deprecation warning exactly once
+/// per run whenever the flag is given: for every strategy (paired included), with `--no-umi`,
+/// and at `--threads 1`, in both `fgumi group` and `fgumi runall` (which spells the group
+/// options `--group::*`). Without the flag it never warns.
 #[rstest]
-#[case::group_edit("group", "edit", false, Some("with the edit strategy"))]
-#[case::group_adjacency("group", "adjacency", false, Some("with the adjacency strategy"))]
-#[case::group_no_umi("group", "adjacency", true, Some("with no-umi"))]
-#[case::group_paired("group", "paired", false, None)]
-#[case::runall_edit("runall", "edit", false, Some("with the edit strategy"))]
-#[case::runall_no_umi("runall", "edit", true, Some("with no-umi"))]
-#[case::runall_paired("runall", "paired", false, None)]
+#[case::group_edit("group", "edit", false, "2", true)]
+#[case::group_adjacency("group", "adjacency", false, "2", true)]
+#[case::group_no_umi("group", "adjacency", true, "2", true)]
+#[case::group_paired("group", "paired", false, "2", true)]
+#[case::group_paired_one_thread("group", "paired", false, "1", true)]
+#[case::group_paired_unset("group", "paired", false, "2", false)]
+#[case::runall_edit("runall", "edit", false, "2", true)]
+#[case::runall_no_umi("runall", "edit", true, "2", true)]
+#[case::runall_paired("runall", "paired", false, "2", true)]
+#[case::runall_paired_unset("runall", "paired", false, "2", false)]
 fn test_group_chain_warns_once_for_ignored_min_templates(
     #[case] command: &str,
     #[case] strategy: &str,
     #[case] no_umi: bool,
-    #[case] expected: Option<&str>,
+    #[case] threads: &str,
+    #[case] flag_given: bool,
 ) {
-    const WARNING: &str = "parallel-group-min-templates applies only to the paired strategy";
+    const WARNING: &str = "the group option parallel-group-min-templates is deprecated and has \
+                           no effect; it will be removed in a future release";
     let dir = TempDir::new().expect("temp dir");
     let input = dir.path().join("input.bam");
     fr_rf_dashed_pairs(&input);
@@ -1618,11 +1651,12 @@ fn test_group_chain_warns_once_for_ignored_min_templates(
         utf8_path(&output),
         strategy_flag.as_str(),
         strategy,
-        min_templates_flag.as_str(),
-        "0",
         "--threads",
-        "2",
+        threads,
     ];
+    if flag_given {
+        args.extend([min_templates_flag.as_str(), "0"]);
+    }
     if command == "runall" {
         args.extend(["--start-from", "group", "--stop-after", "group"]);
     }
@@ -1631,13 +1665,6 @@ fn test_group_chain_warns_once_for_ignored_min_templates(
     }
     let args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
     let stderr = run_args_and_capture_logs(&args);
-    let warnings: Vec<&str> = stderr.lines().filter(|line| line.contains(WARNING)).collect();
-    match expected {
-        Some(reason) => {
-            assert_eq!(warnings.len(), 1, "expected one warning; got:\n{stderr}");
-            assert!(warnings[0].contains(reason), "expected {reason:?} in {:?}", warnings[0]);
-            assert!(!warnings[0].contains("identity"), "names identity: {:?}", warnings[0]);
-        }
-        None => assert!(warnings.is_empty(), "expected no warning; got:\n{stderr}"),
-    }
+    let warnings = stderr.lines().filter(|line| line.contains(WARNING)).count();
+    assert_eq!(warnings, usize::from(flag_given), "expected one warning per run; got:\n{stderr}");
 }

@@ -11,7 +11,7 @@
 //! positions of the dashes). Within one layout the dashes sit at the same positions in every UMI,
 //! so the bases alone identify a UMI and its string Hamming distance to another equals the
 //! Hamming distance of their bases: `BitEnc` comparison is exact. A pool that mixes layouts is
-//! assigned one layout at a time by [`assign_per_layout`](crate::assigner::assign_per_layout).
+//! assigned one layout at a time by the assigners (`assigner::assign_per_layout`).
 //!
 //! This module depends on nothing else in the crate; the assigners depend on it.
 
@@ -49,8 +49,8 @@ impl DashLayout {
 /// The encoding the edit and adjacency assigners group a non-paired UMI by, or `None` if they
 /// cannot encode it and so group it only with identical UMIs: it holds a character other than a
 /// base or `-`, more than [`BitEnc::MAX_BASES`] bases, or more than [`DashLayout::MAX_LEN`]
-/// characters. Every edit/adjacency assigner decides encodability here, so the sequential and
-/// parallel paths cannot disagree on it.
+/// characters. Every edit/adjacency assigner decides encodability here, so the scan and the
+/// pooled neighbour search cannot disagree on it.
 #[must_use]
 pub fn encode_single_umi(umi: &str) -> Option<BitEnc> {
     if umi.len() > DashLayout::MAX_LEN { None } else { BitEnc::from_umi_str(umi) }
@@ -68,7 +68,7 @@ pub fn encode_single_umi(umi: &str) -> Option<BitEnc> {
 /// first is a dash in the second. Only the first UMI's dash positions are recorded; each later
 /// UMI is checked at those positions.
 #[derive(Debug, Clone)]
-pub struct UniformLayout {
+pub(crate) struct UniformLayout {
     first: Option<(usize, Vec<usize>)>,
     uniform: bool,
 }
@@ -87,7 +87,7 @@ impl UniformLayout {
     /// from `umi`, so a later UMI with a wrong `bases` and a dash where the first UMI has a base
     /// can be reported uniform. A `bases` that cannot be right (larger than `umi`, or not
     /// matching the first UMI's own dash count) makes the pool non-uniform.
-    pub fn observe(&mut self, umi: &[u8], bases: usize) {
+    pub(crate) fn observe(&mut self, umi: &[u8], bases: usize) {
         debug_assert_eq!(
             bases,
             umi.iter().filter(|&&b| b != b'-').count(),
@@ -117,7 +117,7 @@ impl UniformLayout {
 
     /// Whether every UMI observed so far has the same layout.
     #[must_use]
-    pub fn is_uniform(&self) -> bool {
+    pub(crate) fn is_uniform(&self) -> bool {
         self.uniform
     }
 }
@@ -128,7 +128,7 @@ impl UniformLayout {
 /// Each `umi` may be in either case (only its length and `-` bytes are read), and `bases` must
 /// be its base count, as from [`encode_single_umi`].
 #[must_use]
-pub fn has_uniform_dash_layout<'a, I>(umis: I) -> bool
+pub(crate) fn has_uniform_dash_layout<'a, I>(umis: I) -> bool
 where
     I: IntoIterator<Item = (&'a [u8], usize)>,
 {

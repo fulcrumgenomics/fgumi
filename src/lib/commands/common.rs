@@ -1128,8 +1128,7 @@ impl OverlappingConsensusOptions {
 pub enum ThreadingMode {
     /// Single-threaded mode (no parallelism).
     SingleThreaded,
-    /// Thread cap mode: never exceed N total threads.
-    /// Suitable for HPC/shared systems where predictable resource usage matters.
+    /// Run with N pipeline workers; command-specific pools and helper threads may add to the total.
     Threads(usize),
 }
 
@@ -1152,14 +1151,14 @@ impl ThreadingMode {
 
 /// Common threading options for parallel BAM processing.
 ///
-/// The `--threads N` option caps total threads at N.
-/// Use this on HPC/shared systems where you need predictable resource usage.
+/// The `--threads N` option sizes the worker pool, not the process-wide thread count.
+/// Commands may also start helper threads or additional pools; see their command help.
 ///
 /// # Examples
 ///
 /// ```bash
 /// fgumi group --threads 8 ...
-/// # Uses up to 8 threads with work-stealing scheduler
+/// # Uses 8 pipeline workers; helper threads and the UMI assignment pool can add more.
 /// ```
 #[derive(Debug, Clone, Args)]
 pub struct ThreadingOptions {
@@ -1167,7 +1166,8 @@ pub struct ThreadingOptions {
     ///
     /// If not specified, the command runs at a single worker. When specified
     /// (even with --threads 1), it runs the multi-worker pipeline with a
-    /// work-stealing scheduler, capping total threads at N.
+    /// work-stealing scheduler and N workers. Commands may start helper threads or
+    /// additional pools, so this is not a process-wide thread cap.
     #[arg(long = "threads")]
     pub threads: Option<usize>,
 }
