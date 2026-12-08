@@ -217,7 +217,11 @@
 //! more, for Edit once `N(m, k)` is a small enough fraction of `u`, and for Adjacency once
 //! its count-gated scan would visit enough more pairs than neighbour-hash makes probes; for
 //! both, only while the pool is not so dense that its edges swamp the enumeration (the
-//! density guard). It yields the same molecule ids as the other paths. The Paired assigner enumerates too, when its keys make the reverse-aware
+//! density guard). A discovery large enough to run on an attached pool of `T` threads checks
+//! those k>=2 terms with the enumeration's side divided by `min(T, C, 16) / 2`, where `C`
+//! is the number of UMIs per discovery chunk (at least two for this override)
+//! (`DiscoveryRouting::pooled_multi_prefers_neighbour_hash`). It yields the same molecule ids
+//! as the other paths. The Paired assigner enumerates too, when its keys make the reverse-aware
 //! match a Hamming relation on their bases (see "Neighbour-hash discovery" on
 //! [`PairedUmiAssigner`]).
 //!
@@ -358,7 +362,9 @@ pub(crate) const EDIT_NH_K2_COST: (u128, u128) = (1, 2);
 pub(crate) const EDIT_NH_K3_COST: (u128, u128) = (1, 1);
 
 /// The probe term of the k>=2 density guard: neighbour-hash is chosen only when
-/// `N^2 * (4^L + NH_EDGE_COST * U) < NH_DENSITY_GUARD * 4^(2L)`, i.e. its `N` probes per UMI
+/// `N^2 * (4^L + NH_EDGE_COST * U) < NH_DENSITY_GUARD * 4^(2L)` (with the left side divided by
+/// the pool's modelled speedup when the discovery runs on a pool, [`NhSpeedup::pooled`]), i.e.
+/// its `N` probes per UMI
 /// plus its edges per UMI (`U * N / 4^L`, weighted by [`NH_EDGE_COST`]) stay below the
 /// set-merge's ~`NH_DENSITY_GUARD * 4^L / N` compares per UMI once the pool percolates and
 /// each insert stops at its first match. As `U` shrinks it reduces to `N^2 < 3 * 4^L`.
@@ -553,7 +559,13 @@ impl NeighbourHash {
             Self::Auto => {
                 self.possible(max_mismatches, index_threshold)
                     && (max_mismatches > 1 || uses_index)
-                    && neighbour_hash_is_cheaper(max_mismatches, distinct, len, multi_mismatch_cost)
+                    && neighbour_hash_is_cheaper(
+                        max_mismatches,
+                        distinct,
+                        len,
+                        multi_mismatch_cost,
+                        NhSpeedup::SEQUENTIAL,
+                    )
             }
         }
     }
@@ -599,6 +611,59 @@ pub(crate) const PAR_MIN_PROBES: u64 = 1 << 18;
 /// competing with the pipeline's threads. The fit was measured on an earlier form of the pooled
 /// scan that built every row's list up front; the per-row form keeps the threshold, unmeasured.
 pub(crate) const PAR_MIN_SCAN_PAIRS: u128 = 1 << 18;
+
+/// How many times faster neighbour-hash discovery is taken to run than on one thread, as
+/// `num / den`: the factor [`neighbour_hash_is_cheaper`] divides neighbour-hash's side of the
+/// k>=2 cost and density terms by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NhSpeedup {
+    num: u128,
+    den: u128,
+}
+
+impl NhSpeedup {
+    /// On the calling thread: the sequential gate's terms, unscaled.
+    const SEQUENTIAL: Self = Self { num: 1, den: 1 };
+
+    /// For `threads` usable workers (at most the pool size and UMIs per discovery chunk):
+    /// `min(threads, POOLED_NH_MAX_THREADS) /
+    /// POOLED_NH_SPEEDUP_DIVISOR` ([`POOLED_NH_MAX_THREADS`], [`POOLED_NH_SPEEDUP_DIVISOR`]).
+    fn pooled(threads: usize) -> Self {
+        let threads = threads.min(POOLED_NH_MAX_THREADS);
+        Self { num: threads as u128, den: POOLED_NH_SPEEDUP_DIVISOR }
+    }
+}
+
+/// The thread count at which [`NhSpeedup::pooled`] stops growing: 16.
+///
+/// The largest pool measured (EC2 c6a.8xlarge and c7g.8xlarge, 2026-12-02). Past it the
+/// modelled speedup is not extrapolated, so a larger pool routes as a 16-thread one.
+const POOLED_NH_MAX_THREADS: usize = 16;
+
+/// The divisor of [`NhSpeedup::pooled`]: `T` usable workers, capped by the pool size,
+/// discovery chunk width and [`POOLED_NH_MAX_THREADS`], model neighbour-hash as `T / 2`
+/// times faster than one thread at k>=2.
+///
+/// Fitted on EC2 c6a.8xlarge (`x86_64`, 16 cores / 32 SMT) and c7g.8xlarge (Graviton3, 32
+/// cores) on 2026-12-02, from the k>=2 edit and adjacency rows of the `umi_assigner_threshold`
+/// sweep that the sequential gate keeps off neighbour-hash and that reach [`PAR_MIN_PROBES`]
+/// (25 rows per instance). For each row, `S*` is the smallest factor by which neighbour-hash's
+/// side must shrink for the gate to pass, and the measured ratio is `pooled_nh_always/t<T>`
+/// over the faster of `sequential` and `pooled_auto/t<T>`:
+///
+/// - `t8` (modelled 4x): the ten rows with `S* <= 4` run 0.16-0.88x (c6a) / 0.22-0.95x (c7g);
+///   the next rows up are a 1.13-1.15x loss (`adjacency_len12_k2` 925 distinct, `S*` 6.58) and
+///   a 0.89-1.03x tie (`edit_len12_k3` 925, 7.11), so 4 is the largest factor that loses
+///   nowhere at `t8`. It forgoes 6-7 winning rows with `S*` 4.42-7.61 (0.31-0.90x).
+/// - `t16` (modelled 8x): the eighteen rows with `S* <= 8` run 0.12-0.97x / 0.13-0.99x; the
+///   next is `edit_len10_k3` at 56,384 distinct (`S*` 11.69, 0.51-0.68x, forgone), then the
+///   1.07-3.76x losses at `S*` 22.68 and above.
+///
+/// The measured `t1 -> t8` speedup of pooled neighbour-hash at k>=2 is 1.62-7.12x (the
+/// low-singleton adjacency pool lowest), so `T / 2` is below every measured speedup at `t8` but
+/// one (low-singleton, 1.62-2.00x, whose rows route only from `S*` 3.08, where they win). Thread
+/// counts 2 and 4 were not measured on EC2; at 2 the factor is 1, the sequential gate.
+const POOLED_NH_SPEEDUP_DIVISOR: u128 = 2;
 
 /// When an edit, adjacency or paired assigner runs its neighbour-hash discovery on the attached
 /// [`AssignerPool`] rather than on the calling thread.
@@ -698,6 +763,54 @@ impl DiscoveryRouting {
             && neighbour_hash.possible(max_mismatches, index_threshold)
             && max_mismatches == 1
             && uses_index
+            && self.routes(max_mismatches, distinct, len)
+            && can_retain()
+            && self.pool_for(max_mismatches, distinct, len).is_some()
+    }
+
+    /// Whether a position at two or more mismatches that the sequential gate keeps off
+    /// neighbour-hash (on the set-merge or the count-gated scan, both single-threaded) takes
+    /// neighbour-hash because it would run on the pool: the strategy's cost term and the density
+    /// guard hold once neighbour-hash's side is divided by the pool's modelled speedup
+    /// ([`NhSpeedup::pooled`], `min(T, C, 16) / 2` for a pool of `T` threads and `C` UMIs
+    /// per discovery chunk), chunks contain at least two UMIs, and [`Self::pool_for`] sends it there
+    /// (`U * N >= PAR_MIN_PROBES` under `Auto`). Chunks run sequentially, so a chunk of one UMI
+    /// cannot use multiple workers and receives no pooled-only override.
+    /// Only under [`NeighbourHash::Auto`] when neighbour-hash is
+    /// [possible](NeighbourHash::possible); builds the pool only after `can_retain` permits
+    /// retained discovery, so adjacency can keep its sequential route when admission declines.
+    ///
+    /// It picks the thread and the discovery method, never an answer: neighbour-hash finds the
+    /// same edges as the set-merge or the scan, so molecule ids do not change. See
+    /// [`POOLED_NH_SPEEDUP_DIVISOR`] for the fit.
+    fn pooled_multi_prefers_neighbour_hash(
+        &self,
+        neighbour_hash: NeighbourHash,
+        max_mismatches: u32,
+        index_threshold: IndexThreshold,
+        shape: (usize, usize),
+        multi_mismatch_cost: MultiMismatchCost,
+        can_retain: impl FnOnce() -> bool,
+    ) -> bool {
+        let (distinct, len) = shape;
+        let Some(pool) = self.pool.as_ref() else {
+            return false;
+        };
+        let chunk_umis =
+            usize::try_from(PAR_CHUNK_PROBES / neighbour_count(len, max_mismatches).max(1))
+                .unwrap_or(usize::MAX);
+        neighbour_hash == NeighbourHash::Auto
+            && max_mismatches >= 2
+            && pool.threads() > 1
+            && neighbour_hash.possible(max_mismatches, index_threshold)
+            && chunk_umis > 1
+            && neighbour_hash_is_cheaper(
+                max_mismatches,
+                distinct,
+                len,
+                multi_mismatch_cost,
+                NhSpeedup::pooled(pool.threads().min(chunk_umis)),
+            )
             && self.routes(max_mismatches, distinct, len)
             && can_retain()
             && self.pool_for(max_mismatches, distinct, len).is_some()
@@ -999,12 +1112,17 @@ fn discover_cross_edges_on<'a>(
 /// The cost terms of [`NeighbourHash::chooses`] (everything but the policy and the k=1
 /// `uses_index` condition), in exact `u128` arithmetic. False for a zero length, a saturated
 /// `neighbour_count`, and any product or power that does not fit. At k=1
-/// `multi_mismatch_cost` is not read.
+/// `multi_mismatch_cost` and `speedup` are not read.
+///
+/// At k>=2 neighbour-hash's side of every term (the cost term and both density-guard terms)
+/// is divided by `speedup`: [`NhSpeedup::SEQUENTIAL`] (1) for the sequential gate, or the
+/// pool's [`NhSpeedup::pooled`] for [`DiscoveryRouting::pooled_multi_prefers_neighbour_hash`].
 fn neighbour_hash_is_cheaper(
     max_mismatches: u32,
     distinct: usize,
     len: usize,
     multi_mismatch_cost: MultiMismatchCost,
+    speedup: NhSpeedup,
 ) -> bool {
     let n = neighbour_count(len, max_mismatches);
     if len == 0 || n == u64::MAX {
@@ -1025,13 +1143,22 @@ fn neighbour_hash_is_cheaper(
             (NH_K1_INDEX_COST * 2).checked_mul(u),
         );
     }
+    // `nh / speedup < other`, compared as `nh * speedup.den < other * speedup.num`.
+    let NhSpeedup { num: s_num, den: s_den } = speedup;
     let cost_term = match multi_mismatch_cost {
-        MultiMismatchCost::Edit { num, den } => less(n.checked_mul(den), num.checked_mul(u)),
-        MultiMismatchCost::ScanPairs(pairs) => {
-            less(ADJ_NH_PAIR_COST.checked_mul(n).and_then(|c| c.checked_mul(u)), Some(pairs))
-        }
+        MultiMismatchCost::Edit { num, den } => less(
+            n.checked_mul(den).and_then(|c| c.checked_mul(s_den)),
+            num.checked_mul(u).and_then(|c| c.checked_mul(s_num)),
+        ),
+        MultiMismatchCost::ScanPairs(pairs) => less(
+            ADJ_NH_PAIR_COST
+                .checked_mul(n)
+                .and_then(|c| c.checked_mul(u))
+                .and_then(|c| c.checked_mul(s_den)),
+            pairs.checked_mul(s_num),
+        ),
     };
-    cost_term && density_guard_holds(n, u, len)
+    cost_term && density_guard_holds(n, u, len, speedup)
 }
 
 /// The paired strategy's neighbour-hash cost term, at every `max_mismatches >= 1` (its
@@ -1073,17 +1200,20 @@ fn paired_neighbour_hash_is_cheaper(
 
 /// The k>=2 density guard of [`NeighbourHash::chooses`] for `n = neighbour_count(len, k)` and
 /// `u` distinct UMIs: `N^2 < 3 * p` and `N^2 * (p + 32 * U) < 3 * p^2`, `p = 4^len`
-/// ([`NH_DENSITY_GUARD`], [`NH_EDGE_COST`]). False when a power or product does not fit.
-fn density_guard_holds(n: u128, u: u128, len: usize) -> bool {
+/// ([`NH_DENSITY_GUARD`], [`NH_EDGE_COST`]), with neighbour-hash's side (the left) divided by
+/// `speedup` (`S = num / den`): `den * N^2 < num * 3 * p` and
+/// `den * N^2 * (p + 32 * U) < num * 3 * p^2`. False when a power or product does not fit.
+fn density_guard_holds(n: u128, u: u128, len: usize, speedup: NhSpeedup) -> bool {
     let less =
         |lhs: Option<u128>, rhs: Option<u128>| matches!((lhs, rhs), (Some(l), Some(r)) if l < r);
     let Some(p) = u32::try_from(len).ok().and_then(|exp| 4_u128.checked_pow(exp)) else {
         return false;
     };
-    let nn = n.checked_mul(n);
-    let three_p = p.checked_mul(NH_DENSITY_GUARD);
-    // `N^2 * (p + 32 * U) < 3 * p^2`, as `(32 * U * N^2) >> 2L < 3 * p - N^2`: `p = 2^(2L)`
-    // fits, so `2L < 128` and the shift is in range.
+    let nn = n.checked_mul(n).and_then(|nn| nn.checked_mul(speedup.den));
+    let three_p = p.checked_mul(NH_DENSITY_GUARD).and_then(|t| t.checked_mul(speedup.num));
+    // `den * N^2 * (p + 32 * U) < num * 3 * p^2`, as
+    // `(32 * U * den * N^2) >> 2L < num * 3 * p - den * N^2`: `p = 2^(2L)` fits, so `2L < 128`
+    // and the shift is in range.
     let edges = nn
         .and_then(|nn| NH_EDGE_COST.checked_mul(u)?.checked_mul(nn))
         .and_then(|e| e.checked_shr(u32::try_from(2 * len).ok()?));
@@ -1778,11 +1908,14 @@ impl Strategy {
     /// discovery runs on the pool when all four hold:
     ///
     /// 1. one or more mismatches (`edits >= 1`);
-    /// 2. the position discovers by neighbour-hash: the sequential cost gate chose it, or, at
-    ///    one mismatch for edit and adjacency, the position would otherwise use the
-    ///    single-threaded N-gram index and conditions 3 and 4 hold (never with
-    ///    [`IndexThreshold::Always`] or [`IndexThreshold::Never`], which turn neighbour-hash
-    ///    off under the default [`NeighbourHash::Auto`]);
+    /// 2. the position discovers by neighbour-hash: the sequential cost gate chose it, or, for
+    ///    edit and adjacency, conditions 3 and 4 hold and either the position would otherwise
+    ///    use the single-threaded N-gram index (one mismatch) or, at two or more, the gate's
+    ///    terms hold with neighbour-hash's side divided by `min(T, C, 16) / 2` for a pool of `T`
+    ///    threads and `C` UMIs per discovery chunk (`C > 1`; `POOLED_NH_SPEEDUP_DIVISOR`).
+    ///    Never with [`IndexThreshold::Always`] or
+    ///    [`IndexThreshold::Never`], which turn neighbour-hash off under the default
+    ///    [`NeighbourHash::Auto`];
     /// 3. `U * neighbour_count(L, k) >= PAR_MIN_PROBES` (2^18 probes), for `U` distinct
     ///    UMIs of `L` bases;
     /// 4. the pool has more than one thread and builds (it is built on first use; a failed
@@ -2467,7 +2600,11 @@ impl SimpleErrorUmiAssigner {
     /// count, not the string length, which includes dashes) discovers its edges by
     /// neighbour-hash: [`NeighbourHash::chooses`] with [`Self::uses_index`] and
     /// [`EDIT_NH_K2_COST`] at two mismatches or [`EDIT_NH_K3_COST`] above. At one mismatch it
-    /// only ever replaces the index.
+    /// only ever replaces the index. With a pool attached it is also taken where the pool would
+    /// run it: at one mismatch in place of the index
+    /// ([`DiscoveryRouting::pooled_k1_prefers_neighbour_hash`]), and at two or more when the
+    /// same terms hold with neighbour-hash's side divided by the pool's modelled speedup
+    /// ([`DiscoveryRouting::pooled_multi_prefers_neighbour_hash`]).
     fn uses_neighbour_hash(&self, distinct: usize, len: usize) -> bool {
         // Read only at two or more mismatches; at one, `chooses` uses the k=1 index cost.
         let multi_mismatch_cost = match self.max_mismatches {
@@ -2488,6 +2625,13 @@ impl SimpleErrorUmiAssigner {
             self.max_mismatches,
             uses_index,
             (distinct, len),
+            || true,
+        ) || self.discovery.pooled_multi_prefers_neighbour_hash(
+            self.neighbour_hash,
+            self.max_mismatches,
+            self.index_threshold,
+            (distinct, len),
+            multi_mismatch_cost,
             || true,
         )
     }
@@ -2987,8 +3131,8 @@ struct Node {
 /// for headers on 64-bit targets (see `NH_MAX_RETAINED_NEIGHBOURS`). A discovery already
 /// selected by the sequential cost gate uses on-demand lookup if admission is busy, a sample
 /// predicts the cap would be passed, or discovery actually passes it. A pooled-only override
-/// instead keeps the N-gram index when its sample or admission declines, without building the
-/// pool. Both routes preserve molecule ids.
+/// instead keeps the N-gram index or count-gated scan when its sample or admission declines,
+/// without building the pool. Both routes preserve molecule ids.
 ///
 /// # Thread Safety
 ///
@@ -3113,20 +3257,24 @@ impl AdjacencyUmiAssigner {
     /// position's counts (not read at one mismatch). Never with an explicit
     /// [`IndexThreshold::Always`] or [`IndexThreshold::Never`] under [`NeighbourHash::Auto`].
     /// Taken, it pre-empts the N-gram index. A pooled-only override calls `can_retain` before
-    /// building the pool; a false result preserves the sequential gate's index route.
+    /// building the pool; a false result preserves the sequential gate's index or scan route.
     ///
     /// At two or more mismatches the competitor is the count-gated scan, which visits, for each
     /// node, every node whose count is at most `count / 2 + 1`, so its cost is set by the count
     /// distribution, not by `U`: no rule in `U` alone is safe on every pool (gate v2's
     /// `20 * N < U` was 1.38x slower on the low-singleton pool at 22,998 distinct). So `Auto`
     /// compares the scan's pairs with neighbour-hash's `U * N` probes
-    /// ([`ADJ_NH_PAIR_COST`]), behind the same density guard as `Edit`.
+    /// ([`ADJ_NH_PAIR_COST`]), behind the same density guard as `Edit`. With a pool attached,
+    /// the pool's routes apply as for `Edit`
+    /// ([`DiscoveryRouting::pooled_k1_prefers_neighbour_hash`],
+    /// [`DiscoveryRouting::pooled_multi_prefers_neighbour_hash`]). Both overrides check
+    /// `can_retain` before building the pool, preserving the sequential route when it declines.
     fn uses_neighbour_hash(
         &self,
         distinct: usize,
         len: usize,
         pairs: u128,
-        can_retain: impl FnOnce() -> bool,
+        mut can_retain: impl FnMut() -> bool,
     ) -> bool {
         let uses_index = self.uses_index(distinct);
         self.neighbour_hash.chooses(
@@ -3142,6 +3290,13 @@ impl AdjacencyUmiAssigner {
             self.max_mismatches,
             uses_index,
             (distinct, len),
+            &mut can_retain,
+        ) || self.discovery.pooled_multi_prefers_neighbour_hash(
+            self.neighbour_hash,
+            self.max_mismatches,
+            self.index_threshold,
+            (distinct, len),
+            MultiMismatchCost::ScanPairs(pairs),
             can_retain,
         )
     }
@@ -8390,8 +8545,9 @@ mod tests {
     /// takes neighbour-hash once its discovery would run on the pool: `U * 3L >= 2^18`
     /// (`PAR_MIN_PROBES`) with a pool of two or more threads, under `Auto` only. The 24-base
     /// cases need 3,641 distinct UMIs for the pool (72 neighbours each); the sequential term
-    /// alone would not pick neighbour-hash there below 75,497,473. Neither override reaches
-    /// k=2, a one-thread pool, a detached pool, `Never`, or a size below the index threshold.
+    /// alone would not pick neighbour-hash there below 75,497,473. The k=1 override reaches
+    /// none of a one-thread pool, a detached pool, `Never`, or a size below the index threshold
+    /// (k>=2 has its own, `test_edit_pooled_multi_prefers_neighbour_hash`).
     #[rstest]
     #[case::l24_large_pooled(24, 1, 1_454_142, Some(8), NeighbourHash::Auto, true)]
     #[case::l24_at_pool_floor(24, 1, 3_641, Some(8), NeighbourHash::Auto, true)]
@@ -8529,6 +8685,329 @@ mod tests {
                 unreachable!("edit and adjacency")
             }
         }
+    }
+
+    /// At two or more mismatches, a position the sequential gate keeps on the set-merge takes
+    /// neighbour-hash once its discovery runs on a pool of `T` threads and the gate's terms hold
+    /// with neighbour-hash's side divided by `min(T, C, 16) / 2` ([`NhSpeedup::pooled`]),
+    /// where `C` is the number of UMIs per discovery chunk, and
+    /// `U * N >= 2^18` ([`PAR_MIN_PROBES`]). Every boundary is hand computed (`N`: L8 k2 276,
+    /// L12 k2 630, L8 k3 1,788, L10 k3 3,675; `p = 4^L`); the sequential gate alone picks
+    /// neighbour-hash at none of these sizes except `l12_k2_sequential_gate` and
+    /// `l30_k4_preserves_sequential_gate`.
+    #[rstest]
+    // L12 k2 cost, T=4 (speedup 2): 2 * 630 * 2 < 4 * U <=> U > 630. Probes 630 * 630 =
+    // 396,900 >= 2^18. Sequential needs U > 1,260.
+    #[case::l12_k2_t4_at_cost(12, 2, 630, Some(4), NeighbourHash::Auto, false)]
+    #[case::l12_k2_t4_above_cost(12, 2, 631, Some(4), NeighbourHash::Auto, true)]
+    // L12 k2, T=8 (speedup 4): the cost holds from U > 315, so the probe floor binds:
+    // 416 * 630 = 262,080 < 2^18 = 262,144 <= 417 * 630 = 262,710.
+    #[case::l12_k2_t8_below_pool_floor(12, 2, 416, Some(8), NeighbourHash::Auto, false)]
+    #[case::l12_k2_t8_at_pool_floor(12, 2, 417, Some(8), NeighbourHash::Auto, true)]
+    // T=3 (speedup 3/2, exact): 2 * 630 * 2 < 3 * U <=> U > 840; an integer T / 2 would
+    // round it to 1, the sequential gate.
+    #[case::l12_k2_t3_at_cost(12, 2, 840, Some(3), NeighbourHash::Auto, false)]
+    #[case::l12_k2_t3_above_cost(12, 2, 841, Some(3), NeighbourHash::Auto, true)]
+    // A two-thread pool's speedup is 1: the sequential gate's answer (U > 1,260).
+    #[case::l12_k2_t2_is_sequential(12, 2, 1_000, Some(2), NeighbourHash::Auto, false)]
+    #[case::l12_k2_sequential_gate(12, 2, 1_261, Some(2), NeighbourHash::Auto, true)]
+    #[case::l12_k2_one_thread_pool(12, 2, 1_000, Some(1), NeighbourHash::Auto, false)]
+    #[case::l12_k2_no_pool(12, 2, 1_000, None, NeighbourHash::Auto, false)]
+    #[case::l12_k2_never(12, 2, 1_000, Some(8), NeighbourHash::Never, false)]
+    // L8 k2 guard edge at T=8 (speedup 4): 76,176 * (65,536 + 32 * U) < 4 * 3 * 65,536^2
+    // holds through U = 19,095 (sequential: 3,237).
+    #[case::l8_k2_t8_guard_at_edge(8, 2, 19_095, Some(8), NeighbourHash::Auto, true)]
+    #[case::l8_k2_t8_guard_past_edge(8, 2, 19_096, Some(8), NeighbourHash::Auto, false)]
+    // T=16 (speedup 8): through U = 40,238; a 32-thread pool is modelled as 16.
+    #[case::l8_k2_t16_guard_at_edge(8, 2, 40_238, Some(16), NeighbourHash::Auto, true)]
+    #[case::l8_k2_t16_guard_past_edge(8, 2, 40_239, Some(16), NeighbourHash::Auto, false)]
+    #[case::l8_k2_t32_capped_at_16(8, 2, 40_239, Some(32), NeighbourHash::Auto, false)]
+    // L10 k3: 3,675^2 = 13,505,625 >= 4 * 3 * 4^10 = 12,582,912, so never at T=8; at T=16
+    // (8 * 3 * 4^10 = 25,165,824) the cost (U > 459) and guard (U <= 28,290) hold.
+    #[case::l10_k3_t8_dense(10, 3, 3_609, Some(8), NeighbourHash::Auto, false)]
+    #[case::l10_k3_t16(10, 3, 3_609, Some(16), NeighbourHash::Auto, true)]
+    // L8 k3: 1,788^2 = 3,196,944 >= 8 * 3 * 4^8 = 1,572,864, so never, even at T=16 (the
+    // 2-5x losing rows).
+    #[case::l8_k3_t16_dense(8, 3, 3_493, Some(16), NeighbourHash::Auto, false)]
+    // k4 neighbour counts at L24/25/29/30 are 917,910/1,089,525/2,026,230/2,333,430:
+    // the 2^21-probe chunks contain 2/1/1/0 UMIs (zero is clamped to one). At U=750,000
+    // the uncapped pooled cost passes, but width two credits only the sequential speed.
+    #[case::l24_k4_two_umi_chunks(24, 4, 750_000, Some(8), NeighbourHash::Auto, false)]
+    #[case::l25_k4_one_umi_chunks(25, 4, 750_000, Some(8), NeighbourHash::Auto, false)]
+    #[case::l29_k4_one_umi_chunks(29, 4, 750_000, Some(8), NeighbourHash::Auto, false)]
+    #[case::l30_k4_zero_chunk_clamped_to_one(30, 4, 750_000, Some(8), NeighbourHash::Auto, false)]
+    #[case::l30_k4_preserves_sequential_gate(30, 4, 2_333_431, Some(8), NeighbourHash::Auto, true)]
+    fn test_edit_pooled_multi_prefers_neighbour_hash(
+        #[case] len: usize,
+        #[case] k: u32,
+        #[case] distinct: usize,
+        #[case] threads: Option<usize>,
+        #[case] policy: NeighbourHash,
+        #[case] expected: bool,
+    ) {
+        let assigner = SimpleErrorUmiAssigner::new(k)
+            .with_neighbour_hash(policy)
+            .with_pool(threads.map(AssignerPool::new));
+        assert_eq!(assigner.uses_neighbour_hash(distinct, len), expected);
+    }
+
+    /// The pooled k>=2 override needs a pool that builds and a policy that routes to it: a
+    /// failed build or [`ParallelDiscovery::Never`] leaves the sequential gate's answer (L12 k2,
+    /// 1,000 distinct, which an 8-thread pool routes; see
+    /// `test_edit_pooled_multi_prefers_neighbour_hash`).
+    #[rstest]
+    #[case::routes(AssignerPool::new(8), ParallelDiscovery::Auto, true)]
+    #[case::failed_build(AssignerPool::failing(8), ParallelDiscovery::Auto, false)]
+    #[case::never(AssignerPool::new(8), ParallelDiscovery::Never, false)]
+    fn test_pooled_multi_needs_a_routing_pool(
+        #[case] pool: AssignerPool,
+        #[case] policy: ParallelDiscovery,
+        #[case] expected: bool,
+    ) {
+        let edit = SimpleErrorUmiAssigner::new(2)
+            .with_parallel_discovery(policy)
+            .with_pool(Some(pool.clone()));
+        assert_eq!(edit.uses_neighbour_hash(1_000, 12), expected, "edit");
+        let adjacency = AdjacencyUmiAssigner::new(2, DEFAULT_INDEX_THRESHOLD)
+            .with_parallel_discovery(policy)
+            .with_pool(Some(pool));
+        assert_eq!(
+            adjacency.uses_neighbour_hash(1_000, 12, 1_000_000, || true),
+            expected,
+            "adjacency"
+        );
+    }
+
+    /// An explicit `--index-threshold always` or `never` states the method, so the pooled k>=2
+    /// override steps aside for it as the sequential gate does (L12 k2, 1,000 distinct, T=8,
+    /// which the numeric threshold sends to pooled neighbour-hash).
+    #[rstest]
+    #[case::min_umis(IndexThreshold::MinUmis(EDIT_INDEX_THRESHOLD), true)]
+    #[case::always(IndexThreshold::Always, false)]
+    #[case::never(IndexThreshold::Never, false)]
+    fn test_pooled_multi_respects_explicit_index_threshold(
+        #[case] threshold: IndexThreshold,
+        #[case] expected: bool,
+    ) {
+        let edit = SimpleErrorUmiAssigner::new_with_index_threshold(2, threshold)
+            .with_pool(AssignerPool::new(8));
+        assert_eq!(edit.uses_neighbour_hash(1_000, 12), expected, "edit");
+        let adjacency = AdjacencyUmiAssigner::new(2, threshold).with_pool(AssignerPool::new(8));
+        assert_eq!(
+            adjacency.uses_neighbour_hash(1_000, 12, 1_000_000, || true),
+            expected,
+            "adjacency"
+        );
+    }
+
+    /// A multi-edit override cannot replace the serial scan until retention and a usable
+    /// pool are both available. The 1,024 forms have 105 neighbours each (107,520 entries),
+    /// and their 1,048,576 scan pairs pass only the eight-thread cost gate, not the serial one.
+    #[rstest]
+    #[case::over_cap(50_000, false, false, (false, 0, 0))]
+    #[case::below_cap(200_000, false, false, (true, 1, 1))]
+    #[case::pool_failure(200_000, true, false, (true, 0, 0))]
+    #[case::busy_admission(200_000, false, true, (false, 0, 0))]
+    fn test_adjacency_pooled_multi_override_checks_retention_first(
+        #[case] cap: usize,
+        #[case] failing: bool,
+        #[case] busy: bool,
+        #[case] expected: (bool, usize, usize),
+    ) {
+        let umis: Vec<Umi> = (0..1_024_usize)
+            .flat_map(|i| {
+                let digits: String =
+                    (0..5).map(|d| ['A', 'C', 'G', 'T'][(i >> (2 * d)) & 3]).collect();
+                std::iter::repeat_n(format!("{digits}{}", "A".repeat(7)), 2)
+            })
+            .collect();
+        let pool = if failing { AssignerPool::failing(8) } else { AssignerPool::new(8) };
+        let _held = busy.then(|| pool.try_retain_neighbours().unwrap());
+        let assigner = AdjacencyUmiAssigner::new(2, DEFAULT_INDEX_THRESHOLD)
+            .with_retained_neighbour_cap(cap)
+            .with_pool(pool.clone());
+        parallel_probe::take();
+        neighbour_hash_probe::take();
+        index_build_probe::take();
+        let ids = assigner.assign(&umis).unwrap();
+        assert_eq!(
+            (pool.is_built(), parallel_probe::take(), neighbour_hash_probe::take()),
+            expected,
+            "(pool attempted, pooled discovery, neighbour-hash)"
+        );
+        assert_eq!(index_build_probe::take(), 1, "reuse the prediction's index for discovery");
+        assert!(ids.iter().all(|id| *id == MoleculeId::Single(0)));
+    }
+
+    /// The adjacency k>=2 pooled override: `5 * N * U * 2 < min(T, 16) * P`
+    /// ([`ADJ_NH_PAIR_COST`], [`NhSpeedup::pooled`]), with `U * N >= 2^18`. L12 k2, 1,000
+    /// distinct (630,000 probes): T=8 needs `P > 787,500`, T=4 `P > 1,575,000`, and the
+    /// sequential gate `P > 3,150,000`.
+    #[rstest]
+    #[case::t8_at_cost(787_500, Some(8), false)]
+    #[case::t8_above_cost(787_501, Some(8), true)]
+    #[case::t4_at_cost(1_575_000, Some(4), false)]
+    #[case::t4_above_cost(1_575_001, Some(4), true)]
+    #[case::t2_is_sequential(3_150_000, Some(2), false)]
+    #[case::sequential_gate(3_150_001, None, true)]
+    #[case::no_pool(3_150_000, None, false)]
+    fn test_adjacency_pooled_multi_prefers_neighbour_hash(
+        #[case] pairs: u128,
+        #[case] threads: Option<usize>,
+        #[case] expected: bool,
+    ) {
+        let assigner = AdjacencyUmiAssigner::new(2, DEFAULT_INDEX_THRESHOLD)
+            .with_pool(threads.map(AssignerPool::new));
+        assert_eq!(assigner.uses_neighbour_hash(1_000, 12, pairs, || true), expected);
+    }
+
+    /// At k4, L24/25/29/30 yield chunks of 2/1/1/0 UMIs (zero is clamped to one).
+    /// With U=4,000,000 and P=U^2, every shape passes only the uncapped pooled cost, not the
+    /// sequential one. Width two credits only sequential speed; narrower chunks cannot use
+    /// multiple workers. All decline before retention. These metadata-only cases allocate no
+    /// UMIs or neighbour lists.
+    #[rstest]
+    #[case::two_umi_chunks(24, (false, false))]
+    #[case::one_umi_chunks_lower_boundary(25, (false, false))]
+    #[case::one_umi_chunks_upper_boundary(29, (false, false))]
+    #[case::zero_chunk_clamped_to_one(30, (false, false))]
+    fn test_adjacency_pooled_multi_requires_parallel_chunks(
+        #[case] len: usize,
+        #[case] expected: (bool, bool),
+    ) {
+        let assigner =
+            AdjacencyUmiAssigner::new(4, DEFAULT_INDEX_THRESHOLD).with_pool(AssignerPool::new(8));
+        let mut checked_retention = false;
+        let uses_neighbour_hash =
+            assigner.uses_neighbour_hash(4_000_000, len, 16_000_000_000_000, || {
+                checked_retention = true;
+                true
+            });
+        assert_eq!((uses_neighbour_hash, checked_retention), expected);
+    }
+
+    /// Chunk width limits the workers credited by the pooled-only override. At k4, L22/L18
+    /// have N=636,240/271,323 and width 3/7. Edit needs U > 2*N/W; adjacency with P=U^2
+    /// needs U > 10*N/W, where W=min(threads, width, 16). These metadata-only boundaries catch
+    /// both uncapped credit and rounding an odd worker count's speedup to an integer.
+    #[rstest]
+    #[case::edit_width3_at_cost(crate::assigner::Strategy::Edit, 22, 8, 424_160, false)]
+    #[case::edit_width3_above_cost(crate::assigner::Strategy::Edit, 22, 8, 424_161, true)]
+    #[case::adjacency_width3_at_cost(crate::assigner::Strategy::Adjacency, 22, 8, 2_120_800, false)]
+    #[case::adjacency_width3_above_cost(
+        crate::assigner::Strategy::Adjacency,
+        22,
+        8,
+        2_120_801,
+        true
+    )]
+    #[case::edit_width7_below_cost(crate::assigner::Strategy::Edit, 18, 8, 77_520, false)]
+    #[case::edit_width7_above_cost(crate::assigner::Strategy::Edit, 18, 8, 77_521, true)]
+    #[case::adjacency_width7_below_cost(
+        crate::assigner::Strategy::Adjacency,
+        18,
+        8,
+        387_604,
+        false
+    )]
+    #[case::adjacency_width7_above_cost(crate::assigner::Strategy::Adjacency, 18, 8, 387_605, true)]
+    #[case::edit_pool_narrower_at_cost(crate::assigner::Strategy::Edit, 18, 4, 135_661, false)]
+    #[case::edit_pool_narrower_above_cost(crate::assigner::Strategy::Edit, 18, 4, 135_662, true)]
+    #[case::adjacency_pool_narrower_below_cost(
+        crate::assigner::Strategy::Adjacency,
+        18,
+        4,
+        678_307,
+        false
+    )]
+    #[case::adjacency_pool_narrower_above_cost(
+        crate::assigner::Strategy::Adjacency,
+        18,
+        4,
+        678_308,
+        true
+    )]
+    fn test_pooled_multi_caps_speedup_at_chunk_width(
+        #[case] strategy: crate::assigner::Strategy,
+        #[case] len: usize,
+        #[case] threads: usize,
+        #[case] distinct: usize,
+        #[case] expected: bool,
+    ) {
+        let pool = AssignerPool::new(threads);
+        let mut checked_retention = false;
+        let uses_neighbour_hash = match strategy {
+            crate::assigner::Strategy::Edit => SimpleErrorUmiAssigner::new(4)
+                .with_pool(pool.clone())
+                .uses_neighbour_hash(distinct, len),
+            crate::assigner::Strategy::Adjacency => {
+                AdjacencyUmiAssigner::new(4, DEFAULT_INDEX_THRESHOLD)
+                    .with_pool(pool.clone())
+                    .uses_neighbour_hash(distinct, len, (distinct as u128).pow(2), || {
+                        checked_retention = true;
+                        true
+                    })
+            }
+            crate::assigner::Strategy::Identity | crate::assigner::Strategy::Paired => {
+                unreachable!("edit and adjacency")
+            }
+        };
+        assert_eq!(uses_neighbour_hash, expected);
+        assert_eq!(pool.is_built(), expected, "declined overrides must not build the pool");
+        assert_eq!(
+            checked_retention,
+            expected && strategy == crate::assigner::Strategy::Adjacency,
+            "declined overrides must not check retention"
+        );
+    }
+
+    /// End to end on both sides of the pooled k>=2 boundary: under the default policies with a
+    /// `T`-thread pool, the edit and adjacency assigners take pooled neighbour-hash exactly when
+    /// [`DiscoveryRouting::pooled_multi_prefers_neighbour_hash`] says so (`neighbour_hash_probe`,
+    /// `parallel_probe`), and the ids equal the sequential set-merge's or scan's either way.
+    ///
+    /// Edit, L12 k2, T=4: `U > 630` (see `test_edit_pooled_multi_prefers_neighbour_hash`).
+    /// Adjacency, L12 k2: every UMI is seen twice, so each parent scans all `U` nodes and
+    /// `P = U^2`; at T=4 `5 * 630 * U * 2 < 4 * U^2` <=> `U > 1,575` (sequential: `U > 3,150`).
+    #[rstest]
+    #[case::edit_at_boundary(crate::assigner::Strategy::Edit, 630, 4, false)]
+    #[case::edit_above_boundary(crate::assigner::Strategy::Edit, 631, 4, true)]
+    #[case::edit_t2_sequential(crate::assigner::Strategy::Edit, 631, 2, false)]
+    #[case::adjacency_at_boundary(crate::assigner::Strategy::Adjacency, 1_575, 4, false)]
+    #[case::adjacency_above_boundary(crate::assigner::Strategy::Adjacency, 1_576, 4, true)]
+    #[case::adjacency_t2_sequential(crate::assigner::Strategy::Adjacency, 1_576, 2, false)]
+    fn test_pooled_multi_routing_matches_sequential_ids(
+        #[case] strategy: crate::assigner::Strategy,
+        #[case] distinct: usize,
+        #[case] threads: usize,
+        #[case] pooled_nh: bool,
+    ) {
+        let umis = umis_with_distinct(distinct, 12, 0x9A2 ^ distinct as u64);
+        let build = |nh: NeighbourHash, pool: Option<AssignerPool>| -> Box<dyn UmiAssigner> {
+            match strategy {
+                crate::assigner::Strategy::Edit => {
+                    Box::new(SimpleErrorUmiAssigner::new(2).with_neighbour_hash(nh).with_pool(pool))
+                }
+                crate::assigner::Strategy::Adjacency => Box::new(
+                    AdjacencyUmiAssigner::new(2, DEFAULT_INDEX_THRESHOLD)
+                        .with_neighbour_hash(nh)
+                        .with_pool(pool),
+                ),
+                crate::assigner::Strategy::Identity | crate::assigner::Strategy::Paired => {
+                    unreachable!("edit and adjacency")
+                }
+            }
+        };
+        let expected =
+            build(NeighbourHash::Never, None).assign(&umis).expect("assign should succeed");
+        neighbour_hash_probe::take();
+        parallel_probe::take();
+        let ids = build(NeighbourHash::Auto, Some(AssignerPool::new(threads)))
+            .assign(&umis)
+            .expect("assign should succeed");
+        assert_eq!(neighbour_hash_probe::take(), usize::from(pooled_nh), "neighbour-hash runs");
+        assert_eq!(parallel_probe::take(), usize::from(pooled_nh), "pooled discoveries");
+        assert_eq!(ids, expected, "routing must not change molecule ids");
     }
 
     /// `Auto` is the default policy, and `Auto` declines a zero-length UMI and zero edits.
@@ -9799,7 +10278,7 @@ mod tests {
     #[case::l12_at_k1_threshold(12, 9_216)]
     #[case::l12_above_k1_threshold(12, 9_217)]
     fn test_neighbour_hash_k1_ignores_scan_pairs(#[case] len: usize, #[case] distinct: usize) {
-        let at = |cost| neighbour_hash_is_cheaper(1, distinct, len, cost);
+        let at = |cost| neighbour_hash_is_cheaper(1, distinct, len, cost, NhSpeedup::SEQUENTIAL);
         let max_pairs = at(MultiMismatchCost::ScanPairs(u128::MAX));
         assert_eq!(max_pairs, at(MultiMismatchCost::ScanPairs(0)));
         assert_eq!(max_pairs, at(MultiMismatchCost::edit(EDIT_NH_K2_COST)));
