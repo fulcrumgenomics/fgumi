@@ -28,7 +28,7 @@
 
 // Every `unsafe` in this crate is confined to the SIMD intrinsic paths in
 // `lexer.rs`, which carry a targeted `#[allow(unsafe_code)]` and a `// SAFETY:`
-// note; see the fgumi-simd-fastq section of CLAUDE.md for the allowlist.
+// note; `lexer.rs`'s module docs state the obligations every site upholds.
 #![deny(unsafe_code)]
 
 mod bitmask;

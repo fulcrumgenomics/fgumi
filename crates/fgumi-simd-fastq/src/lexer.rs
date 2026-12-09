@@ -5,6 +5,17 @@
 //! - NEON (aarch64): primary target for Apple Silicon / Graviton
 //! - AVX2 (`x86_64`): for Intel/AMD servers
 //! - Scalar fallback: for testing and unsupported architectures
+//!
+//! # Unsafe
+//!
+//! All of this crate's `unsafe` lives here. Each site discharges two
+//! obligations in its `// SAFETY:` comment: the CPU feature is available (NEON
+//! is mandatory on aarch64; every AVX2 call is behind
+//! `is_x86_feature_detected!("avx2")` with a scalar `else`), and the only memory
+//! accesses are unaligned vector loads covering exactly the 64 bytes of a
+//! `&[u8; 64]`. Miri cannot execute the intrinsics, so correctness rests on the
+//! scalar-parity tests at the bottom of this file. A development machine runs
+//! only one of the two SIMD paths; CI runs the other.
 
 use crate::bitmask::FastqBitmask;
 
@@ -491,7 +502,7 @@ mod tests {
 
     proptest! {
         // Miri cannot execute SIMD intrinsics, so `miri.yml` does not cover this
-        // crate (see CLAUDE.md). Agreement with the scalar reference over
+        // crate. Agreement with the scalar reference over
         // randomized blocks is what stands in for it: the fixed-input tests below
         // pin specific shapes, but only a sweep exercises arbitrary lane
         // combinations across all four NEON / two AVX2 loads at once.

@@ -105,6 +105,13 @@ impl Radixable<u128> for CoordSortRef {
 /// divergence invisible to any test whose refs happen to be built in order,
 /// which includes `parallel_coordinate_sort_matches_serial_radix_at_threshold`
 /// (it constructs `offset: i`). Hence the debug assertion rather than a comment.
+///
+/// No test compares the parallel path's output bytes:
+/// `prop_ref_sort_matches_copy_sorter` runs one thread and never reaches the
+/// cast below, and `parallel_coordinate_sort_matches_serial_radix_at_threshold`
+/// asserts ref order only. Byte identity follows because the chunk is
+/// materialized from the refs in order, so a change to materialization is not
+/// covered by either.
 fn sort_coordinate_refs(refs: &mut [RecordRef], sort_threads: usize) {
     if radix_sorts_in_parallel(refs.len(), sort_threads) {
         debug_assert!(

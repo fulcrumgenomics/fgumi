@@ -23,8 +23,7 @@ pub const KEY_PREFETCH_DISTANCE: usize = 2048;
 /// non-faulting hints — they never read or write observable memory and never
 /// trap, even on an unmapped address. `byte` is a live `&u8`, so the pointer is
 /// valid to name. A no-op on other architectures. Two cfg-gated
-/// `#[allow(unsafe_code)]` sites, listed in CLAUDE.md
-/// §"Approved hot-path unsafe (sort engine)".
+/// `#[allow(unsafe_code)]` sites, one per architecture.
 #[inline]
 pub fn prefetch_read_l1(byte: &u8) {
     let ptr: *const u8 = byte;

@@ -54,6 +54,18 @@ cd fgumi
 cargo build --release
 ```
 
+### CRAM Support
+
+CRAM input and output are opt-in through the `cram` feature, which compiles a vendored htslib and so needs a C toolchain:
+
+```bash
+cargo install fgumi --features cram
+```
+
+With it, CRAM input is detected by content, and alignment outputs named `*.cram` are written as CRAM (`--write-index` writes a `.crai`). Give the reference as `fgumi --reference <fa>` before the subcommand or as the subcommand's own `--ref`/`-r` (the two must agree), or set `FGUMI_REFERENCE`. Without any of these, CRAM input falls back to htslib's `REF_PATH`/`REF_CACHE`/`@SQ UR:` lookup, and CRAM output uses htslib's lookup if `REF_PATH` or `REF_CACHE` is set and is otherwise written reference-free. CRAM input older than version 2.1 is refused: it has no EOF container, so a truncated file could not be told from a complete one. A build without the feature rejects any output named `*.cram`.
+
+As with samtools, a CRAM round trip is not lossless at the record level: reading regenerates `MD`/`NM` on mapped records (so a record read from CRAM can carry tags the source BAM lacked), unmapped records keep no MAPQ or CIGAR, aux tag order is not preserved (`RG`/`MD`/`NM` move to the end), and a reference-based CRAM's header gains `M5`/`UR` on its `@SQ` lines. CRAM output bytes also differ from run to run, so compare decoded records rather than checksums.
+
 ## Available Commands
 
 | Command | Description |
