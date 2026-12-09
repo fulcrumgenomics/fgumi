@@ -16,6 +16,7 @@
 //! - `sink/`                    — write-side step implementations
 //! - `sort/`                    — sort-chain step re-exports
 //! - `source/`                  — read-side step implementations (BAM/SAM/FASTQ)
+//! - `tee.rs`                   — consensus-boundary byte tee (`TeeConsensus`)
 //! - `templates_to_records.rs`  — flatten templates back into records
 //! - `tuning.rs`                — per-chain byte/queue budgets
 //! - `types.rs`                 — flowing data types (`HeapSize` + `Ordered`)
@@ -45,6 +46,7 @@ pub mod serialize_processed;
 pub mod sink;
 pub mod sort;
 pub mod source;
+pub mod tee;
 pub mod templates_to_records;
 pub mod tuning;
 pub mod types;

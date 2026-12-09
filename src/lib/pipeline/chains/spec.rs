@@ -12,6 +12,9 @@ use std::path::PathBuf;
 pub enum SideBoundary {
     /// After the group stage: grouped, MI-tagged reads.
     Group,
+    /// After the consensus stage (simplex, duplex or codec): the unfiltered,
+    /// unaligned consensus reads.
+    Consensus,
 }
 
 impl SideBoundary {
@@ -20,6 +23,7 @@ impl SideBoundary {
     pub fn is_output_of(self, stage: Stage) -> bool {
         match self {
             Self::Group => stage == Stage::Group,
+            Self::Consensus => stage.is_consensus(),
         }
     }
 
@@ -28,6 +32,7 @@ impl SideBoundary {
     pub fn stage_name(self) -> &'static str {
         match self {
             Self::Group => "group",
+            Self::Consensus => "consensus",
         }
     }
 
@@ -36,12 +41,14 @@ impl SideBoundary {
     pub fn output_noun(self) -> &'static str {
         match self {
             Self::Group => "grouped BAM",
+            Self::Consensus => "unfiltered consensus BAM",
         }
     }
 }
 
 /// One opt-in intermediate output: a copy of the reads at a stage boundary,
-/// written while they stream on to the next stage (`runall --group::output`).
+/// written while they stream on to the next stage (`runall --group::output`,
+/// `runall --consensus::output`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SideOutput {
     /// Where in the chain the reads are copied.
@@ -139,6 +146,13 @@ pub struct SingleStageContext<'a> {
 }
 
 impl ChainSpec {
+    /// The side output at `boundary`, if the run writes one (at most one per
+    /// boundary; the validator rejects a second).
+    #[must_use]
+    pub fn side_output(&self, boundary: SideBoundary) -> Option<&SideOutput> {
+        self.side_outputs.iter().find(|side| side.boundary == boundary)
+    }
+
     /// Build the spec for a command that runs exactly one stage, BAM in to BAM out.
     ///
     /// `simplex`, `duplex`, and `codec` are all this shape, differing only in their
@@ -227,6 +241,11 @@ mod tests {
     #[rstest]
     #[case::group_from_group(SideBoundary::Group, Stage::Group, "group", true)]
     #[case::group_not_from_simplex(SideBoundary::Group, Stage::Simplex, "group", false)]
+    #[case::consensus_from_simplex(SideBoundary::Consensus, Stage::Simplex, "consensus", true)]
+    #[case::consensus_from_duplex(SideBoundary::Consensus, Stage::Duplex, "consensus", true)]
+    #[case::consensus_from_codec(SideBoundary::Consensus, Stage::Codec, "consensus", true)]
+    #[case::consensus_not_from_group(SideBoundary::Consensus, Stage::Group, "consensus", false)]
+    #[case::consensus_not_from_filter(SideBoundary::Consensus, Stage::Filter, "consensus", false)]
     fn side_boundary_names_its_stage(
         #[case] boundary: SideBoundary,
         #[case] stage: Stage,
@@ -235,5 +254,13 @@ mod tests {
     ) {
         assert_eq!(boundary.stage_name(), expected_name);
         assert_eq!(boundary.is_output_of(stage), expected_is_output_of);
+    }
+
+    /// What each boundary's file holds, as messages name it.
+    #[rstest]
+    #[case::group(SideBoundary::Group, "grouped BAM")]
+    #[case::consensus(SideBoundary::Consensus, "unfiltered consensus BAM")]
+    fn side_boundary_names_its_output(#[case] boundary: SideBoundary, #[case] expected: &str) {
+        assert_eq!(boundary.output_noun(), expected);
     }
 }
