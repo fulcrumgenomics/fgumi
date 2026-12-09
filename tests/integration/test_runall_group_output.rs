@@ -40,7 +40,7 @@ pub(crate) const STAND_IN_ALIGNER: &str = "awk 'BEGIN { OFS = \"\\t\"; \
 
 /// A small mapped, UMI-tagged BAM with three families at distinct positions,
 /// out of template-coordinate order so `sort` has work to do.
-fn unsorted_bam(dir: &Path) -> PathBuf {
+pub(crate) fn unsorted_bam(dir: &Path) -> PathBuf {
     let header = create_minimal_header("chr1", 10_000);
     let mut records = Vec::new();
     records.extend(create_umi_family_at_pos("ACGT", 3, "fam_a", "ACGTACGTACGT", 30, 800));
@@ -54,7 +54,7 @@ fn unsorted_bam(dir: &Path) -> PathBuf {
 /// A mapped, UMI-tagged BAM of 300 families at distinct positions, in
 /// descending position order: more position groups than one group batch
 /// holds, so the side branch sees several batches.
-fn many_positions_bam(dir: &Path) -> PathBuf {
+pub(crate) fn many_positions_bam(dir: &Path) -> PathBuf {
     let header = create_minimal_header("chr1", 100_000);
     let umis = ["ACGT", "TGCA", "GGCC"];
     let records: Vec<_> = (0..300usize)
@@ -77,7 +77,7 @@ fn many_positions_bam(dir: &Path) -> PathBuf {
 
 /// A template-coordinate-sorted BAM of two duplex molecules (three pairs per
 /// strand), the input of a `--group::strategy paired` duplex chain.
-fn paired_sorted_bam(dir: &Path) -> PathBuf {
+pub(crate) fn paired_sorted_bam(dir: &Path) -> PathBuf {
     let header = create_minimal_header("chr1", 10_000);
     let mut records = Vec::new();
     for (molecule, start) in [("m1", 1_000), ("m2", 4_000)] {
@@ -99,7 +99,7 @@ fn paired_sorted_bam(dir: &Path) -> PathBuf {
 }
 
 /// A BAM with a header (template-coordinate, as group expects) and no records.
-fn empty_bam(dir: &Path) -> PathBuf {
+pub(crate) fn empty_bam(dir: &Path) -> PathBuf {
     let path = dir.join("empty.bam");
     write_bam(&path, &create_minimal_header("chr1", 10_000), &[]);
     path
@@ -135,7 +135,7 @@ pub(crate) fn has_aligner_pg(header: &noodles::sam::Header) -> bool {
 
 /// Which aligner an [`Input::Fastq`] chain runs.
 #[derive(Clone, Copy, Debug)]
-enum Aligner {
+pub(crate) enum Aligner {
     /// [`STAND_IN_ALIGNER`]: always available.
     StandIn,
     /// A real `bwa-mem3` (skipped when it is not on `PATH`, unless
@@ -145,7 +145,7 @@ enum Aligner {
 
 /// The run's input, and the arguments that point `runall` at it.
 #[derive(Clone, Copy, Debug)]
-enum Input {
+pub(crate) enum Input {
     /// [`unsorted_bam`], via `-i`.
     Unsorted,
     /// [`many_positions_bam`], via `-i`.
@@ -161,8 +161,9 @@ enum Input {
 
 impl Input {
     /// Writes the input under `dir` and returns its `runall` arguments, or
-    /// `None` when it needs `bwa-mem3` and none is on `PATH`.
-    fn setup(self, dir: &Path) -> Option<Vec<String>> {
+    /// `None` when it needs `bwa-mem3` and none is on `PATH` (the skip notice
+    /// names `test`, the calling test).
+    pub(crate) fn setup(self, dir: &Path, test: &str) -> Option<Vec<String>> {
         let input = |path: PathBuf| Some(vec!["-i".to_string(), p(&path).to_string()]);
         match self {
             Self::Unsorted => input(unsorted_bam(dir)),
@@ -174,7 +175,7 @@ impl Input {
                 let command = match aligner {
                     Aligner::StandIn => STAND_IN_ALIGNER.to_string(),
                     Aligner::BwaMem3 => {
-                        if !bwa_mem3_or_skip("group_output_matches_stop_after_group") {
+                        if !bwa_mem3_or_skip(test) {
                             return None;
                         }
                         build_aligner_index(&reference, "bwa-mem3");
@@ -205,33 +206,42 @@ impl Input {
     }
 }
 
-/// The runtime a case asks for. `Fused` and `OneWorkerPool` both run at
-/// `--threads 1`; `OneWorkerPool` turns pipeline tracing on, which declines
-/// fusing. `Fused` only fuses a chain with no detached step: a chain with a
-/// sort (its spill writer) or a subprocess aligner is detached, so it falls
-/// back to a one-worker pool as well, and only the group-start cases run the
-/// tee on the fused single-thread driver.
+/// The runtime a case requests; each label names the request, not the
+/// driver that ends up running it.
+///
+/// - `OneThread`: `--threads 1`. This runs the fused single-thread driver
+///   only on a chain with no detached step: a chain with a sort (its spill
+///   writer) or a subprocess aligner is detached, so it falls back to a
+///   one-worker pool (`should_fuse_single_thread`).
+/// - `OneThreadTraced`: `--threads 1` with pipeline tracing on, which declines
+///   fusing, so it always runs a one-worker pool.
+/// - `FourThreads`: `--threads 4`, a four-worker pool.
+///
+/// In [`group_output_matches_stop_after_group`] only the `group_start` and
+/// `empty_input_group_start` cases (no sort, no aligner) run the tee on the
+/// fused driver at `OneThread`.
 #[derive(Clone, Copy, Debug)]
-enum Runtime {
-    Fused,
-    OneWorkerPool,
-    Pool,
+pub(crate) enum Runtime {
+    OneThread,
+    OneThreadTraced,
+    FourThreads,
 }
 
 impl Runtime {
-    fn threads(self) -> &'static str {
+    /// The `--threads` value the runtime requests.
+    pub(crate) fn threads(self) -> &'static str {
         match self {
-            Self::Fused | Self::OneWorkerPool => "1",
-            Self::Pool => "4",
+            Self::OneThread | Self::OneThreadTraced => "1",
+            Self::FourThreads => "4",
         }
     }
 
     /// `FGUMI_PIPELINE_TRACE` turns instrumentation on, and
     /// `should_fuse_single_thread` declines fusing when it is on.
-    fn envs(self) -> &'static [(&'static str, &'static str)] {
+    pub(crate) fn envs(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::OneWorkerPool => &[("FGUMI_PIPELINE_TRACE", "summary")],
-            Self::Fused | Self::Pool => &[],
+            Self::OneThreadTraced => &[("FGUMI_PIPELINE_TRACE", "summary")],
+            Self::OneThread | Self::FourThreads => &[],
         }
     }
 }
@@ -346,10 +356,10 @@ fn group_output_matches_stop_after_group(
     #[case] fused: &[&str],
     #[case] reference: &[&str],
     #[case] checks: Checks,
-    #[values(Runtime::Fused, Runtime::OneWorkerPool, Runtime::Pool)] runtime: Runtime,
+    #[values(Runtime::OneThread, Runtime::OneThreadTraced, Runtime::FourThreads)] runtime: Runtime,
 ) {
     let tmp = TempDir::new().unwrap();
-    let Some(input_args) = input.setup(tmp.path()) else {
+    let Some(input_args) = input.setup(tmp.path(), "group_output_matches_stop_after_group") else {
         return;
     };
     let side = tmp.path().join("side.bam");
@@ -408,7 +418,7 @@ fn group_output_matches_stop_after_group(
 /// extent is read from the decompressed `l_text`/`n_ref` fields, since a
 /// reader's virtual offset cannot tell a block holding only header bytes from
 /// one the records share.
-fn compressed_body(path: &Path) -> Vec<u8> {
+pub(crate) fn compressed_body(path: &Path) -> Vec<u8> {
     let data = std::fs::read(path).unwrap();
     let mut blocks = Vec::new(); // (byte range in the file, decompressed size)
     let mut at = 0;
@@ -450,28 +460,52 @@ fn compressed_body(path: &Path) -> Vec<u8> {
 #[case::level_0(Some("0"))]
 #[case::level_9(Some("9"))]
 fn group_output_compression_level(#[case] level: Option<&str>) {
-    const RUN_LEVEL: &str = "6";
     let tmp = TempDir::new().unwrap();
     let input = unsorted_bam(tmp.path());
+    assert_side_compression_level(
+        SORT_TO_SIMPLEX,
+        &input,
+        "--group::output",
+        "--group::compression-level",
+        level,
+    );
+}
+
+/// A side output's own compression level (`level_flag`, or unset) changes
+/// only that file's compression, on `runall <chain> -i <input>` with the side
+/// output `output_flag`: records are the same at every level, level 0 is
+/// larger than level 9, the main output's compressed records are
+/// byte-identical, and unset compresses the side records to the same bytes as
+/// the run's `--compression-level` (a non-default level, so it cannot pass by
+/// matching the default).
+pub(crate) fn assert_side_compression_level(
+    chain: &[&str],
+    input: &Path,
+    output_flag: &str,
+    level_flag: &str,
+    level: Option<&str>,
+) {
+    const RUN_LEVEL: &str = "6";
+    let tmp = TempDir::new().unwrap();
 
     // Returns (side compressed body, main compressed body, side records).
     let run = |tag: &str, side_level: Option<&str>| -> (Vec<u8>, Vec<u8>, Vec<RecordBuf>) {
         let side = tmp.path().join(format!("{tag}_side.bam"));
         let main = tmp.path().join(format!("{tag}_main.bam"));
         let mut args: Vec<String> = vec!["runall".into()];
-        args.extend(SORT_TO_SIMPLEX.iter().map(ToString::to_string));
-        args.extend(["-i".into(), p(&input).into(), "-o".into(), p(&main).into()]);
+        args.extend(chain.iter().map(ToString::to_string));
+        args.extend(["-i".into(), p(input).into(), "-o".into(), p(&main).into()]);
         args.extend([
             "--threads".into(),
             "1".into(),
             "--compression-level".into(),
             RUN_LEVEL.into(),
         ]);
-        args.extend(["--group::output".into(), p(&side).into()]);
+        args.extend([output_flag.into(), p(&side).into()]);
         if let Some(level) = side_level {
-            args.extend(["--group::compression-level".into(), level.into()]);
+            args.extend([level_flag.into(), level.into()]);
         }
-        run_ok(&args, &format!("runall --group::compression-level {side_level:?}"));
+        run_ok(&args, &format!("runall {level_flag} {side_level:?}"));
         (compressed_body(&side), compressed_body(&main), read_bam_output(&side).1)
     };
 
@@ -479,7 +513,7 @@ fn group_output_compression_level(#[case] level: Option<&str>) {
     let (side, main, records) = run("case", level);
     assert!(!records.is_empty(), "the side output has records");
     assert_eq!(records, unset_records, "records do not depend on the level");
-    assert!(main == unset_main, "the main output does not depend on --group::compression-level");
+    assert!(main == unset_main, "the main output does not depend on {level_flag}");
     match level {
         None => {
             let (explicit_side, _, _) = run("explicit", Some(RUN_LEVEL));
@@ -544,7 +578,10 @@ fn group_output_cram_is_rejected_without_the_feature() {
     let output = fgumi_with_env(&args, &[]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "the run must fail: {stderr}");
-    assert!(stderr.contains("cram"), "the error names CRAM: {stderr}");
+    assert!(
+        stderr.contains("requires fgumi built with `--features cram`"),
+        "the error is the CRAM-feature refusal: {stderr}"
+    );
     assert!(!main.exists(), "--output must not be created");
     assert!(!side.exists(), "--group::output must not be created");
 }
