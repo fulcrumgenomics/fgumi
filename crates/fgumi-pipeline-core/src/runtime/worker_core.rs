@@ -8,8 +8,8 @@ use crate::topology::StepIdx;
 // Idle bounds for an unpinned pool worker (`BackoffPolicy::EventCount`). It
 // waits on the pool event-count, and every item it can consume reaches it as a
 // directed wake: a pool notify gated on the push or, for an item it holds, an
-// `unpark` from the consumer whose pop makes room (a reorder-stash-cap hold
-// included). Its deadline therefore does two jobs, neither of them delivering
+// `unpark` from the consumer whose pop makes room (an ordered edge's admission
+// gate included). Its deadline therefore does two jobs, neither of them delivering
 // work in normal operation: it is the self-heal bound on a wake nobody
 // delivers, and the retry interval of a held item (a holder timer-parks on the
 // same deadline). 200µs is that retry interval. Each deadline is jittered ±25%

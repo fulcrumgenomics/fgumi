@@ -174,15 +174,17 @@ pub struct PipelineConfig {
     pub deadlock_timeout_secs: u64,
     /// Total byte budget for byte-bounded queues across the chain.
     /// `None` keeps each queue at the per-step limit set by its
-    /// `QueueSpec::ByteBounded { limit_bytes }`. `Some(total)`
-    /// enables the queue-memory rebalancer: an initial pass evenly
-    /// distributes `total` across all byte-bounded queues, and a
-    /// background thread periodically reads queue fullness and
-    /// shifts budget toward consistently-full queues (producer-bound
-    /// bottlenecks) at the expense of consistently-empty ones.
+    /// `QueueSpec::ByteBounded { limit_bytes }`. `Some(total)` is a
+    /// ceiling on those queues' bytes, not a target: an initial pass
+    /// shrinks any queue whose declared limit exceeds its even share
+    /// `total / n` down to that share (never growing one), and a
+    /// background rebalancer periodically reads queue fullness and
+    /// shifts limit from consistently-empty queues to consistently-full
+    /// ones, conserving the sum of the limits.
     ///
-    /// Floor of 1 MiB per queue is enforced regardless of the
-    /// rebalancer's decisions to prevent pathological starvation.
+    /// Floor of 1 MiB per queue (or the declared limit, if smaller) is
+    /// enforced regardless of the rebalancer's decisions to prevent
+    /// pathological starvation.
     ///
     /// A `QueueSpec::FixedByteBounded` queue is outside the budget: it keeps
     /// its declared limit, is not counted in the split, and is never
@@ -223,10 +225,9 @@ pub struct PipelineConfig {
     #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
     pub test_backoff: Vec<crate::runtime::worker_core::TestBackoff>,
-    /// Test support (`test-utils`, hidden): the reorder-stash byte cap applied
-    /// to every ordered byte-bounded edge after the queue budget is set (an
-    /// ordered count-bounded or unbounded edge has no stash cap to set). Lets a
-    /// test drive a chain into the stash cap, which no step can set.
+    /// Test support (`test-utils`, hidden): the admission byte ceiling applied
+    /// to every ordered edge after the queue budget is set. Lets a test drive a
+    /// chain into its admission gates, which no step can set.
     #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
     pub test_reorder_overflow_bytes: Option<u64>,
@@ -1549,21 +1550,18 @@ impl Pipeline {
             ensure_monitor_visible_transports(&steps, &graph)?;
         }
 
-        // 2a. If a total queue-memory budget was supplied, evenly
-        // redistribute it across all budgeted byte-bounded queues (not the
-        // `FixedByteBounded` ones, which keep their size) now (before
-        // workers start) so the initial state matches the user's
-        // budget instead of the per-step defaults baked into each
-        // step's `QueueSpec::ByteBounded { limit_bytes }`. Floor at
-        // 1 MiB per queue to prevent zero-budget queues that would
-        // always reject pushes.
+        // 2a. If a total queue-memory budget was supplied, cap the budgeted
+        // byte-bounded queues (not the `FixedByteBounded` ones, which keep
+        // their size) to it now, before workers start: a queue keeps its
+        // step's declared limit unless its even share of the total is
+        // smaller (floored at 1 MiB). See `apply_initial_queue_budget`.
         if let Some(total) = config.queue_memory_total {
             apply_initial_queue_budget(&contexts.bounded_queues, total);
         }
         #[cfg(any(test, feature = "test-utils"))]
         if let Some(bytes) = config.test_reorder_overflow_bytes {
-            for reorder in contexts.bounded_queues.iter().filter_map(|rq| rq.reorder_cap.as_ref()) {
-                reorder.set_max_overflow_bytes(bytes);
+            for g in &contexts.ordered_gates {
+                g.gate.set_byte_ceiling(bytes);
             }
         }
 
@@ -1686,6 +1684,7 @@ impl Pipeline {
             cap.bind_waker(Arc::clone(&cap_waker));
         }
         install_edge_tracking(&wake, &contexts, &kinds, stats_arc.as_ref(), n_threads + n_detached);
+        bind_admission_gates(&wake, &contexts, n_threads, n_threads + n_detached);
         // A forward wake to `Worker(w)` is a `Thread::unpark`, which ends a
         // timer park but not an event-count wait: every such worker must idle on
         // its timer (the lone worker of a one-worker run has no event-count).
@@ -1766,19 +1765,25 @@ impl Pipeline {
         // thread that periodically samples each registered queue's
         // `current_bytes / limit_bytes` ratio and shifts budget
         // toward consistently-full queues at the expense of
-        // consistently-empty ones. Total budget is preserved.
+        // consistently-empty ones. The sum of the limits is preserved.
         let (rebalancer_stop, rebalancer_handle) =
             if config.queue_memory_total.is_some() && !contexts.bounded_queues.is_empty() {
                 let stop = Arc::new(StopSignal::default());
                 let stop_clone = Arc::clone(&stop);
                 // Capture handles into a contiguous Vec — the monitor
                 // doesn't need step indices/names beyond debug logging.
-                let (handles, names) = rebalanced_queues(&contexts.bounded_queues);
+                let queues = rebalanced_queues(&contexts.bounded_queues);
                 let wake_weak = Arc::downgrade(&wake);
                 let handle = thread::Builder::new()
                     .name("fgumi-queue-rebalancer".to_string())
                     .spawn(move || {
-                        run_queue_rebalancer(&stop_clone, &handles, &names, &wake_weak);
+                        run_queue_rebalancer(
+                            &stop_clone,
+                            &queues.handles,
+                            &queues.names,
+                            &queues.gates,
+                            &wake_weak,
+                        );
                     })
                     .expect("failed to spawn queue rebalancer thread");
                 (Some(stop), Some(handle))
@@ -2221,6 +2226,7 @@ impl Pipeline {
         // were enabled (`with_stats(...)` on the config); cheap
         // either way.
         if let Some(stats) = stats_arc.as_ref() {
+            record_admission_counts(&contexts, stats);
             // When instrumentation is on, fold the per-edge table + bottleneck
             // verdict into the snapshot (the edges live in `contexts`, only
             // reachable here inside `run`); otherwise the edge-less snapshot.
@@ -2820,25 +2826,38 @@ fn classify_stall(
 /// limits effectively wedge the producer).
 const MIN_PER_QUEUE_BYTES: u64 = 1024 * 1024;
 
-/// Floor for the per-branch reorder overflow stash. Liveness needs no floor
-/// (`next_serial` is always exempt — any cap ≥ 0 is deadlock-free), so this
-/// is purely a throughput knob: keep enough lookahead headroom that a
-/// reorder-heavy edge doesn't thrash one item per round-robin pass.
-const MIN_REORDER_OVERFLOW_BYTES: u64 = 4 * 1024 * 1024;
-
-/// Initial-allocation pass for `queue_memory_total`. Distributes
-/// `total` evenly across all byte-bounded queues. Floors each queue
-/// at `MIN_PER_QUEUE_BYTES` even if the per-queue share would be
-/// smaller — in that case the effective total exceeds the user's
-/// budget, but starvation is the worse failure mode.
+/// Initial-allocation pass for `queue_memory_total`: treat the total as a
+/// **ceiling** on queued bytes, never as a target to spread.
 ///
-/// Each ordered byte-bounded branch's reorder overflow stash is sized from
-/// the SAME `per_queue` value (clamped to `[MIN_REORDER_OVERFLOW_BYTES,
-/// DEFAULT_REORDER_OVERFLOW_BYTES]`), so the off-budget stash tracks the
-/// transport budget instead of a fixed 256 MiB. The clamp ceiling is the
-/// prior fixed value, so high thread counts (large `per_queue`) keep today's
-/// reorder headroom — no `--threads N` regression — while low thread counts
-/// (small `per_queue`) get a streaming-sized stash.
+/// Each budgeted queue keeps the limit its step declared (its
+/// `QueueSpec::ByteBounded { limit_bytes }`, e.g. the 4 MiB per-step default,
+/// or a larger bound a step sizes for its own item size and parallelism) unless
+/// the even share `total / n` is smaller, in which case it shrinks to that
+/// share, floored at `MIN_PER_QUEUE_BYTES`. The pass never raises a queue above
+/// its declared limit, and the floor never raises a queue declared below
+/// `MIN_PER_QUEUE_BYTES`. So the budgeted queues together hold at most
+/// `max(total, n × MIN_PER_QUEUE_BYTES)`; when the floor binds, the effective
+/// total exceeds the user's budget, because starvation is the worse failure
+/// mode.
+///
+/// Why not hand every queue `total / n`: at the default `--max-memory` that is
+/// hundreds of MiB to a GiB per queue, far above what any edge needs. Every
+/// edge was then bounded only by its 1024-slot transport, and a chain whose
+/// front edges latched full held up to ~1 GiB more (1024 slots of 256 KiB
+/// decompressed blocks plus a 256 MiB reorder stash per ordered edge) and ran
+/// slower. The rebalancer can still move bytes to a queue that is actually
+/// full, within the sum of the limits this pass sets.
+///
+/// The declared limit is read from each queue's handle. This pass runs once per
+/// run, before any worker starts, so the handle still holds the limit the step
+/// declared.
+///
+/// Each ordered byte-bounded branch's admission gate gets its byte ceiling
+/// here: min(share, 256 MiB) for a budgeted edge, independently of its item
+/// floor. The share is even, floored at `MIN_PER_QUEUE_BYTES`; the budgeted
+/// edges' ceilings sum to at most the budget, or `n × MIN_PER_QUEUE_BYTES`
+/// when that floor binds. A fixed-limit edge keeps its declared limit as its
+/// ceiling, outside the shared budget. See [`crate::ordered_admission`].
 ///
 /// Only budgeted queues ([`crate::runtime::contexts::RegisteredQueue::budgeted`])
 /// share `total`; a fixed-limit queue keeps its declared limit and does not
@@ -2848,40 +2867,48 @@ pub(crate) fn apply_initial_queue_budget(
     total: u64,
 ) {
     let budgeted = queues.iter().filter(|rq| rq.budgeted).count() as u64;
-    if budgeted == 0 {
-        return;
-    }
-    let per_queue = (total / budgeted).max(MIN_PER_QUEUE_BYTES);
-    let reorder_cap = reorder_cap_for(per_queue);
-    for rq in queues.iter().filter(|rq| rq.budgeted) {
-        rq.handle.set_limit_bytes(per_queue);
+    let share = total.checked_div(budgeted).unwrap_or(0).max(MIN_PER_QUEUE_BYTES);
+    for rq in queues {
+        if rq.budgeted {
+            rq.handle.set_limit_bytes(budgeted_queue_limit(rq.handle.limit_bytes(), share));
+        }
         if let Some(reorder) = &rq.reorder_cap {
-            reorder.set_max_overflow_bytes(reorder_cap);
+            let ceiling = if rq.budgeted {
+                share.min(crate::reorder::DEFAULT_REORDER_OVERFLOW_BYTES)
+            } else {
+                rq.handle.limit_bytes()
+            };
+            reorder.set_max_overflow_bytes(ceiling);
         }
     }
+}
+
+/// One budgeted queue's limit after the budget pass: its declared limit, or the
+/// (already floored) even `share` of the total if that is smaller. Never above
+/// `declared`.
+fn budgeted_queue_limit(declared: u64, share: u64) -> u64 {
+    declared.min(share)
 }
 
 /// The queues the rebalancer may resize, with their producers' names: the
 /// budgeted ones. A fixed-limit queue (`QueueSpec::FixedByteBounded`) is not
 /// part of the budget, so the rebalancer never moves bytes to or from it.
-fn rebalanced_queues(
-    queues: &[crate::runtime::contexts::RegisteredQueue],
-) -> (Vec<Arc<dyn super::queues::BoundedQueueHandle>>, Vec<&'static str>) {
-    queues
-        .iter()
-        .filter(|rq| rq.budgeted)
-        .map(|rq| (Arc::clone(&rq.handle), rq.producer_step_name))
-        .unzip()
+fn rebalanced_queues(queues: &[crate::runtime::contexts::RegisteredQueue]) -> RebalancedQueues {
+    let budgeted = || queues.iter().filter(|rq| rq.budgeted);
+    RebalancedQueues {
+        handles: budgeted().map(|rq| Arc::clone(&rq.handle)).collect(),
+        names: budgeted().map(|rq| rq.producer_step_name).collect(),
+        gates: budgeted().map(|rq| rq.reorder_cap.clone()).collect(),
+    }
 }
 
-/// The reorder overflow cap for a branch whose transport budget is
-/// `per_queue`: track the transport budget, clamped to
-/// `[MIN_REORDER_OVERFLOW_BYTES, DEFAULT_REORDER_OVERFLOW_BYTES]`. The
-/// ceiling is the prior fixed value, so a large `per_queue` (high thread
-/// counts) keeps today's reorder headroom; a small `per_queue` (low thread
-/// counts / lean budget) shrinks the off-budget stash to a streaming size.
-fn reorder_cap_for(per_queue: u64) -> u64 {
-    per_queue.clamp(MIN_REORDER_OVERFLOW_BYTES, crate::reorder::DEFAULT_REORDER_OVERFLOW_BYTES)
+/// The rebalancer's view of the budgeted queues, index-aligned: each queue's
+/// handle, its producer's name, and (for an ordered edge) the reorder stage
+/// whose admission gate a limit raise must release.
+struct RebalancedQueues {
+    handles: Vec<Arc<dyn super::queues::BoundedQueueHandle>>,
+    names: Vec<&'static str>,
+    gates: Vec<Option<Arc<dyn crate::reorder::ReorderCapHandle>>>,
 }
 
 /// Per-step inputs of [`crate::runtime::wake::WakePlan::build_with_hosts`]
@@ -2931,6 +2958,61 @@ fn timer_idle_workers(
     pinned
 }
 
+/// Bind every ordered edge's admission gate to this run (see
+/// [`crate::ordered_admission`]): a holder set for `n_slots` wake slots, a
+/// waker that delivers a claimed record as a holder wake
+/// (`WakePlan::deliver_holder`, whose second fence a claim needs), and the item
+/// floor, `ADMISSION_ITEMS_PER_THREAD` × the pool's worker threads.
+fn bind_admission_gates(
+    wake: &Arc<crate::runtime::wake::WakePlan>,
+    contexts: &crate::runtime::contexts::ChainContexts,
+    n_threads: usize,
+    n_slots: usize,
+) {
+    let plan = Arc::downgrade(wake);
+    let waker: crate::admission::CapWaker = Arc::new(move |slot: Option<usize>| {
+        if let Some(plan) = plan.upgrade() {
+            match slot {
+                Some(slot) => {
+                    let _ = plan.deliver_holder(slot);
+                }
+                None => plan.deliver_anonymous(),
+            }
+        }
+    });
+    let floor = crate::ordered_admission::ADMISSION_ITEMS_PER_THREAD
+        .saturating_mul(u64::try_from(n_threads.max(1)).unwrap_or(u64::MAX));
+    for g in &contexts.ordered_gates {
+        g.gate.bind(n_slots, Arc::clone(&waker));
+        g.gate.set_item_floor(floor);
+    }
+}
+
+/// Fold each ordered edge's admission counters into the run's stats (the
+/// snapshot's `ordered-edge admission` line, `--pipeline-stats`), and log the
+/// edges whose gate turned a producer away: how often, how many of those
+/// threads a release woke, and how many wakes were missed (expected 0; see
+/// [`crate::ordered_admission`]).
+fn record_admission_counts(
+    contexts: &crate::runtime::contexts::ChainContexts,
+    stats: &PipelineStats,
+) {
+    for g in &contexts.ordered_gates {
+        let c = g.gate.counts();
+        stats.record_admission(c);
+        if c.holds > 0 || c.missed_wakes > 0 {
+            log::debug!(
+                "ordered-edge admission {}: holds={} wakes={} missed_wakes={} (floor={} items)",
+                g.name,
+                c.holds,
+                c.wakes,
+                c.missed_wakes,
+                g.gate.item_floor()
+            );
+        }
+    }
+}
+
 /// Install per-edge tracking as the wake plan decided it. Byte-bounded edges
 /// get a holder set (and push counting) when the plan gates or reverse-wakes
 /// them, and a hold clock whenever stats are on (`--pipeline-stats`): per
@@ -2976,18 +3058,22 @@ fn install_edge_tracking(
 /// `current_bytes / limit_bytes` fullness ratio every 1 second.
 /// Identifies the most-full producer (likely bottleneck) and the
 /// least-full consumer (over-budget). Shifts a fraction of budget
-/// from least to most full, preserving total budget.
+/// from least to most full, preserving the sum of the queues' limits
+/// (which the budget pass caps at the run's queue budget), so a full
+/// queue can grow only by what the others give up.
 ///
 /// The algorithm is deliberately simple — incremental shifts (10%
 /// of the source's limit per tick) converge gradually so transient
 /// spikes don't overshoot. Floors each queue at `MIN_PER_QUEUE_BYTES`.
 ///
 /// Exits when `stop` is set (typically after workers join). After a tick that
-/// raised a queue's limit, the holders recorded on that queue are woken.
+/// raised a queue's limit, the holders recorded on that queue are woken, and an
+/// ordered edge's admission gate is released.
 fn run_queue_rebalancer(
     stop: &Arc<StopSignal>,
     handles: &[Arc<dyn super::queues::BoundedQueueHandle>],
     names: &[&'static str],
+    gates: &[Option<Arc<dyn crate::reorder::ReorderCapHandle>>],
     wake: &std::sync::Weak<crate::runtime::wake::WakePlan>,
 ) {
     if handles.len() < 2 {
@@ -3007,6 +3093,11 @@ fn run_queue_rebalancer(
             // Room appeared without a pop: wake whoever is holding an item for
             // this queue. `wake_holders` fences first.
             let _ = plan.wake_holders(&*handles[raised]);
+            // An ordered edge's gate may have opened too: release it (it fences
+            // and wakes the producers it turned away if it is now open).
+            if let Some(gate) = gates.get(raised).and_then(Option::as_ref) {
+                gate.release_admission();
+            }
         }
     }
 }
@@ -3065,8 +3156,10 @@ fn rebalance_once(
         return None;
     }
     let new_min = min_lim.saturating_sub(to_shift).max(MIN_PER_QUEUE_BYTES);
-    if new_min == min_lim {
-        // Floor reached; can't shrink further.
+    if new_min >= min_lim {
+        // Floor reached; can't shrink further. `>`: a queue whose step declared
+        // a limit below the floor keeps it through the budget pass, and the
+        // floor must not grow it here (nor underflow the shift below).
         return None;
     }
     let actual_shift = min_lim - new_min;
@@ -3186,11 +3279,20 @@ mod tests {
         assert!(PipelineConfig::default().trace_path.is_none());
     }
 
-    #[test]
-    fn apply_initial_queue_budget_sets_registered_reorder_cap() {
-        // End-to-end wiring: a registered ordered byte-bounded branch's reorder
-        // cap is re-sized by the budget pass (not left at its construction
-        // default). Guards the Pass-1.5 registration + the `set` call together.
+    const MIB: u64 = 1024 * 1024;
+
+    /// `n` budgeted queues, each declared at `declared` bytes and each carrying
+    /// a reorder stage at the 256 MiB construction fallback, so the test can
+    /// read both caps back after the budget pass.
+    #[allow(clippy::type_complexity)]
+    fn budgeted_queues(
+        n: usize,
+        declared: u64,
+    ) -> (
+        Vec<crate::runtime::contexts::RegisteredQueue>,
+        Vec<Arc<crate::queues::ByteBoundedQueue<u32>>>,
+        Vec<Arc<crate::reorder::ReorderStage<u32>>>,
+    ) {
         use crate::queues::{BoundedQueueHandle, ByteBoundedQueue, ItemQueue};
         use crate::reorder::{
             DEFAULT_REORDER_OVERFLOW_BYTES, ReorderCapHandle, ReorderStage, Sequenced,
@@ -3198,99 +3300,177 @@ mod tests {
         use crate::runtime::contexts::RegisteredQueue;
         use crate::topology::{BranchIdx, StepIdx};
 
-        // A reorder stage constructed at the 256 MiB fallback; keep a concrete
-        // handle so we can read the cap back after the budget pass.
-        let transport: Arc<dyn ItemQueue<Sequenced<u32>>> =
-            Arc::new(ByteBoundedQueue::<Sequenced<u32>>::new(1024 * 1024));
-        let stage = Arc::new(ReorderStage::<u32>::with_max_overflow_bytes(
-            transport,
-            DEFAULT_REORDER_OVERFLOW_BYTES,
-        ));
-        assert_eq!(stage.current_max_overflow_bytes(), DEFAULT_REORDER_OVERFLOW_BYTES);
-        let reorder_dyn: Arc<dyn ReorderCapHandle> = stage.clone();
-
-        // A transport-limit handle for the `RegisteredQueue.handle` slot.
-        let transport_q = Arc::new(ByteBoundedQueue::<u32>::new(1024 * 1024));
-        let transport_handle: Arc<dyn BoundedQueueHandle> = transport_q;
-
-        let registered = vec![RegisteredQueue {
-            producer_step_name: "TestStep",
-            producer_step: StepIdx(0),
-            branch: BranchIdx(0),
-            handle: transport_handle,
-            reorder_cap: Some(reorder_dyn),
-            budgeted: true,
-        }];
-
-        // Lean total → per_queue = 8 MiB (1 queue) → reorder clamp = 8 MiB.
-        apply_initial_queue_budget(&registered, 8 * 1024 * 1024);
-        assert_eq!(
-            stage.current_max_overflow_bytes(),
-            8 * 1024 * 1024,
-            "budget pass must re-size the registered reorder cap to the clamped per_queue"
-        );
-
-        // Huge total → per_queue huge → reorder clamped back to the ceiling.
-        apply_initial_queue_budget(&registered, 100 * 1024 * 1024 * 1024);
-        assert_eq!(
-            stage.current_max_overflow_bytes(),
-            DEFAULT_REORDER_OVERFLOW_BYTES,
-            "high budget clamps the reorder cap to the 256 MiB ceiling (no t>1 regression)"
-        );
-    }
-
-    #[test]
-    fn apply_initial_queue_budget_floors_each_queue_at_min_when_budget_tiny() {
-        // When `total / n_queues < MIN_PER_QUEUE_BYTES`, the budget pass floors
-        // each transport at `MIN_PER_QUEUE_BYTES` even though the effective total
-        // then exceeds the user's budget — starvation (a zero/tiny-budget queue
-        // that always rejects pushes, wedging the producer) is the worse failure
-        // mode. A regression dropping the `.max(MIN_PER_QUEUE_BYTES)` would not be
-        // caught by the lean/huge cases the sibling test covers.
-        use crate::queues::{BoundedQueueHandle, ByteBoundedQueue};
-        use crate::runtime::contexts::RegisteredQueue;
-        use crate::topology::{BranchIdx, StepIdx};
-
-        // Four registered queues, each constructed at the 1 MiB floor.
-        let handles: Vec<Arc<ByteBoundedQueue<u32>>> =
-            (0..4).map(|_| Arc::new(ByteBoundedQueue::<u32>::new(MIN_PER_QUEUE_BYTES))).collect();
-        let registered: Vec<RegisteredQueue> = handles
+        let transports: Vec<Arc<ByteBoundedQueue<u32>>> =
+            (0..n).map(|_| Arc::new(ByteBoundedQueue::new(declared))).collect();
+        let stages: Vec<Arc<ReorderStage<u32>>> = (0..n)
+            .map(|_| {
+                let inner: Arc<dyn ItemQueue<Sequenced<u32>>> =
+                    Arc::new(ByteBoundedQueue::<Sequenced<u32>>::new(declared));
+                Arc::new(ReorderStage::with_max_overflow_bytes(
+                    inner,
+                    DEFAULT_REORDER_OVERFLOW_BYTES,
+                ))
+            })
+            .collect();
+        let registered = transports
             .iter()
+            .zip(&stages)
             .enumerate()
-            .map(|(i, h)| RegisteredQueue {
+            .map(|(i, (t, r))| RegisteredQueue {
                 producer_step_name: "TestStep",
                 producer_step: StepIdx(i),
                 branch: BranchIdx(0),
-                handle: Arc::clone(h) as Arc<dyn BoundedQueueHandle>,
-                reorder_cap: None,
+                handle: Arc::clone(t) as Arc<dyn BoundedQueueHandle>,
+                reorder_cap: Some(Arc::clone(r) as Arc<dyn ReorderCapHandle>),
                 budgeted: true,
             })
             .collect();
+        (registered, transports, stages)
+    }
 
-        // total = 1 byte over 4 queues → per_queue would be 0, floored to 1 MiB.
-        apply_initial_queue_budget(&registered, 1);
-        for h in &handles {
-            assert_eq!(
-                h.limit_bytes(),
-                MIN_PER_QUEUE_BYTES,
-                "each queue's transport limit must be floored to MIN_PER_QUEUE_BYTES \
-                 when the per-queue share underflows the floor"
-            );
+    /// The budget pass treats the total as a ceiling: a queue keeps its declared
+    /// limit unless its even share is smaller (floored at 1 MiB) and is never
+    /// grown above it. An ordered edge's admission ceiling is the smaller of
+    /// that share and 256 MiB, independently of the transport limit.
+    #[rstest]
+    #[case::default_budget_never_grows_a_queue(9, 4 * MIB, 9 * 768 * MIB, 4 * MIB, 256 * MIB)]
+    #[case::huge_budget_never_grows_a_queue(1, 4 * MIB, 100 * 1024 * MIB, 4 * MIB, 256 * MIB)]
+    #[case::large_declared_limit_is_kept(2, 64 * MIB, 1024 * MIB, 64 * MIB, 256 * MIB)]
+    #[case::share_below_ceiling(2, 512 * MIB, 510 * MIB, 255 * MIB, 255 * MIB)]
+    #[case::share_equals_ceiling(2, 512 * MIB, 512 * MIB, 256 * MIB, 256 * MIB)]
+    #[case::share_above_ceiling(2, 512 * MIB, 514 * MIB, 257 * MIB, 256 * MIB)]
+    #[case::declared_above_ceiling_is_kept(2, 512 * MIB, 2048 * MIB, 512 * MIB, 256 * MIB)]
+    #[case::small_total_shrinks_to_the_share(4, 4 * MIB, 8 * MIB, 2 * MIB, 2 * MIB)]
+    #[case::share_below_floor_is_floored(4, 4 * MIB, 1, MIB, MIB)]
+    #[case::declared_below_floor_is_not_grown(4, 512 * 1024, 1, 512 * 1024, MIB)]
+    #[case::large_declared_shrinks_to_share(2, 1024 * MIB, 600 * MIB, 300 * MIB, 256 * MIB)]
+    fn apply_initial_queue_budget_caps_each_queue(
+        #[case] n: usize,
+        #[case] declared: u64,
+        #[case] total: u64,
+        #[case] expected_limit: u64,
+        #[case] expected_ceiling: u64,
+    ) {
+        let (registered, transports, stages) = budgeted_queues(n, declared);
+        apply_initial_queue_budget(&registered, total);
+        for (t, r) in transports.iter().zip(&stages) {
+            assert_eq!(t.limit_bytes(), expected_limit, "transport limit");
+            assert_eq!(r.current_max_overflow_bytes(), expected_ceiling, "admission ceiling");
         }
     }
 
+    /// Fixed ordered edges use their declared limit as the admission ceiling,
+    /// even above 256 MiB, and do not take a share from the budgeted edge.
+    #[rstest]
+    #[case::fixed_only_below_default_ceiling(64 * MIB, 1)]
+    #[case::fixed_only_above_default_ceiling(512 * MIB, 1)]
+    #[case::mixed_below_default_ceiling(64 * MIB, 2)]
+    #[case::mixed_above_default_ceiling(512 * MIB, 2)]
+    fn apply_initial_queue_budget_keeps_fixed_ordered_ceiling(
+        #[case] declared: u64,
+        #[case] n_queues: usize,
+    ) {
+        let (mut registered, transports, stages) = budgeted_queues(n_queues, declared);
+        registered[0].budgeted = false;
+        apply_initial_queue_budget(&registered, 32 * MIB);
+        assert_eq!(transports[0].limit_bytes(), declared);
+        assert_eq!(stages[0].current_max_overflow_bytes(), declared);
+        for (transport, stage) in transports.iter().zip(&stages).skip(1) {
+            assert_eq!(transport.limit_bytes(), 32 * MIB);
+            assert_eq!(stage.current_max_overflow_bytes(), 32 * MIB);
+        }
+    }
+
+    #[rstest]
+    #[case::total_exceeds_declared_sum([4 * MIB, 64 * MIB], 100 * MIB, [4 * MIB, 50 * MIB])]
+    #[case::declared_below_floor([512 * 1024, 64 * MIB], 1, [512 * 1024, MIB])]
+    fn apply_initial_queue_budget_caps_heterogeneous_limits(
+        #[case] declared: [u64; 2],
+        #[case] total: u64,
+        #[case] expected: [u64; 2],
+    ) {
+        let (registered, transports, _) = budgeted_queues(2, declared[0]);
+        transports[1].set_limit_bytes(declared[1]);
+        apply_initial_queue_budget(&registered, total);
+        let actual = std::array::from_fn::<_, 2, _>(|i| transports[i].limit_bytes());
+        assert_eq!(actual, expected);
+    }
+
+    /// Binding gates stops new producer pops at four queued items per worker,
+    /// despite the byte limit already binding, and draining one item reopens it.
+    #[rstest]
+    #[case::one_worker_below_floor(1, 3, true)]
+    #[case::one_worker_at_floor(1, 4, false)]
+    #[case::two_workers_below_floor(2, 7, true)]
+    #[case::two_workers_at_floor(2, 8, false)]
+    #[case::four_workers_below_floor(4, 15, true)]
+    #[case::four_workers_at_floor(4, 16, false)]
+    fn bind_admission_gates_enforces_four_items_per_worker(
+        #[case] n_threads: usize,
+        #[case] queued: u32,
+        #[case] admits: bool,
+    ) {
+        use crate::handles::BranchInputHandle;
+        use crate::runtime::{build_chain_contexts, wake::WakePlan};
+        use crate::step::{InputHandle, OutputHandles};
+
+        let steps: Vec<Box<dyn ErasedStep>> = vec![
+            Box::new(TypedStep::new(cfg::<(), Single<u32>>(
+                "Src",
+                StepKind::Serial,
+                Some((QueueSpec::Unbounded, BranchOrdering::None)),
+            ))),
+            Box::new(TypedStep::new(cfg::<u32, Single<Vec<u8>>>(
+                "Par",
+                StepKind::Parallel,
+                Some((QueueSpec::ByteBounded { limit_bytes: 1 }, BranchOrdering::ByOrdinal)),
+            ))),
+            Box::new(TypedStep::new(cfg::<Vec<u8>, ()>("Sink", StepKind::Serial, None))),
+        ];
+        let mut graph = ChainGraph::new();
+        let src = graph.register_step("Src", 1);
+        let par = graph.register_step("Par", 1);
+        let sink = graph.register_step("Sink", 0);
+        graph.wire(src, BranchIdx(0), par);
+        graph.wire(par, BranchIdx(0), sink);
+        let contexts = build_chain_contexts(&steps, &graph, InstrumentationLevel::Off, false);
+        let wake = Arc::new(WakePlan::standalone());
+        bind_admission_gates(&wake, &contexts, n_threads, n_threads);
+        let source = contexts.outputs[src.0].downcast_ref::<OutputHandles<Single<u32>>>().unwrap();
+        let producer =
+            contexts.outputs[par.0].downcast_ref::<OutputHandles<Single<Vec<u8>>>>().unwrap();
+        let input = contexts.inputs[par.0].downcast_ref::<BranchInputHandle<u32>>().unwrap();
+        let consumer =
+            contexts.inputs[sink.0].downcast_ref::<BranchInputHandle<Vec<u8>>>().unwrap();
+        source.push(99).unwrap();
+        for _ in 0..queued {
+            producer.push(vec![0; 8]).unwrap();
+        }
+        assert_eq!(input.pop().is_some(), admits, "new work is gated at the item floor");
+        if !admits {
+            assert!(consumer.pop().is_some());
+            assert!(input.pop().is_some(), "draining below the floor admits new work");
+        }
+    }
+
+    /// A fixed-limit queue neither takes a share nor counts toward the split.
     #[test]
-    fn reorder_cap_tracks_per_queue_clamped_to_floor_and_ceiling() {
-        let ceiling = crate::reorder::DEFAULT_REORDER_OVERFLOW_BYTES;
-        // Mid-range per_queue passes through unchanged.
-        assert_eq!(reorder_cap_for(32 * 1024 * 1024), 32 * 1024 * 1024);
-        // Tiny per_queue (lean / low-thread) is floored — but stays small.
-        assert_eq!(reorder_cap_for(1024), MIN_REORDER_OVERFLOW_BYTES);
-        assert_eq!(reorder_cap_for(MIN_REORDER_OVERFLOW_BYTES - 1), MIN_REORDER_OVERFLOW_BYTES);
-        // Huge per_queue (high thread counts) is capped at today's ceiling →
-        // no `--threads N` regression.
-        assert_eq!(reorder_cap_for(4 * ceiling), ceiling);
-        assert_eq!(reorder_cap_for(ceiling), ceiling);
+    fn apply_initial_queue_budget_leaves_fixed_queues_alone() {
+        use crate::queues::{BoundedQueueHandle, ByteBoundedQueue};
+        let (mut registered, transports, _stages) = budgeted_queues(2, 64 * MIB);
+        let fixed = Arc::new(ByteBoundedQueue::<u32>::new(10_752));
+        registered.push(crate::runtime::contexts::RegisteredQueue {
+            producer_step_name: "Fixed",
+            producer_step: crate::topology::StepIdx(2),
+            branch: crate::topology::BranchIdx(0),
+            handle: Arc::clone(&fixed) as Arc<dyn BoundedQueueHandle>,
+            reorder_cap: None,
+            budgeted: false,
+        });
+        // 2 budgeted queues share 64 MiB: 32 MiB each (a 3-way split would give 21 MiB).
+        apply_initial_queue_budget(&registered, 64 * MIB);
+        assert!(transports.iter().all(|t| t.limit_bytes() == 32 * MIB));
+        assert_eq!(fixed.limit_bytes(), 10_752);
     }
 
     /// A `u32` pass-through capped by its own phase cap.
@@ -3717,7 +3897,7 @@ mod tests {
         let rebalancer = {
             let (stop, weak) = (Arc::clone(&stop), Arc::downgrade(&plan));
             std::thread::spawn(move || {
-                run_queue_rebalancer(&stop, &handles, &["full", "empty"], &weak);
+                run_queue_rebalancer(&stop, &handles, &["full", "empty"], &[None, None], &weak);
             })
         };
         let waited = holder.join().unwrap();
@@ -3897,19 +4077,21 @@ mod tests {
 
     /// The install follows the plan: holder-only edges the plan reverse-wakes
     /// get a holder set, the same-thread one does not, a direct unbounded edge
-    /// is in neither registry, and the standalone plan over the same contexts
-    /// tracks nothing.
+    /// and the two ordered edges (count-bounded `Par → Det`, unbounded
+    /// `Par2 → Sink`, which never refuse) are in neither registry, and the
+    /// standalone plan over the same contexts tracks nothing.
     #[test]
     fn install_edge_tracking_follows_the_plan() {
         let (contexts, plan, _graph) = holder_only_install_fixture();
         let keys: Vec<(usize, usize)> =
             contexts.holder_only_queues.iter().map(|q| (q.producer_step.0, q.branch.0)).collect();
-        assert_eq!(keys, vec![(0, 0), (1, 0), (2, 0), (4, 0)], "Det → Par2 is in neither registry");
+        assert_eq!(keys, vec![(0, 0), (1, 0)], "only the direct count-bounded edges can refuse");
+        assert_eq!(contexts.ordered_gates.len(), 2, "the ordered edges have admission gates");
         assert!(contexts.bounded_queues.is_empty());
         install_edge_tracking(&plan, &contexts, &[], None, plan.n_slots());
         let tracked: Vec<bool> =
             contexts.holder_only_queues.iter().map(|q| q.handle.is_tracked()).collect();
-        assert_eq!(tracked, vec![false, true, true, true], "Src → Mid is same-driver");
+        assert_eq!(tracked, vec![false, true], "Src → Mid is same-driver");
         assert!(plan.reverse_edges_are_tracked());
 
         let (standalone_contexts, _, _) = holder_only_install_fixture();
@@ -5942,6 +6124,7 @@ mod tests {
             edges: vec![],
             step_counters: vec![],
             side_channels,
+            ordered_gates: Vec::new(),
         }
     }
 
@@ -6094,7 +6277,7 @@ mod tests {
                 name: "ChannelStep",
                 kind: StepKind::Serial,
                 sticky: false,
-                output_queues: vec![QueueSpec::ByteBounded { limit_bytes: 1 << 20 }],
+                output_queues: vec![QueueSpec::ByteBounded { limit_bytes: DATA_EDGE_LIMIT }],
                 branch_ordering: vec![BranchOrdering::None],
             }
         }
@@ -6173,6 +6356,7 @@ mod tests {
             edges: vec![],
             step_counters: vec![],
             side_channels: vec![Arc::new(FakeChannel(held, "inbox"))],
+            ordered_gates: Vec::new(),
         };
         assert_eq!(in_flight_bytes(&contexts), expected);
     }
@@ -6225,7 +6409,7 @@ mod tests {
                 name: "Owner",
                 kind: StepKind::Serial,
                 sticky: false,
-                output_queues: vec![QueueSpec::ByteBounded { limit_bytes: 1 << 20 }, job],
+                output_queues: vec![QueueSpec::ByteBounded { limit_bytes: DATA_EDGE_LIMIT }, job],
                 branch_ordering: vec![BranchOrdering::None, BranchOrdering::None],
             }
         }
@@ -6236,6 +6420,10 @@ mod tests {
 
     /// The declared limit of the job edge in the budget tests.
     const JOB_EDGE_LIMIT: u64 = 4096;
+
+    /// The declared limit of the data edges in the budget tests: above the
+    /// even share of the tests' total, so the budget pass visibly shrinks them.
+    const DATA_EDGE_LIMIT: u64 = 64 << 20;
 
     /// `Source → U32Sink` (data edge) and, per `job`, an `Owner` whose data
     /// branch feeds a sink and whose job branch feeds another. Returns the
@@ -6280,12 +6468,13 @@ mod tests {
     /// A `FixedByteBounded` job edge keeps its declared limit through the
     /// budget pass and is left out of the split: the data edges get exactly
     /// the share they get when the chain has no job edge. A plain
-    /// `ByteBounded` job edge takes an even share instead (the behaviour the
-    /// opt-out exists to avoid). The fixed edge is still registered, so the
-    /// deadlock monitor and the wake plan see it.
+    /// `ByteBounded` job edge is counted in the split, so the data edges get a
+    /// third of the total rather than a half; it keeps its own smaller declared
+    /// limit, because the pass never grows a queue. The fixed edge is still
+    /// registered, so the deadlock monitor and the wake plan see it.
     #[rstest]
     #[case::fixed_job_edge(JobEdge::Fixed, 48 << 20, JOB_EDGE_LIMIT, false)]
-    #[case::budgeted_job_edge(JobEdge::Budgeted, (96 << 20) / 3, (96 << 20) / 3, true)]
+    #[case::budgeted_job_edge(JobEdge::Budgeted, (96 << 20) / 3, JOB_EDGE_LIMIT, true)]
     fn fixed_queue_is_left_out_of_the_budget(
         #[case] job: JobEdge,
         #[case] data_share: u64,
@@ -6336,11 +6525,30 @@ mod tests {
                 budgeted: i < 2,
             })
             .collect();
-        let (budgeted, names) = rebalanced_queues(&registered);
-        assert_eq!(budgeted.len(), 2, "the fixed queue is not offered to the rebalancer");
-        let raised = rebalance_once(&budgeted, &names);
+        let queues = rebalanced_queues(&registered);
+        assert_eq!(queues.handles.len(), 2, "the fixed queue is not offered to the rebalancer");
+        assert_eq!(queues.gates.len(), 2, "one gate slot per offered queue");
+        let raised = rebalance_once(&queues.handles, &queues.names);
         assert_eq!(raised, Some(0), "the full budgeted queue gains");
         assert_eq!(fixed.limit_bytes(), JOB_EDGE_LIMIT, "the fixed queue is untouched");
+    }
+
+    /// A queue whose step declared a limit below the rebalancer's floor keeps it
+    /// through the budget pass; as the emptiest queue it must neither donate
+    /// (it is already under the floor) nor be grown to the floor.
+    #[test]
+    fn rebalancer_leaves_a_sub_floor_queue_alone() {
+        use crate::queues::{BoundedQueueHandle, ByteBoundedQueue, ItemQueue};
+        let full = Arc::new(ByteBoundedQueue::<Vec<u8>>::new(10 << 20));
+        full.try_push(vec![0u8; 9 << 20]).unwrap();
+        let small = Arc::new(ByteBoundedQueue::<Vec<u8>>::new(512));
+        let handles: Vec<Arc<dyn BoundedQueueHandle>> = vec![
+            Arc::clone(&full) as Arc<dyn BoundedQueueHandle>,
+            Arc::clone(&small) as Arc<dyn BoundedQueueHandle>,
+        ];
+        assert_eq!(rebalance_once(&handles, &["full", "small"]), None);
+        assert_eq!(full.limit_bytes(), 10 << 20);
+        assert_eq!(small.limit_bytes(), 512);
     }
 
     /// A channel a step reports reaches the contexts the runtime builds, through
@@ -6988,6 +7196,7 @@ mod tests {
             edges: vec![],
             step_counters: vec![],
             side_channels: vec![],
+            ordered_gates: Vec::new(),
         };
         // 200 (transport) + 300 (reorder stash).
         assert_eq!(in_flight_bytes(&contexts), 500);
@@ -7001,6 +7210,7 @@ mod tests {
             edges: vec![],
             step_counters: vec![],
             side_channels: vec![],
+            ordered_gates: Vec::new(),
         };
         assert_eq!(in_flight_bytes(&empty), 0);
     }

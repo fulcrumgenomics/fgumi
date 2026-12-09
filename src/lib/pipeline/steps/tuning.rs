@@ -23,9 +23,12 @@ pub struct BamPipelineTuning {
     pub blocks_per_batch: usize,
     /// Templates per `GroupBam` output batch. Legacy default: 500.
     pub template_batch_size: usize,
-    /// Per-step output queue byte budget. 4 MiB per step is a reasonable
-    /// laptop-class default; large workloads should raise this via the
-    /// `--queue-memory` flag (see `PipelineConfig::queue_memory_total`).
+    /// Per-step output queue byte limit (4 MiB). The run's `--max-memory`
+    /// budget (`PipelineConfig::queue_memory_total`) can lower it but never
+    /// raises it. An ordered output permits new work past this limit while
+    /// its total queued item count is below `ADMISSION_ITEMS_PER_THREAD` ×
+    /// threads, subject to the smaller of its budget share and 256 MiB
+    /// (see `fgumi_pipeline_core::ordered_admission`).
     pub per_step_byte_limit: u64,
     /// BGZF compression level for output (1-12). Default: 1 for the
     /// round-trip preset (fastest); production commands should use 6.

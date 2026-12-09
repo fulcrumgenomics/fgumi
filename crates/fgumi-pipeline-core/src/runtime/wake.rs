@@ -20,9 +20,10 @@
 //! A held item wakes its holder: every bounded edge the plan tracks records
 //! the refusing thread's wake slot (`runtime::wake_slot`), and the pop (or, on
 //! a byte-bounded edge, a limit raise) that makes room unparks exactly those
-//! threads. On an ordered branch the release is the in-order pop, and the
-//! stage's fast path re-checks `next_serial_buffered` after the latch; an
-//! unbounded edge refuses only at an ordered branch's stash cap.
+//! threads. An ordered branch refuses no push: its bound turns its producer's
+//! input pop away instead, the gate records the thread, and the in-order pop
+//! that brings the edge back under its bound is the release
+//! (`crate::ordered_admission`).
 //!
 //! A flushed held retry (`BranchOutputHandle::retry` succeeded) gets the same
 //! forward wake as a `Progress`, whatever the dispatch then reports, and a
@@ -2817,14 +2818,6 @@ mod tests {
     /// A reorder-cap fixture: the transport, its registry entry (in one of the
     /// two lists), how many ordinals fill it, and whether a drain moves them
     /// into the stash.
-    type StashFixture = (
-        Arc<dyn ItemQueue<crate::reorder::Sequenced<Sized8>>>,
-        Vec<RegisteredQueue>,
-        Vec<RegisteredHolderOnlyQueue>,
-        u64,
-        bool,
-    );
-
     /// The transports an ordered branch can sit on.
     #[derive(Clone, Copy, Debug)]
     enum Stash {
@@ -2833,61 +2826,54 @@ mod tests {
         Unbounded,
     }
 
-    /// The reorder-stash cap is a rejection too, on every transport: the holder
-    /// is recorded under the stage's lock and woken by the consumer's in-order
-    /// pop. The stash cap is 8 bytes. Byte (limit 9) and count (capacity 2):
-    /// ordinals 1 and 2 fill the transport and 3 goes to the stash. Unbounded:
-    /// ordinals 1–3 go to the transport, and an in-order pop with 0 missing
-    /// moves them into the stash. Ordinal 4 then hits the cap and is held. The
-    /// stash inserts record nothing, so the cap refusal is the only holder. The
-    /// test thread pushes ordinal 0 (exempt from the cap) as slot 2, an
-    /// unregistered driver slot.
+    /// The ordered-edge admission gate's wake, on every transport, delivered
+    /// through the real plan (`deliver_holder`, bound as `Pipeline::run` binds
+    /// it): a producer the gate turns away is recorded and marked, arms for its
+    /// timer park, and is unparked by the release of the in-order pop that
+    /// brings the edge back under its bound — not by one that leaves it over.
+    /// Byte (limit 16, floor 0) and count (capacity 2): ordinals 1 and 2 put
+    /// the edge over. Unbounded (ceiling 16): ordinals 1 and 2 reach the stash
+    /// through a pop that finds 0 missing. Then 0 arrives; popping 0 leaves the
+    /// edge over (two items, 16 bytes), popping 1 clears it.
     #[rstest]
     #[case::byte_bounded(Stash::Byte)]
     #[case::count_bounded(Stash::Count)]
     #[case::unbounded(Stash::Unbounded)]
-    fn reorder_cap_rejection_wakes_the_holder_on_the_in_order_pop(#[case] kind: Stash) {
+    fn admission_gate_wakes_the_turned_away_producer_on_the_in_order_pop(#[case] kind: Stash) {
         use std::sync::mpsc::channel;
 
+        use crate::ordered_admission::{CEILING_UNBOUNDED, EdgeBound};
         use crate::queues::{CountBoundedQueue, UnboundedQueue};
         use crate::reorder::{ReorderStage, Sequenced};
         use crate::runtime::wake_slot::rejected_pending;
+        /// Eight heap bytes, independent of the inline delivery identity.
+        #[derive(Debug, PartialEq)]
+        struct Sized8(u64);
+        impl crate::item::HeapSize for Sized8 {
+            fn heap_size(&self) -> usize {
+                8
+            }
+        }
+
         let mut g = ChainGraph::new();
         let p = g.register_step("P", 1);
         let c = g.register_step("C", 0);
         g.wire(p, BranchIdx(0), c);
-        let (queue, byte, holder_only, fill, drain): StashFixture = match kind {
+        let stage = Arc::new(match kind {
             Stash::Byte => {
-                let t = Arc::new(ByteBoundedQueue::<Sequenced<Sized8>>::new(9));
-                let rq = RegisteredQueue {
-                    producer_step_name: "P",
-                    producer_step: p,
-                    branch: BranchIdx(0),
-                    handle: Arc::clone(&t) as _,
-                    reorder_cap: None,
-                    budgeted: true,
-                };
-                (t, vec![rq], vec![], 3, false)
+                let t = Arc::new(ByteBoundedQueue::<Sequenced<Sized8>>::new(16));
+                let bound = EdgeBound::Bytes(Arc::clone(&t) as _);
+                ReorderStage::with_admission(t, bound, CEILING_UNBOUNDED)
             }
             Stash::Count => {
                 let t = Arc::new(CountBoundedQueue::<Sequenced<Sized8>>::new(2));
-                let rq = RegisteredHolderOnlyQueue {
-                    producer_step: p,
-                    branch: BranchIdx(0),
-                    handle: Arc::clone(&t) as _,
-                };
-                (t, vec![], vec![rq], 3, false)
+                ReorderStage::with_admission(t, EdgeBound::Count(2), CEILING_UNBOUNDED)
             }
-            Stash::Unbounded => {
-                let t = Arc::new(UnboundedQueue::<Sequenced<Sized8>>::new());
-                let rq = RegisteredHolderOnlyQueue {
-                    producer_step: p,
-                    branch: BranchIdx(0),
-                    handle: Arc::clone(&t) as _,
-                };
-                (t, vec![], vec![rq], 3, true)
-            }
-        };
+            Stash::Unbounded => ReorderStage::with_max_overflow_bytes(
+                Arc::new(UnboundedQueue::<Sequenced<Sized8>>::new()),
+                16,
+            ),
+        });
         // t2 + one driver: slots 0, 1 are workers, slot 2 is driver 0 (never registered here).
         let plan = WakePlan::build(
             &g,
@@ -2895,44 +2881,34 @@ mod tests {
             &[None, None],
             &[None, Some(DriverIdx(0))],
             &[],
-            WakeEdges { byte_bounded: &byte, holder_only: &holder_only },
+            WakeEdges { byte_bounded: &[], holder_only: &[] },
             Some(Arc::new(PoolEventCount::new(2))),
             2,
         );
-        // Install tracking where the plan says, as `Pipeline::run` does.
-        for rq in &byte {
-            assert!(plan.tracks(rq));
-            rq.handle.enable_tracking(
-                EdgeTracking { clock: None, holders: Some(HolderSet::new(plan.n_slots())) },
-                crate::queues::SEALED,
-            );
+        let weak = Arc::downgrade(&plan);
+        stage.admission().bind(
+            plan.n_slots(),
+            Arc::new(move |slot: Option<usize>| {
+                if let (Some(plan), Some(slot)) = (weak.upgrade(), slot) {
+                    let _ = plan.deliver_holder(slot);
+                }
+            }),
+        );
+        stage.try_push(1, Sized8(1)).unwrap();
+        stage.try_push(2, Sized8(2)).unwrap();
+        if matches!(kind, Stash::Unbounded) {
+            assert_eq!(stage.try_pop_in_order(), None, "0 is missing: the drain only stashes");
         }
-        for rq in &holder_only {
-            assert!(plan.tracks_holder_only(rq));
-            rq.handle.enable_holder_tracking(plan.n_slots());
-        }
-        assert!(plan.reverse_edges_are_tracked());
-        let stage = Arc::new(ReorderStage::with_max_overflow_bytes(queue, 8));
+        let gate = Arc::clone(stage.admission());
+        assert!(gate.is_over());
 
         let (ready_tx, ready_rx) = channel::<()>();
-        let stage_h = Arc::clone(&stage);
-        let plan_h = Arc::clone(&plan);
+        let (gate_h, plan_h) = (Arc::clone(&gate), Arc::clone(&plan));
         let holder = std::thread::spawn(move || {
             let _slot = SlotGuard::enter(1);
             let _ = crate::runtime::wake_slot::take_rejected();
-            for ordinal in 1..=fill {
-                stage_h.try_push(ordinal, Sized8).unwrap();
-            }
-            if drain {
-                assert_eq!(
-                    stage_h.try_pop_in_order(),
-                    None,
-                    "0 is missing: the drain only stashes"
-                );
-            }
-            assert!(!rejected_pending(), "the stash inserts mark nothing");
-            assert!(stage_h.try_push(4, Sized8).is_err(), "stash at its cap: ordinal 4 is held");
-            assert!(rejected_pending(), "a stash-cap hold marks the thread");
+            assert!(!gate_h.admits(), "over its bound: the pop is turned away");
+            assert!(rejected_pending(), "a turned-away pop marks the thread");
             assert!(plan_h.arm_direct(1), "armed for its timer park");
             ready_tx.send(()).unwrap();
             let t = std::time::Instant::now();
@@ -2941,17 +2917,18 @@ mod tests {
         });
         plan.register_worker(1, holder.thread().clone());
         ready_rx.recv().unwrap();
-        {
-            let _slot = SlotGuard::enter(2);
-            stage.try_push(0, Sized8).unwrap(); // next_serial: exempt from the cap
-        }
-        assert_eq!(stage.try_pop_in_order(), Some(Sized8));
-        let r = plan.on_progress(c, &PushSnapshot::default());
-        assert_eq!(r.reverse, 1, "slot 1, from the cap refusal only");
+        stage.try_push(0, Sized8(0)).unwrap();
+        assert_eq!(stage.try_pop_in_order(), Some(Sized8(0)));
+        assert_eq!(gate.counts().wakes, 0, "still over: the release claims nothing");
+        assert_eq!(stage.try_pop_in_order(), Some(Sized8(1)));
         assert!(
             holder.join().unwrap() < Duration::from_secs(5),
-            "the stash-cap holder must be unparked"
+            "the turned-away producer must be unparked"
         );
+        let counts = gate.counts();
+        assert_eq!((counts.holds, counts.wakes, counts.missed_wakes), (1, 1, 0));
+        assert_eq!(stage.try_pop_in_order(), Some(Sized8(2)));
+        assert_eq!(stage.try_pop_in_order(), None);
     }
 
     /// Holder-only edges get a reverse wake for every cross-thread producer,
@@ -6323,23 +6300,21 @@ mod e2e {
         }
     }
 
-    /// `OrderedPass` behind a one-item transport and a 1-byte reorder-stash cap
+    /// `OrderedPass` behind a one-item transport and a 1-byte admission ceiling
     /// into a slow Serial consumer, Detached tail; every thread on a 10 s timer.
-    /// With one item in the transport and the next stashed, every further push
-    /// is a cap rejection even when items arrive in order. Cap rejections latch
-    /// the holder; in-order pops unpark it. `holds >= 100` proves the fixture
-    /// reached the cap (precondition): with the cap applied ~496 of 500 pushes
-    /// hold, without it at most a handful of fast-path refusals do (0-1 when
-    /// measured). The oracle is the in-order values inside the watchdog.
+    /// With any item queued the gate is closed, so the producer is turned away
+    /// at nearly every pop; the in-order pop that empties the edge wakes it.
+    /// `holds >= 100` proves the fixture reached the gate (precondition). The
+    /// oracle is the in-order values inside the watchdog, and no missed wake.
     #[test]
-    fn stash_cap_holder_is_woken_in_a_directed_chain() {
+    fn admission_gate_holder_is_woken_in_a_directed_chain() {
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let s2 = Arc::clone(&seen);
         let snap = Arc::new(parking_lot::Mutex::new(None));
         let sn2 = Arc::clone(&snap);
         let counted = Arc::new(AtomicU64::new(0));
         let c2 = Arc::clone(&counted);
-        run_under_watchdog("stash-cap holder", 5, move || {
+        run_under_watchdog("admission-gate holder", 5, move || {
             let builder = Pipeline::builder();
             builder
                 .chain(Source::exclusive(500, 0))
@@ -6366,9 +6341,9 @@ mod e2e {
             *sn2.lock() = Some(stats.snapshot());
         });
         assert_eq!(*seen.lock(), (0..500).collect::<Vec<u32>>());
-        let s = snap.lock().take().unwrap();
-        let holds = row(&s, "OrderedPass").holds;
-        assert!(holds >= 100, "fixture never hit the stash cap: holds={holds}");
+        let a = snap.lock().take().unwrap().admission;
+        assert!(a.holds >= 100, "fixture never reached the gate: {a:?}");
+        assert_eq!(a.missed_wakes, 0, "{a:?}");
     }
 
     // ───── Plain chains (no Detached step) ─────
@@ -6492,12 +6467,12 @@ mod e2e {
     /// workers are pinned, so no event-count waiter exists. Forward `Pool`
     /// wakes must reach an armed direct-parked worker, and a Par clone holding
     /// on the full one-item writer edge must be unparked by the writer's pop.
-    /// The edge is ordered by item (`OrderedPass`, `ByItemOrdinal`), so a held
-    /// item also blocks the writer's in-order pop — the worst case — and value
-    /// order is delivery order, so the order assertion is exact. A 1-byte
-    /// reorder-stash cap makes the ordered edge refuse (an unbounded stash
-    /// would take every out-of-order push, and nothing would hold); `holds`
-    /// and the writer's `reverse_wakes` confirm it did. Every worker is on a
+    /// The edge is ordered by item (`OrderedPass`, `ByItemOrdinal`), so value
+    /// order is delivery order and the order assertion is exact. A 1-byte
+    /// admission ceiling closes the ordered edge's gate whenever an item is
+    /// queued, so the Par clones are turned away at their input pop and only
+    /// the writer's in-order pop can wake them; the run's admission `holds`
+    /// and `wakes` confirm it did, with no wake missed. Every worker is on a
     /// 10 s timer.
     #[test]
     fn parallel_middle_at_t2_runs_on_unparks_not_timers() {
@@ -6533,11 +6508,11 @@ mod e2e {
         });
         assert_eq!(*seen.lock(), (0..500).collect::<Vec<u32>>(), "values in order, none lost");
         let snap = snap.lock().take().expect("snapshot");
-        // The mechanism the test is named for ran (measured: ~475 holds and
-        // ~760 reverse claims of 500 items).
-        let (holds, reverse) = (row(&snap, "Par").holds, row(&snap, "RecordingSink").reverse_wakes);
-        assert!(holds >= 100, "the Par clones must hold on the one-item edge: holds={holds}");
-        assert!(reverse >= 100, "the writer's pops must claim the holders: reverse={reverse}");
+        // The mechanism the test is named for ran.
+        let a = snap.admission;
+        assert!(a.holds >= 100, "the gate must turn the Par clones away: {a:?}");
+        assert!(a.wakes >= 100, "the writer's pops must wake them: {a:?}");
+        assert_eq!(a.missed_wakes, 0, "no wake missed: {a:?}");
     }
 
     /// At t4 only worker 0's Par clone (the reader's worker) produces, and it
@@ -6920,18 +6895,18 @@ mod e2e {
         );
     }
 
-    /// A regression guard for the stash-cap reverse wake under the event-count
-    /// idle policy. An ordered Parallel pass behind a one-item stash cap
+    /// A regression guard for the admission gate's wake under the event-count
+    /// idle policy. An ordered Parallel pass behind a 1-byte admission ceiling
     /// (`test_reorder_overflow_bytes`), into a slow recording sink; every worker
-    /// on a 10 s timer, so only the reverse wake can finish. `holds > 0` is the
-    /// precondition; the oracle is the in-order values inside the watchdog.
+    /// on a 10 s timer, so only the gate's release can finish. `holds > 0` is
+    /// the precondition; the oracle is the in-order values inside the watchdog.
     #[test]
-    fn stash_cap_hold_is_woken_by_its_reverse_wake() {
+    fn admission_gate_hold_is_woken_by_its_release() {
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let s2 = Arc::clone(&seen);
         let snap = Arc::new(parking_lot::Mutex::new(None));
         let sn2 = Arc::clone(&snap);
-        run_under_watchdog("stash-cap hold", 5, move || {
+        run_under_watchdog("admission-gate hold", 5, move || {
             let builder = Pipeline::builder();
             builder
                 .chain(Source::exclusive(400, 0))
@@ -6959,32 +6934,31 @@ mod e2e {
         });
         assert_eq!(*seen.lock(), (0..400).collect::<Vec<u32>>());
         let s = snap.lock().take().unwrap();
-        assert!(row(&s, "OrderedPar").holds > 0, "fixture never hit the stash cap");
+        assert!(s.admission.holds > 0, "fixture never reached the gate: {:?}", s.admission);
+        assert_eq!(s.admission.missed_wakes, 0, "{:?}", s.admission);
     }
 
     /// The same chain with NO timer override (the 200µs floor in force) and an
-    /// immediate sink: items held at the reorder stash cap are released by the
-    /// directed holder wake. The stash-cap refusal latches its holder
-    /// (`note_rejected_holder`, which also marks the thread for this test) and
-    /// the in-order pop that shrinks the stash unparks it. Oracle: the run's
-    /// hooks count the timer parks of exactly those latched holders that an
-    /// `unpark` ended before their deadline. Without the latch no thread is
-    /// ever marked, so the count is exactly 0; with it, it is positive and
-    /// grows with the holds. Nothing else feeds it — not the pinned source's
-    /// unparks, nor a transport-full hold, nor a holder's timer — so the oracle
-    /// does not depend on how far scheduling delays a wake. `holds > 0` is the
-    /// precondition; 1 000 items keep the run short under a loaded host (the
-    /// 10 s watchdog is the hang guard, not a latency bound). Hold latency (p99 / mean / max) is printed, not asserted:
-    /// it tracks the consumer's scheduling, so it is measured on a quiet host.
+    /// immediate sink: producers the admission gate turned away are released by
+    /// the directed holder wake. The gate records the thread (and marks it for
+    /// this test) and the in-order pop that clears the bound unparks it.
+    /// Oracle: the run's hooks count the timer parks of exactly those
+    /// turned-away threads that an `unpark` ended before their deadline. Without
+    /// the release no such park ends early, so the count is 0; with it, it is
+    /// positive. Nothing else feeds it — not the pinned source's unparks, nor a
+    /// transport-full hold — so the oracle does not depend on how far
+    /// scheduling delays a wake. `holds > 0` is the precondition; 1 000 items
+    /// keep the run short under a loaded host (the 10 s watchdog is the hang
+    /// guard, not a latency bound).
     #[test]
-    fn stash_cap_holds_are_released_by_the_directed_wake() {
+    fn admission_gate_holds_are_released_by_the_directed_wake() {
         let snap = Arc::new(parking_lot::Mutex::new(None));
         let sn2 = Arc::clone(&snap);
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let s2 = Arc::clone(&seen);
         let hooks = Arc::new(test_hooks::TestHooks::default());
         let h2 = Arc::clone(&hooks);
-        run_under_watchdog("stash-cap holds at the floor", 10, move || {
+        run_under_watchdog("admission-gate holds at the floor", 10, move || {
             let builder = Pipeline::builder();
             builder
                 .chain(Source::exclusive(1_000, 0))
@@ -7008,24 +6982,15 @@ mod e2e {
         });
         assert_eq!(*seen.lock(), (0..1_000).collect::<Vec<u32>>());
         let s = snap.lock().take().unwrap();
-        let step = row(&s, "OrderedPar");
-        assert!(step.holds > 0, "fixture never hit the stash cap");
-        let parks = hooks.stash_holder_parks.load(AO::Relaxed);
-        let unparked = hooks.stash_holder_unparks.load(AO::Relaxed);
-        eprintln!(
-            "stash-cap holds={} held_retries={} p99={} ns mean={} ns max={} ns; \
-             stash-cap holder parks={parks} unparked={unparked}; worker_waits={:?}",
-            step.holds,
-            step.held_retries,
-            step.held_wait_quantile_ns(0.99),
-            step.held_wait_ns / step.holds,
-            step.held_wait_max_ns,
-            s.worker_waits,
-        );
+        let a = s.admission;
+        assert!(a.holds > 0, "fixture never reached the gate: {a:?}");
+        assert_eq!(a.missed_wakes, 0, "{a:?}");
+        let parks = hooks.gate_holder_parks.load(AO::Relaxed);
+        let unparked = hooks.gate_holder_unparks.load(AO::Relaxed);
+        eprintln!("admission {a:?}; gate holder parks={parks} unparked={unparked}");
         assert!(
             unparked > 0,
-            "no stash-cap holder was unparked by the in-order pop: {parks} parks for {} holds",
-            step.holds
+            "no turned-away producer was unparked by the in-order pop: {parks} parks for {a:?}"
         );
     }
 

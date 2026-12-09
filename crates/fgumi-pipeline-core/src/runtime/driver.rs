@@ -225,7 +225,10 @@ pub(crate) fn run_worker_loop(
         let _ = crate::runtime::wake_slot::take_rejected();
         let _ = crate::runtime::wake_slot::take_cap_refused();
         #[cfg(test)]
-        let _ = crate::runtime::wake_slot::take_stash_held();
+        let _ = crate::runtime::wake_slot::take_gate_held();
+        // The admission gates this thread was turned away by are audited after
+        // a park in this iteration only.
+        crate::ordered_admission::clear_gate_holds();
         // A cap's record of this thread covers the pass that made it: a new
         // pass starts clean, and re-records on whatever refuses it.
         wake.start_pass();
@@ -678,19 +681,24 @@ pub(crate) fn run_worker_loop(
             let deadline =
                 if cap_only { worker.max_backoff_deadline() } else { worker.backoff_deadline() };
             let sleep_start = stats.map(|_| Instant::now());
-            // A holder whose item the reorder stash cap refused (its latch
-            // recorded it for the in-order pop's unpark), and when its park began.
+            // A thread an ordered edge's admission gate turned away (its record
+            // is for the in-order pop's unpark), and when its park began.
             #[cfg(test)]
-            let stash_park = (crate::runtime::wake_slot::take_stash_held() && hooks.is_some())
-                .then(Instant::now);
+            let gate_park =
+                (crate::runtime::wake_slot::take_gate_held() && hooks.is_some()).then(Instant::now);
             std::thread::park_timeout(deadline);
             worker.increase_backoff();
             if armed {
                 disarm(wake, worker.thread_id);
             }
+            // An admission gate that turned this thread away and is open again
+            // with its record unclaimed means its wake was lost: counted per
+            // edge for `--pipeline-stats`, so a lost wake cannot hide as a
+            // timer park.
+            let _ = crate::ordered_admission::audit_after_park();
             #[cfg(test)]
-            if let (Some(h), Some(start)) = (&hooks, stash_park) {
-                h.note_stash_holder_park(start.elapsed() < deadline);
+            if let (Some(h), Some(start)) = (&hooks, gate_park) {
+                h.note_gate_holder_park(start.elapsed() < deadline);
             }
             #[cfg(test)]
             test_hooks::reset_passes(hooks.as_deref(), worker.thread_id, is_driver);
@@ -1248,11 +1256,11 @@ pub(crate) mod test_hooks {
         /// pool worker (the lone worker on the caller's thread included) and
         /// `fgumi-driver-{d}` for a driver — not from the OS thread name.
         pub(crate) first_deadlines: Mutex<Vec<(String, Duration)>>,
-        /// Timer parks of a thread holding an item the reorder stash cap
-        /// refused (latched by `note_rejected_holder`), and how many of them an
-        /// `unpark` ended before the deadline.
-        pub(crate) stash_holder_parks: AtomicU64,
-        pub(crate) stash_holder_unparks: AtomicU64,
+        /// Timer parks of a thread an ordered edge's admission gate turned
+        /// away (`note_gate_held`), and how many of them an `unpark` ended
+        /// before the deadline.
+        pub(crate) gate_holder_parks: AtomicU64,
+        pub(crate) gate_holder_unparks: AtomicU64,
     }
 
     impl TestHooks {
@@ -1280,10 +1288,10 @@ pub(crate) mod test_hooks {
             self.first_deadlines.lock().push((name, worker.backoff_deadline()));
         }
 
-        pub(super) fn note_stash_holder_park(&self, unparked: bool) {
-            self.stash_holder_parks.fetch_add(1, Ordering::Relaxed);
+        pub(super) fn note_gate_holder_park(&self, unparked: bool) {
+            self.gate_holder_parks.fetch_add(1, Ordering::Relaxed);
             if unparked {
-                self.stash_holder_unparks.fetch_add(1, Ordering::Relaxed);
+                self.gate_holder_unparks.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -1369,6 +1377,7 @@ mod tests {
             edges: vec![],
             step_counters: vec![],
             side_channels: vec![],
+            ordered_gates: Vec::new(),
         });
         let drain_counters: Vec<Arc<StepDrainCounter>> = vec![];
         let _ = ChainGraph::new();
@@ -1410,6 +1419,7 @@ mod tests {
             edges: vec![],
             step_counters: vec![],
             side_channels: vec![],
+            ordered_gates: Vec::new(),
         });
         let drain_counters: Vec<Arc<StepDrainCounter>> = vec![];
         let mut worker = WorkerCore::new(0, None, BackoffPolicy::ParkedSleep);

@@ -50,6 +50,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use super::item::{HeapSize, Ordered};
+use super::ordered_admission::{EdgeBound, OrderedAdmission};
 use super::outputs::Single;
 use super::queues::{
     ByteBoundedQueue, CountBoundedQueue, HolderOnlyHandle, ItemQueue, QueueSpec, UnboundedQueue,
@@ -294,7 +295,15 @@ pub struct BranchInputHandle<T: Send + HeapSize + 'static> {
     /// while `pushed_bytes` stayed 0, so `compute_edge_stats` reported a
     /// `mibytes_per_s` throughput for an edge that measures no bytes at all.
     record_item_bytes: bool,
+    /// The admission gates of the step that owns this handle (its ordered
+    /// outputs), consulted before every pop. Empty for a step with no ordered
+    /// output; unset until the chain build fills it (`contexts.rs` Pass 1.5).
+    gates: Arc<ConsumerGates>,
 }
+
+/// The admission gates of a consumer step's ordered outputs, filled once at
+/// chain build and shared by every input handle of that step.
+pub(crate) type ConsumerGates = std::sync::OnceLock<Box<[Arc<OrderedAdmission>]>>;
 
 enum BranchInputInner<T: Send + HeapSize + 'static> {
     Direct(Arc<dyn ItemQueue<T>>),
@@ -311,7 +320,12 @@ impl<T: Send + HeapSize + 'static> BranchInputHandle<T> {
     /// stage). Used by [`crate::testing::StepProbe`] to feed one step by hand.
     #[cfg(any(test, loom, feature = "test-utils"))]
     pub(crate) fn direct(queue: Arc<dyn ItemQueue<T>>) -> Self {
-        Self { inner: BranchInputInner::Direct(queue), metrics: None, record_item_bytes: false }
+        Self {
+            inner: BranchInputInner::Direct(queue),
+            metrics: None,
+            record_item_bytes: false,
+            gates: Arc::default(),
+        }
     }
 
     /// Construct a zero-state input handle that is always empty and always
@@ -323,12 +337,29 @@ impl<T: Send + HeapSize + 'static> BranchInputHandle<T> {
             inner: BranchInputInner::AlwaysDrained(PhantomData),
             metrics: None,
             record_item_bytes: false,
+            gates: Arc::default(),
         }
+    }
+
+    /// Whether an admission gate of the owning step turns this pop away: one
+    /// of its ordered outputs is over its bound. A refusal records the calling
+    /// thread for the wake of the consumer's in-order pop (see
+    /// [`crate::ordered_admission`]).
+    #[inline]
+    fn gated(&self) -> bool {
+        self.gates.get().is_some_and(|gates| gates.iter().any(|g| !g.admits()))
     }
 }
 
 impl<T: Send + HeapSize + 'static> InputHandle<T> for BranchInputHandle<T> {
     fn pop(&self) -> Option<T> {
+        // Admission: while one of this step's ordered outputs is over its bound
+        // the step takes no new work. Checked before the pop, so an admitted pop
+        // that finds nothing costs one gate check, and a gated one is not an
+        // empty poll.
+        if self.gated() {
+            return None;
+        }
         // A `None` from an `Ordered` edge is *reorder-blocked* (not starved) while
         // the reorder stage still holds out-of-order items waiting for an earlier
         // ordinal — counting that as an empty pop inflates `pop_empties` and can
@@ -366,11 +397,14 @@ impl<T: Send + HeapSize + 'static> InputHandle<T> for BranchInputHandle<T> {
         }
     }
     fn is_empty(&self) -> bool {
-        match &self.inner {
+        let empty = match &self.inner {
             BranchInputInner::Direct(q) => q.is_empty(),
             BranchInputInner::Ordered(stage) => stage.is_empty(),
             BranchInputInner::AlwaysDrained(_) => true,
-        }
+        };
+        // Gated input reads as empty, so a step that checks before it pops (and
+        // `admit_input`, before it takes a permit) idles instead.
+        empty || self.gated()
     }
 
     fn note_empty_poll(&self) {
@@ -420,10 +454,11 @@ pub(crate) struct BranchBudgetHandles {
 /// budget. `None` for `CountBounded` / `Unbounded` branches.
 ///
 /// `holder_only_handle` is `Some` iff the branch can refuse a push but has no
-/// byte budget: a `CountBoundedQueue` (direct or ordered), or the
-/// `UnboundedQueue` behind a reorder stage (whose stash cap refuses). Its only
-/// consumer is wake tracking. The two handles are never both `Some`; a direct
-/// `Unbounded` branch has neither, since nothing can refuse it.
+/// byte budget: a direct `CountBoundedQueue`. Its only consumer is wake
+/// tracking. The two handles are never both `Some`; a direct `Unbounded`
+/// branch has neither, since nothing can refuse it. Ordered branches instead
+/// track input-admission or compatibility-publication holders through
+/// [`OrderedAdmission`], not through a holder-only transport handle.
 pub(crate) struct Branch<T: Send + HeapSize + 'static> {
     pub(crate) output: BranchOutputHandle<T>,
     pub(crate) input: BranchInputHandle<T>,
@@ -433,6 +468,9 @@ pub(crate) struct Branch<T: Send + HeapSize + 'static> {
     /// the transport queue for push counts and the input handle for pop counts).
     /// Collected into the edge registry by `contexts.rs` Pass 1.5.
     pub(crate) metrics: Option<Arc<crate::runtime::metrics::EdgeMetrics>>,
+    /// `Some` for an ordered branch: its reorder stage's admission gate, which
+    /// the branch's *producer* step consults on its own input pops.
+    pub(crate) admission: Option<Arc<OrderedAdmission>>,
 }
 
 /// Mint a per-edge [`crate::runtime::metrics::EdgeMetrics`] when instrumentation is on, else `None`.
@@ -474,13 +512,11 @@ pub(crate) fn build_branch<T: Send + HeapSize + 'static>(
                 // `Err` into an accepted `Ok`). Pop side is on the input handle.
                 capacity, None,
             ));
-            let holder_only: Arc<dyn HolderOnlyHandle> = Arc::clone(&transport) as _;
             ordered_branch(
                 transport,
                 OrdinalSource::Allocated(Arc::new(AtomicU64::new(0))),
-                DEFAULT_REORDER_OVERFLOW_BYTES,
+                EdgeBound::Count(capacity as u64),
                 None,
-                Some(holder_only),
                 m,
             )
         }
@@ -496,14 +532,12 @@ pub(crate) fn build_branch<T: Send + HeapSize + 'static>(
             // Ordered transport is NOT instrumented — push/reject recorded at
             // the ReorderStage boundary (see the count-bounded note above).
             let transport = Arc::new(UnboundedQueue::<Sequenced<T>>::maybe_instrumented(None));
-            // The stage's stash cap can refuse a push into this transport.
-            let holder_only: Arc<dyn HolderOnlyHandle> = Arc::clone(&transport) as _;
+
             ordered_branch(
                 transport,
                 OrdinalSource::Allocated(Arc::new(AtomicU64::new(0))),
-                DEFAULT_REORDER_OVERFLOW_BYTES,
+                EdgeBound::Unbounded,
                 None,
-                Some(holder_only),
                 m,
             )
         }
@@ -548,13 +582,11 @@ pub(crate) fn build_branch_ordered<T: Send + HeapSize + Ordered + 'static>(
                 // `Err` into an accepted `Ok`). Pop side is on the input handle.
                 capacity, None,
             ));
-            let holder_only: Arc<dyn HolderOnlyHandle> = Arc::clone(&transport) as _;
             ordered_branch(
                 transport,
                 OrdinalSource::ItemSerial(|item: &T| item.ordinal()),
-                DEFAULT_REORDER_OVERFLOW_BYTES,
+                EdgeBound::Count(capacity as u64),
                 None,
-                Some(holder_only),
                 m,
             )
         }
@@ -563,14 +595,12 @@ pub(crate) fn build_branch_ordered<T: Send + HeapSize + Ordered + 'static>(
             // Ordered transport is NOT instrumented — push/reject recorded at
             // the ReorderStage boundary (see the count-bounded note above).
             let transport = Arc::new(UnboundedQueue::<Sequenced<T>>::maybe_instrumented(None));
-            // The stage's stash cap can refuse a push into this transport.
-            let holder_only: Arc<dyn HolderOnlyHandle> = Arc::clone(&transport) as _;
+
             ordered_branch(
                 transport,
                 OrdinalSource::ItemSerial(|item: &T| item.ordinal()),
-                DEFAULT_REORDER_OVERFLOW_BYTES,
+                EdgeBound::Unbounded,
                 None,
-                Some(holder_only),
                 m,
             )
         }
@@ -618,20 +648,17 @@ pub(crate) fn build_branch_ordered_bytes<T: Send + HeapSize + Ordered + 'static>
             let handle: Arc<dyn BoundedQueueHandle> =
                 Arc::clone(&transport_concrete) as Arc<dyn BoundedQueueHandle>;
             let transport: Arc<dyn ItemQueue<Sequenced<T>>> = transport_concrete;
-            // Cap the must-accept overflow buffer so one worker grinding on a
-            // large ordinal can't let every later ordinal overflow unbounded
-            // (#29). This `DEFAULT_REORDER_OVERFLOW_BYTES` is the no-budget
-            // FALLBACK: when `queue_memory_total` is set (production chains),
-            // `apply_initial_queue_budget` re-sizes this cap thread-awarely
-            // from the per-edge transport budget via the registered
-            // `ReorderCapHandle` — so at low thread counts the stash is small
-            // and at high thread counts it keeps this 256 MiB ceiling.
+            // The gate reads this transport's occupancy and limit. Its byte
+            // ceiling starts at `DEFAULT_REORDER_OVERFLOW_BYTES` (the no-budget
+            // fallback); with a queue budget (`queue_memory_total`, production
+            // chains) `apply_initial_queue_budget` sets it to min(share, 256 MiB)
+            // for a budgeted edge, or the declared limit for a fixed-limit edge,
+            // through the registered `ReorderCapHandle`.
             ordered_branch(
                 transport,
                 OrdinalSource::Allocated(Arc::new(AtomicU64::new(0))),
-                DEFAULT_REORDER_OVERFLOW_BYTES,
+                EdgeBound::Bytes(Arc::clone(&handle)),
                 Some(handle),
-                None,
                 m,
             )
         }
@@ -650,9 +677,8 @@ pub(crate) fn build_branch_ordered_bytes<T: Send + HeapSize + Ordered + 'static>
             ordered_branch(
                 transport,
                 OrdinalSource::ItemSerial(|item: &T| item.ordinal()),
-                DEFAULT_REORDER_OVERFLOW_BYTES,
+                EdgeBound::Bytes(Arc::clone(&handle)),
                 Some(handle),
-                None,
                 m,
             )
         }
@@ -711,9 +737,8 @@ pub(crate) fn build_branch_byte_aware<T: Send + HeapSize + 'static>(
             ordered_branch(
                 transport,
                 OrdinalSource::Allocated(Arc::new(AtomicU64::new(0))),
-                DEFAULT_REORDER_OVERFLOW_BYTES,
+                EdgeBound::Bytes(Arc::clone(&handle)),
                 Some(handle),
-                None,
                 m,
             )
         }
@@ -747,41 +772,45 @@ fn direct_branch<T: Send + HeapSize + 'static>(
             inner: BranchInputInner::Direct(q),
             metrics: metrics.clone(),
             record_item_bytes,
+            gates: Arc::default(),
         },
         bounded_queue_handle,
         holder_only_handle,
         metrics,
+        admission: None,
     }
 }
 
 /// Build one ordered branch: a `ReorderStage` over `transport`, plus the input /
 /// output handles that share it.
 ///
-/// `max_overflow_bytes` is mandatory rather than optional. The stage's
-/// must-accept overflow stash bypasses the transport's own bound by design, so an
-/// ordered branch without a cap would let memory grow with *input* size instead
-/// of with config. Taking it by value also keeps `ReorderStage::new`'s unbounded
-/// default — which exists for tests — unreachable from any branch builder, so
-/// there is no path here that produces an uncapped stash.
+/// `bound` is the edge's admission bound (the transport's kind; a byte-bounded
+/// transport is read through its handle, so the budget pass and the rebalancer
+/// move it). The gate's byte ceiling starts at
+/// `DEFAULT_REORDER_OVERFLOW_BYTES`. For a byte-bounded edge the budget pass
+/// sets it to min(share, 256 MiB) if budgeted, or its declared limit if fixed.
+/// Input-gated branches never refuse completion. Compatibility branches can
+/// refuse publication; their holders live in `OrderedAdmission`, so neither
+/// mode needs a holder-only transport handle.
 fn ordered_branch<T: Send + HeapSize + 'static>(
     transport: Arc<dyn ItemQueue<Sequenced<T>>>,
     ordinal_source: OrdinalSource<T>,
-    max_overflow_bytes: u64,
+    bound: EdgeBound,
     transport_handle: Option<Arc<dyn crate::queues::BoundedQueueHandle>>,
-    holder_only_handle: Option<Arc<dyn HolderOnlyHandle>>,
     metrics: Option<Arc<crate::runtime::metrics::EdgeMetrics>>,
 ) -> Branch<T> {
     // A byte-bounded ordered edge carries a `transport_handle`; count/unbounded
     // ones don't. Record the push side's byte size only on the byte-bounded ones
-    // (matching the queue's own byte accounting). Push/reject are recorded at the
-    // ReorderStage boundary — NOT on the transport — because a must-accept stash
-    // turns a full-transport `Err` into an accepted `Ok` (see `push_metrics`).
+    // (matching the queue's own byte accounting). Pushes are recorded at the
+    // ReorderStage boundary — NOT on the transport — because a push the
+    // transport refuses lands in the stash, still accepted (see `push_metrics`).
     let record_item_bytes = transport_handle.is_some();
     let stage = Arc::new(
-        ReorderStage::<T>::with_max_overflow_bytes(transport, max_overflow_bytes)
+        ReorderStage::<T>::with_admission(transport, bound, DEFAULT_REORDER_OVERFLOW_BYTES)
             .with_push_metrics(metrics.clone(), record_item_bytes),
     );
-    // Pair the transport-limit setter with this stage's overflow-cap setter so
+    let admission = Arc::clone(stage.admission());
+    // Pair the transport-limit setter with this stage's admission setters so
     // the budget pass sizes both from one per-edge budget. Cloned (and coerced
     // to the trait object) before the stage is moved into the input handle.
     let reorder_cap: Arc<dyn ReorderCapHandle> = stage.clone();
@@ -795,10 +824,12 @@ fn ordered_branch<T: Send + HeapSize + 'static>(
             inner: BranchInputInner::Ordered(stage),
             metrics: metrics.clone(),
             record_item_bytes,
+            gates: Arc::default(),
         },
         bounded_queue_handle,
-        holder_only_handle,
+        holder_only_handle: None,
         metrics,
+        admission: Some(admission),
     }
 }
 
@@ -815,6 +846,13 @@ pub struct OutputQueueSet {
 }
 
 pub(crate) struct BranchEntry {
+    /// The gates the branch's *consumer* step consults on its pops (its own
+    /// ordered outputs' admission gates), shared with the input handle inside
+    /// `input_handle`. Filled once by `contexts.rs` Pass 1.5.
+    pub(crate) consumer_gates: Arc<ConsumerGates>,
+    /// `Some` for an ordered branch: its admission gate, collected by
+    /// `contexts.rs` into its producer step's gate list.
+    pub(crate) admission: Option<Arc<OrderedAdmission>>,
     /// `Box<dyn Any>` carrying a `BranchInputHandle<T>` for the branch's `T`.
     /// Set to `Box::new(())` after `take_typed_input`.
     pub(crate) input_handle: Box<dyn Any + Send + Sync>,
@@ -863,10 +901,12 @@ impl OutputQueueSet {
         let entry = std::mem::replace(
             &mut self.branches[branch_idx],
             BranchEntry {
+                consumer_gates: Arc::default(),
                 input_handle: Box::new(()),
                 bounded_queue_handle: None,
                 holder_only_handle: None,
                 metrics: None,
+                admission: None,
             },
         );
         let handle: Box<BranchInputHandle<T>> =
@@ -1542,10 +1582,12 @@ pub(crate) fn build_single_queues<T: Send + HeapSize + 'static>(
     let view = SingleOutputsView { primary: branch.output };
     let outputs_view = OutputsViewAny { inner: Box::new(view) };
     let queue_set = OutputQueueSet::new(vec![BranchEntry {
+        consumer_gates: Arc::clone(&branch.input.gates),
         input_handle: Box::new(branch.input),
         bounded_queue_handle: branch.bounded_queue_handle,
         holder_only_handle: branch.holder_only_handle,
         metrics: branch.metrics,
+        admission: branch.admission,
     }]);
     (queue_set, outputs_view)
 }
@@ -1564,10 +1606,12 @@ pub(crate) fn build_single_queues_ordered_bytes<T: Send + HeapSize + Ordered + '
     let view = OrderedBytesSingleOutputsView { primary: branch.output };
     let outputs_view = OutputsViewAny { inner: Box::new(view) };
     let queue_set = OutputQueueSet::new(vec![BranchEntry {
+        consumer_gates: Arc::clone(&branch.input.gates),
         input_handle: Box::new(branch.input),
         bounded_queue_handle: branch.bounded_queue_handle,
         holder_only_handle: branch.holder_only_handle,
         metrics: branch.metrics,
+        admission: branch.admission,
     }]);
     (queue_set, outputs_view)
 }
@@ -1600,16 +1644,20 @@ where
     let outputs_view = OutputsViewAny { inner: Box::new(view) };
     let queue_set = OutputQueueSet::new(vec![
         BranchEntry {
+            consumer_gates: Arc::clone(&ba.input.gates),
             input_handle: Box::new(ba.input),
             bounded_queue_handle: ba.bounded_queue_handle,
             holder_only_handle: ba.holder_only_handle,
             metrics: ba.metrics,
+            admission: ba.admission,
         },
         BranchEntry {
+            consumer_gates: Arc::clone(&bb.input.gates),
             input_handle: Box::new(bb.input),
             bounded_queue_handle: bb.bounded_queue_handle,
             holder_only_handle: bb.holder_only_handle,
             metrics: bb.metrics,
+            admission: bb.admission,
         },
     ]);
     (queue_set, outputs_view)
@@ -1638,16 +1686,20 @@ where
     let outputs_view = OutputsViewAny { inner: Box::new(view) };
     let queue_set = OutputQueueSet::new(vec![
         BranchEntry {
+            consumer_gates: Arc::clone(&ba.input.gates),
             input_handle: Box::new(ba.input),
             bounded_queue_handle: ba.bounded_queue_handle,
             holder_only_handle: ba.holder_only_handle,
             metrics: ba.metrics,
+            admission: ba.admission,
         },
         BranchEntry {
+            consumer_gates: Arc::clone(&bb.input.gates),
             input_handle: Box::new(bb.input),
             bounded_queue_handle: bb.bounded_queue_handle,
             holder_only_handle: bb.holder_only_handle,
             metrics: bb.metrics,
+            admission: bb.admission,
         },
     ]);
     (queue_set, outputs_view)
@@ -1683,22 +1735,28 @@ where
     let outputs_view = OutputsViewAny { inner: Box::new(view) };
     let queue_set = OutputQueueSet::new(vec![
         BranchEntry {
+            consumer_gates: Arc::clone(&ba.input.gates),
             input_handle: Box::new(ba.input),
             bounded_queue_handle: ba.bounded_queue_handle,
             holder_only_handle: ba.holder_only_handle,
             metrics: ba.metrics,
+            admission: ba.admission,
         },
         BranchEntry {
+            consumer_gates: Arc::clone(&bb.input.gates),
             input_handle: Box::new(bb.input),
             bounded_queue_handle: bb.bounded_queue_handle,
             holder_only_handle: bb.holder_only_handle,
             metrics: bb.metrics,
+            admission: bb.admission,
         },
         BranchEntry {
+            consumer_gates: Arc::clone(&bc.input.gates),
             input_handle: Box::new(bc.input),
             bounded_queue_handle: bc.bounded_queue_handle,
             holder_only_handle: bc.holder_only_handle,
             metrics: bc.metrics,
+            admission: bc.admission,
         },
     ]);
     (queue_set, outputs_view)
@@ -1729,22 +1787,28 @@ where
     let outputs_view = OutputsViewAny { inner: Box::new(view) };
     let queue_set = OutputQueueSet::new(vec![
         BranchEntry {
+            consumer_gates: Arc::clone(&ba.input.gates),
             input_handle: Box::new(ba.input),
             bounded_queue_handle: ba.bounded_queue_handle,
             holder_only_handle: ba.holder_only_handle,
             metrics: ba.metrics,
+            admission: ba.admission,
         },
         BranchEntry {
+            consumer_gates: Arc::clone(&bb.input.gates),
             input_handle: Box::new(bb.input),
             bounded_queue_handle: bb.bounded_queue_handle,
             holder_only_handle: bb.holder_only_handle,
             metrics: bb.metrics,
+            admission: bb.admission,
         },
         BranchEntry {
+            consumer_gates: Arc::clone(&bc.input.gates),
             input_handle: Box::new(bc.input),
             bounded_queue_handle: bc.bounded_queue_handle,
             holder_only_handle: bc.holder_only_handle,
             metrics: bc.metrics,
+            admission: bc.admission,
         },
     ]);
     (queue_set, outputs_view)
@@ -1782,28 +1846,36 @@ where
     let outputs_view = OutputsViewAny { inner: Box::new(view) };
     let queue_set = OutputQueueSet::new(vec![
         BranchEntry {
+            consumer_gates: Arc::clone(&ba.input.gates),
             input_handle: Box::new(ba.input),
             bounded_queue_handle: ba.bounded_queue_handle,
             holder_only_handle: ba.holder_only_handle,
             metrics: ba.metrics,
+            admission: ba.admission,
         },
         BranchEntry {
+            consumer_gates: Arc::clone(&bb.input.gates),
             input_handle: Box::new(bb.input),
             bounded_queue_handle: bb.bounded_queue_handle,
             holder_only_handle: bb.holder_only_handle,
             metrics: bb.metrics,
+            admission: bb.admission,
         },
         BranchEntry {
+            consumer_gates: Arc::clone(&bc.input.gates),
             input_handle: Box::new(bc.input),
             bounded_queue_handle: bc.bounded_queue_handle,
             holder_only_handle: bc.holder_only_handle,
             metrics: bc.metrics,
+            admission: bc.admission,
         },
         BranchEntry {
+            consumer_gates: Arc::clone(&bd.input.gates),
             input_handle: Box::new(bd.input),
             bounded_queue_handle: bd.bounded_queue_handle,
             holder_only_handle: bd.holder_only_handle,
             metrics: bd.metrics,
+            admission: bd.admission,
         },
     ]);
     (queue_set, outputs_view)
@@ -1904,6 +1976,7 @@ mod handle_tests {
             metrics: Some(m.clone()),
             // Count-bounded transport, so no byte accounting on either side.
             record_item_bytes: false,
+            gates: Arc::default(),
         };
 
         // Reorder-blocked: yields nothing yet, but there is buffered work.
@@ -1942,6 +2015,7 @@ mod handle_tests {
             inner: BranchInputInner::Direct(Arc::new(CountBoundedQueue::<u32>::new(4))),
             metrics: Some(m.clone()),
             record_item_bytes: false,
+            gates: Arc::default(),
         };
         assert!(direct.is_empty());
         direct.note_empty_poll();
@@ -1955,6 +2029,7 @@ mod handle_tests {
             inner: BranchInputInner::Ordered(stage.clone()),
             metrics: Some(m.clone()),
             record_item_bytes: false,
+            gates: Arc::default(),
         };
         stage.try_push(1, 100).unwrap();
         assert_eq!(ordered.pop(), None, "ordinal 0 missing; ordinal 1 now buffered");
@@ -2028,7 +2103,7 @@ mod handle_tests {
         }
     }
 
-    #[derive(Debug)]
+    #[derive(Clone, Debug, PartialEq)]
     struct Bytes(Vec<u8>);
     impl HeapSize for Bytes {
         fn heap_size(&self) -> usize {
@@ -2215,7 +2290,7 @@ mod handle_tests {
     }
 
     /// Trivial `Ordered`-impl test fixture for the by-item-ordinal builders.
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     struct OrdItem {
         ord: u64,
         v: u32,
@@ -2361,35 +2436,51 @@ mod handle_tests {
     /// Every `QueueSpec` × `BranchOrdering` arm, through the one entry point
     /// that reaches them all (`build_branch_ordered_bytes` handles the
     /// byte-bounded ordered arms and falls through `build_branch_ordered` to
-    /// `build_branch`): the holder-only handle is set exactly on the five arms
-    /// that can refuse but have no byte budget, the byte handle exactly on the
-    /// byte arms, and each holder-only handle installs its set.
+    /// `build_branch`): the holder-only handle is set exactly on the one arm
+    /// that can refuse but has no byte budget (a direct count-bounded edge;
+    /// ordered edges never refuse), the admission gate exactly on the ordered
+    /// arms, the byte handle exactly on the byte arms, and each holder-only
+    /// handle installs its set.
     #[rstest]
-    #[case::cb_direct(QueueSpec::CountBounded { capacity: 2 }, BranchOrdering::None, true)]
-    #[case::cb_by_ordinal(QueueSpec::CountBounded { capacity: 2 }, BranchOrdering::ByOrdinal, true)]
+    #[case::cb_direct(QueueSpec::CountBounded { capacity: 2 }, BranchOrdering::None, true, false)]
+    #[case::cb_by_ordinal(
+        QueueSpec::CountBounded { capacity: 2 },
+        BranchOrdering::ByOrdinal,
+        false,
+        true
+    )]
     #[case::cb_by_item(
         QueueSpec::CountBounded { capacity: 2 },
         BranchOrdering::ByItemOrdinal,
+        false,
         true
     )]
-    #[case::unbounded_direct(QueueSpec::Unbounded, BranchOrdering::None, false)]
-    #[case::unbounded_by_ordinal(QueueSpec::Unbounded, BranchOrdering::ByOrdinal, true)]
-    #[case::unbounded_by_item(QueueSpec::Unbounded, BranchOrdering::ByItemOrdinal, true)]
-    #[case::bytes_direct(QueueSpec::ByteBounded { limit_bytes: 64 }, BranchOrdering::None, false)]
+    #[case::unbounded_direct(QueueSpec::Unbounded, BranchOrdering::None, false, false)]
+    #[case::unbounded_by_ordinal(QueueSpec::Unbounded, BranchOrdering::ByOrdinal, false, true)]
+    #[case::unbounded_by_item(QueueSpec::Unbounded, BranchOrdering::ByItemOrdinal, false, true)]
+    #[case::bytes_direct(
+        QueueSpec::ByteBounded { limit_bytes: 64 },
+        BranchOrdering::None,
+        false,
+        false
+    )]
     #[case::bytes_by_ordinal(
         QueueSpec::ByteBounded { limit_bytes: 64 },
         BranchOrdering::ByOrdinal,
-        false
+        false,
+        true
     )]
     #[case::bytes_by_item(
         QueueSpec::ByteBounded { limit_bytes: 64 },
         BranchOrdering::ByItemOrdinal,
-        false
+        false,
+        true
     )]
     fn holder_only_handle_is_set_exactly_on_the_holder_only_arms(
         #[case] spec: QueueSpec,
         #[case] ordering: BranchOrdering,
         #[case] holder_only: bool,
+        #[case] gated: bool,
     ) {
         let b = build_branch_ordered_bytes::<OrdItem>(
             spec,
@@ -2397,6 +2488,7 @@ mod handle_tests {
             crate::builder::InstrumentationLevel::Off,
         );
         assert_eq!(b.holder_only_handle.is_some(), holder_only);
+        assert_eq!(b.admission.is_some(), gated);
         // Exactly one registry per bounded edge: never both handles.
         assert_eq!(b.bounded_queue_handle.is_some(), matches!(spec, QueueSpec::ByteBounded { .. }));
         if let Some(h) = &b.holder_only_handle {
@@ -2408,8 +2500,10 @@ mod handle_tests {
 
     /// The count-bounded sibling of `byte_bounded_accepted_on_every_fan_out_branch`,
     /// over the seven builders that construct every `BranchEntry` literal: each
-    /// forwards the holder-only handle on every branch (a dropped handle has no
-    /// runtime signal; the holder just waits on its timer).
+    /// forwards the holder-only handle on every direct branch, and the
+    /// admission gate (in place of a holder-only handle) on every ordered one
+    /// (a dropped handle has no runtime signal; the holder just waits on its
+    /// timer).
     #[rstest]
     #[case::single(1, false)]
     #[case::single_ordered_bytes(1, true)]
@@ -2446,9 +2540,15 @@ mod handle_tests {
         };
         assert_eq!(queue_set.n_branches(), n_branches);
         for (i, e) in queue_set.branches.iter().enumerate() {
-            assert!(
+            assert_eq!(
                 e.holder_only_handle.is_some(),
-                "branch {i} must forward its holder-only handle"
+                !ordered_bytes,
+                "branch {i}: a direct branch forwards its holder-only handle"
+            );
+            assert_eq!(
+                e.admission.is_some(),
+                ordered_bytes,
+                "branch {i}: an ordered branch forwards its admission gate"
             );
             assert!(e.bounded_queue_handle.is_none(), "branch {i} is not byte-bounded");
         }
@@ -2473,30 +2573,24 @@ mod handle_tests {
     const CB1: QueueSpec = QueueSpec::CountBounded { capacity: 1 };
     const NONE: BranchOrdering = BranchOrdering::None;
 
-    /// The ordered cases' stash cap set to 0 on `branch`, so the must-accept
-    /// stash refuses every non-next push and the second push is a real refusal
-    /// rather than a stash insert. Set after `build_queues`, before
+    /// The ordered cases' admission ceiling set to 0 on `branch`, so the gate is
+    /// over whenever an item is queued. Set after `build_queues`, before
     /// `take_typed_input` (the take replaces the entry).
-    fn zero_stash_cap(queue_set: &OutputQueueSet, branch: usize) -> Arc<dyn ReorderCapHandle> {
-        let cap = Arc::clone(
-            queue_set.branches[branch]
-                .bounded_queue_handle
-                .as_ref()
-                .and_then(|h| h.reorder_cap.as_ref())
-                .expect("ordered byte-bounded branch"),
+    fn zero_ceiling(queue_set: &OutputQueueSet, branch: usize) -> Arc<OrderedAdmission> {
+        let gate = Arc::clone(
+            queue_set.branches[branch].admission.as_ref().expect("an ordered branch has a gate"),
         );
-        cap.set_max_overflow_bytes(0);
-        cap
+        gate.set_byte_ceiling(0);
+        gate
     }
 
-    /// The flushed-mark protocol on one branch: a fresh push, a refused push
-    /// and a refused retry do not mark the dispatch; a retry that lands does.
+    /// The flushed-mark protocol on one direct branch: a fresh push, a refused
+    /// push and a refused retry do not mark the dispatch; a retry that lands does.
     fn assert_retry_marks_flushed<T: Send + HeapSize + 'static>(
         push: &dyn Fn(T) -> Result<(), Unpushed<T>>,
         retry: &dyn Fn(Unpushed<T>) -> Result<(), Unpushed<T>>,
         input: &BranchInputHandle<T>,
         items: (T, T),
-        reorder_cap: Option<&dyn ReorderCapHandle>,
     ) {
         use crate::runtime::wake_slot::{flushed_pending, take_flushed};
         let _ = take_flushed(); // start clear
@@ -2506,33 +2600,69 @@ mod handle_tests {
         assert!(!flushed_pending(), "a refused push is not a flush");
         let u = retry(u).expect_err("still full");
         assert!(!flushed_pending(), "a refused retry is not a flush");
-        if let Some(cap) = reorder_cap {
-            assert_eq!(cap.current_buffer_bytes(), 0, "refused by the stash cap, not stashed");
-        }
         assert!(input.pop().is_some());
         assert!(retry(u).is_ok(), "room: the retry lands");
         assert!(take_flushed(), "a successful retry marks the dispatch");
         assert!(input.pop().is_some(), "the retried item landed");
     }
 
+    /// The ordered contract on one branch: a second push past the one-item
+    /// transport is accepted into the stash (no refusal, so nothing to retry
+    /// and no flush mark), the gate counts both items and is over its bound,
+    /// and the in-order pops return both and bring it back under.
+    fn assert_ordered_push_accepted<
+        T: Send + HeapSize + Clone + PartialEq + std::fmt::Debug + 'static,
+    >(
+        push: &dyn Fn(T) -> Result<(), Unpushed<T>>,
+        input: &BranchInputHandle<T>,
+        items: (T, T),
+        gate: &OrderedAdmission,
+    ) {
+        use crate::runtime::wake_slot::{flushed_pending, take_flushed};
+        let _ = take_flushed();
+        assert_ne!(items.0, items.1, "delivery identities must be distinct");
+        let expected = (items.0.clone(), items.1.clone());
+        assert!(push(items.0).is_ok(), "fills the one-item transport");
+        assert!(push(items.1).is_ok(), "past the transport: stashed, not refused");
+        assert!(!flushed_pending(), "an accepted push is not a flush");
+        assert_eq!(gate.queued_items(), 2);
+        assert!(gate.is_over(), "zero ceiling: over while anything is queued");
+        assert_eq!(input.pop(), Some(expected.0));
+        assert_eq!(input.pop(), Some(expected.1), "the stashed item is reachable");
+        assert_eq!(gate.queued_items(), 0);
+        assert!(!gate.is_over(), "empty: under the bound");
+    }
+
     /// `BranchOutputHandle::retry` marks the dispatch flushed on success, and
-    /// only then, for every output shape and on the last branch of each tuple
-    /// (so a setter on branch `a`'s path alone is caught). Ordered cases use a
-    /// one-item byte-bounded branch with a zero stash cap: an ordered branch
-    /// otherwise accepts the second push into its must-accept stash.
+    /// only then, for every direct output shape and on the last branch of each
+    /// tuple (so a setter on branch `a`'s path alone is caught).
     #[rstest]
     #[case::single_direct(RetryShape::SingleDirect)]
     #[case::single_retry_held(RetryShape::SingleRetryHeld)]
     #[case::tuple2_b(RetryShape::Tuple2B)]
     #[case::tuple3_c(RetryShape::Tuple3C)]
     #[case::tuple4_d(RetryShape::Tuple4D)]
+    fn a_successful_retry_marks_the_dispatch_flushed(#[case] shape: RetryShape) {
+        run_output_shape(shape);
+    }
+
+    /// An ordered branch never refuses, for every ordered output shape and on
+    /// the last branch of each tuple: a push past its one-item transport lands
+    /// in the stash, and its admission gate (ceiling 0 here) counts it.
+    #[rstest]
     #[case::single_by_ordinal(RetryShape::SingleByOrdinal)]
     #[case::ordered_bytes_single(RetryShape::OrderedBytesSingle)]
     #[case::ordered_bytes_single_by_item_ordinal(RetryShape::OrderedBytesSingleByItemOrdinal)]
     #[case::ordered_bytes_tuple2_b(RetryShape::OrderedBytesTuple2B)]
     #[case::ordered_bytes_tuple3_c(RetryShape::OrderedBytesTuple3C)]
+    fn an_ordered_push_is_never_refused(#[case] shape: RetryShape) {
+        run_output_shape(shape);
+    }
+
+    /// One output shape's push contract: the retry protocol on a direct
+    /// branch, the never-refuse contract on an ordered one.
     #[allow(clippy::too_many_lines)] // one arm per output shape, each the same few lines
-    fn a_successful_retry_marks_the_dispatch_flushed(#[case] shape: RetryShape) {
+    fn run_output_shape(shape: RetryShape) {
         use crate::held::HeldSlot;
         use crate::outputs::{
             OrderedBytesSingle, OrderedBytesTuple2, OrderedBytesTuple3, StepOutputs,
@@ -2549,7 +2679,7 @@ mod handle_tests {
                 let input = qs.take_typed_input::<u32>(0);
                 if matches!(shape, RetryShape::SingleDirect) {
                     let retry = |u| out.retry(u);
-                    assert_retry_marks_flushed(&|v| out.push(v), &retry, &input, (1, 2), None);
+                    assert_retry_marks_flushed(&|v| out.push(v), &retry, &input, (1, 2));
                 } else {
                     let retry_held = |u: Unpushed<u32>| {
                         let mut held = HeldSlot::new();
@@ -2560,7 +2690,7 @@ mod handle_tests {
                             HeldRetry::WasEmpty => unreachable!("the slot was filled"),
                         }
                     };
-                    assert_retry_marks_flushed(&|v| out.push(v), &retry_held, &input, (1, 2), None);
+                    assert_retry_marks_flushed(&|v| out.push(v), &retry_held, &input, (1, 2));
                 }
             }
             RetryShape::Tuple2B => {
@@ -2569,13 +2699,7 @@ mod handle_tests {
                 let out: OutputHandles<(u32, u32)> = OutputHandles::new(view);
                 let input = qs.take_typed_input::<u32>(1);
                 let v = out.view();
-                assert_retry_marks_flushed(
-                    &|x| v.b.push(x),
-                    &|u| v.b.retry(u),
-                    &input,
-                    (1, 2),
-                    None,
-                );
+                assert_retry_marks_flushed(&|x| v.b.push(x), &|u| v.b.retry(u), &input, (1, 2));
             }
             RetryShape::Tuple3C => {
                 let (mut qs, view) = <(u32, u32, u32) as StepOutputs>::build_queues(
@@ -2586,13 +2710,7 @@ mod handle_tests {
                 let out: OutputHandles<(u32, u32, u32)> = OutputHandles::new(view);
                 let input = qs.take_typed_input::<u32>(2);
                 let v = out.view();
-                assert_retry_marks_flushed(
-                    &|x| v.c.push(x),
-                    &|u| v.c.retry(u),
-                    &input,
-                    (1, 2),
-                    None,
-                );
+                assert_retry_marks_flushed(&|x| v.c.push(x), &|u| v.c.retry(u), &input, (1, 2));
             }
             RetryShape::Tuple4D => {
                 let (mut qs, view) = <(u32, u32, u32, u32) as StepOutputs>::build_queues(
@@ -2603,13 +2721,7 @@ mod handle_tests {
                 let out: OutputHandles<(u32, u32, u32, u32)> = OutputHandles::new(view);
                 let input = qs.take_typed_input::<u32>(3);
                 let v = out.view();
-                assert_retry_marks_flushed(
-                    &|x| v.d.push(x),
-                    &|u| v.d.retry(u),
-                    &input,
-                    (1, 2),
-                    None,
-                );
+                assert_retry_marks_flushed(&|x| v.d.push(x), &|u| v.d.retry(u), &input, (1, 2));
             }
             RetryShape::SingleByOrdinal => {
                 let (mut qs, view) = <Single<Bytes> as StepOutputs>::build_queues(
@@ -2617,12 +2729,11 @@ mod handle_tests {
                     &[BranchOrdering::ByOrdinal],
                     level,
                 );
-                let cap = zero_stash_cap(&qs, 0);
+                let gate = zero_ceiling(&qs, 0);
                 let out: OutputHandles<Single<Bytes>> = OutputHandles::new(view);
                 let input = qs.take_typed_input::<Bytes>(0);
-                let items = (Bytes(vec![0; 8]), Bytes(vec![0; 8]));
-                let retry = |u| out.retry(u);
-                assert_retry_marks_flushed(&|x| out.push(x), &retry, &input, items, Some(&*cap));
+                let items = (Bytes(vec![0; 8]), Bytes(vec![1; 8]));
+                assert_ordered_push_accepted(&|x| out.push(x), &input, items, &gate);
             }
             RetryShape::OrderedBytesSingle | RetryShape::OrderedBytesSingleByItemOrdinal => {
                 let ordering = if matches!(shape, RetryShape::OrderedBytesSingle) {
@@ -2635,17 +2746,10 @@ mod handle_tests {
                     &[ordering],
                     level,
                 );
-                let cap = zero_stash_cap(&qs, 0);
+                let gate = zero_ceiling(&qs, 0);
                 let out: OutputHandles<OrderedBytesSingle<OrdItem>> = OutputHandles::new(view);
                 let input = qs.take_typed_input::<OrdItem>(0);
-                let retry = |u| out.retry(u);
-                assert_retry_marks_flushed(
-                    &|x| out.push(x),
-                    &retry,
-                    &input,
-                    (ord(0), ord(1)),
-                    Some(&*cap),
-                );
+                assert_ordered_push_accepted(&|x| out.push(x), &input, (ord(0), ord(1)), &gate);
             }
             RetryShape::OrderedBytesTuple2B => {
                 let (mut qs, view) =
@@ -2654,19 +2758,12 @@ mod handle_tests {
                         &[NONE, BranchOrdering::ByItemOrdinal],
                         level,
                     );
-                let cap = zero_stash_cap(&qs, 1);
+                let gate = zero_ceiling(&qs, 1);
                 let out: OutputHandles<OrderedBytesTuple2<OrdItem, OrdItem>> =
                     OutputHandles::new(view);
                 let input = qs.take_typed_input::<OrdItem>(1);
                 let v = out.view();
-                let retry = |u| v.b.retry(u);
-                assert_retry_marks_flushed(
-                    &|x| v.b.push(x),
-                    &retry,
-                    &input,
-                    (ord(0), ord(1)),
-                    Some(&*cap),
-                );
+                assert_ordered_push_accepted(&|x| v.b.push(x), &input, (ord(0), ord(1)), &gate);
             }
             RetryShape::OrderedBytesTuple3C => {
                 let (mut qs, view) =
@@ -2675,29 +2772,66 @@ mod handle_tests {
                         &[NONE, NONE, BranchOrdering::ByOrdinal],
                         level,
                     );
-                let cap = zero_stash_cap(&qs, 2);
+                let gate = zero_ceiling(&qs, 2);
                 let out: OutputHandles<OrderedBytesTuple3<OrdItem, OrdItem, OrdItem>> =
                     OutputHandles::new(view);
                 let input = qs.take_typed_input::<OrdItem>(2);
                 let v = out.view();
-                let retry = |u| v.c.retry(u);
-                assert_retry_marks_flushed(
-                    &|x| v.c.push(x),
-                    &retry,
-                    &input,
-                    (ord(0), ord(1)),
-                    Some(&*cap),
-                );
+                assert_ordered_push_accepted(&|x| v.c.push(x), &input, (ord(0), ord(1)), &gate);
             }
         }
     }
 
-    /// The control for the ordered fixture above: without the zero stash cap,
-    /// the same one-item ordered branch accepts the second push into its
-    /// must-accept stash. So the ordered cases' refusal comes from the stash
-    /// cap, not the transport, which refuses in both fixtures.
+    /// No new work while gated: a step's input pop returns nothing, and its
+    /// input reads as empty, while one of its ordered outputs is over its
+    /// bound; the consumer's in-order pop that clears the bound reopens it.
+    /// An input whose step has no gates (or an open one) is untouched.
+    #[rstest]
+    #[case::gated_output_over(true, true)]
+    #[case::gated_output_under(true, false)]
+    #[case::no_gates(false, true)]
+    fn an_input_pop_takes_no_work_while_an_output_is_over(
+        #[case] install_gate: bool,
+        #[case] fill_output: bool,
+    ) {
+        use crate::reorder::{ReorderStage, Sequenced};
+        // The step's output: an ordered count-bounded edge at capacity 1.
+        let out_q: Arc<dyn ItemQueue<Sequenced<u32>>> = Arc::new(CountBoundedQueue::new(1));
+        let output = ReorderStage::with_admission(
+            out_q,
+            crate::ordered_admission::EdgeBound::Count(1),
+            crate::ordered_admission::CEILING_UNBOUNDED,
+        );
+        // The step's input: a direct queue holding one item.
+        let in_q: Arc<dyn ItemQueue<u32>> = Arc::new(CountBoundedQueue::new(4));
+        in_q.try_push(7).unwrap();
+        let mut input = BranchInputHandle::direct(in_q);
+        if install_gate {
+            let gates: Arc<ConsumerGates> = Arc::default();
+            gates.set(vec![Arc::clone(output.admission())].into_boxed_slice()).unwrap();
+            input.gates = gates;
+        }
+        if fill_output {
+            output.try_push(0, 1).unwrap();
+        }
+        let gated = install_gate && fill_output;
+        assert_eq!(input.is_empty(), gated, "a gated input reads as empty");
+        assert_eq!(input.pop().is_none(), gated, "a gated input yields no work");
+        if gated {
+            assert_eq!(output.try_pop_in_order(), Some(1), "the consumer drains the output");
+            assert!(!input.is_empty(), "the gate reopened");
+            assert_eq!(input.pop(), Some(7));
+        }
+        let _ = crate::runtime::wake_slot::take_gate_held();
+        let _ = crate::runtime::wake_slot::take_rejected();
+    }
+
+    /// The control for the ordered fixture above: at its default ceiling the
+    /// same one-item ordered branch also stashes the second push, and its gate
+    /// is over on the transport limit (item floor 0 outside a run), not on
+    /// the ceiling.
     #[test]
-    fn an_ordered_refusal_needs_the_stash_cap() {
+    fn an_ordered_branch_stashes_what_its_transport_refuses() {
         use crate::outputs::StepOutputs;
         use crate::step::OutputHandles;
         let (qs, view) = <Single<Bytes> as StepOutputs>::build_queues(
@@ -2712,10 +2846,13 @@ mod handle_tests {
                 .and_then(|h| h.reorder_cap.as_ref())
                 .expect("ordered byte-bounded branch"),
         );
+        let gate = Arc::clone(qs.branches[0].admission.as_ref().expect("gate"));
         let out: OutputHandles<Single<Bytes>> = OutputHandles::new(view);
         assert!(out.push(Bytes(vec![0; 8])).is_ok());
-        assert!(out.push(Bytes(vec![0; 8])).is_ok(), "the default stash accepts it");
+        assert!(out.push(Bytes(vec![0; 8])).is_ok(), "the stash accepts it");
         assert_eq!(cap.current_buffer_bytes(), 8, "stashed: one item's heap size");
+        assert_eq!(gate.byte_ceiling(), DEFAULT_REORDER_OVERFLOW_BYTES);
+        assert!(gate.is_over(), "16 bytes queued against an 8-byte limit");
     }
 }
 
