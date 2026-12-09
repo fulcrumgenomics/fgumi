@@ -6,9 +6,9 @@ Most fgumi work is a *pipeline*: extract UMIs, align, sort, group, call consensu
 
 > **Rule of thumb:** run a single stage with its own command (`fgumi sort`, `fgumi group`, `fgumi simplex`, …). Chain **two or more** stages with `fgumi runall`.
 
-`runall` streams records directly from one stage to the next, so the intermediate BAMs a sequential run would write are not written unless you ask for one (see [Keeping the grouped BAM](#keeping-the-grouped-bam)). Its output is **record-identical** to running the equivalent standalone commands in turn — the same aligned records in the same order, and the same `@HD` `SO`/`GO`/`SS`, `@SQ`, and `@RG` header fields. The output is *not* byte-for-byte identical: the fused chain writes a single `@PG` record where the staged run writes one per command, and the `@HD` `VN` and `@CO` fields are not compared. Same algorithm, just without the round-trips to disk.
+`runall` streams records directly from one stage to the next, so the intermediate BAMs a sequential run would write are not written unless you ask for one (see [Keeping the grouped BAM](#keeping-the-grouped-bam) and [Keeping the unfiltered consensus BAM](#keeping-the-unfiltered-consensus-bam)). Its output is **record-identical** to running the equivalent standalone commands in turn — the same aligned records in the same order, and the same `@HD` `SO`/`GO`/`SS`, `@SQ`, and `@RG` header fields. The output is *not* byte-for-byte identical: the fused chain writes a single `@PG` record where the staged run writes one per command, and the `@HD` `VN` and `@CO` fields are not compared. Same algorithm, just without the round-trips to disk.
 
-Reach for individual commands when you want to inspect or reuse an intermediate BAM other than the grouped BAM (for example, to try several filter settings against one consensus BAM), or when you need a metrics file that `runall` does not emit, such as `simplex-metrics` or `duplex-metrics` (see [Caveats](#caveats)).
+Reach for individual commands when you want to inspect or reuse an intermediate BAM other than the grouped BAM and the consensus BAM (for example, the sorted BAM), or when you need a metrics file that `runall` does not emit, such as `simplex-metrics` or `duplex-metrics` (see [Caveats](#caveats)).
 
 `runall` processes one input. If you have several BAMs from separate sequencing runs, combine them first with `fgumi merge --order template-coordinate`, then point `runall` at the merged file with `--start-from group`. Use `--start-from sort` only for raw aligned input that still needs sorting.
 
@@ -114,7 +114,7 @@ fgumi runall \
   --threads 8
 ```
 
-**Consensus → filter, fused** — the consensus BAM is not written:
+**Consensus → filter, fused** — the consensus BAM is not written (add `--consensus::output` to keep it; see [Keeping the unfiltered consensus BAM](#keeping-the-unfiltered-consensus-bam)):
 
 ```bash
 fgumi runall \
@@ -158,7 +158,7 @@ fgumi runall \
 
 ## Re-aligning consensus reads with `--realign`
 
-Consensus reads come out unmapped. `--realign` aligns them at the end of the same run: it appends a `realign` stage and a coordinate `sort` after the last stage, so a run ending at `consensus` or `filter` writes aligned, coordinate-sorted consensus reads (it is rejected for any other `--stop-after`). For example, `--start-from group --stop-after filter --realign` runs group → consensus → filter → realign → sort (coordinate), and `--start-from filter --stop-after filter --realign` filters an existing consensus BAM, then re-aligns and sorts the reads it keeps. Filter behaves as it does without `--realign`: it keeps the same reads, and `--filter::rejects` and `--filter::stats` are written as usual (the rejects are unaligned consensus reads).
+Consensus reads come out unmapped. `--realign` aligns them at the end of the same run: it appends a `realign` stage and a coordinate `sort` after the last stage, so a run ending at `consensus` or `filter` writes aligned, coordinate-sorted consensus reads (it is rejected for any other `--stop-after`). For example, `--start-from group --stop-after filter --realign` runs group → consensus → filter → realign → sort (coordinate), and `--start-from filter --stop-after filter --realign` filters an existing consensus BAM, then re-aligns and sorts the reads it keeps. Filter behaves as it does without `--realign`: it keeps the same reads, and `--filter::rejects` and `--filter::stats` are written as usual (the rejects are unaligned consensus reads). To keep the unaligned consensus reads as they were before re-alignment, add `--consensus::output` (see [Keeping the unfiltered consensus BAM](#keeping-the-unfiltered-consensus-bam)); this works with `--stop-after consensus --realign` too.
 
 `realign` is the standalone `fgumi realign` (see [Best Practices](best-practices.md#step-2a2-re-alignment)): for each end of a consensus read it keeps the aligner's primary if it lies inside the region the molecule's raw reads aligned to, and otherwise promotes the first in-window alternative from `XA`, or, failing that, swaps the primary with an in-window supplementary piece of the same read. The two ends of a pair the aligner flagged proper move together or not at all: no swap is made for one end unless its mate is also outside its own window with an in-window alternative of its own. That region (the `rw` tag) is recorded by group, so `--realign` implies `--group::realign-window` (and rejects an explicit `--group::realign-window false`); with `--start-from consensus` or `--start-from filter` the input must already come from `fgumi group --realign-window`.
 
@@ -194,14 +194,42 @@ Things to know:
 - **Creation and failure.** A BAM file is created when the run starts, with the other outputs; if it cannot be created, the run fails before writing anything and removes the outputs it created. A CRAM file is created when its writer first runs, like a CRAM `--output`: a run that fails before then leaves a pre-existing file of that name alone. If the run fails before group finishes, the file is left without its end-of-file marker (a BGZF EOF block, or a CRAM EOF container), so readers report it as truncated. A run that fails later (in consensus, filter or realign) can leave a complete grouped file, so check the run's exit status, not only the file.
 - **Cost.** The grouped BAM is usually the largest BAM in the run. Serializing and compressing it shares the worker pool with the rest of the run, so the run is slower than without it.
 
+## Keeping the unfiltered consensus BAM
+
+`--consensus::output <PATH>` also writes the consensus BAM, before filter, while the consensus reads stream on to filter or to `--realign`. It is the file `runall --stop-after consensus` would write for the same upstream stages: the same records in the same order, and the same header except the `@PG` command line, for each of `--consensus simplex`, `duplex` and `codec`. The reads are unaligned consensus reads. Use it to re-run `fgumi filter` with other thresholds without calling consensus again.
+
+It is allowed only when a stage runs after consensus: `--stop-after filter` (with or without `--realign`), or `--stop-after consensus --realign`, where it is the unaligned consensus BAM and `--output` is the re-aligned, coordinate-sorted one. A run that starts at `filter`, stops before `consensus`, or takes the `dedup` branch has no consensus stage, and on `--stop-after consensus` without `--realign` the consensus BAM is `--output` itself; runall rejects the flag in those cases. The filtered consensus BAM needs no flag: it is `--output` with `--stop-after filter`. The path rules are those of `--group::output`: a file (not a standard stream), different from every other output and input of the run (including `--group::output`). `--consensus::compression-level` sets a BAM file's compression level (0-12); unset, it is the run's `--compression-level`.
+
+One run can write all three BAMs — grouped, unfiltered consensus and filtered consensus:
+
+```bash
+fgumi runall \
+  --start-from sort --stop-after filter --consensus simplex \
+  --input unsorted.bam --output filtered.bam \
+  --group::strategy adjacency --group::edits 1 \
+  --group::output grouped.bam \
+  --consensus::output consensus.bam \
+  --simplex::min-reads 1 \
+  --filter::min-reads 1 \
+  --threads 8
+```
+
+Things to know:
+
+- **Header.** It matches `--stop-after consensus` on the same chain except the `@PG` command line.
+- **`rw` under `--realign`.** `--realign` turns on `--group::realign-window`, and the consensus reads carry the `rw` tag until the realign stage removes it, so the unfiltered consensus BAM has `rw`, as `--stop-after consensus --group::realign-window` writes it.
+- **CRAM.** A name ending in `.cram` writes CRAM (with the `cram` feature). The reads are unmapped, so no reference is needed and runall does not warn about writing it without one. CRAM uses htslib's codecs at their defaults and ignores the level, with a warning naming the flag that set it when it is not the default (1).
+- **Creation and failure.** A BAM file is created when the run starts, with the other outputs; if it cannot be created, the run fails before writing anything and removes the outputs it created. A CRAM file is created when its writer first runs: a run that fails before then leaves a pre-existing file of that name alone. If the run fails before consensus finishes, the file is left without its end-of-file marker, so readers report it as truncated. A run that fails later (in filter or realign) can leave a complete file, so check the run's exit status, not only the file.
+- **Cost.** Each consensus block is copied once for the side file, and compressing it shares the worker pool with the rest of the run. The copy also adds one queue to the main path's share of the queue-memory budget. Consensus reads are far fewer than raw reads, so this costs much less than `--group::output`.
+
 ## `runall` vs. individual commands
 
 | | `runall` | Individual commands |
 |---|----------|---------------------|
-| Intermediate BAMs | none (in-memory), except the grouped BAM with `--group::output` | written to disk between stages |
+| Intermediate BAMs | none (in-memory), except the grouped BAM with `--group::output` and the unfiltered consensus BAM with `--consensus::output` | written to disk between stages |
 | Output | record-identical to the command chain (header `@PG`/`@HD VN` differ) | the same records |
 | Per-stage metrics/histograms | the stages' own, opt-in (`--correct::metrics`, `--group::metrics`, `--dedup::metrics`, or `--all-metrics`); not `simplex-metrics`/`duplex-metrics` | available (e.g. `fgumi group --metrics`) |
-| Inspect/reuse an intermediate | the grouped BAM only (`--group::output`) | yes — the BAM is on disk |
+| Inspect/reuse an intermediate | the grouped BAM (`--group::output`) and the unfiltered consensus BAM (`--consensus::output`) only | yes — the BAM is on disk |
 | Best for | production runs, multi-stage chains | single stages, debugging, metrics, experimentation |
 
 For the recommended end-to-end pipelines and parameter choices, see [Best Practices](best-practices.md).

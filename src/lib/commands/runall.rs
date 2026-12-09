@@ -5,7 +5,8 @@
 //! consensus calling, optionally followed by filter, or UMI-aware duplicate
 //! marking with dedup) into a single in-memory chain, so the intermediate BAMs
 //! a sequential run of the standalone commands would write are not written
-//! unless requested (`--group::output` writes the grouped BAM).
+//! unless requested (`--group::output` writes the grouped BAM,
+//! `--consensus::output` the unfiltered consensus BAM).
 //!
 //! This module currently defines the stage-selection vocabulary shared by the
 //! rest of the command: [`RunAllMode`] (which consensus algorithm to run),
@@ -144,7 +145,8 @@ pub enum RunAllStage {
     /// with matching `@HD` `SO`/`GO`/`SS`, `@SQ`, and `@RG`; runall's `@PG`
     /// provenance differs, and `@HD` `VN` / `@CO` are not compared).
     /// `--stop-after filter` fuses consensus → filter into one
-    /// in-memory pipeline (the consensus BAM is not written).
+    /// in-memory pipeline (the consensus BAM is not written unless
+    /// `--consensus::output` asks for it).
     Consensus,
     /// Post-consensus filtering. `--start-from filter` accepts a
     /// consensus BAM (output of `fgumi simplex`/`duplex`/`codec`) via
@@ -836,6 +838,10 @@ record while the staged run writes one `@PG` per command, and `@HD` `VN` and \
 the file `--stop-after group` would write, while the reads stream on to \
 consensus (see \"Intermediate Output Options\").
 
+`--consensus::output <PATH>` also writes the unfiltered consensus BAM at the \
+consensus boundary, the file `--stop-after consensus` would write, while the \
+reads stream on to filter or `--realign`.
+
 `--stop-after dedup` produces the same BAM as `fgumi dedup` (tunable via \
 `--dedup::*`), and from any start before it (`extract`, `correct`, `align`, \
 `zipper`, `sort`) the sorted reads stream straight into dedup; the sorted BAM \
@@ -845,7 +851,8 @@ The consensus algorithm is chosen by `--consensus {simplex,duplex,codec}`, not \
 by a stage name; `--stop-after consensus` produces the same BAM as the matching \
 `fgumi {simplex,duplex,codec}` command. `--stop-after filter` fuses a \
 post-consensus `fgumi filter` pass (tunable via `--filter::*`) into the same \
-pipeline; the consensus BAM is not written. Tune any stage with its \
+pipeline; the consensus BAM is not written unless `--consensus::output` asks \
+for it. Tune any stage with its \
 prefixed flags: `--sort::max-memory`, `--group::strategy`, `--duplex::min-reads`, \
 `--dedup::remove-duplicates`, and so on.
 
@@ -1268,6 +1275,47 @@ pub struct RunAll {
     )]
     pub group_compression_level: Option<u32>,
 
+    /// Also write the unfiltered consensus BAM to this path while the
+    /// consensus reads stream on to filter (or to `--realign`).
+    ///
+    /// The file is what `--stop-after consensus` would write for the same
+    /// upstream stages: the same records in the same order, and the same
+    /// header except the `@PG` command line, for each of the three callers
+    /// (`--consensus simplex|duplex|codec`). The reads are unaligned consensus
+    /// reads; use the file to re-run `fgumi filter` with other thresholds
+    /// without calling consensus again. It needs a stage after consensus:
+    /// `--stop-after filter` (with or without `--realign`), or `--stop-after
+    /// consensus --realign`, where it is the consensus BAM before
+    /// re-alignment and `--output` is the re-aligned one. Under `--realign`
+    /// the reads carry the `rw` tag, matching `--stop-after consensus
+    /// --group::realign-window`. A name ending in `.cram` writes CRAM (with
+    /// the `cram` feature); the reads are unmapped, so it needs no reference.
+    /// A BAM name is created
+    /// with the other outputs before the run starts; a CRAM file is created
+    /// when its writer first runs. If the run fails before consensus
+    /// finishes, the file lacks its end-of-file marker. It is compressed on
+    /// the same worker pool, and the copy adds one queue to the main path's
+    /// share of the queue-memory budget.
+    #[arg(
+        long = "consensus::output",
+        value_name = "PATH",
+        help_heading = "Intermediate Output Options"
+    )]
+    pub consensus_output: Option<PathBuf>,
+
+    /// BGZF compression level for a BAM `--consensus::output` (0-12). Defaults
+    /// to `--compression-level`. A `.cram` `--consensus::output` uses
+    /// htslib's CRAM codecs at their defaults and ignores it, warning when it
+    /// is not 1.
+    #[arg(
+        long = "consensus::compression-level",
+        value_name = "LEVEL",
+        value_parser = clap::value_parser!(u32).range(0..=12),
+        requires = "consensus_output",
+        help_heading = "Intermediate Output Options"
+    )]
+    pub consensus_compression_level: Option<u32>,
+
     /// Convenience: fills in every applicable metrics-output option (group's
     /// `--metrics` prefix, correct's metrics, filter's stats, each present
     /// consensus stage's metrics, and dedup's metrics and family-size
@@ -1546,25 +1594,46 @@ impl RunAll {
         Ok(crate::pipeline::chains::SinkSpec::alignment(self.output.clone(), &self.output, false))
     }
 
-    /// The intermediate outputs this run writes (`--group::output`), for the
-    /// chain spec. Opens no file.
+    /// The intermediate outputs this run writes (`--group::output`, then
+    /// `--consensus::output`), for the chain spec. Opens no file.
     pub(crate) fn side_outputs(&self) -> Vec<crate::pipeline::chains::SideOutput> {
-        self.group_output
-            .iter()
-            .map(|path| crate::pipeline::chains::SideOutput {
-                boundary: crate::pipeline::chains::SideBoundary::Group,
+        use crate::pipeline::chains::{SideBoundary, SideOutput};
+        let side = |boundary: SideBoundary,
+                    path: Option<&PathBuf>,
+                    own_level: Option<u32>,
+                    flag: &'static str,
+                    own_level_flag: &'static str| {
+            path.map(|path| SideOutput {
+                boundary,
                 path: path.clone(),
-                compression_level: self
-                    .group_compression_level
-                    .unwrap_or(self.compression.compression_level),
-                flag: "--group::output",
-                level_flag: if self.group_compression_level.is_some() {
-                    "--group::compression-level"
+                compression_level: own_level.unwrap_or(self.compression.compression_level),
+                flag,
+                level_flag: if own_level.is_some() {
+                    own_level_flag
                 } else {
                     "--compression-level"
                 },
             })
-            .collect()
+        };
+        [
+            side(
+                SideBoundary::Group,
+                self.group_output.as_ref(),
+                self.group_compression_level,
+                "--group::output",
+                "--group::compression-level",
+            ),
+            side(
+                SideBoundary::Consensus,
+                self.consensus_output.as_ref(),
+                self.consensus_compression_level,
+                "--consensus::output",
+                "--consensus::compression-level",
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// Argument-only checks for the intermediate outputs; touches no file.
@@ -1582,6 +1651,13 @@ impl RunAll {
             )
             .map_err(|e| {
                 if stages.iter().any(|s| side.boundary.is_output_of(*s)) {
+                    // The stage is last: say how to put a stage after it.
+                    if side.boundary == crate::pipeline::chains::SideBoundary::Consensus {
+                        return anyhow::anyhow!(
+                            "{e} (add --stop-after filter, or --realign, so a stage runs after \
+                             consensus)"
+                        );
+                    }
                     return e;
                 }
                 let chain = stages
@@ -1628,18 +1704,18 @@ impl RunAll {
                 .contains(&Stage::Filter)
                 .then_some(self.filter_opts.filter_rejects.as_ref())
                 .flatten();
-            let group_output =
-                stages.contains(&Stage::Group).then_some(self.group_output.as_ref()).flatten();
-            if [
-                Some(&self.output),
-                correct_rejects.as_ref(),
-                consensus_rejects,
-                filter_rejects,
-                group_output,
-            ]
-            .into_iter()
-            .flatten()
-            .any(|path| fgumi_bam_io::is_cram_path(path))
+            // A side output counts only when its stage runs (else the flag is
+            // dead and `validate_side_outputs` rejects it).
+            let side_outputs = self.side_outputs();
+            let live_side_outputs = side_outputs
+                .iter()
+                .filter(|side| stages.iter().any(|stage| side.boundary.is_output_of(*stage)))
+                .map(|side| &side.path);
+            if [Some(&self.output), correct_rejects.as_ref(), consensus_rejects, filter_rejects]
+                .into_iter()
+                .flatten()
+                .chain(live_side_outputs)
+                .any(|path| fgumi_bam_io::is_cram_path(path))
             {
                 return true;
             }
@@ -2406,6 +2482,9 @@ impl Command for RunAll {
 
         // Derive the ordered stage list for this (start_from, stop_after) pair.
         let stages = self.derive_stages()?;
+        // A side output whose stage cannot write it is reported under its own
+        // flag first, before the `--ref` checks below (which ignore it).
+        self.validate_side_outputs(&stages)?;
 
         // `--ref` pairs with `--methylation-mode` for the consensus stages, but
         // it is also legitimately consumed *without* methylation when the
@@ -2707,7 +2786,6 @@ impl Command for RunAll {
         }
 
         self.warn_dead_output_flags(&stages, chain_reaches_consensus);
-        self.validate_side_outputs(&stages)?;
 
         // Validate the input BAM exists, once every earlier guard (stage
         // ordering, --ref/--methylation-mode, align pre-flight) has already
@@ -5657,10 +5735,11 @@ mod realign_tests {
 }
 
 #[cfg(test)]
-mod group_output_tests {
+mod side_output_tests {
     use super::*;
     use crate::pipeline::chains::{SideBoundary, SideOutput};
     use clap::Parser;
+    use clap::error::ErrorKind;
     use rstest::rstest;
     use std::path::Path;
 
@@ -5685,59 +5764,126 @@ mod group_output_tests {
     }
 
     /// `--group::output` and `--group::compression-level` parse as documented;
-    /// the level needs the output and stays in 0-12. `Err` holds a substring
-    /// of the parse error.
+    /// the level needs the output and stays in 0-12. `Err` holds the parse
+    /// error's kind and a substring of its text.
     #[rstest]
     #[case::output_only(&["--group::output", "g.bam"], Ok(None))]
     #[case::level_0(&["--group::output", "g.bam", "--group::compression-level", "0"], Ok(Some(0)))]
     #[case::level_12(&["--group::output", "g.bam", "--group::compression-level", "12"], Ok(Some(12)))]
-    #[case::level_without_output(&["--group::compression-level", "5"], Err("--group::output"))]
+    #[case::level_without_output(
+        &["--group::compression-level", "5"],
+        Err((ErrorKind::MissingRequiredArgument, "--group::output"))
+    )]
     #[case::level_out_of_range(
         &["--group::output", "g.bam", "--group::compression-level", "13"],
-        Err("13 is not in 0..=12")
+        Err((ErrorKind::ValueValidation, "13 is not in 0..=12"))
     )]
     fn group_side_output_flags_parse(
         #[case] extra: &[&str],
-        #[case] expected: Result<Option<u32>, &str>,
+        #[case] expected: Result<Option<u32>, (ErrorKind, &str)>,
     ) {
         match (parse_sort_to_simplex(extra), expected) {
             (Ok(r), Ok(level)) => {
                 assert_eq!(r.group_output, Some(PathBuf::from("g.bam")));
                 assert_eq!(r.group_compression_level, level);
             }
-            (Err(e), Err(needle)) => assert!(e.to_string().contains(needle), "{e}"),
+            (Err(e), Err((kind, needle))) => {
+                assert_eq!(e.kind(), kind, "{e}");
+                assert!(e.to_string().contains(needle), "{e}");
+            }
             (got, want) => {
                 panic!("expected {want:?}, got {:?}", got.map(|_| ()).map_err(|e| e.to_string()))
             }
         }
     }
 
-    /// The spec carries exactly one group side output, at the flag's level or
-    /// else the run's `--compression-level` (naming the flag that set it);
-    /// none without the flag.
+    /// `--consensus::output` and `--consensus::compression-level` parse as
+    /// documented; the level needs the output and stays in 0-12. `Err` holds
+    /// the parse error's kind and a substring of its text.
     #[rstest]
-    #[case::no_flag(&[], None)]
-    #[case::run_level(&["--group::output", "g.bam"], Some((1, "--compression-level")))]
-    #[case::run_level_set(
-        &["--compression-level", "5", "--group::output", "g.bam"],
-        Some((5, "--compression-level"))
+    #[case::output_only(&["--consensus::output", "c.bam"], Ok(None))]
+    #[case::level_0(
+        &["--consensus::output", "c.bam", "--consensus::compression-level", "0"],
+        Ok(Some(0))
     )]
-    #[case::own_level(
-        &["--compression-level", "5", "--group::output", "g.bam", "--group::compression-level", "9"],
-        Some((9, "--group::compression-level"))
+    #[case::level_12(
+        &["--consensus::output", "c.bam", "--consensus::compression-level", "12"],
+        Ok(Some(12))
     )]
-    fn group_side_output_reaches_the_spec(
+    #[case::level_without_output(
+        &["--consensus::compression-level", "5"],
+        Err((ErrorKind::MissingRequiredArgument, "--consensus::output"))
+    )]
+    #[case::level_out_of_range(
+        &["--consensus::output", "c.bam", "--consensus::compression-level", "13"],
+        Err((ErrorKind::ValueValidation, "13 is not in 0..=12"))
+    )]
+    fn consensus_side_output_flags_parse(
         #[case] extra: &[&str],
-        #[case] level: Option<(u32, &'static str)>,
+        #[case] expected: Result<Option<u32>, (ErrorKind, &str)>,
+    ) {
+        match (parse_sort_to_simplex(extra), expected) {
+            (Ok(r), Ok(level)) => {
+                assert_eq!(r.consensus_output, Some(PathBuf::from("c.bam")));
+                assert_eq!(r.consensus_compression_level, level);
+            }
+            (Err(e), Err((kind, needle))) => {
+                assert_eq!(e.kind(), kind, "{e}");
+                assert!(e.to_string().contains(needle), "{e}");
+            }
+            (got, want) => {
+                panic!("expected {want:?}, got {:?}", got.map(|_| ()).map_err(|e| e.to_string()))
+            }
+        }
+    }
+
+    /// The spec carries one side output per flag (group first), each at its
+    /// own level or else the run's `--compression-level` (naming the flag that
+    /// set it); none without the flags. Expected entries are `(boundary, path,
+    /// level, flag, level flag)`.
+    #[rstest]
+    #[case::no_flag(&[], &[])]
+    #[case::group_run_level(
+        &["--group::output", "g.bam"],
+        &[(SideBoundary::Group, "g.bam", 1, "--group::output", "--compression-level")]
+    )]
+    #[case::group_run_level_set(
+        &["--compression-level", "5", "--group::output", "g.bam"],
+        &[(SideBoundary::Group, "g.bam", 5, "--group::output", "--compression-level")]
+    )]
+    #[case::group_own_level(
+        &["--compression-level", "5", "--group::output", "g.bam", "--group::compression-level", "9"],
+        &[(SideBoundary::Group, "g.bam", 9, "--group::output", "--group::compression-level")]
+    )]
+    #[case::consensus_run_level(
+        &["--compression-level", "5", "--consensus::output", "c.bam"],
+        &[(SideBoundary::Consensus, "c.bam", 5, "--consensus::output", "--compression-level")]
+    )]
+    #[case::consensus_own_level(
+        &["--compression-level", "5", "--consensus::output", "c.bam",
+          "--consensus::compression-level", "9"],
+        &[(SideBoundary::Consensus, "c.bam", 9, "--consensus::output",
+           "--consensus::compression-level")]
+    )]
+    #[case::both(
+        &["--consensus::output", "c.bam", "--consensus::compression-level", "9",
+          "--group::output", "g.bam", "--group::compression-level", "0"],
+        &[(SideBoundary::Group, "g.bam", 0, "--group::output", "--group::compression-level"),
+          (SideBoundary::Consensus, "c.bam", 9, "--consensus::output",
+           "--consensus::compression-level")]
+    )]
+    fn side_outputs_reach_the_spec(
+        #[case] extra: &[&str],
+        #[case] expected: &[(SideBoundary, &str, u32, &'static str, &'static str)],
     ) {
         let r = parse_sort_to_simplex(extra).unwrap();
-        let expected: Vec<SideOutput> = level
-            .into_iter()
-            .map(|(compression_level, level_flag)| SideOutput {
-                boundary: SideBoundary::Group,
-                path: PathBuf::from("g.bam"),
+        let expected: Vec<SideOutput> = expected
+            .iter()
+            .map(|&(boundary, path, compression_level, flag, level_flag)| SideOutput {
+                boundary,
+                path: PathBuf::from(path),
                 compression_level,
-                flag: "--group::output",
+                flag,
                 level_flag,
             })
             .collect();
@@ -5889,7 +6035,7 @@ mod group_output_tests {
         #[case] expected: &str,
     ) {
         let tmp = tempfile::tempdir().unwrap();
-        let err = group_output_error(tmp.path(), chain, side);
+        let err = side_output_error(tmp.path(), chain, "--group::output", side);
         assert!(err.contains(expected), "expected {expected:?} in: {err}");
         assert!(err.contains("--group::output"), "the error names the flag: {err}");
         let explained = err.contains("it includes group only when");
@@ -5904,14 +6050,15 @@ mod group_output_tests {
     fn group_output_through_a_symlinked_dir_is_rejected() {
         let tmp = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(tmp.path(), tmp.path().join("link")).unwrap();
-        let err = group_output_error(tmp.path(), SORT_TO_SIMPLEX, "{dir}/link/out.bam");
+        let err =
+            side_output_error(tmp.path(), SORT_TO_SIMPLEX, "--group::output", "{dir}/link/out.bam");
         assert!(err.contains("--output and --group::output both write to"), "{err}");
         assert!(!tmp.path().join("out.bam").exists(), "no output is created");
     }
 
-    /// The error `runall <chain> -i {input} -o {dir}/out.bam --group::output
-    /// <side>` fails with, in `dir` (see [`group_output_is_rejected`]).
-    fn group_output_error(dir_path: &Path, chain: &[&str], side: &str) -> String {
+    /// The error `runall <chain> -i {input} -o {dir}/out.bam <flag> <side>`
+    /// fails with, in `dir` (see [`group_output_is_rejected`]).
+    fn side_output_error(dir_path: &Path, chain: &[&str], flag: &str, side: &str) -> String {
         let dir = dir_path.to_str().unwrap();
         let input = fixture(dir_path);
         let input = input.to_str().unwrap();
@@ -5924,28 +6071,221 @@ mod group_output_tests {
             "-o".to_string(),
             format!("{dir}/out.bam"),
         ]);
-        args.extend(["--group::output".to_string(), fill(side)]);
+        args.extend([flag.to_string(), fill(side)]);
         let r = RunAll::try_parse_from(&args).expect("the arguments parse");
-        format!("{:#}", r.execute("runall test").expect_err("--group::output is refused"))
+        format!("{:#}", r.execute("runall test").expect_err("the side output is refused"))
+    }
+
+    const FROM_CONSENSUS_TO_CONSENSUS: &[&str] =
+        &["--start-from", "consensus", "--stop-after", "consensus", "--consensus", "simplex"];
+
+    /// `--consensus::output` is refused, before any file is touched, when it
+    /// cannot be written as asked; the error names the flag. `{dir}` in an
+    /// argument is the test's directory, `{input}` the input BAM in it; `-o`
+    /// is `{dir}/out.bam`. The explanation of when the chain includes
+    /// consensus is given only when it does not (`explains_chain`), and the
+    /// hint to add a stage after consensus only when consensus is last
+    /// (`hints_a_next_stage`).
+    #[rstest]
+    #[case::start_from_filter(
+        &["--start-from", "filter", "--stop-after", "filter"],
+        "{dir}/c.bam", "no consensus stage", true, false
+    )]
+    #[case::stop_after_dedup(
+        &["--start-from", "sort", "--stop-after", "dedup"],
+        "{dir}/c.bam", "no consensus stage", true, false
+    )]
+    #[case::stop_after_group(
+        &["--start-from", "sort", "--stop-after", "group"],
+        "{dir}/c.bam", "no consensus stage", true, false
+    )]
+    #[case::stop_after_sort(
+        &["--start-from", "sort", "--stop-after", "sort"],
+        "{dir}/c.bam", "no consensus stage", true, false
+    )]
+    #[case::consensus_last_from_sort(
+        SORT_TO_SIMPLEX,
+        "{dir}/c.bam",
+        "the unfiltered consensus BAM is --output",
+        false,
+        true
+    )]
+    #[case::consensus_last_from_consensus(
+        FROM_CONSENSUS_TO_CONSENSUS,
+        "{dir}/c.bam",
+        "the unfiltered consensus BAM is --output",
+        false,
+        true
+    )]
+    #[case::dash(
+        SORT_TO_FILTER,
+        "-",
+        "--consensus::output cannot be a standard stream",
+        false,
+        false
+    )]
+    #[case::dev_stdout(
+        SORT_TO_FILTER,
+        "/dev/stdout",
+        "--consensus::output cannot be a standard stream",
+        false,
+        false
+    )]
+    #[case::dev_fd(
+        SORT_TO_FILTER,
+        "/dev/fd/1",
+        "--consensus::output cannot be a standard stream",
+        false,
+        false
+    )]
+    #[case::dot_segment(
+        SORT_TO_FILTER,
+        "/dev/./stdout",
+        "--consensus::output cannot be a standard stream",
+        false,
+        false
+    )]
+    #[case::output(
+        SORT_TO_FILTER,
+        "{dir}/out.bam",
+        "--output and --consensus::output both write to",
+        false,
+        false
+    )]
+    #[case::output_dot_segment(
+        SORT_TO_FILTER,
+        "{dir}/./out.bam",
+        "--output and --consensus::output both write to",
+        false,
+        false
+    )]
+    #[case::rejects(
+        &[SORT_TO_FILTER, &["--rejects", "{dir}/r.bam"]].concat(),
+        "{dir}/r.bam", "--rejects and --consensus::output both write to", false, false
+    )]
+    #[case::stats(
+        &[SORT_TO_FILTER, &["--stats", "{dir}/s.txt"]].concat(),
+        "{dir}/s.txt", "--stats and --consensus::output both write to", false, false
+    )]
+    #[case::filter_rejects(
+        &[SORT_TO_FILTER, &["--filter::rejects", "{dir}/fr.bam"]].concat(),
+        "{dir}/fr.bam", "--filter::rejects and --consensus::output both write to", false, false
+    )]
+    #[case::filter_stats(
+        &[SORT_TO_FILTER, &["--filter::stats", "{dir}/fs.txt"]].concat(),
+        "{dir}/fs.txt", "--filter::stats and --consensus::output both write to", false, false
+    )]
+    #[case::group_metrics_fan_out(
+        &[SORT_TO_FILTER, &["--group::metrics", "{dir}/m"]].concat(),
+        "{dir}/m.grouping_metrics.txt", "--group::metrics and --consensus::output both write to",
+        false, false
+    )]
+    #[case::all_metrics(
+        &[SORT_TO_FILTER, &["--all-metrics", "{dir}/all"]].concat(),
+        "{dir}/all.group.family_sizes.txt", "and --consensus::output both write to", false, false
+    )]
+    #[case::group_output(
+        &[SORT_TO_FILTER, &["--group::output", "{dir}/side.bam"]].concat(),
+        "{dir}/side.bam", "--group::output and --consensus::output both write to", false, false
+    )]
+    #[case::input(SORT_TO_FILTER, "{input}", "is the same file as --input", false, false)]
+    fn consensus_output_is_rejected(
+        #[case] chain: &[&str],
+        #[case] side: &str,
+        #[case] expected: &str,
+        #[case] explains_chain: bool,
+        #[case] hints_a_next_stage: bool,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = side_output_error(tmp.path(), chain, "--consensus::output", side);
+        assert!(err.contains(expected), "expected {expected:?} in: {err}");
+        assert!(err.contains("--consensus::output"), "the error names the flag: {err}");
+        assert_eq!(err.contains("derived chain:"), explains_chain, "{err}");
+        assert_eq!(
+            err.contains("add --stop-after filter, or --realign"),
+            hints_a_next_stage,
+            "{err}"
+        );
+        assert!(!tmp.path().join("out.bam").exists(), "no output is created");
+    }
+
+    /// A `--consensus::output` spelled through a symlink (to `/dev/stdout`, or
+    /// to the directory of `--output`) is refused all the same.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::link_to_stdout("/dev/stdout", "{dir}/link", "cannot be a standard stream")]
+    #[case::linked_output_dir(
+        "{dir}",
+        "{dir}/link/out.bam",
+        "--output and --consensus::output both write to"
+    )]
+    fn consensus_output_through_a_symlink_is_rejected(
+        #[case] target: &str,
+        #[case] side: &str,
+        #[case] expected: &str,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = target.replace("{dir}", tmp.path().to_str().unwrap());
+        std::os::unix::fs::symlink(target, tmp.path().join("link")).unwrap();
+        let err = side_output_error(tmp.path(), SORT_TO_FILTER, "--consensus::output", side);
+        assert!(err.contains(expected), "expected {expected:?} in: {err}");
+        assert!(err.contains("--consensus::output"), "{err}");
+        assert!(!tmp.path().join("out.bam").exists(), "no output is created");
+    }
+
+    /// `--consensus::output` is accepted wherever a stage runs after
+    /// consensus, for each caller (argument checks only: no reference or
+    /// aligner is needed).
+    #[rstest]
+    #[case::sort_to_filter(SORT_TO_FILTER)]
+    #[case::sort_to_filter_realign(&[SORT_TO_FILTER, &["--realign"]].concat())]
+    #[case::sort_to_consensus_realign(&[SORT_TO_SIMPLEX, &["--realign"]].concat())]
+    #[case::group_to_filter_simplex(
+        &["--start-from", "group", "--stop-after", "filter", "--consensus", "simplex"]
+    )]
+    #[case::group_to_filter_duplex(
+        &["--start-from", "group", "--stop-after", "filter", "--consensus", "duplex",
+          "--group::strategy", "paired"]
+    )]
+    #[case::group_to_filter_codec(
+        &["--start-from", "group", "--stop-after", "filter", "--consensus", "codec"]
+    )]
+    #[case::consensus_to_filter(
+        &["--start-from", "consensus", "--stop-after", "filter", "--consensus", "simplex"]
+    )]
+    #[case::with_group_output(&[SORT_TO_FILTER, &["--group::output", "g.bam"]].concat())]
+    fn consensus_output_is_accepted(#[case] chain: &[&str]) {
+        let mut args = vec!["runall"];
+        args.extend_from_slice(chain);
+        args.extend(["-i", "in.bam", "-o", "out.bam", "--consensus::output", "c.bam"]);
+        let r = RunAll::try_parse_from(&args).expect("the arguments parse");
+        let stages = r.derive_stages().expect("the chain derives");
+        r.validate_side_outputs(&stages).expect("--consensus::output is accepted");
     }
 
     /// Without the `cram` feature a `.cram` side output is refused by the
     /// chain validator, before any file is created, in `add_sink`'s words.
     #[cfg(not(feature = "cram"))]
-    #[test]
-    fn group_output_cram_needs_the_cram_feature() {
+    #[rstest]
+    #[case::group(SORT_TO_SIMPLEX, "--group::output", "g.cram")]
+    #[case::consensus(SORT_TO_FILTER, "--consensus::output", "c.cram")]
+    fn side_output_cram_needs_the_cram_feature(
+        #[case] chain: &[&str],
+        #[case] flag: &str,
+        #[case] name: &str,
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let input = fixture(tmp.path());
-        let side = tmp.path().join("g.cram");
+        let side = tmp.path().join(name);
         let out = tmp.path().join("out.bam");
         let mut args: Vec<String> = vec!["runall".to_string()];
-        args.extend(SORT_TO_SIMPLEX.iter().map(|a| (*a).to_string()));
+        args.extend(chain.iter().map(|a| (*a).to_string()));
         args.extend([
             "-i".to_string(),
             input.display().to_string(),
             "-o".to_string(),
             out.display().to_string(),
-            "--group::output".to_string(),
+            flag.to_string(),
             side.display().to_string(),
         ]);
         let r = RunAll::try_parse_from(&args).unwrap();
@@ -5958,15 +6298,61 @@ mod group_output_tests {
         assert!(!out.exists(), "the run must fail before creating the primary output");
     }
 
-    /// A `.cram` side output consumes `--ref`, so `--ref` without
-    /// `--methylation-mode` is accepted when only the side output is CRAM.
+    /// A side output whose stage is not in the chain is reported under its own
+    /// flag even with `--ref` and no `--methylation-mode`: the dead side
+    /// output, not the `--ref` pairing, is the mistake to name.
+    #[rstest]
+    #[case::consensus_cram(
+        &["--start-from", "sort", "--stop-after", "group"],
+        "--consensus::output",
+        "c.cram"
+    )]
+    #[case::group_cram(
+        &["--start-from", "consensus", "--stop-after", "filter", "--consensus", "simplex"],
+        "--group::output",
+        "g.cram"
+    )]
+    fn dead_side_output_error_wins_over_the_ref_pairing_error(
+        #[case] chain: &[&str],
+        #[case] flag: &str,
+        #[case] side: &str,
+    ) {
+        let mut args = vec!["runall"];
+        args.extend_from_slice(chain);
+        args.extend(["-i", "in.bam", "-o", "out.bam", "--ref", "ref.fa", flag, side]);
+        let r = RunAll::try_parse_from(&args).unwrap();
+        let err = format!("{:#}", r.execute("runall test").unwrap_err());
+        assert!(err.starts_with(&format!("{flag}: the derived chain has no ")), "{err}");
+        assert!(!err.contains("--methylation-mode"), "{err}");
+    }
+
+    /// A `.cram` side output consumes `--ref` (as a `.cram` `--output` does),
+    /// so `--ref` without `--methylation-mode` is accepted when only the side
+    /// output is CRAM; a `.bam` one does not, nor does a side output whose
+    /// stage is not in the chain (the flag is dead).
     #[cfg(feature = "cram")]
-    #[test]
-    fn cram_group_output_counts_as_consuming_the_reference() {
-        let r = parse_sort_to_simplex(&["--ref", "ref.fa", "--group::output", "g.cram"]).unwrap();
+    #[rstest]
+    #[case::group_cram(SORT_TO_SIMPLEX, "--group::output", "g.cram", true)]
+    #[case::group_bam(SORT_TO_SIMPLEX, "--group::output", "g.bam", false)]
+    #[case::consensus_cram(SORT_TO_FILTER, "--consensus::output", "c.cram", true)]
+    #[case::consensus_bam(SORT_TO_FILTER, "--consensus::output", "c.bam", false)]
+    #[case::consensus_cram_without_consensus(
+        &["--start-from", "sort", "--stop-after", "group"],
+        "--consensus::output",
+        "c.cram",
+        false
+    )]
+    fn cram_side_output_counts_as_consuming_the_reference(
+        #[case] chain: &[&str],
+        #[case] flag: &str,
+        #[case] side: &str,
+        #[case] expected: bool,
+    ) {
+        let mut args = vec!["runall"];
+        args.extend_from_slice(chain);
+        args.extend(["-i", "in.bam", "-o", "out.bam", "--ref", "ref.fa", flag, side]);
+        let r = RunAll::try_parse_from(&args).unwrap();
         let stages = r.derive_stages().unwrap();
-        assert!(r.cram_consumes_reference(&stages));
-        let r = parse_sort_to_simplex(&["--ref", "ref.fa", "--group::output", "g.bam"]).unwrap();
-        assert!(!r.cram_consumes_reference(&stages));
+        assert_eq!(r.cram_consumes_reference(&stages), expected);
     }
 }
