@@ -377,7 +377,10 @@ pub struct ErasedStepCtx<'a> {
 ///   2. Every `TypedStep<S>` instance — owned (`Parallel`), shared
 ///      (`Serial`, behind `Mutex`), or pinned (`Exclusive`) — is
 ///      destroyed before `ChainContexts` goes out of scope (workers
-///      exit, then the runtime drops the contexts).
+///      exit, then the runtime drops the contexts). `run_fused_single_thread`
+///      (`runtime/fused.rs`), where a by-value `steps` parameter would drop
+///      after the local contexts, re-binds `steps` as a later local to keep
+///      this order on every exit, unwinding included.
 ///   3. Every dispatch passes the **same** box reference for a given
 ///      `step_idx` (see `run_worker_loop`'s
 ///      `contexts.inputs[step_idx.0].as_ref()`). The cached pointer

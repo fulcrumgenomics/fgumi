@@ -9,11 +9,25 @@
 //! The sort itself is a chain-native pipeline in the `fgumi` crate
 //! (`fgumi_lib::sort::sort_bam`, or the `fgumi sort` command); this crate does
 //! not ship a standalone sorter.
+//!
+//! # Invariants
+//!
+//! - Queryname refs (`queryname_ref`) compare in exactly the owned keys'
+//!   order. A class prefix holds no NUL and never ends on a digit
+//!   (`trim_to_class_rule`), so a natural digit run is never split between
+//!   prefix and window. The spill format is unchanged: the merge rebuilds its
+//!   keys from the record body.
+//! - A merge slot's length is its frames' end (`FramesEnd`), never inferred
+//!   from the file's tail, which may hold a run-index footer.
+//!
+//! The sort pipeline steps' invariants are in `fgumi-pipeline-io`'s `sort`
+//! module docs.
 
-// Unsafe code is prohibited at the crate level. Approved exceptions carry
-// #[allow(unsafe_code)] on the item: memory_probe::platform_ffi (CLAUDE.md
-// "Approved non-stdlib FFI exceptions") and the sort hot paths listed in CLAUDE.md
-// "Approved hot-path unsafe (sort engine)".
+// Unsafe code is prohibited at the crate level. Approved exceptions carry a
+// targeted #[allow(unsafe_code)] and a `// SAFETY:` comment at the site: the
+// mimalloc/mach FFI in memory_probe::platform_ffi and the per-record sort hot
+// paths (radix sorts, the coordinate ref-sort view cast, queryname comparator,
+// segmented arena buffer, prefetch).
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
