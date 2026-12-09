@@ -13,9 +13,6 @@ use std::time::Duration;
 use crate::assigner::Strategy;
 #[cfg(feature = "consensus")]
 use crate::logging::OperationTimer;
-use crate::pipeline::backpressure::{
-    BACKPRESSURE_THRESHOLD_BYTES, Q5_BACKPRESSURE_THRESHOLD_BYTES, stage_high_water_mark,
-};
 use crate::scheduler_strategy::SchedulerStrategy;
 use crate::validation::validate_input_exists;
 use bytesize::ByteSize;
@@ -2093,34 +2090,44 @@ fn resolve_memory_budget_with_total(
 /// every multi-threaded command, so the `--max-memory` surface matches
 /// `fgumi sort`.
 ///
-/// `--max-memory` is the dominant *controllable* consumer; it is a budget, not
-/// a hard RSS cap — a single pathological position group is still processed
-/// whole, and each worker has transient working-set memory on top of the queue.
+/// `--max-memory` is a **ceiling** on the bytes held in the byte-bounded queues
+/// between pipeline stages, not a target and not a hard RSS cap. Each queue has
+/// its own byte limit, declared by its producing step: 4 MiB by default,
+/// including grouping, consensus, BGZF decompression and output compression,
+/// independent of thread count. At startup, each budgeted queue gets
+/// `min(declared limit, share)`, where the share is
+/// `max(total budget / budgeted queue count, 1 MiB)`. Fixed-limit queues keep
+/// their declared limits and are excluded from the split. The share floor never
+/// grows a queue declared below 1 MiB, but can make the combined limits exceed
+/// a very small budget. Each limit is capped independently, even when the budget
+/// exceeds the sum of the declared limits. A runtime rebalancer may then move
+/// limit from an idle queue to a full one, but it preserves the sum of the
+/// limits, so it never grows the total.
 ///
-/// The chain enforces the budget at the Read step: it stops admitting input
-/// once the bytes queued between stages reach it, so a slow or contended output
-/// device backs pressure up to the reader instead of filling every queue to its
-/// slot count.
+/// An ordered queue fed by a unary step never refuses a finished item; its
+/// producing step stops taking new input while the queue is over its bound.
+/// Sources and multi-input merges retain bounded, head-aware publication
+/// retries because their new-work or missing-head boundary is not inferable. Separately from the budget-clamped
+/// transport limit, the producer may take new input past the byte limit while
+/// fewer than 4 items per worker thread are queued in total, subject to a byte
+/// ceiling of min(share, 256 MiB), whatever the item count. The share is the
+/// budget divided by the number of budgeted queues, floored at 1 MiB. Fixed-limit
+/// queues instead use their declared byte limit as the admission ceiling.
+/// Input-gated byte edges also have a queued-item ceiling of
+/// max(1024, 4 × worker threads), bounding entries with zero heap bytes.
 ///
-/// Memory held *outside* that aggregate is not covered: a worker's in-progress
-/// batch is bounded by the thread count rather than by this budget. The write
-/// reorder buffers, by contrast, *are* summed into the aggregate, so this budget
-/// bounds them through the Read gate; they additionally apply their own
-/// threshold, capped at [`BACKPRESSURE_THRESHOLD_BYTES`].
+/// What sits outside the ceiling: work already admitted — each worker's item
+/// in progress and the outputs it adds to its queues once finished; a direct
+/// queue admits a push while it holds less than its limit, so it can exceed
+/// the limit by up to one item; a single item larger than a queue's bound is
+/// admitted whole (one pathological position group is still processed); and
+/// per-thread working memory.
 ///
-/// The budget is a **total**, and it is not the same thing as what any one stage
-/// may hold. Stages back off at their own high-water marks —
-/// [`BACKPRESSURE_THRESHOLD_BYTES`]
-/// (512 MiB) for the queues and reorder buffers,
-/// [`Q5_BACKPRESSURE_THRESHOLD_BYTES`]
-/// (256 MiB) for the processed queue. A budget below one of those marks tightens
-/// it; a budget above it leaves it alone. So raising `--max-memory` raises how
-/// much the pipeline may hold in total, not how much any one stage may hold —
-/// see [`stage_high_water_mark`]
-/// for why a per-stage trigger should not scale with the total (issue #765).
+/// The per-stage high-water marks in [`crate::pipeline::backpressure`] belong to
+/// the removed legacy engine and are not enforced by the chain engine.
 #[derive(Debug, Clone, Args)]
 pub struct QueueMemoryOptions {
-    /// Maximum total memory for the pipeline queues.
+    /// Ceiling on the total memory held in the queues between pipeline stages.
     ///
     /// Default is "768" (768 MiB) per thread. Pass "auto" to detect host memory
     /// (cgroup-aware) and subtract --memory-reserve, so the budget shrinks to
@@ -2129,12 +2136,25 @@ pub struct QueueMemoryOptions {
     /// is enabled (default); plain numbers are MiB. Mirrors `fgumi sort`'s
     /// --max-memory.
     ///
-    /// This bounds the bytes held in the queues *between* pipeline stages, in
-    /// total. It is not a hard RSS cap: per-thread working memory and a single
-    /// oversized group sit outside it. Individual stages also back off at their
-    /// own lower high-water marks (512 MiB, and 256 MiB for the processed
-    /// queue); a smaller budget tightens those marks, a larger one raises the
-    /// total but leaves them where they are.
+    /// This caps the bytes held in the queues *between* pipeline stages, in
+    /// total. Each queue declares its own limit (4 MiB by default, independent
+    /// of thread count, including grouping, consensus and BGZF queues). At
+    /// startup, each budgeted queue gets min(declared limit, share), where share
+    /// is max(total budget / budgeted queue count, 1 MiB). This caps each queue
+    /// independently, even if the budget exceeds the sum of declared limits.
+    /// The share floor never grows a queue declared below 1 MiB, but can make
+    /// the combined limits exceed a very small budget. Fixed-limit queues keep
+    /// their declared limits and are excluded from the split.
+    ///
+    /// Separately, ordered unary producers gate new input instead of refusing
+    /// completed output. They permit new work past the byte limit while fewer
+    /// than 4 items per worker thread are queued, subject to a byte ceiling of
+    /// min(share, 256 MiB). The share is this budget divided by the number of
+    /// budgeted queues, floored at 1 MiB; fixed-limit queues instead use their
+    /// declared byte limit. An item ceiling of max(1024, 4 × worker threads)
+    /// bounds zero-heap payloads. Sources and multi-input merges retain bounded,
+    /// head-aware publication retries. This is not a hard RSS cap: work in
+    /// progress, per-thread working memory and a single oversized group sit outside it.
     #[arg(long = "max-memory", default_value = "768", value_parser = parse_memory)]
     pub max_memory: MemoryLimit,
 
@@ -2209,11 +2229,10 @@ impl QueueMemoryOptions {
 
     /// Renders the resolved memory configuration as a single log line.
     ///
-    /// The budget is reported as what it is — a **total** — alongside the
-    /// per-stage high-water marks actually in force, so the line cannot be read
-    /// as a promise that raising `--max-memory` raises what any one stage holds.
-    /// It does not: a budget above a stage's default mark leaves that mark
-    /// alone, and only a budget below it pulls it down (issue #765).
+    /// The budget is reported as what it is — a **ceiling** on the total bytes
+    /// queued between stages — so the line cannot be read as a promise that the
+    /// queues will hold that much. Each queue holds at most its own declared
+    /// limit, or an even share of the budget if that is smaller.
     ///
     /// # Arguments
     /// * `num_threads` - Number of threads used for the calculation.
@@ -2231,9 +2250,8 @@ impl QueueMemoryOptions {
             format!("{} total", ByteSize(total_memory))
         };
         format!(
-            "Queue memory budget: {budget}; per-stage high-water marks {} (reorder-buffered stages), {} (processed queue)",
-            ByteSize(stage_high_water_mark(total_memory, BACKPRESSURE_THRESHOLD_BYTES)),
-            ByteSize(stage_high_water_mark(total_memory, Q5_BACKPRESSURE_THRESHOLD_BYTES)),
+            "Queue memory budget: {budget} (a ceiling: each inter-stage queue keeps its own \
+             limit, or an even share of the budget if smaller)"
         )
     }
 
@@ -2435,10 +2453,10 @@ pub(crate) fn warn_unwired_pipeline_flags(scheduler_opts: &SchedulerOptions) {
              does not occur"
         );
     }
-    // `--queue-memory` needs no warning here: it is honored by the chain
-    // engine — the total bytes flow into `PipelineConfig::queue_memory_total`,
-    // which seeds the initial per-queue budget AND enables the runtime
-    // rebalancer that shifts budget between consistently-full / empty queues.
+    // `--max-memory` needs no warning here: it is honored by the chain engine —
+    // the total bytes flow into `PipelineConfig::queue_memory_total`, which caps
+    // the per-queue limits AND enables the runtime rebalancer that shifts limit
+    // between consistently-full / empty queues (preserving their sum).
 }
 
 // ==== ported from feat-runall for the chain builder (R2) ====
@@ -3768,40 +3786,24 @@ mod tests {
         fixed_total.log_memory_config(8, 1024 * 1024 * 1024); // fixed total branch
     }
 
-    /// The startup line must name the budget as a total *and* report the
-    /// per-stage marks in force, so it cannot be read as promising that a
-    /// larger `--max-memory` gives any one stage more room (issue #765).
-    #[test]
-    fn test_memory_config_summary_reports_the_per_stage_marks() {
-        let per_thread = QueueMemoryOptions::default();
-        let line = per_thread.memory_config_summary(8, 8 * 768 * 1024 * 1024);
-        assert!(line.contains("6.0 GiB total"), "{line}");
-        assert!(line.contains("768.0 MiB/thread × 8 threads"), "{line}");
-        assert!(line.contains("512.0 MiB (reorder-buffered stages)"), "{line}");
-        assert!(line.contains("256.0 MiB (processed queue)"), "{line}");
-    }
-
-    /// A budget larger than every per-stage mark must still report the marks at
-    /// their defaults — that is precisely the fact the old line hid.
-    #[test]
-    fn test_memory_config_summary_does_not_inflate_the_marks_for_a_huge_budget() {
-        let fixed_total =
-            QueueMemoryOptions { memory_per_thread: false, ..QueueMemoryOptions::default() };
-        let line = fixed_total.memory_config_summary(8, 32 * 1024 * 1024 * 1024);
-        assert!(line.contains("32.0 GiB total"), "{line}");
-        assert!(line.contains("512.0 MiB (reorder-buffered stages)"), "{line}");
-        assert!(line.contains("256.0 MiB (processed queue)"), "{line}");
-    }
-
-    /// A budget below the marks pulls them down, and the line says so.
-    #[test]
-    fn test_memory_config_summary_reports_tightened_marks_for_a_small_budget() {
-        let fixed_total =
-            QueueMemoryOptions { memory_per_thread: false, ..QueueMemoryOptions::default() };
-        let line = fixed_total.memory_config_summary(8, 64 * 1024 * 1024);
-        assert!(line.contains("64.0 MiB total"), "{line}");
-        assert!(line.contains("64.0 MiB (reorder-buffered stages)"), "{line}");
-        assert!(line.contains("64.0 MiB (processed queue)"), "{line}");
+    /// The startup line names the budget as a total and as a ceiling, so it
+    /// cannot be read as promising that the queues will hold that much, and it
+    /// no longer reports the legacy per-stage marks the chain engine does not
+    /// enforce.
+    #[rstest]
+    #[case::per_thread(true, 8 * 768 * 1024 * 1024, "6.0 GiB total (768.0 MiB/thread × 8 threads)")]
+    #[case::fixed_total(false, 32 * 1024 * 1024 * 1024, "32.0 GiB total")]
+    #[case::small_fixed_total(false, 64 * 1024 * 1024, "64.0 MiB total")]
+    fn test_memory_config_summary_reports_a_ceiling(
+        #[case] memory_per_thread: bool,
+        #[case] total: u64,
+        #[case] expected_budget: &str,
+    ) {
+        let opts = QueueMemoryOptions { memory_per_thread, ..QueueMemoryOptions::default() };
+        let line = opts.memory_config_summary(8, total);
+        assert!(line.contains(expected_budget), "{line}");
+        assert!(line.contains("a ceiling"), "{line}");
+        assert!(!line.contains("high-water"), "{line}");
     }
 
     #[test]

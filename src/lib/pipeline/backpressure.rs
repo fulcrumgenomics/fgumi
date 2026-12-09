@@ -1,5 +1,11 @@
 //! Per-stage backpressure thresholds and the queue-memory-budget/high-water
-//! mark relationship.
+//! mark relationship, from the removed legacy multi-thread engine.
+//!
+//! **Not enforced by the chain engine.** Nothing outside this module's tests
+//! reads these items; they are kept because they are public API. The chain
+//! engine bounds memory through each queue's byte limit, capped by
+//! `--max-memory` (see `QueueMemoryOptions` and
+//! `fgumi_pipeline_core::builder::apply_initial_queue_budget`).
 //!
 //! Relocated to the root crate's `pipeline` module in C5/R6a — the definitions
 //! are pure (a `u64` constant and a `fn(u64, u64) -> u64`) with no dependency on
@@ -19,9 +25,8 @@
 /// This is a *per-stage trigger*, not the user's capacity budget; see
 /// [`stage_high_water_mark`] for why the two are separate and why a larger
 /// `--max-memory` does not raise it (a smaller one tightens it). The constant is
-/// resolved against the budget by [`stage_high_water_mark`] and handed to the
-/// chain engine's reorder buffers (`crates/fgumi-pipeline-core`); the
-/// whole-pipeline capacity role is enforced separately on total in-flight bytes.
+/// resolved against the budget by [`stage_high_water_mark`]. The chain engine
+/// does not use it (see the module docs).
 pub const BACKPRESSURE_THRESHOLD_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 
 /// Default high-water mark for Q5, the processed queue (256 MiB).
@@ -48,9 +53,9 @@ pub const Q5_BACKPRESSURE_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 /// in total. A stage's high-water mark is a *trigger*: the depth at which that
 /// one stage stops pulling in work so the rest of the pipeline can catch up.
 /// Historically the mark was the only place the budget reached, which fused the
-/// two ideas into one number and made `--max-memory` above 512 MiB inert. The
-/// capacity half now lives where it belongs — on the pipeline's total in-flight
-/// bytes, gated at the Read step — and what is left here is only the trigger.
+/// two ideas into one number and made `--max-memory` above 512 MiB inert. In
+/// the chain engine the capacity half is a ceiling on the queues' byte limits,
+/// and this trigger is not used at all (see the module docs).
 ///
 /// A trigger should not scale with the total budget, for three reasons:
 ///
