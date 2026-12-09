@@ -1575,14 +1575,13 @@ impl RunAll {
     /// validator, as for a rejects file.
     fn validate_side_outputs(&self, stages: &[crate::pipeline::chains::Stage]) -> Result<()> {
         for side in self.side_outputs() {
-            let stage = side.boundary.stage();
             crate::pipeline::chains::validate::validate_side_output_stage(
                 side.flag,
                 side.boundary,
                 stages,
             )
             .map_err(|e| {
-                if stages.contains(&stage) {
+                if stages.iter().any(|s| side.boundary.is_output_of(*s)) {
                     return e;
                 }
                 let chain = stages
@@ -1590,7 +1589,7 @@ impl RunAll {
                     .map(|s| format!("{s:?}").to_lowercase())
                     .collect::<Vec<_>>()
                     .join(" → ");
-                let stage = format!("{stage:?}").to_lowercase();
+                let stage = side.boundary.stage_name();
                 anyhow::anyhow!(
                     "{e} (derived chain: {chain}; it includes {stage} only when it starts at or \
                      before {stage}, stops at or after it, and does not take the dedup branch)"
