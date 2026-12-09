@@ -60,7 +60,8 @@ reviews:
     Open with a one-line risk verdict covering, in order: (1) does this change
     output for any command (grouping, consensus, sort order, corrected UMIs,
     metrics) — and if so, what pins the new output; (2) does it add or modify
-    `unsafe`, and is CLAUDE.md's allowlist updated to match; (3) does it change
+    `unsafe`, and does each new site carry a targeted `#[allow(unsafe_code)]`
+    and a `// SAFETY:` comment whose invariant holds; (3) does it change
     a memory bound, queue capacity, or thread/backpressure policy. State "none"
     explicitly for each axis that does not apply. Do not restate the diff.
   # Never auto-block merges on a review verdict; findings are advisory.
@@ -209,8 +210,8 @@ reviews:
         before it is used to slice — an underflowing `offset + block_size - 4` on a
         corrupt or truncated block is a real, previously-shipped crash on
         corruption-controlled input. These modules contain no `unsafe`; treat newly
-        introduced `unsafe` here as out of policy and require it to be justified in
-        CLAUDE.md first.
+        introduced `unsafe` here as out of policy unless it carries a targeted
+        `#[allow(unsafe_code)]` and a `// SAFETY:` comment whose invariant holds.
     - path: "crates/fgumi-pipeline-core/src/**/*.rs"
       instructions: >-
         This is the extracted typed-step pipeline engine (the successor to the
@@ -232,11 +233,12 @@ reviews:
         only on productive `StepOutcome::Progress`/`Finished`; the fused
         single-thread path (`runtime/fused.rs`) is NOT monitored and carries its own
         stall budget instead. The ONLY approved `unsafe` in this crate is the typed-
-        handle dispatch cache in `erased.rs` (`TypedStep`/`TypedStep2`
-        `resolve_input`/`resolve_outputs`), whose soundness rests on the invariants
-        documented in CLAUDE.md — chiefly that every step instance is dropped before
-        the `ChainContexts` it cached from; flag any change that weakens those
-        invariants or adds `unsafe` elsewhere without a CLAUDE.md allowlist entry.
+        handle dispatch cache in `erased.rs` (`TypedStep`/`TypedStep2`/`TypedStepK`
+        `resolve_input(s)`/`resolve_outputs`), whose soundness rests on the
+        invariants documented on `TypedStep` — chiefly that every step instance is
+        dropped before the `ChainContexts` it cached from; flag any change that
+        weakens those invariants, or adds `unsafe` elsewhere without a targeted
+        `#[allow(unsafe_code)]` and a `// SAFETY:` comment whose invariant holds.
         Byte-level framing that parses length/offset fields out of the input stream
         must validate against the remaining buffer with checked arithmetic before
         slicing.
@@ -248,8 +250,8 @@ reviews:
         `RawQuerynameKey::cmp` in `keys.rs`). For every `unsafe` block require a
         `// SAFETY:` comment whose invariant actually holds (buffer written
         exactly once before read; pointers disjoint and properly aligned; read
-        names null-terminated by construction) AND a corresponding entry in the
-        unsafe allowlist in CLAUDE.md — flag new `unsafe` that lacks either.
+        names null-terminated by construction) AND a targeted
+        `#[allow(unsafe_code)]` on the item — flag new `unsafe` that lacks either.
         Note this crate is NOT covered by the Miri job (`miri.yml` runs only
         `-p fgumi-raw-bam sort`), so unsoundness here reaches main uncaught.
         Treat the sort-order comparators (coordinate, queryname,
@@ -352,8 +354,8 @@ reviews:
         upstream, do not review) patched by `vendor/container-executor.patch`, C glue
         in `csrc/fgumi_hts.c` that calls htslib internals, and the safe wrapper
         `src/lib.rs`, the one workspace crate that is `#![allow(unsafe_code)]`.
-        Check every `unsafe` block's `// SAFETY:` against the invariants in
-        CLAUDE.md's "Approved FFI crate: `fgumi-htslib`" section: a `SliceJob` is
+        Check every `unsafe` block's `// SAFETY:` against the "Safety invariants"
+        in the crate-level docs of `src/lib.rs`: a `SliceJob` is
         freed before the `Container` and `ReaderInner` it holds; each write-side
         container has exactly one owner (`EncodeJob` / `EncodedContainer`, freed
         with `cram_free_container` on drop); the executor's context (the raw-owned
@@ -551,9 +553,10 @@ reviews:
 
 # CodeRabbit reads `**/CLAUDE.md` as code guidelines by default; naming the
 # patterns explicitly also picks up CONTRIBUTING.md, which carries the commit
-# and branch conventions. NB: guideline ingestion is a double-edged tool — the
-# `rstest`/`proptest` line in CLAUDE.md is the origin of the test-restyling
-# noise that the repo-wide `**/*.rs` instruction above explicitly suppresses.
+# and branch conventions. NB: guideline ingestion is a double-edged tool — a
+# former `rstest`/`proptest` line in CLAUDE.md was the origin of the
+# test-restyling noise that the repo-wide `**/*.rs` instruction above
+# explicitly suppresses.
 knowledge_base:
   code_guidelines:
     enabled: true

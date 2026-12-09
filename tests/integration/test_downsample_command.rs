@@ -581,9 +581,8 @@ fn test_downsample_default_keeps_duplex_strands_together() {
 /// suffix) is preserved in full: exactly its own records survive, each still
 /// carrying its original MI. Deterministic complement to
 /// `keeps_duplex_strands_together`, which samples a mixed input at `f=0.5` where
-/// any single family's survival is not guaranteed. As per CLAUDE.md path
-/// instructions, which require coverage of simplex-record preservation by
-/// identity, not just its shape.
+/// any single family's survival is not guaranteed. Checks simplex-record
+/// preservation by identity, not just its shape.
 #[test]
 fn test_downsample_default_preserves_simplex_family() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");

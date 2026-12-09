@@ -5,6 +5,19 @@
 //! - NEON (aarch64): primary target for Apple Silicon / Graviton
 //! - AVX2 (`x86_64`): for Intel/AMD servers
 //! - Scalar fallback: for testing and unsupported architectures
+//!
+//! # Unsafe
+//!
+//! All of this crate's `unsafe` lives here. Each site discharges two
+//! obligations in its `// SAFETY:` comment: the CPU feature is available (NEON
+//! is mandatory on aarch64; every AVX2 call is behind
+//! `is_x86_feature_detected!("avx2")` with a scalar `else`), and the only memory
+//! accesses are unaligned vector loads covering exactly the 64 bytes of a
+//! `&[u8; 64]`, plus, in the full classifiers, one load of exactly the 16-byte
+//! encoding table (two copies of it for AVX2). Register-only helpers state only
+//! the feature obligation. Miri cannot execute the intrinsics, so correctness
+//! rests on the scalar-parity tests at the bottom of this file. A development
+//! machine runs only one of the two SIMD paths; CI runs the other.
 
 use crate::bitmask::FastqBitmask;
 
@@ -235,6 +248,10 @@ unsafe fn lex_block_neon(block: &[u8; 64]) -> FastqBitmask {
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
     unsafe fn neon_two_bits(v: uint8x16_t, lut: uint8x16_t) -> u32 {
+        // SAFETY: every intrinsic below is register-only (none dereferences a
+        // pointer), so the sole precondition is NEON availability, and NEON is
+        // architecturally mandatory on aarch64. This helper is called only from
+        // `lex_block_neon`, itself reachable only on aarch64.
         unsafe {
             let idx = vandq_u8(vshrq_n_u8::<1>(v), vdupq_n_u8(0x0F));
             let encoded = vqtbl1q_u8(lut, idx);
@@ -250,6 +267,13 @@ unsafe fn lex_block_neon(block: &[u8; 64]) -> FastqBitmask {
         }
     }
 
+    // SAFETY: NEON availability is the caller's obligation via `target_feature`
+    // (mandatory on aarch64, where `lex_block_full` calls this unconditionally).
+    // The memory accesses are `vld1q_u8` loads of 16 bytes each: one from
+    // `ENCODE_LUT.as_ptr()`, a `[u8; 16]`, so exactly the array; and four from
+    // `block.as_ptr().add(chunk_idx * 16)` for `chunk_idx` in `0..4`, the last
+    // starting at offset 48 and ending at 64, exactly the `&[u8; 64]`.
+    // `vld1q_u8` is an unaligned load, so no alignment beyond `u8` is required.
     unsafe {
         let newline_vec = vdupq_n_u8(b'\n');
         let case_mask = vdupq_n_u8(0xDF);
@@ -348,6 +372,10 @@ unsafe fn lex_block_avx2(block: &[u8; 64]) -> FastqBitmask {
     /// Extract 2-bit encoding from 32 bytes, returning a u64 (32 bases * 2 bits).
     #[inline]
     unsafe fn avx2_two_bits(v: __m256i, lut: __m256i, one_mask: __m256i) -> u64 {
+        // SAFETY: every intrinsic below is register-only (none dereferences a
+        // pointer), so the sole precondition is AVX2 availability. This helper is
+        // called only from `lex_block_avx2`, which `lex_block_full` enters only
+        // after `is_x86_feature_detected!("avx2")` succeeds, so AVX2 is present.
         unsafe {
             let idx = _mm256_and_si256(_mm256_srli_epi16(v, 1), _mm256_set1_epi8(0x0F));
             let encoded = _mm256_shuffle_epi8(lut, idx);
@@ -362,6 +390,13 @@ unsafe fn lex_block_avx2(block: &[u8; 64]) -> FastqBitmask {
         }
     }
 
+    // SAFETY: AVX2 availability is the caller's obligation via `target_feature`,
+    // enforced at the call site by `is_x86_feature_detected!("avx2")` with a
+    // scalar `else`. The memory accesses are 32-byte `_mm256_loadu_si256` loads:
+    // one from `[ENCODE_LUT, ENCODE_LUT]`, a `[[u8; 16]; 2]` of exactly 32 bytes
+    // whose temporary lives until the load returns; and two from offsets 0 and
+    // 32 of the `&[u8; 64]`, covering exactly the array. The `loadu` form is an
+    // unaligned load, so the `__m256i` alignment requirement does not apply.
     unsafe {
         let newline = _mm256_set1_epi8(byte_as_i8(b'\n'));
         let case_mask = _mm256_set1_epi8(byte_as_i8(0xDF));
@@ -491,7 +526,7 @@ mod tests {
 
     proptest! {
         // Miri cannot execute SIMD intrinsics, so `miri.yml` does not cover this
-        // crate (see CLAUDE.md). Agreement with the scalar reference over
+        // crate. Agreement with the scalar reference over
         // randomized blocks is what stands in for it: the fixed-input tests below
         // pin specific shapes, but only a sweep exercises arbitrary lane
         // combinations across all four NEON / two AVX2 loads at once.
