@@ -481,10 +481,9 @@ pub(crate) fn validate_side_output_stage(
     boundary: crate::pipeline::chains::SideBoundary,
     stages: &[Stage],
 ) -> Result<()> {
-    let stage = boundary.stage();
-    let stage_name = format!("{stage:?}").to_lowercase();
+    let stage_name = boundary.stage_name();
     let noun = boundary.output_noun();
-    match stages.iter().position(|s| *s == stage) {
+    match stages.iter().position(|s| boundary.is_output_of(*s)) {
         None => bail!(
             "{flag}: the derived chain has no {stage_name} stage, so no {noun} can be written"
         ),

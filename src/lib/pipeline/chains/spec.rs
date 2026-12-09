@@ -15,11 +15,19 @@ pub enum SideBoundary {
 }
 
 impl SideBoundary {
-    /// The stage whose output this boundary is.
+    /// Whether `stage` is the stage whose output this boundary is.
     #[must_use]
-    pub fn stage(self) -> Stage {
+    pub fn is_output_of(self, stage: Stage) -> bool {
         match self {
-            Self::Group => Stage::Group,
+            Self::Group => stage == Stage::Group,
+        }
+    }
+
+    /// The stage's name as `--start-from`/`--stop-after` spell it, for messages.
+    #[must_use]
+    pub fn stage_name(self) -> &'static str {
+        match self {
+            Self::Group => "group",
         }
     }
 
@@ -207,5 +215,25 @@ impl ChainSpec {
     #[must_use]
     pub fn is_sort_terminal(&self) -> bool {
         matches!(self.stages.as_slice(), [Stage::Sort])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SideBoundary;
+    use crate::pipeline::chains::Stage;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::group_from_group(SideBoundary::Group, Stage::Group, "group", true)]
+    #[case::group_not_from_simplex(SideBoundary::Group, Stage::Simplex, "group", false)]
+    fn side_boundary_names_its_stage(
+        #[case] boundary: SideBoundary,
+        #[case] stage: Stage,
+        #[case] expected_name: &str,
+        #[case] expected_is_output_of: bool,
+    ) {
+        assert_eq!(boundary.stage_name(), expected_name);
+        assert_eq!(boundary.is_output_of(stage), expected_is_output_of);
     }
 }
