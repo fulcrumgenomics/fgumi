@@ -612,6 +612,24 @@ where
     }
 }
 
+#[cfg(test)]
+impl<I, A, B, S, Init, F> Process2WithWorkerState<I, A, B, S, Init, F>
+where
+    I: Send + HeapSize + 'static,
+    A: Send + HeapSize + Ordered + 'static,
+    B: Send + HeapSize + Ordered + 'static,
+    S: Send + HeapSize + 'static,
+    Init: Fn() -> S + Send + Sync + 'static,
+    F: Fn(&mut S, I) -> io::Result<Process2Output<A, B>> + Send + Sync + 'static,
+{
+    /// Run the step's closure on one item, as `try_run` does, without a
+    /// pipeline: lets a unit test compare the step's outputs directly.
+    pub(crate) fn apply_one(&mut self, item: I) -> io::Result<Process2Output<A, B>> {
+        let state = self.state.get_or_insert_with(|| (self.init)());
+        (self.f)(state, item)
+    }
+}
+
 /// Convenience constructor for [`Process2WithWorkerState`].
 pub fn process2_with_worker_state<I, A, B, S, Init, F>(
     name: &'static str,

@@ -55,6 +55,7 @@ pub fn spec_with(
         read_streams: fgumi_bam_io::ReadStreams::Fixed(1),
         verify_crc: true,
         command_line: "fgumi sort <chain test>".to_string(),
+        side_outputs: Vec::new(),
     }
 }
 

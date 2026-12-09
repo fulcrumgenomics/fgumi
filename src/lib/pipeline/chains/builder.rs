@@ -2212,11 +2212,55 @@ impl<'a> ChainBuilder<'a> {
         self.pipeline.append_step(write.with_sticky(!stage_tee), compress_tail);
     }
 
+    /// Append a stage tee (`tee_step`, a two-output step) after `tail`: its
+    /// branch 1 goes to a side writer for `side`, its branch 0 is returned as
+    /// the new tail for the next stage.
+    ///
+    /// The side output's header is the one `add_sink` would write if the chain
+    /// stopped here: the aligner's runtime header with the transform pending
+    /// at this boundary when an aligner runs upstream, else the build-time
+    /// header. Both builder fields are cloned, never taken, so the main sink
+    /// still gets them.
+    ///
+    /// The side branch (the tee's branch 1 and the side writer) is outside
+    /// the queue budget, but the tee's branch 0 is an ordinary budgeted edge:
+    /// the main path gains one budgeted queue, so each main-path queue's share
+    /// of `queue_memory_total` is slightly smaller than without the tee.
+    fn wire_stage_tee<S: crate::pipeline::core::step::Step>(
+        &mut self,
+        tee_step: S,
+        tail: (StepIdx, BranchIdx),
+        side: &crate::pipeline::chains::SideOutput,
+    ) -> (StepIdx, BranchIdx) {
+        use fgumi_pipeline_io::sink::write_bgzf::SinkHeader;
+        let tee = self.pipeline.append_step(tee_step, tail);
+        let header = match &self.pending_header_handle {
+            Some(handle) => SinkHeader::Deferred {
+                handle: handle.clone(),
+                transform: self.pending_header_transform.clone(),
+            },
+            None => SinkHeader::Eager(Box::new(self.header.clone())),
+        };
+        let writer = SideWriter {
+            path: &side.path,
+            header,
+            compression_level: side.compression_level,
+            level_flag: side.level_flag,
+            description: format!("{} ({})", side.boundary.output_noun(), side.flag),
+            stage_tee: true,
+        };
+        self.wire_side_writer((tee.0, BranchIdx(1)), writer);
+        (tee.0, BranchIdx(0))
+    }
+
     /// The CRAM arm of [`Self::wire_side_writer`]. Like the primary CRAM
     /// sink, the file is created when `CramPack` first runs, not at build
     /// time, so it is not in `created_outputs`: a build failure leaves a
-    /// pre-existing file of that name alone, and a failed run leaves the
-    /// file without its EOF container, which readers refuse as truncated.
+    /// pre-existing file of that name alone. A run that fails before the side
+    /// branch drains leaves the file without its EOF container, which readers
+    /// refuse as truncated; `CramWrite` finishes the file when its input
+    /// drains, so a run that fails after that (downstream of the tee) can
+    /// leave a complete file.
     #[cfg(feature = "cram")]
     fn wire_cram_side_writer(&mut self, branch: (StepIdx, BranchIdx), writer: SideWriter<'_>) {
         use fgumi_pipeline_io::sink::write_cram::{
@@ -2959,8 +3003,10 @@ impl<'a> ChainBuilder<'a> {
         #[cfg(not(feature = "cram"))]
         ensure!(
             !self.spec.sink.is_cram(),
-            "CRAM output ({}) requires fgumi built with `--features cram`",
-            self.spec.sink.cram_name().unwrap_or(output_path).display()
+            "{}",
+            crate::pipeline::chains::validate::cram_requires_feature(
+                self.spec.sink.cram_name().unwrap_or(output_path)
+            )
         );
 
         // Standalone-sort terminal: the output compressor shares the merge
@@ -5489,6 +5535,17 @@ impl<'a> ChainBuilder<'a> {
         let tail = self.pipeline.append_step(process_step, tail);
         let tail = self.pipeline.append_step(mi_assign_step, tail);
 
+        // `--group::output`: tee the MI-assigned batches to the side writer.
+        // Only an intermediate group carries one (the validator rejects a
+        // side output on a terminal group, whose output is `--output`, and a
+        // second side output at this boundary).
+        let spec: &ChainSpec = self.spec;
+        let side_output = spec
+            .side_outputs
+            .iter()
+            .find(|side| side.boundary == crate::pipeline::chains::SideBoundary::Group);
+        let side_output_path = side_output.map(|side| side.path.clone());
+
         if position == StagePosition::Terminal {
             // Terminal: append SerializeGroups so the chain tail is DecompressedBlock,
             // ready for BgzfCompress → WriteBgzfFile.
@@ -5506,6 +5563,18 @@ impl<'a> ChainBuilder<'a> {
             // Intermediate: leave tail as BatchedProcessedPositionGroups so the
             // next stage (add_simplex / add_duplex / add_codec) can wire
             // TemplatesToMiGroups instead of GroupByMi.
+            let tail = match side_output {
+                Some(side) => {
+                    use crate::pipeline::steps::serialize_processed::build_tee_processed_groups_step;
+                    info!("Writing grouped reads to {} (--group::output)", side.path.display());
+                    let tee = build_tee_processed_groups_step(
+                        self.tuning.per_step_byte_limit,
+                        assign_tag_bytes,
+                    );
+                    self.wire_stage_tee(tee, tail, side)
+                }
+                None => tail,
+            };
             self.current_tail = Some(tail);
             self.chain_tail_kind = ChainTailKind::BatchedProcessedPositionGroups;
         }
@@ -5542,6 +5611,7 @@ impl<'a> ChainBuilder<'a> {
             grouping_metrics: group.grouping_metrics.clone(),
             metrics_prefix: group.metrics_prefix.clone(),
             assign_census: group.assign_census.clone(),
+            side_output: side_output_path,
             timer,
         }));
 
@@ -8304,6 +8374,7 @@ mod tests {
             read_streams: fgumi_bam_io::ReadStreams::Fixed(1),
             verify_crc: true,
             command_line: String::new(),
+            side_outputs: Vec::new(),
         }
     }
 
@@ -8416,6 +8487,150 @@ mod tests {
         for p in writers {
             assert!(p.sticky, "{p:?}");
         }
+    }
+
+    /// A `group → simplex` chain over a header-only template-coordinate BAM
+    /// in `dir`, with `side` as its `--group::output` and `rejects` as the
+    /// simplex rejects file.
+    fn group_simplex_spec(
+        dir: &std::path::Path,
+        side: Option<std::path::PathBuf>,
+        rejects: Option<std::path::PathBuf>,
+    ) -> ChainSpec {
+        use crate::commands::simplex::SimplexOptions;
+        use crate::pipeline::chains::{SideBoundary, SideOutput};
+        let mut spec = empty_spec(vec![Stage::Group, Stage::Simplex]);
+        spec.command_line = "fgumi runall <group tee test>".to_string();
+        spec.source = SourceSpec::Bam(template_coordinate_input(dir));
+        spec.sink = crate::pipeline::chains::SinkSpec::Bam(dir.join("out.bam"));
+        spec.stage_opts.group = Some(crate::commands::group::GroupOptions::default());
+        let mut simplex = SimplexOptions::default();
+        simplex.rejects_opts.rejects = rejects;
+        spec.stage_opts.simplex = Some(simplex);
+        spec.side_outputs = side
+            .into_iter()
+            .map(|path| SideOutput {
+                boundary: SideBoundary::Group,
+                path,
+                compression_level: 1,
+                flag: "--group::output",
+                level_flag: "--compression-level",
+            })
+            .collect();
+        spec
+    }
+
+    /// The step names of a built chain, in chain order.
+    fn step_names(built: &BuiltPipeline) -> Vec<&'static str> {
+        built.pipeline.step_profiles().iter().map(|p| p.name).collect()
+    }
+
+    /// With no side output the `group → simplex` chain is exactly what it was
+    /// before stage tees existed: no `TeeGroups`, and the same steps.
+    #[test]
+    fn group_tee_is_absent_without_a_side_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let built = crate::pipeline::chains::build_for(group_simplex_spec(tmp.path(), None, None))
+            .expect("chain builds");
+        assert_eq!(step_names(&built), GROUP_SIMPLEX_STEPS);
+    }
+
+    /// Wiring the tee clones the pending aligner header handle and transform;
+    /// both stay on the builder for the main sink (`add_sink`).
+    #[test]
+    fn group_tee_keeps_the_pending_header_for_the_main_sink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = group_simplex_spec(tmp.path(), Some(tmp.path().join("grouped.bam")), None);
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        chain.add_source().unwrap();
+        chain.pending_header_handle = Some(crate::pipeline::core::header::HeaderHandle::new());
+        chain.pending_header_transform = Some(Arc::new(Ok::<Header, std::io::Error>));
+        chain.add_stage(Stage::Group, StagePosition::Intermediate).unwrap();
+        assert!(chain.pending_header_handle.is_some(), "the handle is cloned, not taken");
+        assert!(chain.pending_header_transform.is_some(), "the transform is cloned, not taken");
+        assert_eq!(chain.deferred_outputs.len(), 1, "the side output is queued for creation");
+    }
+
+    /// The side output is created only once the whole chain has built: not by
+    /// `add_group`, and not at all if its creation fails, in which case the
+    /// build fails naming it and leaves neither `--output` nor the rejects
+    /// file behind.
+    #[rstest::rstest]
+    #[case::created(false)]
+    #[case::missing_directory(true)]
+    fn side_output_is_created_only_at_the_end_of_build(#[case] missing_directory: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let side = if missing_directory {
+            tmp.path().join("missing").join("grouped.bam")
+        } else {
+            tmp.path().join("grouped.bam")
+        };
+        let rejects = tmp.path().join("rejects.bam");
+        let spec = group_simplex_spec(tmp.path(), Some(side.clone()), Some(rejects.clone()));
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        chain.add_source().unwrap();
+        chain.add_stage(Stage::Group, StagePosition::Intermediate).unwrap();
+        assert!(!side.exists(), "add_group must not create the side output");
+        chain.add_stage(Stage::Simplex, StagePosition::Terminal).unwrap();
+        chain.add_sink().unwrap();
+        let result = chain.build();
+        if missing_directory {
+            let message = format!("{:#}", result.err().expect("the side output cannot be created"));
+            let expected = format!("creating grouped BAM (--group::output) {}", side.display());
+            assert!(message.starts_with(&expected), "{message}");
+            assert!(!tmp.path().join("out.bam").exists(), "--output is removed");
+            assert!(!rejects.exists(), "the rejects file is removed or never created");
+        } else {
+            drop(result.expect("chain builds"));
+            assert!(side.exists(), "build creates the side output");
+        }
+    }
+
+    /// The side branch's queues are outside the queue budget and its writer is
+    /// not sticky; the tee's main branch is budgeted, so the chain has exactly
+    /// one more budgeted queue than without the side output; and every other
+    /// step declares the same queues and stickiness as in the chain without it.
+    #[test]
+    fn group_tee_side_steps_are_fixed_and_non_sticky() {
+        use crate::pipeline::core::queues::QueueSpec;
+        let tmp = tempfile::tempdir().unwrap();
+        let without =
+            crate::pipeline::chains::build_for(group_simplex_spec(tmp.path(), None, None))
+                .expect("chain builds")
+                .pipeline
+                .step_profiles();
+        let side = tmp.path().join("grouped.bam");
+        let mut with =
+            crate::pipeline::chains::build_for(group_simplex_spec(tmp.path(), Some(side), None))
+                .expect("chain builds")
+                .pipeline
+                .step_profiles();
+        let budgeted = |profiles: &[crate::pipeline::core::step::StepProfile]| {
+            profiles.iter().flat_map(|p| &p.output_queues).filter(|q| q.is_budgeted()).count()
+        };
+        assert_eq!(budgeted(&with), budgeted(&without) + 1, "the tee adds one budgeted edge");
+        let tee = with.iter().position(|p| p.name == "TeeGroups").expect("the tee is wired");
+        let side_steps: Vec<_> = with.drain(tee..tee + 3).collect();
+        assert!(
+            matches!(
+                side_steps[0].output_queues.as_slice(),
+                [QueueSpec::ByteBounded { .. }, QueueSpec::FixedByteBounded { .. }]
+            ),
+            "{:?}",
+            side_steps[0]
+        );
+        assert_eq!(side_steps[1].name, "BgzfCompress");
+        assert!(
+            matches!(side_steps[1].output_queues.as_slice(), [QueueSpec::FixedByteBounded { .. }]),
+            "{:?}",
+            side_steps[1]
+        );
+        assert_eq!(side_steps[2].name, "WriteBgzfFile");
+        assert!(!side_steps[2].sticky, "the side writer must not take the sticky slot");
+        let shape = |profiles: &[crate::pipeline::core::step::StepProfile]| {
+            profiles.iter().map(|p| (p.name, p.sticky, p.output_queues.clone())).collect::<Vec<_>>()
+        };
+        assert_eq!(shape(&with), shape(&without));
     }
 
     /// `realign_reference` shares a FASTA an earlier stage already loaded (a
@@ -8929,6 +9144,22 @@ mod tests {
         fgumi_bam_io::create_raw_bam_writer(&path, &header, 1, 1).unwrap().finish().unwrap();
         path
     }
+
+    /// The steps of the `group → simplex` chain with no side output, captured
+    /// before stage tees existed.
+    const GROUP_SIMPLEX_STEPS: &[&str] = &[
+        "ReadBgzfBlocks",
+        "BgzfDecompress",
+        "FindBamBoundaries",
+        "DecodeRecords",
+        "GroupByPosition",
+        "GroupProcess",
+        "MiAssignGroups",
+        "TemplatesToMiGroups",
+        "SimplexConsensus",
+        "BgzfCompress",
+        "WriteBgzfFile",
+    ];
 
     /// A header-only, template-coordinate-sorted BAM with one reference in
     /// `dir` (what a consensus or group chain checks before it builds).

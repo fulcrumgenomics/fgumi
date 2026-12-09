@@ -734,6 +734,7 @@ where
         read_streams: fgumi_bam_io::ReadStreams::Fixed(1),
         verify_crc: true,
         command_line: String::new(),
+        side_outputs: Vec::new(),
     };
     std::thread::scope(|scope| -> Result<(T, fgumi_sort::SortStats)> {
         let generator = scope.spawn(move || {

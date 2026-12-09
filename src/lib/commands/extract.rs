@@ -776,6 +776,7 @@ impl Extract {
             // policy from `stage_opts.extract` (see `ChainSpec::verify_crc`).
             verify_crc: true,
             command_line: command_line.to_string(),
+            side_outputs: Vec::new(),
         })
     }
 

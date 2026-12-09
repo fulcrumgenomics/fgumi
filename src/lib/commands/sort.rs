@@ -1000,6 +1000,7 @@ impl Sort {
             // for standalone sort and `BgzfDecompress` otherwise.
             verify_crc: resolve_check_crc(self.check_crc, self.no_check_crc, &self.input),
             command_line: command_line.to_string(),
+            side_outputs: Vec::new(),
         }
     }
 }

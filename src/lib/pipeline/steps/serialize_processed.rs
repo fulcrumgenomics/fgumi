@@ -27,7 +27,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use log::info;
 
 use crate::pipeline::steps::group::position::BatchedProcessedPositionGroups;
-use crate::pipeline::steps::process::{ProcessWithWorkerState, process_with_worker_state};
+use crate::pipeline::steps::process::{
+    Process2Output, Process2WithWorkerState, ProcessWithWorkerState, process_with_worker_state,
+    process2_with_worker_state,
+};
 use crate::pipeline::steps::types::DecompressedBlock;
 use crate::realign::window_group::SegmentWindows;
 use crate::template::Template;
@@ -109,6 +112,53 @@ pub fn build_serialize_processed_groups_step(
             Ok(DecompressedBlock { batch_serial: item.batch_serial, bytes: output })
         },
     )
+}
+
+/// Construct the `TeeGroups` step: the `--group::output` tee at the group
+/// boundary of a fused chain.
+///
+/// Branch A (`BranchIdx(0)`) is the input batch, unchanged, for the next
+/// stage. Branch B is a [`DecompressedBlock`] with the batch's serial and the
+/// bytes `serialize_processed_groups` produces for it: exactly what the
+/// terminal `SerializeGroups` step writes for the same batch, so the side
+/// output equals `--stop-after group`'s output. Branch B's queue is declared
+/// outside the queue budget ([`Process2WithWorkerState::with_fixed_limit_b`]),
+/// as are the side writer's queues, so the side branch takes no share of the
+/// budget. Branch A is an ordinary budgeted queue, though: the tee adds one
+/// budgeted edge to the main path, so each main-path queue's share of
+/// `queue_memory_total` is slightly smaller than without it. The step does not
+/// touch the progress counter: "Processed N records" keeps counting the
+/// records the run processes, once.
+#[allow(clippy::type_complexity)]
+pub fn build_tee_processed_groups_step(
+    per_step_byte_limit: u64,
+    assign_tag_bytes: [u8; 2],
+) -> Process2WithWorkerState<
+    BatchedProcessedPositionGroups,
+    BatchedProcessedPositionGroups,
+    DecompressedBlock,
+    SerializeState,
+    impl Fn() -> SerializeState + Send + Sync + 'static,
+    impl Fn(
+        &mut SerializeState,
+        BatchedProcessedPositionGroups,
+    ) -> io::Result<Process2Output<BatchedProcessedPositionGroups, DecompressedBlock>>
+    + Send
+    + Sync
+    + 'static,
+> {
+    process2_with_worker_state(
+        "TeeGroups",
+        per_step_byte_limit,
+        per_step_byte_limit,
+        new_serialize_state,
+        move |state: &mut SerializeState, item: BatchedProcessedPositionGroups| {
+            let (bytes, _records) = serialize_processed_groups(state, assign_tag_bytes, &item)?;
+            let block = DecompressedBlock { batch_serial: item.batch_serial, bytes };
+            Ok(Process2Output::both(item, block))
+        },
+    )
+    .with_fixed_limit_b(true)
 }
 
 /// A fresh [`SerializeState`], as each worker copy of a serialize step
@@ -405,5 +455,56 @@ mod tests {
         assert_eq!(terminal_block.bytes, bytes);
         assert_eq!(terminal_block.batch_serial, 7);
         assert_eq!(progress.load(Ordering::Relaxed), expected_records);
+    }
+
+    /// The tee step's side branch carries exactly the terminal step's bytes and
+    /// serial; its main branch is the input batch, unchanged; and only the
+    /// terminal step advances the progress counter.
+    #[rstest]
+    #[case::plain(Shape::Plain, 2)]
+    #[case::with_windows(Shape::Windows, 1)]
+    #[case::zero_groups(Shape::Empty, 0)]
+    fn tee_step_matches_the_terminal_step(#[case] shape: Shape, #[case] expected_groups: usize) {
+        let progress = Arc::new(AtomicU64::new(0));
+        let mut terminal = build_serialize_processed_groups_step(
+            LIMIT,
+            *crate::sam::SamTag::MI,
+            Arc::clone(&progress),
+        );
+        let expected = terminal.apply_one(batch(shape, 7)).expect("terminal step");
+        let progress_after_terminal = progress.load(Ordering::Relaxed);
+
+        let mut tee = build_tee_processed_groups_step(LIMIT, *crate::sam::SamTag::MI);
+        let out = tee.apply_one(batch(shape, 7)).expect("tee step");
+        let main = out.a.expect("the main branch always carries the batch");
+        let side = out.b.expect("the side branch always carries the bytes");
+
+        assert_eq!(side.batch_serial, expected.batch_serial);
+        assert_eq!(side.bytes, expected.bytes);
+        assert_eq!(main.batch_serial, 7);
+        assert_eq!(main.groups.len(), expected_groups);
+        assert_eq!(
+            progress.load(Ordering::Relaxed),
+            progress_after_terminal,
+            "the tee step does not count records"
+        );
+    }
+
+    /// The tee step's side queue is outside the queue budget; its main queue
+    /// is budgeted, as the terminal step's is.
+    #[test]
+    fn tee_step_declares_a_fixed_side_queue() {
+        use crate::pipeline::core::queues::QueueSpec;
+        use crate::pipeline::core::step::Step;
+        let tee = build_tee_processed_groups_step(LIMIT, *crate::sam::SamTag::MI);
+        let profile = tee.profile();
+        assert_eq!(profile.name, "TeeGroups");
+        assert_eq!(
+            profile.output_queues,
+            vec![
+                QueueSpec::ByteBounded { limit_bytes: LIMIT },
+                QueueSpec::FixedByteBounded { limit_bytes: LIMIT },
+            ]
+        );
     }
 }
