@@ -728,10 +728,10 @@ pub struct ChainBuilder<'a> {
     /// onto merged reads or on unmapped-only reads) follow them.
     zipper_pg_renames: Arc<crate::commands::zipper::ProgramIdRenames>,
 
-    /// Rejects sinks added mid-build whose files are not created yet, each with
-    /// the stage that owns it. Opened by [`Self::open_deferred_outputs`] as the
-    /// last step of [`Self::build`], so a stage that fails to build creates no
-    /// rejects file.
+    /// Side-output sinks added mid-build whose files are not created yet, each
+    /// with the stage that owns it. Opened by [`Self::open_deferred_outputs`] as
+    /// the last step of [`Self::build`], so a stage that fails to build creates
+    /// no side output.
     deferred_outputs: Vec<(&'static str, crate::pipeline::steps::sink::write_bgzf::DeferredOpen)>,
 
     /// When an aligner `HeaderHandle` is pending, this accumulates the header
@@ -2110,7 +2110,7 @@ impl<'a> ChainBuilder<'a> {
     }
 
     /// Wire the rejects fan-out branch (branch 1) of a 2-output consensus step
-    /// to its writer ([`Self::wire_rejects_writer`]) with the **input** header,
+    /// to its writer ([`Self::wire_side_writer`]) with the **input** header,
     /// in input order — the PR #332 fan-out contract (rejects flow through the ordered
     /// serialize/compress stages, not a mutex side-channel).
     ///
@@ -2129,7 +2129,7 @@ impl<'a> ChainBuilder<'a> {
     ) -> Result<()> {
         let rejects_path = rejects_path
             .ok_or_else(|| anyhow!("rejects path unexpectedly None when track_rejects is set"))?;
-        self.wire_rejects_writer(
+        self.wire_side_writer(
             (consensus_pt.0, BranchIdx(1)),
             rejects_path,
             input_header.clone(),
@@ -2138,14 +2138,14 @@ impl<'a> ChainBuilder<'a> {
         Ok(())
     }
 
-    /// Wire a rejects branch to its writer: `BgzfCompress → WriteBgzfFile`
-    /// for a BAM name, created with the other rejects files before the run
-    /// (see [`Self::defer_output`]). With the `cram` feature, a `.cram` name
-    /// gets the CRAM writer chain instead (`CramPack → CramEncode →
+    /// Wire a side-output branch (e.g. rejects) to its writer: `BgzfCompress →
+    /// WriteBgzfFile` for a BAM name, created with the other side outputs before
+    /// the run (see [`Self::defer_output`]). With the `cram` feature, a `.cram`
+    /// name gets the CRAM writer chain instead (`CramPack → CramEncode →
     /// CramWrite`, as `add_cram_sink` wires the primary output), so a
-    /// `.cram` rejects file never holds BAM bytes. Either way the records
+    /// `.cram` side output never holds BAM bytes. Either way the records
     /// arrive in input order with `header`.
-    fn wire_rejects_writer(
+    fn wire_side_writer(
         &mut self,
         branch: (StepIdx, BranchIdx),
         path: &std::path::Path,
@@ -2157,7 +2157,7 @@ impl<'a> ChainBuilder<'a> {
 
         #[cfg(feature = "cram")]
         if fgumi_bam_io::is_cram_path(path) {
-            self.wire_cram_rejects_writer(branch, path, header);
+            self.wire_cram_side_writer(branch, path, header);
             return;
         }
         let (rejects_write, open) =
@@ -2174,13 +2174,13 @@ impl<'a> ChainBuilder<'a> {
         self.pipeline.append_step(rejects_write, compress_tail);
     }
 
-    /// The CRAM arm of [`Self::wire_rejects_writer`]. Like the primary CRAM
+    /// The CRAM arm of [`Self::wire_side_writer`]. Like the primary CRAM
     /// sink, the file is created when `CramPack` first runs, not at build
     /// time, so it is not in `created_outputs`: a build failure leaves a
     /// pre-existing file of that name alone, and a failed run leaves the
     /// file without its EOF container, which readers refuse as truncated.
     #[cfg(feature = "cram")]
-    fn wire_cram_rejects_writer(
+    fn wire_cram_side_writer(
         &mut self,
         branch: (StepIdx, BranchIdx),
         path: &std::path::Path,
@@ -2699,7 +2699,7 @@ impl<'a> ChainBuilder<'a> {
         Ok(())
     }
 
-    /// Queue a rejects sink's file creation for [`Self::open_deferred_outputs`].
+    /// Queue a side-output sink's file creation for [`Self::open_deferred_outputs`].
     /// `stage` names the stage in the error if the file cannot be created.
     fn defer_output(
         &mut self,
@@ -2709,7 +2709,7 @@ impl<'a> ChainBuilder<'a> {
         self.deferred_outputs.push((stage, open));
     }
 
-    /// Create every rejects file queued while stages were added, recording
+    /// Create every side output queued while stages were added, recording
     /// each in `created_outputs` so a later failure removes it along with the
     /// main output.
     ///
@@ -3582,7 +3582,7 @@ impl<'a> ChainBuilder<'a> {
             // Branch 1 = pre-framed rejects bytes. PR #332 contract: rejects carry
             // the INPUT header verbatim (raw-input records, input order). For
             // correct, `self.header` IS the input header.
-            self.wire_rejects_writer(
+            self.wire_side_writer(
                 (pt.0, BranchIdx(1)),
                 rejects_path,
                 self.header.clone(),
@@ -7379,7 +7379,7 @@ impl<'a> ChainBuilder<'a> {
                 .as_ref()
                 .ok_or_else(|| anyhow!("rejects path missing (build_for dispatch bug)"))?;
             // Branch 1 of process_tail is the rejects output.
-            self.wire_rejects_writer(
+            self.wire_side_writer(
                 (process_tail.0, BranchIdx(1)),
                 rejects_path,
                 self.header.clone(),
