@@ -94,51 +94,81 @@ pub fn build_serialize_processed_groups_step(
     >(
         "SerializeGroups",
         per_step_byte_limit,
-        || SerializeState { scratch: Vec::with_capacity(512), mi_buf: String::with_capacity(16) },
+        new_serialize_state,
         move |state: &mut SerializeState,
               item: BatchedProcessedPositionGroups|
               -> io::Result<DecompressedBlock> {
-            let BatchedProcessedPositionGroups { batch_serial, groups } = item;
-            // Size by record count, not template count: a paired-end template
-            // holds ~2 records, so `templates.len()` under-sized the buffer ~2×
-            // and forced reallocs. `input_record_count` is the per-group record
-            // tally; summed once here for both the capacity hint and the
-            // progress counter below.
-            let total_input_records: u64 =
-                groups.iter().fold(0u64, |acc, g| acc.saturating_add(g.input_record_count));
-            // The `saturating_mul`/`unwrap_or(usize::MAX)` is purely overflow-
-            // defensive and unreachable for realistic record counts (a count
-            // approaching `usize::MAX / 800` is impossible for any BAM). It is a
-            // theoretical guard only: if it ever did saturate to `usize::MAX`,
-            // the `with_capacity(usize::MAX)` would itself abort — so the guard
-            // protects against the multiply wrapping, not against a real
-            // allocation of that size.
-            let mut output = Vec::with_capacity(
-                usize::try_from(total_input_records.saturating_mul(800)).unwrap_or(usize::MAX),
-            );
-            for processed in &groups {
-                emit_templates_raw_with_mi(
-                    &processed.templates,
-                    0, // already mi_assign'd upstream — base offset is 0
-                    processed.windows.as_ref(),
-                    assign_tag_bytes,
-                    &mut state.scratch,
-                    &mut state.mi_buf,
-                    |bytes| {
-                        output.extend_from_slice(bytes);
-                        Ok(())
-                    },
-                )?;
-            }
+            let (output, total_input_records) =
+                serialize_processed_groups(state, assign_tag_bytes, &item)?;
 
             let prev = progress_counter.fetch_add(total_input_records, Ordering::Relaxed);
             if (prev + total_input_records) / 1_000_000 > prev / 1_000_000 {
                 info!("Processed {} records", prev + total_input_records);
             }
 
-            Ok(DecompressedBlock { batch_serial, bytes: output })
+            Ok(DecompressedBlock { batch_serial: item.batch_serial, bytes: output })
         },
     )
+}
+
+/// A fresh [`SerializeState`], as each worker copy of a serialize step
+/// builds on its first batch.
+pub(crate) fn new_serialize_state() -> SerializeState {
+    SerializeState { scratch: Vec::with_capacity(512), mi_buf: String::with_capacity(16) }
+}
+
+/// Serialize one batch exactly as `SerializeGroups` writes it. Returns the
+/// framed record bytes and the batch's input record count. Does not touch
+/// any progress counter.
+///
+/// The one serialize loop for grouped reads: the terminal step
+/// ([`build_serialize_processed_groups_step`]) and any stage tee of the same
+/// boundary call it, so the two cannot drift apart.
+///
+/// The output `Vec<u8>` is sized at `total_records * 800` (see
+/// [`build_serialize_processed_groups_step`]).
+///
+/// # Errors
+///
+/// Returns an error if a record is too large to frame.
+pub(crate) fn serialize_processed_groups(
+    state: &mut SerializeState,
+    assign_tag_bytes: [u8; 2],
+    item: &BatchedProcessedPositionGroups,
+) -> io::Result<(Vec<u8>, u64)> {
+    let groups = &item.groups;
+    // Size by record count, not template count: a paired-end template
+    // holds ~2 records, so `templates.len()` under-sized the buffer ~2×
+    // and forced reallocs. `input_record_count` is the per-group record
+    // tally; summed once here for both the capacity hint and the
+    // caller's progress counter.
+    let total_input_records: u64 =
+        groups.iter().fold(0u64, |acc, g| acc.saturating_add(g.input_record_count));
+    // The `saturating_mul`/`unwrap_or(usize::MAX)` is purely overflow-
+    // defensive and unreachable for realistic record counts (a count
+    // approaching `usize::MAX / 800` is impossible for any BAM). It is a
+    // theoretical guard only: if it ever did saturate to `usize::MAX`,
+    // the `with_capacity(usize::MAX)` would itself abort — so the guard
+    // protects against the multiply wrapping, not against a real
+    // allocation of that size.
+    let mut output = Vec::with_capacity(
+        usize::try_from(total_input_records.saturating_mul(800)).unwrap_or(usize::MAX),
+    );
+    for processed in groups {
+        emit_templates_raw_with_mi(
+            &processed.templates,
+            0, // already mi_assign'd upstream — base offset is 0
+            processed.windows.as_ref(),
+            assign_tag_bytes,
+            &mut state.scratch,
+            &mut state.mi_buf,
+            |bytes| {
+                output.extend_from_slice(bytes);
+                Ok(())
+            },
+        )?;
+    }
+    Ok((output, total_input_records))
 }
 
 /// Emit raw-byte primary reads for a batch of templates with MI tags injected.
@@ -203,4 +233,177 @@ pub(crate) fn emit_templates_raw_with_mi(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grouper::ProcessedPositionGroup;
+    use crate::realign::window_group::{ContigNames, compute_segment_windows};
+    use fgumi_raw_bam::SamBuilder;
+    use fgumi_raw_bam::flags::{FIRST_SEGMENT, LAST_SEGMENT, PAIRED, REVERSE};
+    use fgumi_umi::MoleculeId;
+    use noodles::sam::Header;
+    use noodles::sam::header::record::value::{Map, map::ReferenceSequence};
+    use rstest::rstest;
+    use std::num::NonZeroUsize;
+
+    const LIMIT: u64 = 1 << 20;
+
+    /// The batch shapes the serialize tests run over.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) enum Shape {
+        /// Two groups of MI-assigned paired templates, no realign windows.
+        Plain,
+        /// One group whose templates carry realign windows (`rw` is stamped).
+        Windows,
+        /// A batch holding no groups.
+        Empty,
+    }
+
+    fn header() -> Header {
+        Header::builder()
+            .add_reference_sequence(
+                "chr1",
+                Map::<ReferenceSequence>::new(NonZeroUsize::new(1_000_000).expect("non-zero")),
+            )
+            .build()
+    }
+
+    fn template(name: &str, mi: MoleculeId, pos: i32) -> Template {
+        let record = |seg: u16, pos: i32| {
+            let mut b = SamBuilder::new();
+            b.read_name(name.as_bytes())
+                .flags(PAIRED | seg)
+                .ref_id(0)
+                .pos(pos)
+                // (length << 4) | op, where op 0 is `M`.
+                .cigar_ops(&[4 << 4])
+                .sequence(b"ACGT")
+                .qualities(&[30; 4]);
+            b.build()
+        };
+        let mut t = Template::from_records(vec![
+            record(FIRST_SEGMENT, pos),
+            record(LAST_SEGMENT | REVERSE, pos + 100),
+        ])
+        .expect("template");
+        t.mi = mi;
+        t
+    }
+
+    fn group(prefix: &str, mis: &[MoleculeId], with_windows: bool) -> ProcessedPositionGroup {
+        let templates: Vec<Template> = mis
+            .iter()
+            .enumerate()
+            .map(|(i, &mi)| template(&format!("{prefix}{i}"), mi, 100 + i32::try_from(i).unwrap()))
+            .collect();
+        let windows = with_windows.then(|| {
+            compute_segment_windows(&templates, &Arc::new(ContigNames::from_header(&header())))
+                .expect("windows")
+        });
+        let input_record_count = templates.iter().map(|t| t.records.len() as u64).sum();
+        ProcessedPositionGroup {
+            templates,
+            family_sizes: ahash::AHashMap::new(),
+            filter_counts: fgumi_metrics::TemplateFilterCounts::default(),
+            input_record_count,
+            distinct_mi_count: 2,
+            windows,
+        }
+    }
+
+    /// A fresh batch of `shape` with serial `serial` (batches are not `Clone`,
+    /// so each caller builds its own copy).
+    pub(crate) fn batch(shape: Shape, serial: u64) -> BatchedProcessedPositionGroups {
+        let (s0, s1) = (MoleculeId::Single(0), MoleculeId::Single(1));
+        let groups = match shape {
+            Shape::Plain => {
+                vec![group("a", &[s0, s0, s1], false), group("b", &[s0, MoleculeId::None], false)]
+            }
+            Shape::Windows => vec![group("w", &[s0, s0, s1], true)],
+            Shape::Empty => Vec::new(),
+        };
+        BatchedProcessedPositionGroups::new(serial, groups)
+    }
+
+    /// One serialized record, decoded: its read name, its `MI` value (`None`
+    /// when absent) and whether it carries `rw`.
+    type Decoded = (String, Option<String>, bool);
+
+    /// Decode framed records (a 4-byte little-endian `block_size`, then the
+    /// record) with the raw-record accessors, independently of the serializer.
+    fn decode(mut bytes: &[u8]) -> Vec<Decoded> {
+        use fgumi_raw_bam::fields::read_name;
+        use fgumi_raw_bam::tags::find_string_tag_in_record;
+        let text = |v: &[u8]| String::from_utf8(v.to_vec()).expect("UTF-8");
+        let mut records = Vec::new();
+        while !bytes.is_empty() {
+            let (size, rest) = bytes.split_at(4);
+            let size = usize::try_from(u32::from_le_bytes(size.try_into().expect("4 bytes")))
+                .expect("fits usize");
+            let (record, rest) = rest.split_at(size);
+            records.push((
+                text(read_name(record)),
+                find_string_tag_in_record(record, crate::sam::SamTag::MI).map(text),
+                find_string_tag_in_record(record, crate::sam::SamTag::RW).is_some(),
+            ));
+            bytes = rest;
+        }
+        records
+    }
+
+    /// `serialize_processed_groups` writes both records of every template, in
+    /// batch order, with `MI` set from the template's molecule id (left off when
+    /// it is unassigned) and `rw` only on a group with realign windows. The
+    /// expected records are listed per template (`name`, `MI`, `rw`): each
+    /// stands for its R1 and R2. The terminal step writes the same bytes and
+    /// counts the batch's records once.
+    #[rstest]
+    #[case::plain(
+        Shape::Plain,
+        &[
+            ("a0", Some("0"), false),
+            ("a1", Some("0"), false),
+            ("a2", Some("1"), false),
+            ("b0", Some("0"), false),
+            ("b1", None, false),
+        ],
+    )]
+    #[case::with_windows(
+        Shape::Windows,
+        &[("w0", Some("0"), true), ("w1", Some("0"), true), ("w2", Some("1"), true)],
+    )]
+    #[case::zero_groups(Shape::Empty, &[])]
+    fn serialize_processed_groups_writes_the_grouped_records(
+        #[case] shape: Shape,
+        #[case] templates: &[(&str, Option<&str>, bool)],
+    ) {
+        let expected: Vec<Decoded> = templates
+            .iter()
+            .flat_map(|&(name, mi, rw)| {
+                let record = (name.to_string(), mi.map(str::to_string), rw);
+                [record.clone(), record]
+            })
+            .collect();
+        let expected_records = u64::try_from(expected.len()).expect("fits u64");
+
+        let mut state = new_serialize_state();
+        let (bytes, records) =
+            serialize_processed_groups(&mut state, *crate::sam::SamTag::MI, &batch(shape, 7))
+                .expect("serialize");
+        assert_eq!(decode(&bytes), expected);
+        assert_eq!(records, expected_records);
+
+        let progress = Arc::new(AtomicU64::new(0));
+        let mut terminal = build_serialize_processed_groups_step(
+            LIMIT,
+            *crate::sam::SamTag::MI,
+            Arc::clone(&progress),
+        );
+        let terminal_block = terminal.apply_one(batch(shape, 7)).expect("terminal step");
+        assert_eq!(terminal_block.bytes, bytes);
+        assert_eq!(terminal_block.batch_serial, 7);
+        assert_eq!(progress.load(Ordering::Relaxed), expected_records);
+    }
 }
