@@ -1144,6 +1144,181 @@ mod with_cram {
         assert!(stderr.contains("BGZF (BAM) output only"), "{stderr}");
     }
 
+    /// A `.cram` `--consensus::output` ignores a BGZF compression level and
+    /// warns, naming the flag the level came from: `--consensus::compression-level`
+    /// when given, else the run's `--compression-level` it inherits.
+    #[rstest::rstest]
+    #[case::consensus_level(
+        &["--consensus::compression-level", "5"],
+        "--consensus::compression-level applies"
+    )]
+    #[case::inherited_run_level(&["--compression-level", "5"], "--compression-level applies")]
+    fn runall_cram_consensus_output_warns_about_a_compression_level(
+        #[case] level_args: &[&str],
+        #[case] warning: &str,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (sorted, _fa) = group_ready_bam(dir.path());
+        let side = dir.path().join("side.cram");
+        let result = fgumi_command()
+            .args(["runall", "--start-from", "sort", "--stop-after", "filter"])
+            .args(["-i", utf8_path(&sorted)])
+            .args(["-o", utf8_path(&dir.path().join("main.bam"))])
+            .args(["--group::strategy", "adjacency"])
+            .args(["--consensus", "simplex", "--simplex::min-reads", "1"])
+            .args(["--filter::min-reads", "1"])
+            .args(["--consensus::output", utf8_path(&side)])
+            .args(level_args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{stderr}");
+        assert!(stderr.contains(warning), "expected `{warning}` in stderr: {stderr}");
+        if warning.starts_with("--compression-level") {
+            assert!(
+                !stderr.contains("--consensus::compression-level applies"),
+                "an inherited level must name --compression-level: {stderr}"
+            );
+        }
+        assert!(stderr.contains("BGZF (BAM) output only"), "{stderr}");
+    }
+
+    /// A consensus BAM written as CRAM without any reference gives no
+    /// reference-free warning: consensus reads are unmapped (and the consensus
+    /// header has no `@SQ`). The consensus stage's `.cram` rejects (mapped
+    /// input reads) do warn, the positive control. Covers the
+    /// `--consensus::output` side file, the same file as `--stop-after
+    /// consensus` `--output`, and standalone `fgumi simplex`.
+    #[rstest::rstest]
+    #[case::side_output("side")]
+    #[case::stop_after_consensus("terminal")]
+    #[case::standalone_simplex("standalone")]
+    fn consensus_cram_gives_no_reference_free_warning(#[case] how: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let (sorted, _fa) = group_ready_bam(dir.path());
+        let consensus = dir.path().join("consensus.cram");
+        let rejects = dir.path().join("rejects.cram");
+        let runall = |stop_after: &str| {
+            let mut command = fgumi_command();
+            command
+                .args(["runall", "--start-from", "sort", "--stop-after", stop_after])
+                .args(["-i", utf8_path(&sorted)])
+                .args(["--group::strategy", "adjacency"])
+                .args(["--consensus", "simplex", "--simplex::min-reads", "1"])
+                .args(["--rejects", utf8_path(&rejects)]);
+            command
+        };
+        let result = match how {
+            "side" => runall("filter")
+                .args(["--filter::min-reads", "1"])
+                .args(["-o", utf8_path(&dir.path().join("main.bam"))])
+                .args(["--consensus::output", utf8_path(&consensus)])
+                .output()
+                .unwrap(),
+            "terminal" => runall("consensus").args(["-o", utf8_path(&consensus)]).output().unwrap(),
+            _ => {
+                let grouped = dir.path().join("grouped.bam");
+                let group = fgumi_command()
+                    .args(["runall", "--start-from", "sort", "--stop-after", "group"])
+                    .args(["-i", utf8_path(&sorted), "-o", utf8_path(&grouped)])
+                    .args(["--group::strategy", "adjacency"])
+                    .output()
+                    .unwrap();
+                assert!(group.status.success(), "{}", String::from_utf8_lossy(&group.stderr));
+                fgumi_command()
+                    .args(["simplex", "-i", utf8_path(&grouped), "--min-reads", "1"])
+                    .args(["-o", utf8_path(&consensus), "--rejects", utf8_path(&rejects)])
+                    .output()
+                    .unwrap()
+            }
+        };
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{stderr}");
+        assert_eq!(&std::fs::read(&consensus).unwrap()[..4], b"CRAM");
+        let warns_about = |path: &Path| {
+            stderr.lines().any(|line| {
+                line.contains("reference-free CRAM") && line.contains(&*path.to_string_lossy())
+            })
+        };
+        assert!(warns_about(&rejects), "the mapped rejects must warn: {stderr}");
+        assert!(!warns_about(&consensus), "the unmapped consensus must not warn: {stderr}");
+    }
+
+    /// `runall --consensus::output` named `.cram` writes CRAM, with the
+    /// records and header `--stop-after consensus` writes to CRAM for the same
+    /// chain, and leaves `--output` as it is without the side output: on a
+    /// sort chain and on an align chain (whose consensus header must not be
+    /// the aligner's).
+    #[rstest::rstest]
+    #[case::sort_start(false)]
+    #[case::align_chain(true)]
+    fn runall_consensus_output_writes_cram(#[case] align: bool) {
+        use crate::helpers::read_bam_output;
+        use crate::test_runall_command::{write_duplex_umi_fastq, write_unique_reference};
+        use crate::test_runall_group_output::{STAND_IN_ALIGNER, assert_headers_match};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (start, input_args, fa): (&str, Vec<String>, std::path::PathBuf) = if align {
+            let (fa, sequence) = write_unique_reference(dir.path(), 4000);
+            let molecules = [(500usize, "AAAA", "CCCC"), (2000usize, "GGGG", "TTTT")];
+            let (r1, r2) = write_duplex_umi_fastq(dir.path(), &sequence, &molecules);
+            let args = [
+                "--extract::inputs",
+                utf8_path(&r1),
+                utf8_path(&r2),
+                "--extract::read-structures",
+                "4M+T",
+                "4M+T",
+                "--extract::sample",
+                "s1",
+                "--extract::library",
+                "lib1",
+                "--aligner::command",
+                STAND_IN_ALIGNER,
+            ];
+            ("extract", args.iter().map(ToString::to_string).collect(), fa)
+        } else {
+            let (sorted, fa) = group_ready_bam(dir.path());
+            ("sort", vec!["-i".to_string(), utf8_path(&sorted).to_string()], fa)
+        };
+        let side = dir.path().join("side.cram");
+        let expected = dir.path().join("expected.cram");
+        let main = dir.path().join("main.bam");
+        let plain = dir.path().join("plain.bam");
+        // `--ref` is refused unless something consumes it: a CRAM output, or
+        // the aligner.
+        let run = |stop_after: &str, output: &Path, extra: &[&str]| {
+            let wants_ref = align || extra.contains(&"--consensus::output") || output == expected;
+            let ref_args = if wants_ref { vec!["--ref", utf8_path(&fa)] } else { Vec::new() };
+            let result = fgumi_command()
+                .args(["runall", "--start-from", start, "--stop-after", stop_after])
+                .args(&input_args)
+                .args(ref_args)
+                .args(["-o", utf8_path(output)])
+                .args(["--group::strategy", "adjacency"])
+                .args(["--consensus", "simplex", "--simplex::min-reads", "1"])
+                .args(extra)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        };
+        let filter = ["--filter::min-reads", "1"];
+        run("filter", &main, &[&filter[..], &["--consensus::output", utf8_path(&side)]].concat());
+        run("filter", &plain, &filter);
+        run("consensus", &expected, &[]);
+
+        assert_eq!(&std::fs::read(&side).unwrap()[..4], b"CRAM");
+        let expected_records = cram_records(&expected, &fa);
+        assert!(!expected_records.is_empty(), "the consensus CRAM has records");
+        assert_eq!(cram_records(&side, &fa), expected_records);
+        assert_headers_match(&cram_header(&side, &fa), &cram_header(&expected, &fa));
+
+        let (main_header, main_records) = read_bam_output(&main);
+        let (plain_header, plain_records) = read_bam_output(&plain);
+        assert_eq!(main_records, plain_records, "--consensus::output must not change --output");
+        assert_headers_match(&main_header, &plain_header);
+    }
+
     /// `runall --group::output` named `.cram` writes CRAM, with the records
     /// and header `--stop-after group` writes to CRAM for the same chain, and
     /// leaves `--output` as it is without the side output: on a sort chain
