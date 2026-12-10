@@ -1228,9 +1228,35 @@ impl AlignerPreset {
         if self.meth_flags(methylation).is_some() {
             self.require_meth_index_files(reference, methylation)
         } else {
-            Self::require_index_files(reference, self.index_extensions(), || {
+            Self::require_index_files(&self.index_files(reference, methylation), || {
                 format!("run `{} index {}`", self.index_binary_hint(), reference.display())
             })
+        }
+    }
+
+    /// The index files this preset reads beside `reference` to align for
+    /// `methylation`, which [`Self::validate_with_methylation`] requires: the
+    /// `bwa-mem3 index --meth` files when it aligns conversion-aware
+    /// ([`Self::meth_flags`]), that is the original reference's
+    /// ([`Self::meth_original_index_extensions`]) and the converted `<ref>.meth`
+    /// seed index; otherwise the plain index ([`Self::index_extensions`]). Empty
+    /// for `star`, whose index is a directory of its own.
+    #[must_use]
+    pub(crate) fn index_files(
+        self,
+        reference: &Path,
+        methylation: MethylationMode,
+    ) -> Vec<PathBuf> {
+        let beside = |prefix: &Path, extensions: &[&str]| -> Vec<PathBuf> {
+            extensions.iter().map(|ext| append_extension(prefix, ext)).collect()
+        };
+        if self.meth_flags(methylation).is_some() {
+            let seed_prefix = append_extension(reference, BWA_MEM3_METH_INDEX_SUFFIX);
+            let mut files = beside(reference, self.meth_original_index_extensions());
+            files.extend(beside(&seed_prefix, self.index_extensions()));
+            files
+        } else {
+            beside(reference, self.index_extensions())
         }
     }
 
@@ -1318,16 +1344,10 @@ impl AlignerPreset {
         Ok(())
     }
 
-    /// Require `<prefix><ext>` to be a regular file for every `ext` in
-    /// `extensions`, naming the first missing file and appending `fix()` (a
-    /// fix-it hint) to the error.
-    fn require_index_files<F: Fn() -> String>(
-        prefix: &Path,
-        extensions: &[&str],
-        fix: F,
-    ) -> Result<()> {
-        for ext in extensions {
-            let index_path = append_extension(prefix, ext);
+    /// Require each of `files` to be a regular file, naming the first missing
+    /// file and appending `fix()` (a fix-it hint) to the error.
+    fn require_index_files<F: Fn() -> String>(files: &[PathBuf], fix: F) -> Result<()> {
+        for index_path in files {
             if !index_path.is_file() {
                 bail!("required index file not found: {} ({})", index_path.display(), fix());
             }
@@ -1462,18 +1482,17 @@ impl AlignerPreset {
     }
 
     /// Require the `bwa-mem3 index --meth` files this preset reads under
-    /// `methylation` (EM-seq or TAPS): the original reference's files
-    /// ([`Self::meth_original_index_extensions`]) and the converted
-    /// `<ref>.meth` seed index.
+    /// `methylation` (EM-seq or TAPS), as [`Self::index_files`] lists them: the
+    /// original reference's files ([`Self::meth_original_index_extensions`])
+    /// and the converted `<ref>.meth` seed index.
     fn require_meth_index_files(
         self,
         reference: &Path,
         methylation: MethylationMode,
     ) -> Result<()> {
-        let fix = || self.meth_index_hint(reference, methylation);
-        Self::require_index_files(reference, self.meth_original_index_extensions(), fix)?;
-        let seed_prefix = append_extension(reference, BWA_MEM3_METH_INDEX_SUFFIX);
-        Self::require_index_files(&seed_prefix, self.index_extensions(), fix)
+        Self::require_index_files(&self.index_files(reference, methylation), || {
+            self.meth_index_hint(reference, methylation)
+        })
     }
 }
 
@@ -2040,6 +2059,21 @@ const MAX_SUB_BATCH_TEMPLATES: usize = 1 << 16;
 const MAX_PRESET_CHUNK_SIZE: u64 = 2_147_483_647;
 
 impl AlignerOptions {
+    /// The index files this aligner reads to align against `reference`: its
+    /// preset's files beside the FASTA ([`AlignerPreset::index_files`], under
+    /// `methylation_mode`, as [`Self::resolve`] checks them), or every file in
+    /// the STAR genome directory (`--aligner::index`). None in command mode,
+    /// whose command names its own index.
+    pub(crate) fn index_files(&self, reference: &Path) -> Vec<PathBuf> {
+        match self.preset {
+            Some(AlignerPreset::Star) => {
+                self.index.as_deref().map(star::index_files).unwrap_or_default()
+            }
+            Some(preset) => preset.index_files(reference, self.methylation_mode),
+            None => Vec::new(),
+        }
+    }
+
     /// Reject the flags that only one kind of backend reads, before the
     /// preset/command dispatch in [`Self::resolve`], so each is rejected
     /// uniformly regardless of mode and of whether this binary was built with

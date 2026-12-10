@@ -138,7 +138,7 @@ fn find_sibling_file(fasta_path: &Path, replace_ext: &str, append_ext: &str) -> 
 /// Tries multiple naming conventions:
 /// 1. Replace extension with `.fa.fai` (e.g., `ref.fasta` → `ref.fa.fai`)
 /// 2. Append `.fai` to full path (e.g., `ref.fa` → `ref.fa.fai`, `ref.fasta` → `ref.fasta.fai`)
-fn find_fai_path(fasta_path: &Path) -> Option<PathBuf> {
+pub(crate) fn find_fai_path(fasta_path: &Path) -> Option<PathBuf> {
     find_sibling_file(fasta_path, "fa.fai", "fai")
 }
 

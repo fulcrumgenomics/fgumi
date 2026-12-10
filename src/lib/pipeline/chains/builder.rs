@@ -3038,23 +3038,26 @@ impl<'a> ChainBuilder<'a> {
     /// Create (truncate) the BAM file of every output writer wired so far
     /// (`wire_output_writer`), in wiring order, writing each eager header (and
     /// starting each inline `.bai` after it), and record each in
-    /// `created_outputs` as soon as it is created, so a later build failure
-    /// (its own header write included) removes it.
+    /// `created_outputs` as soon as it exists, before its header is written,
+    /// so a later build failure, or an open that fails after creating the file
+    /// (a header write, or an inline index whose sidecar turns out to be the
+    /// file), removes it.
     ///
     /// # Errors
     ///
     /// A termination request pending before a file is created (that file and
     /// every later one stay untouched), or the first file that cannot be
-    /// created or whose header cannot be written, prefixed with the
-    /// constructor that used to open it (`WriteBgzfFile::new`, or
-    /// `WriteBgzfFile::new_with_handle` for a runtime header).
+    /// created, whose header cannot be written, or whose inline index is
+    /// refused at the open, prefixed with the constructor that used to open it
+    /// (`WriteBgzfFile::new`, or `WriteBgzfFile::new_with_handle` for a
+    /// runtime header).
     fn open_wired_outputs(&mut self) -> Result<()> {
         for UnopenedOutput { open, constructor } in std::mem::take(&mut self.unopened_outputs) {
             // Each open creates (truncates) its file: stop at a termination
             // request that arrived during an earlier one.
             crate::termination::check()?;
             // Record the file as soon as it exists, before its header is
-            // written, so a failed header write still removes it.
+            // written, so a failed open still removes it.
             let created = &mut self.created_outputs;
             open.open_then(|p| created.record(p)).map_err(|e| anyhow!("{constructor}: {e}"))?;
         }
@@ -3187,6 +3190,11 @@ impl<'a> ChainBuilder<'a> {
         // the sort's I/O thread, as it does `WriteBgzfFile`.
         #[cfg(feature = "cram")]
         if dest.cram_name.is_some() {
+            // The `.crai` is refused, as the `.bai` is below, when it names a
+            // file the chain reads: the CRAM writer writes it over that file.
+            if let Some((kind, sidecar)) = &dest.index {
+                self.reject_index_naming_an_input(*kind, sidecar)?;
+            }
             return Ok(self.add_cram_sink(tail, feed, placement, dest));
         }
         // Name the user's destination, not the staged temp the sort writes.
@@ -3268,10 +3276,12 @@ impl<'a> ChainBuilder<'a> {
         // (`with_bai_index_from_header`, counting the eager header's
         // references) and attached when `add_sink` opens it, its offsets
         // starting after the header written then.
-        let write_step = if let Some((_, bai_path)) = index {
+        let write_step = if let Some((kind, bai_path)) = index {
             // The derived `.bai` sidecar's collision with the BAM or a rejects
             // branch is rejected up front by `validate_cross_stage_constraints`
-            // (before any sink opens and truncates a file), not here.
+            // (before any sink opens and truncates a file), not here. Its
+            // collision with an input is refused here, before the request.
+            self.reject_index_naming_an_input(kind, &bai_path)?;
             write_step
                 .with_bai_index_from_header(bai_path)
                 .map_err(|e| anyhow!("WriteBgzfFile::with_bai_index_from_header: {e}"))?
@@ -3290,6 +3300,109 @@ impl<'a> ChainBuilder<'a> {
             write_step
         };
         Ok(self.pipeline.append_step(write_step, tail))
+    }
+
+    /// Refuse an index `sidecar` of `kind` that is one of the files the chain
+    /// reads (by device and inode, so a hard link or symlink is caught): an
+    /// indexed BAM sink removes an old sidecar when it opens, and the CRAM
+    /// writer writes its `.crai` over the path, neither of which may touch a
+    /// file the chain reads. A direct chain caller has no command-layer check.
+    fn reject_index_naming_an_input(
+        &self,
+        kind: crate::pipeline::chains::sink_spec::IndexKind,
+        sidecar: &std::path::Path,
+    ) -> Result<()> {
+        use crate::pipeline::chains::sink_spec::IndexKind;
+        let label = match kind {
+            IndexKind::Bai => "the .bai index",
+            IndexKind::Crai => "the .crai index",
+        };
+        let read_paths = Self::read_paths(self.spec);
+        let inputs: Vec<(&std::path::Path, &str)> =
+            read_paths.iter().map(|(path, label)| (path.as_path(), *label)).collect();
+        crate::commands::common::reject_writes_aliasing_inputs(&inputs, &[(sidecar, label)])
+    }
+
+    /// Every file the chain reads, labelled for an error: the source's
+    /// inputs, and each file a stage option names for reading (the correct
+    /// stage's UMI lists, the references, including the consensus callers'
+    /// methylation references, and the metrics intervals), then the files read
+    /// beside the references, as the readers find them: each reference's FASTA
+    /// index (`find_fai_path`), the sequence dictionary of each reference that
+    /// needs one (the zipper's and the aligners', `find_dict_path`), and the
+    /// aligners' index files (`AlignerOptions::index_files`).
+    fn read_paths(spec: &ChainSpec) -> Vec<(std::path::PathBuf, &'static str)> {
+        let opts = &spec.stage_opts;
+        let mut paths: Vec<(std::path::PathBuf, &'static str)> = spec
+            .source
+            .input_paths()
+            .into_iter()
+            .map(|path| (path.to_path_buf(), "the chain input"))
+            .collect();
+        if let Some(correct) = opts.correct.as_ref() {
+            paths.extend(correct.umi_files.iter().map(|path| (path.clone(), "the UMI list")));
+        }
+        #[cfg_attr(not(feature = "consensus"), allow(unused_mut))]
+        let mut references = vec![
+            opts.aligner.as_ref().map(|o| o.reference.as_path()),
+            opts.realign.as_ref().map(|o| o.align.reference.as_path()),
+            opts.filter.as_ref().and_then(|o| o.reference.as_deref()),
+            opts.clip.as_ref().map(|o| o.reference.as_path()),
+        ];
+        #[cfg(feature = "consensus")]
+        references.extend([
+            opts.simplex.as_ref().and_then(|o| o.reference.as_deref()),
+            opts.duplex.as_ref().and_then(|o| o.reference.as_deref()),
+        ]);
+        paths.extend(references.iter().flatten().map(|path| (path.to_path_buf(), "the reference")));
+        #[cfg(feature = "consensus")]
+        {
+            let intervals = [
+                opts.simplex.as_ref().and_then(|o| o.intervals.as_deref()),
+                opts.duplex.as_ref().and_then(|o| o.intervals.as_deref()),
+                opts.codec.as_ref().and_then(|o| o.intervals.as_deref()),
+                opts.simplex_metrics.as_ref().and_then(|o| o.intervals.as_deref()),
+                opts.duplex_metrics.as_ref().and_then(|o| o.intervals.as_deref()),
+            ];
+            paths.extend(
+                intervals
+                    .into_iter()
+                    .flatten()
+                    .map(|path| (path.to_path_buf(), "the intervals file")),
+            );
+        }
+        let zipper_reference = match &spec.source {
+            SourceSpec::PairedBams { reference, .. } => Some(reference.as_path()),
+            _ => None,
+        };
+        paths.extend(
+            std::iter::once(zipper_reference)
+                .chain(references)
+                .flatten()
+                .filter_map(crate::reference::find_fai_path)
+                .map(|fai| (fai, "the reference index")),
+        );
+        let dict_references = [
+            zipper_reference,
+            opts.aligner.as_ref().map(|o| o.reference.as_path()),
+            opts.realign.as_ref().map(|o| o.align.reference.as_path()),
+        ];
+        paths.extend(
+            dict_references
+                .into_iter()
+                .flatten()
+                .filter_map(crate::reference::find_dict_path)
+                .map(|dict| (dict, "the sequence dictionary")),
+        );
+        let aligners = [opts.aligner.as_ref(), opts.realign.as_ref().map(|o| &o.align)];
+        paths.extend(
+            aligners
+                .into_iter()
+                .flatten()
+                .flat_map(|o| o.aligner.index_files(&o.reference))
+                .map(|file| (file, "the aligner index")),
+        );
+        paths
     }
 
     /// Route the FASTQ byte tail to a single (interleaved) raw writer.
@@ -11727,6 +11840,447 @@ mod tests {
         } else {
             assert!(!bai.exists(), "no index was requested");
         }
+    }
+
+    /// A derived index (a `.bai`, or with feature `cram` a `.crai`) that is
+    /// the chain's input (named so, or a hard link to it) is refused before
+    /// the index is requested or the writer built, so the build never removes
+    /// the input as a stale sidecar or writes an index over it.
+    #[rstest::rstest]
+    #[case::named_as_the_sidecar("out.bam.bai", false, "out.bam", "the .bai index")]
+    #[case::hard_linked_as_the_sidecar("in.bam", true, "out.bam", "the .bai index")]
+    #[cfg_attr(
+        feature = "cram",
+        case::crai_named_as_the_sidecar("out.cram.crai", false, "out.cram", "the .crai index")
+    )]
+    #[cfg_attr(
+        feature = "cram",
+        case::crai_hard_linked_as_the_sidecar("in.bam", true, "out.cram", "the .crai index")
+    )]
+    fn derived_index_naming_the_input_is_refused(
+        #[case] input_name: &str,
+        #[case] link: bool,
+        #[case] output_name: &str,
+        #[case] label: &str,
+    ) {
+        use crate::commands::sort::SortOrderArg;
+        let tmp = tempfile::tempdir().unwrap();
+        let (header, records) = fgumi_pipeline_io::sort::testing::tie_heavy_records(30, 7);
+        let input = tmp.path().join(input_name);
+        let mut writer = fgumi_bam_io::create_raw_bam_writer(&input, &header, 1, 1).unwrap();
+        for record in &records {
+            writer.write_raw_record(record.as_ref()).unwrap();
+        }
+        writer.finish().unwrap();
+        let before = std::fs::read(&input).unwrap();
+        let out = tmp.path().join(output_name);
+        let sink = SinkSpec::alignment(out.clone(), &out, true);
+        let (_, bai) = sink.index().expect("an indexed sink");
+        if link {
+            std::fs::hard_link(&input, &bai).unwrap();
+        }
+        let mut spec = sort_chain_spec(tmp.path(), input.clone(), vec![Stage::Sort]);
+        spec.stage_opts.sort.as_mut().unwrap().order = SortOrderArg::Coordinate;
+        spec.sink = sink;
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        let built = (|| -> Result<()> {
+            chain.add_source()?;
+            chain.add_stage(Stage::Sort, StagePosition::Terminal)?;
+            chain.add_sink()
+        })();
+        let err = built.expect_err("the index is the input").to_string();
+        let expected = format!(
+            "{label} '{}' is the same file as the chain input '{}'; choose a different path",
+            bai.display(),
+            input.display()
+        );
+        assert_eq!(err, expected);
+        assert_eq!(std::fs::read(&input).unwrap(), before, "the input is untouched");
+        assert!(bai.exists(), "the input's name at the sidecar path is not removed");
+    }
+
+    /// A derived `.bai` that is a UMI list the correct stage reads (named so,
+    /// or a hard link to it) is refused before the index is requested, so the
+    /// build never removes the list as a stale sidecar.
+    #[rstest::rstest]
+    #[case::named_as_the_sidecar("out.bam.bai", false)]
+    #[case::hard_linked_as_the_sidecar("umis.txt", true)]
+    fn derived_bai_naming_a_umi_list_is_refused(#[case] list_name: &str, #[case] link: bool) {
+        use crate::commands::sort::SortOrderArg;
+        let tmp = tempfile::tempdir().unwrap();
+        let (header, records) = fgumi_pipeline_io::sort::testing::tie_heavy_records(30, 7);
+        let input = tmp.path().join("in.bam");
+        let mut writer = fgumi_bam_io::create_raw_bam_writer(&input, &header, 1, 1).unwrap();
+        for record in &records {
+            writer.write_raw_record(record.as_ref()).unwrap();
+        }
+        writer.finish().unwrap();
+        let umis = tmp.path().join(list_name);
+        std::fs::write(&umis, b"AAAAAA\nCCCCCC\n").unwrap();
+        let before = std::fs::read(&umis).unwrap();
+        let out = tmp.path().join("out.bam");
+        let bai = fgumi_bam_io::bai_sidecar_path(&out);
+        if link {
+            std::fs::hard_link(&umis, &bai).unwrap();
+        }
+        let mut spec = sort_chain_spec(tmp.path(), input, vec![Stage::Correct, Stage::Sort]);
+        spec.stage_opts.sort.as_mut().unwrap().order = SortOrderArg::Coordinate;
+        spec.stage_opts.correct = Some(crate::commands::correct::CorrectOptions {
+            umis: Vec::new(),
+            umi_files: vec![umis.clone()],
+            ..correct_opts()
+        });
+        spec.sink = SinkSpec::BamWithIndex(out);
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        let built = (|| -> Result<()> {
+            chain.add_source()?;
+            chain.add_stage(Stage::Correct, StagePosition::Intermediate)?;
+            chain.add_stage(Stage::Sort, StagePosition::Terminal)?;
+            chain.add_sink()
+        })();
+        let err = built.expect_err("the index is the UMI list").to_string();
+        let expected = format!(
+            "the .bai index '{}' is the same file as the UMI list '{}'; choose a different path",
+            bai.display(),
+            umis.display()
+        );
+        assert_eq!(err, expected);
+        assert_eq!(std::fs::read(&umis).unwrap(), before, "the UMI list is untouched");
+        assert!(bai.exists(), "the UMI list's name at the sidecar path is not removed");
+    }
+
+    /// Fills one stage option that names a file the chain reads.
+    type SetReadPath = fn(&mut crate::pipeline::chains::StageOptionsBag, std::path::PathBuf);
+
+    /// Each file a stage option names for reading is among the chain's read
+    /// paths, after the source's inputs, with the label its errors show.
+    #[rstest::rstest]
+    #[case::umi_list(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.correct = Some(crate::commands::correct::CorrectOptions {
+            umi_files: vec![p],
+            ..correct_opts()
+        }),
+        "the UMI list"
+    )]
+    #[case::align_reference(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.aligner = Some(crate::pipeline::chains::options_bag::AlignOptions {
+            aligner: crate::aligner::AlignerOptions::default(),
+            reference: p,
+            aligner_bin: None,
+        }),
+        "the reference"
+    )]
+    #[case::realign_reference(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.realign = Some(crate::commands::realign::RealignOptions {
+            align: crate::pipeline::chains::options_bag::AlignOptions {
+                aligner: crate::aligner::AlignerOptions::default(),
+                reference: p,
+                aligner_bin: None,
+            },
+            xa_max_hits: None,
+            xa_max_hits_option: "--xa-max-hits",
+            in_memory_reference: false,
+            keep_aligner_qc_fail: false,
+        }),
+        "the reference"
+    )]
+    #[case::filter_reference(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.filter = Some(crate::commands::filter::FilterOptions {
+            reference: Some(p),
+            ..Default::default()
+        }),
+        "the reference"
+    )]
+    #[case::clip_reference(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| {
+            let reference = p.to_str().unwrap().to_string();
+            o.clip = Some(
+                <crate::commands::clip::Clip as clap::Parser>::try_parse_from([
+                    "clip", "-i", "in.bam", "-o", "out.bam", "-r", reference.as_str(),
+                ])
+                .unwrap(),
+            );
+        },
+        "the reference"
+    )]
+    #[cfg_attr(feature = "consensus", case::simplex_intervals(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.simplex = Some(crate::commands::simplex::SimplexOptions {
+            intervals: Some(p),
+            ..Default::default()
+        }),
+        "the intervals file"
+    ))]
+    #[cfg_attr(feature = "consensus", case::duplex_intervals(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.duplex = Some(crate::commands::duplex::DuplexOptions {
+            intervals: Some(p),
+            ..Default::default()
+        }),
+        "the intervals file"
+    ))]
+    #[cfg_attr(feature = "consensus", case::codec_intervals(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.codec = Some(crate::commands::codec::CodecOptions {
+            intervals: Some(p),
+            ..Default::default()
+        }),
+        "the intervals file"
+    ))]
+    #[cfg_attr(feature = "consensus", case::simplex_metrics_intervals(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.simplex_metrics = Some(crate::commands::simplex_metrics::SimplexMetricsOptions {
+            output: "metrics".into(),
+            min_reads: 1,
+            intervals: Some(p),
+        }),
+        "the intervals file"
+    ))]
+    #[cfg_attr(feature = "consensus", case::duplex_metrics_intervals(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.duplex_metrics = Some(crate::commands::duplex_metrics::DuplexMetricsOptions {
+            output: "metrics".into(),
+            min_ab_reads: 1,
+            min_ba_reads: 1,
+            duplex_umi_counts: false,
+            intervals: Some(p),
+        }),
+        "the intervals file"
+    ))]
+    #[cfg_attr(feature = "consensus", case::simplex_reference(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.simplex = Some(crate::commands::simplex::SimplexOptions {
+            reference: Some(p),
+            ..Default::default()
+        }),
+        "the reference"
+    ))]
+    #[cfg_attr(feature = "consensus", case::duplex_reference(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.duplex = Some(crate::commands::duplex::DuplexOptions {
+            reference: Some(p),
+            ..Default::default()
+        }),
+        "the reference"
+    ))]
+    fn stage_option_files_are_read_paths(#[case] set: SetReadPath, #[case] label: &str) {
+        let mut spec = empty_spec(vec![]);
+        spec.source = SourceSpec::Bam("in.bam".into());
+        let file = std::path::PathBuf::from("read_by_a_stage");
+        set(&mut spec.stage_opts, file.clone());
+        assert_eq!(
+            ChainBuilder::read_paths(&spec),
+            vec![(std::path::PathBuf::from("in.bam"), "the chain input"), (file, label)]
+        );
+    }
+
+    /// A chain stage that reads a reference.
+    #[derive(Clone, Copy, Debug)]
+    enum ReferenceReader {
+        /// The zipper's `PairedBams` source.
+        PairedBams,
+        /// The aligner stage.
+        Aligner,
+        /// The realign stage.
+        Realign,
+        /// The filter stage.
+        Filter,
+        /// The clip stage.
+        Clip,
+        /// The simplex stage's methylation reference.
+        #[cfg(feature = "consensus")]
+        Simplex,
+        /// The duplex stage's methylation reference.
+        #[cfg(feature = "consensus")]
+        Duplex,
+    }
+
+    /// The files the build reads beside a reference, found as the readers
+    /// find them, are among the chain's read paths, so an index can never be
+    /// written over one (through a symlink, say): the FASTA index of every
+    /// reference, and the sequence dictionary (`ref.dict`, else `ref.fa.dict`)
+    /// of each reference whose dictionary the chain reads.
+    #[rstest::rstest]
+    #[case::paired_bams_dict(ReferenceReader::PairedBams, "ref.dict", "the sequence dictionary")]
+    #[case::paired_bams_appended_dict(
+        ReferenceReader::PairedBams,
+        "ref.fa.dict",
+        "the sequence dictionary"
+    )]
+    #[case::aligner_dict(ReferenceReader::Aligner, "ref.dict", "the sequence dictionary")]
+    #[case::realign_dict(ReferenceReader::Realign, "ref.fa.dict", "the sequence dictionary")]
+    #[case::paired_bams_fai(ReferenceReader::PairedBams, "ref.fa.fai", "the reference index")]
+    #[case::aligner_fai(ReferenceReader::Aligner, "ref.fa.fai", "the reference index")]
+    #[case::realign_fai(ReferenceReader::Realign, "ref.fa.fai", "the reference index")]
+    #[case::filter_fai(ReferenceReader::Filter, "ref.fa.fai", "the reference index")]
+    #[case::clip_fai(ReferenceReader::Clip, "ref.fa.fai", "the reference index")]
+    #[cfg_attr(
+        feature = "consensus",
+        case::simplex_fai(ReferenceReader::Simplex, "ref.fa.fai", "the reference index")
+    )]
+    #[cfg_attr(
+        feature = "consensus",
+        case::duplex_fai(ReferenceReader::Duplex, "ref.fa.fai", "the reference index")
+    )]
+    fn files_beside_a_reference_are_read_paths(
+        #[case] reader: ReferenceReader,
+        #[case] beside: &str,
+        #[case] label: &str,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let reference = tmp.path().join("ref.fa");
+        std::fs::write(&reference, b">chr1\nACGT\n").unwrap();
+        let file = tmp.path().join(beside);
+        std::fs::write(&file, b"beside the reference\n").unwrap();
+        let mut spec = empty_spec(vec![]);
+        spec.source = SourceSpec::Bam("in.bam".into());
+        let align = crate::pipeline::chains::options_bag::AlignOptions {
+            aligner: crate::aligner::AlignerOptions::default(),
+            reference: reference.clone(),
+            aligner_bin: None,
+        };
+        match reader {
+            ReferenceReader::PairedBams => {
+                spec.source = SourceSpec::PairedBams {
+                    unmapped: "unmapped.bam".into(),
+                    mapped: "mapped.bam".into(),
+                    reference: reference.clone(),
+                };
+            }
+            ReferenceReader::Aligner => spec.stage_opts.aligner = Some(align),
+            ReferenceReader::Realign => {
+                spec.stage_opts.realign = Some(crate::commands::realign::RealignOptions {
+                    align,
+                    xa_max_hits: None,
+                    xa_max_hits_option: "--xa-max-hits",
+                    in_memory_reference: false,
+                    keep_aligner_qc_fail: false,
+                });
+            }
+            ReferenceReader::Filter => {
+                spec.stage_opts.filter = Some(crate::commands::filter::FilterOptions {
+                    reference: Some(reference.clone()),
+                    ..Default::default()
+                });
+            }
+            ReferenceReader::Clip => {
+                let path = reference.to_str().unwrap();
+                spec.stage_opts.clip = Some(
+                    <crate::commands::clip::Clip as clap::Parser>::try_parse_from([
+                        "clip", "-i", "in.bam", "-o", "out.bam", "-r", path,
+                    ])
+                    .unwrap(),
+                );
+            }
+            #[cfg(feature = "consensus")]
+            ReferenceReader::Simplex => {
+                spec.stage_opts.simplex = Some(crate::commands::simplex::SimplexOptions {
+                    reference: Some(reference.clone()),
+                    ..Default::default()
+                });
+            }
+            #[cfg(feature = "consensus")]
+            ReferenceReader::Duplex => {
+                spec.stage_opts.duplex = Some(crate::commands::duplex::DuplexOptions {
+                    reference: Some(reference.clone()),
+                    ..Default::default()
+                });
+            }
+        }
+        let paths = ChainBuilder::read_paths(&spec);
+        assert!(paths.contains(&(file.clone(), label)), "{reader:?} {beside}: {paths:?}");
+    }
+
+    /// An aligning stage's index files are among the chain's read paths, so an
+    /// index can never be written over one: those its preset reads beside the
+    /// reference under its methylation mode (bwa's plain index, or bwa-mem3's
+    /// `--meth` dual index), and every file in a STAR genome directory.
+    #[rstest::rstest]
+    #[case::bwa(
+        false,
+        crate::aligner::AlignerPreset::Bwa,
+        fgumi_consensus::MethylationMode::Disabled,
+        "ref.fa.sa"
+    )]
+    #[case::bwa_mem3(
+        false,
+        crate::aligner::AlignerPreset::BwaMem3,
+        fgumi_consensus::MethylationMode::Disabled,
+        "ref.fa.bwt.2bit.64"
+    )]
+    #[case::bwa_mem3_inproc(
+        false,
+        crate::aligner::AlignerPreset::BwaMem3InProc,
+        fgumi_consensus::MethylationMode::Disabled,
+        "ref.fa.pac"
+    )]
+    #[case::bwa_mem3_em_seq_seed_index(
+        false,
+        crate::aligner::AlignerPreset::BwaMem3,
+        fgumi_consensus::MethylationMode::EmSeq,
+        "ref.fa.meth.bwt.2bit.64"
+    )]
+    #[case::bwa_mem3_em_seq_original(
+        false,
+        crate::aligner::AlignerPreset::BwaMem3,
+        fgumi_consensus::MethylationMode::EmSeq,
+        "ref.fa.ann"
+    )]
+    #[case::realign_bwa_mem3(
+        true,
+        crate::aligner::AlignerPreset::BwaMem3,
+        fgumi_consensus::MethylationMode::Disabled,
+        "ref.fa.amb"
+    )]
+    #[case::realign_bwa_mem3_taps(
+        true,
+        crate::aligner::AlignerPreset::BwaMem3,
+        fgumi_consensus::MethylationMode::Taps,
+        "ref.fa.meth.pac"
+    )]
+    #[case::star_genome(
+        false,
+        crate::aligner::AlignerPreset::Star,
+        fgumi_consensus::MethylationMode::Disabled,
+        "star/SA"
+    )]
+    #[case::star_annotation(
+        false,
+        crate::aligner::AlignerPreset::Star,
+        fgumi_consensus::MethylationMode::Disabled,
+        "star/sjdbList.out.tab"
+    )]
+    fn aligner_index_files_are_read_paths(
+        #[case] realign: bool,
+        #[case] preset: crate::aligner::AlignerPreset,
+        #[case] methylation_mode: fgumi_consensus::MethylationMode,
+        #[case] index_file: &str,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let reference = tmp.path().join("ref.fa");
+        std::fs::write(&reference, b">chr1\nACGT\n").unwrap();
+        let star = tmp.path().join("star");
+        std::fs::create_dir(&star).unwrap();
+        let file = tmp.path().join(index_file);
+        std::fs::write(&file, b"an index file\n").unwrap();
+        let align = crate::pipeline::chains::options_bag::AlignOptions {
+            aligner: crate::aligner::AlignerOptions {
+                preset: Some(preset),
+                index: (preset == crate::aligner::AlignerPreset::Star).then_some(star),
+                methylation_mode,
+                ..Default::default()
+            },
+            reference,
+            aligner_bin: None,
+        };
+        let mut spec = empty_spec(vec![]);
+        spec.source = SourceSpec::Bam("in.bam".into());
+        if realign {
+            spec.stage_opts.realign = Some(crate::commands::realign::RealignOptions {
+                align,
+                xa_max_hits: None,
+                xa_max_hits_option: "--xa-max-hits",
+                in_memory_reference: false,
+                keep_aligner_qc_fail: false,
+            });
+        } else {
+            spec.stage_opts.aligner = Some(align);
+        }
+        let paths = ChainBuilder::read_paths(&spec);
+        assert!(paths.contains(&(file.clone(), "the aligner index")), "{index_file}: {paths:?}");
     }
 
     /// The records of the coordinate-sorted BAM at `bam`, found through its
