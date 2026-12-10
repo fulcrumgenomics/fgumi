@@ -15,6 +15,8 @@
 //! excludes `align` because raw aligner output before the zipper-merge has
 //! lost every original tag).
 
+mod explain;
+
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
@@ -26,6 +28,8 @@ use crate::commands::common::{
     BamIoOptions, CompressionOptions, QueueMemoryOptions, ReadGroupOptions, RejectsOptions,
     SchedulerOptions, StatsOptions, ThreadingOptions, append_suffix,
 };
+
+pub use explain::{GivenArg, GivenArgs};
 
 /// Consensus mode selector for `runall`. Controls which consensus
 /// caller runs after the fused group + MI-grouping stages.
@@ -842,6 +846,11 @@ consensus (see \"Intermediate Output Options\").
 consensus boundary, the file `--stop-after consensus` would write, while the \
 reads stream on to filter or `--realign`.
 
+`--explain` prints the standalone commands equivalent to the run, as a shell \
+script on stdout, and exits without running anything: one command per stage, \
+each reading the file the previous one wrote, so the script writes every \
+intermediate BAM the fused run skips.
+
 `--stop-after dedup` produces the same BAM as `fgumi dedup` (tunable via \
 `--dedup::*`), and from any start before it (`extract`, `correct`, `align`, \
 `zipper`, `sort`) the sorted reads stream straight into dedup; the sorted BAM \
@@ -868,6 +877,13 @@ aligner's group and removes temporary files before fgumi exits by that signal \
 )]
 #[allow(clippy::struct_excessive_bools)] // CLI flags: each bool is a distinct user-facing option
 pub struct RunAll {
+    /// The arguments this command line gave, as typed, for `--explain`. It must
+    /// be the first field: clap fills fields in order, and the option structs
+    /// below take their values out of the parsed matches (as `sort_order_given`
+    /// documents), so a later capture would see them gone.
+    #[command(flatten)]
+    pub given: GivenArgs,
+
     /// Input BAM/SAM file. Optional because runall's input contract is
     /// stage-dependent, unlike the standard single-required-BAM commands
     /// that flatten `BamIoOptions`: `--start-from extract` reads FASTQ
@@ -1132,6 +1148,26 @@ pub struct RunAll {
     /// run reproduces (`fgumi simplex` / `duplex` / `codec`).
     #[arg(long = "consensus", value_enum, ignore_case = true)]
     pub consensus_mode: Option<RunAllMode>,
+
+    /// Print the standalone commands equivalent to this run, as a shell script
+    /// on stdout, and exit without running anything.
+    ///
+    /// One command per stage, in order, each reading the file the previous one
+    /// wrote; the raw-read align stage is printed as the pipe
+    /// `fgumi fastq | <aligner> | fgumi zipper`. The intermediate files are named
+    /// `<output>.<stage>.bam`, where `<output>` is `--output` without a `.bam`,
+    /// `.sam` or `.cram` extension (`runall` when `--output` is stdout or
+    /// `/dev/null`); `--group::output` and
+    /// `--consensus::output`, when set, are used for those two files, so the
+    /// script writes them too. Per-stage options are printed as typed, under
+    /// their standalone names; values runall chooses (sort orders, metrics
+    /// paths from `--all-metrics`, the aligner command line) are printed
+    /// explicitly. Anything with no standalone form is explained in a `# NOTE:`
+    /// line. The arguments are validated as for a run, but no input, reference
+    /// or aligner needs to exist. Options given before `runall` (`--reference`,
+    /// `--verbose`) are not echoed.
+    #[arg(long = "explain", default_value_t = false)]
+    pub explain: bool,
 
     /// The `--sort::order` given on the command line, or `None` when it was
     /// left at its default: runall chooses its sorts' orders itself and warns
@@ -1686,7 +1722,14 @@ impl RunAll {
     /// reference. Do not open streams here: consuming their prefix would lose it
     /// before the chain reads the source. Streams are checked after normal source
     /// classification, before any output is opened.
-    fn cram_consumes_reference(&self, stages: &[crate::pipeline::chains::Stage]) -> bool {
+    ///
+    /// Under [`FileChecks::None`] (`--explain`) the input is CRAM only by its
+    /// name: its first bytes are not read.
+    fn cram_consumes_reference(
+        &self,
+        stages: &[crate::pipeline::chains::Stage],
+        checks: FileChecks,
+    ) -> bool {
         #[cfg(feature = "cram")]
         {
             use crate::pipeline::chains::Stage;
@@ -1721,13 +1764,14 @@ impl RunAll {
             }
             // The source's own classification, so an input is CRAM here exactly
             // when the chain reads it as CRAM (including a CRAM named `*.bam`).
-            self.input
-                .as_ref()
-                .is_some_and(|path| crate::pipeline::steps::source::regular_file_is_cram(path))
+            self.input.as_ref().is_some_and(|path| match checks {
+                FileChecks::All => crate::pipeline::steps::source::regular_file_is_cram(path),
+                FileChecks::None => fgumi_bam_io::is_cram_path(path),
+            })
         }
         #[cfg(not(feature = "cram"))]
         {
-            let _ = stages;
+            let _ = (stages, checks);
             false
         }
     }
@@ -1783,9 +1827,16 @@ impl RunAll {
     ///   `--methylation-mode em-seq` with the `bwa` preset, or a bwa-mem3 preset
     ///   under `--methylation-mode` without the `bwa-mem3 index --meth` files
     ///   (delegated to [`crate::aligner::AlignerOptions::resolve`]).
-    pub(crate) fn validate_align_and_merge(
+    ///
+    /// Under [`FileChecks::None`] (`--explain`) nothing on disk is checked: a
+    /// missing `.dict` is pushed onto `notes` instead of failing, and each
+    /// aligner is checked from its arguments alone
+    /// ([`crate::aligner::AlignerOptions::explain_command`]).
+    fn validate_align_and_merge(
         &self,
         stages: &[crate::pipeline::chains::Stage],
+        checks: FileChecks,
+        notes: &mut Vec<String>,
     ) -> Result<()> {
         use crate::pipeline::chains::Stage;
         let reference = self.reference.as_ref().ok_or_else(|| {
@@ -1799,14 +1850,32 @@ impl RunAll {
         // Validate up front so a missing `.dict` fails before the aligner
         // runs — saves potentially hours of CPU.
         if crate::reference::find_dict_path(reference).is_none() {
-            bail!(
-                "no sequence-dictionary file found next to --ref {} \
+            if checks == FileChecks::None {
+                let needs: Vec<&str> = [
+                    (stages.contains(&Stage::Align), "fgumi zipper"),
+                    (stages.contains(&Stage::Realign), "fgumi realign"),
+                ]
+                .into_iter()
+                .filter_map(|(used, command)| used.then_some(command))
+                .collect();
+                notes.push(format!(
+                    "no sequence-dictionary file found next to --ref {}: {} and the run fail \
+                     without it (samtools dict {} -o {}.dict)",
+                    reference.display(),
+                    needs.join(" and "),
+                    reference.display(),
+                    reference.display(),
+                ));
+            } else {
+                bail!(
+                    "no sequence-dictionary file found next to --ref {} \
                  (expected `<ref>.dict` or `<ref-without-extension>.dict`). \
                  Generate one with `samtools dict {} -o <ref>.dict` before running \
                  a runall chain that includes align or --realign.",
-                reference.display(),
-                reference.display(),
-            );
+                    reference.display(),
+                    reference.display(),
+                );
+            }
         }
         let top_threads = self.threading.num_threads();
         // Reject incompatible realignment before resolving either stage: raw
@@ -1820,15 +1889,29 @@ impl RunAll {
         }
         // Resolve each align-like stage's aligner as the stage bag will: the
         // raw-read align stage's, and the realign stage's (plain for duplex).
+        let aligner_bin = self.aligner_bin.as_deref();
         if stages.contains(&Stage::Align) {
-            let _resolved = self.aligner_options()?.resolve(
-                reference,
-                top_threads,
-                self.aligner_bin.as_deref(),
-            )?;
+            let aligner = self.aligner_options()?;
+            match checks {
+                FileChecks::All => {
+                    let _resolved = aligner.resolve(reference, top_threads, aligner_bin)?;
+                }
+                FileChecks::None => {
+                    let _explained =
+                        aligner.explain_command(reference, top_threads, aligner_bin)?;
+                }
+            }
         }
         if let Some(aligner) = realign_aligner {
-            let _resolved = aligner.resolve(reference, top_threads, self.aligner_bin.as_deref())?;
+            match checks {
+                FileChecks::All => {
+                    let _resolved = aligner.resolve(reference, top_threads, aligner_bin)?;
+                }
+                FileChecks::None => {
+                    let _explained =
+                        aligner.explain_command(reference, top_threads, aligner_bin)?;
+                }
+            }
         }
         Ok(())
     }
@@ -2082,7 +2165,9 @@ impl RunAll {
         stages: &[crate::pipeline::chains::Stage],
     ) -> Result<crate::pipeline::chains::StageOptionsBag> {
         use crate::commands::common::MemoryLimit;
-        use crate::commands::sort::{SortOrderArg, TMP_DIRS_ENV, resolve_tmp_dirs};
+        use crate::commands::sort::{
+            DEFAULT_SORT_MAX_MEMORY, SortOrderArg, TMP_DIRS_ENV, resolve_tmp_dirs,
+        };
         use crate::pipeline::chains::{Stage, StageOptionsBag};
 
         let mut bag = StageOptionsBag::default();
@@ -2148,10 +2233,11 @@ impl RunAll {
                     if stages != [Stage::Sort] && sort_opts.max_memory == MemoryLimit::Auto {
                         log::warn!(
                             "--sort::max-memory auto is not supported in a fused runall \
-                             chain; using 768M"
+                             chain; using {DEFAULT_SORT_MAX_MEMORY}"
                         );
                         sort_opts.max_memory =
-                            crate::commands::common::parse_memory("768M").expect("valid default");
+                            crate::commands::common::parse_memory(DEFAULT_SORT_MAX_MEMORY)
+                                .expect("valid default");
                     }
                     // Same contract as standalone sort: `--sort::sort-threads` /
                     // `--sort::merge-threads` are caps within the pool the chain
@@ -2454,26 +2540,36 @@ impl RunAll {
 }
 
 /// Everything [`RunAll::plan`] decides from the arguments before the chain is
-/// built: the stages, source, sink and option bag the chain spec takes, and the
-/// files the run writes.
-pub(crate) struct RunPlan {
-    /// The derived stage list.
-    pub stages: Vec<crate::pipeline::chains::Stage>,
-    /// What the chain reads.
-    pub source: crate::pipeline::chains::SourceSpec,
-    /// What the chain writes.
-    pub sink: crate::pipeline::chains::SinkSpec,
-    /// The validated per-stage options.
-    pub stage_opts: crate::pipeline::chains::StageOptionsBag,
-    /// `--group::output` / `--consensus::output`.
-    pub side_outputs: Vec<crate::pipeline::chains::SideOutput>,
-    /// Whether the BAM source verifies BGZF CRCs.
-    pub verify_crc: bool,
+/// built: the chain spec, and the files the run reads and writes.
+#[allow(clippy::struct_excessive_bools)] // each bool is a distinct decision of the plan
+struct RunPlan {
+    /// The chain to build: the derived stages, source, sink, option bag and
+    /// side outputs, and the run-wide options. Its `command_line` is empty;
+    /// the run sets it.
+    pub spec: crate::pipeline::chains::ChainSpec,
     /// `--ref` is accepted only if the input turns out to be CRAM.
     pub ref_needs_cram_input: bool,
     /// Every file the chain writes, with the flag that named it.
-    #[expect(dead_code, reason = "read by the explain step, which a later change adds")]
-    pub write_targets: Vec<(PathBuf, String)>,
+    pub write_targets: Vec<(PathBuf, &'static str)>,
+    /// Every file the chain reads, with the flag that named it.
+    pub read_targets: Vec<(PathBuf, &'static str)>,
+    /// Whether filter consumes `--methylation-mode` (a methylation filter that
+    /// reads the mode or, with `--ref`, the reference).
+    pub filter_consumes_methylation: bool,
+    /// Whether the `--realign` stage re-aligns duplex consensus reads.
+    pub realign_input_is_duplex: bool,
+    /// What `--explain` says about the checks it could not make; empty for a run.
+    pub notes: Vec<String>,
+}
+
+/// Which checks [`RunAll::plan`] may make against the filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileChecks {
+    /// A run: everything.
+    All,
+    /// `--explain`: nothing that needs an input, a reference or an aligner to
+    /// exist. Path identities (for the collision guards) are still compared.
+    None,
 }
 
 impl RunAll {
@@ -2484,9 +2580,10 @@ impl RunAll {
     ///
     /// Returns an error for any invalid argument combination, a missing input,
     /// or an output that collides with another output or aliases an input.
-    pub(crate) fn plan(&self) -> Result<RunPlan> {
+    fn plan(&self, checks: FileChecks) -> Result<RunPlan> {
         use crate::pipeline::chains::Stage;
 
+        let mut notes = Vec::new();
         // stdin is supported: the input flows into `SourceSpec::Bam`/`Fastqs`
         // and is opened once via `InputSource::open` (BGZF/SAM auto-detected,
         // stdin-aware). runall reads the source exactly once per run, so a
@@ -2494,15 +2591,17 @@ impl RunAll {
 
         self.validate_stages()?;
 
-        log::info!(
-            "Starting runall (--start-from {} --stop-after {})",
-            self.start_from,
-            self.stop_after_stage()
-        );
-        if let Some(input) = &self.input {
-            log::info!("Input: {}", input.display());
+        if checks == FileChecks::All {
+            log::info!(
+                "Starting runall (--start-from {} --stop-after {})",
+                self.start_from,
+                self.stop_after_stage()
+            );
+            if let Some(input) = &self.input {
+                log::info!("Input: {}", input.display());
+            }
+            log::info!("Output: {}", self.output.display());
         }
-        log::info!("Output: {}", self.output.display());
 
         // Derive the ordered stage list for this (start_from, stop_after) pair.
         let stages = self.derive_stages()?;
@@ -2523,7 +2622,7 @@ impl RunAll {
         let ref_is_consumed_without_methylation = self.start_from == RunAllStage::Zipper
             || stages.contains(&Stage::Align)
             || stages.contains(&Stage::Realign)
-            || (self.reference.is_some() && self.cram_consumes_reference(&stages));
+            || (self.reference.is_some() && self.cram_consumes_reference(&stages, checks));
         let ref_needs_cram_input = !ref_is_consumed_without_methylation
             && self.reference.is_some()
             && self.methylation_mode.is_none();
@@ -2532,7 +2631,18 @@ impl RunAll {
                 fgumi_bam_io::is_stdin_path(path) || fgumi_bam_io::is_stream_input(path)
             });
         if ref_needs_cram_input && !defer_reference_validation {
-            bail!("--ref requires --methylation-mode to be set");
+            // A run reads the input's first bytes to see whether it is CRAM
+            // (`cram_consumes_reference`); `--explain` does not, so it reports
+            // what the answer would change instead of failing. Without the
+            // `cram` feature, or without an input, no input can be CRAM.
+            if checks == FileChecks::All || !cfg!(feature = "cram") || self.input.is_none() {
+                bail!("--ref requires --methylation-mode to be set");
+            }
+            notes.push(
+                "--ref is used only if --input is CRAM; otherwise the run fails with \
+                 \"--ref requires --methylation-mode to be set\""
+                    .to_string(),
+            );
         }
 
         // Symmetric guard for the *other* flag: in runall, `--methylation-mode`
@@ -2784,7 +2894,7 @@ impl RunAll {
         // aligner option conflicts (preset vs command, missing --ref,
         // --methylation-mode with AAM) are caught before the pipeline starts.
         if chain_includes_align {
-            self.validate_align_and_merge(&stages).map_err(|e| {
+            self.validate_align_and_merge(&stages, checks, &mut notes).map_err(|e| {
                 if self.realign {
                     e.context(
                         "the --realign stage aligns the consensus reads with the same \
@@ -2818,7 +2928,9 @@ impl RunAll {
         // `--start-from extract` has no `--input` (FASTQ comes from
         // `--extract::inputs`, validated in `derive_source_spec`), so this is
         // conditional.
-        if let Some(input) = &self.input {
+        if let Some(input) = &self.input
+            && checks == FileChecks::All
+        {
             BamIoOptions::new(input, &self.output).validate()?;
         }
 
@@ -2843,15 +2955,15 @@ impl RunAll {
         // exact paths the chain will open. `--input`/`--unmapped` are read-only
         // and exempt here (the input-aliasing guard below covers them);
         // stdin/`-`/`/dev/null` are handled inside the guard.
-        let mut write_targets: Vec<(PathBuf, String)> =
-            vec![(self.output.clone(), "--output".to_string())];
+        let mut write_targets: Vec<(PathBuf, &'static str)> =
+            vec![(self.output.clone(), "--output")];
         // Name the flag that actually supplied correct's rejects path (see
         // `correct_rejects_source`), so the collision message points at the flag
         // the user really typed. Held in a local that outlives the borrow.
         let correct_rejects =
             stages.contains(&Stage::Correct).then(|| self.correct_rejects_source()).flatten();
         if let Some((path, label)) = &correct_rejects {
-            write_targets.push((path.clone(), (*label).to_string()));
+            write_targets.push((path.clone(), *label));
         }
         #[cfg(feature = "consensus")]
         {
@@ -2865,7 +2977,7 @@ impl RunAll {
             .into_iter()
             .flatten()
             {
-                write_targets.push((rejects.clone(), "--rejects".to_string()));
+                write_targets.push((rejects.clone(), "--rejects"));
             }
             for stats in [
                 stage_opts.simplex.as_ref().and_then(|o| o.stats_opts.stats.as_ref()),
@@ -2875,15 +2987,15 @@ impl RunAll {
             .into_iter()
             .flatten()
             {
-                write_targets.push((stats.clone(), "--stats".to_string()));
+                write_targets.push((stats.clone(), "--stats"));
             }
         }
         if let Some(filter) = stage_opts.filter.as_ref() {
             if let Some(rejects) = filter.rejects.as_ref() {
-                write_targets.push((rejects.clone(), "--filter::rejects".to_string()));
+                write_targets.push((rejects.clone(), "--filter::rejects"));
             }
             if let Some(stats) = filter.stats.as_ref() {
-                write_targets.push((stats.clone(), "--filter::stats".to_string()));
+                write_targets.push((stats.clone(), "--filter::stats"));
             }
         }
 
@@ -2895,14 +3007,14 @@ impl RunAll {
         // back owned `PathBuf`s.
         let metrics_targets = metrics_write_targets(&stage_opts)?;
         for (path, label) in &metrics_targets {
-            write_targets.push((path.clone(), (*label).to_string()));
+            write_targets.push((path.clone(), *label));
         }
         let side_outputs = self.side_outputs();
         for side in &side_outputs {
-            write_targets.push((side.path.clone(), side.flag.to_string()));
+            write_targets.push((side.path.clone(), side.flag));
         }
         let borrowed_write_targets: Vec<(&std::path::Path, &str)> =
-            write_targets.iter().map(|(path, label)| (path.as_path(), label.as_str())).collect();
+            write_targets.iter().map(|(path, label)| (path.as_path(), *label)).collect();
         crate::commands::common::reject_output_collisions(&borrowed_write_targets)?;
         // A write target aliasing any file the chain reads would truncate it
         // before (or while) it is read — including a rejects path, which the
@@ -2912,42 +3024,11 @@ impl RunAll {
             &read_targets,
             &borrowed_write_targets,
         )?;
+        let read_targets: Vec<(PathBuf, &'static str)> =
+            read_targets.into_iter().map(|(path, label)| (path.to_path_buf(), label)).collect();
+        let realign_input_is_duplex = self.realign_input_is_duplex(&stages);
 
-        Ok(RunPlan {
-            stages,
-            source,
-            sink,
-            stage_opts,
-            side_outputs,
-            verify_crc,
-            ref_needs_cram_input,
-            write_targets,
-        })
-    }
-}
-
-impl Command for RunAll {
-    fn execute(&self, command_line: &str) -> Result<()> {
-        use crate::pipeline::chains::ChainSpec;
-
-        let timer = crate::logging::OperationTimer::new(&format!(
-            "runall (--start-from {} --stop-after {})",
-            self.start_from,
-            self.stop_after_stage()
-        ));
-
-        let RunPlan {
-            stages,
-            source,
-            sink,
-            stage_opts,
-            side_outputs,
-            verify_crc,
-            ref_needs_cram_input,
-            write_targets: _,
-        } = self.plan()?;
-
-        let spec = ChainSpec {
+        let spec = crate::pipeline::chains::ChainSpec {
             stages,
             source,
             sink,
@@ -2960,9 +3041,58 @@ impl Command for RunAll {
             read_buffer: 0,
             read_streams: fgumi_bam_io::ReadStreams::Fixed(1),
             verify_crc,
-            command_line: command_line.to_string(),
+            command_line: String::new(),
             side_outputs,
         };
+
+        Ok(RunPlan {
+            spec,
+            ref_needs_cram_input,
+            write_targets,
+            read_targets,
+            filter_consumes_methylation,
+            realign_input_is_duplex,
+            notes,
+        })
+    }
+}
+
+impl RunAll {
+    /// `--explain`: validates the arguments without reading a file, and prints
+    /// the equivalent standalone commands to stdout.
+    ///
+    /// # Errors
+    ///
+    /// Any argument error a run reports, a derived intermediate file that is one
+    /// of the run's own files, or a failure writing to stdout (other than a
+    /// closed pipe, which ends the output quietly).
+    fn print_explanation(&self) -> Result<()> {
+        use std::io::Write;
+
+        let script = explain::script(self)?;
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        match out.write_all(script.as_bytes()).and_then(|()| out.flush()) {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            result => Ok(result?),
+        }
+    }
+}
+
+impl Command for RunAll {
+    fn execute(&self, command_line: &str) -> Result<()> {
+        if self.explain {
+            return self.print_explanation();
+        }
+
+        let timer = crate::logging::OperationTimer::new(&format!(
+            "runall (--start-from {} --stop-after {})",
+            self.start_from,
+            self.stop_after_stage()
+        ));
+
+        let RunPlan { mut spec, ref_needs_cram_input, .. } = self.plan(FileChecks::All)?;
+        spec.command_line = command_line.to_string();
 
         crate::pipeline::chains::build::build_for_with_source_validation(spec, |source_is_cram| {
             if ref_needs_cram_input && !source_is_cram {
@@ -5452,7 +5582,7 @@ mod realign_tests {
         let r = methylation_duplex_chain(mode, &reference, &binary, &[]);
         let stages = r.derive_stages().unwrap();
         assert!(stages.contains(&Stage::Align) && !stages.contains(&Stage::Realign), "{stages:?}");
-        r.validate_align_and_merge(&stages).unwrap();
+        r.validate_align_and_merge(&stages, FileChecks::All, &mut Vec::new()).unwrap();
     }
 
     /// `--zipper::tags-to-*` do not reach the realign stage's merge (it always
@@ -6412,6 +6542,108 @@ mod side_output_tests {
         args.extend(["-i", "in.bam", "-o", "out.bam", "--ref", "ref.fa", flag, side]);
         let r = RunAll::try_parse_from(&args).unwrap();
         let stages = r.derive_stages().unwrap();
-        assert_eq!(r.cram_consumes_reference(&stages), expected);
+        assert_eq!(r.cram_consumes_reference(&stages, FileChecks::All), expected);
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use std::path::Path;
+
+    use clap::Parser;
+    use rstest::rstest;
+
+    use super::*;
+
+    /// `runall <args>` with `{dir}` replaced by `dir`.
+    fn parse_in(dir: &Path, args: &[&str]) -> RunAll {
+        let mut argv = vec!["runall".to_string()];
+        argv.extend(args.iter().map(|a| a.replace("{dir}", &dir.display().to_string())));
+        RunAll::try_parse_from(argv).expect("valid args")
+    }
+
+    /// Each `--start-from`, with every path naming a file that does not exist.
+    #[rstest]
+    #[case::extract(&["--start-from", "extract", "--stop-after", "zipper", "--extract::inputs",
+        "{dir}/r1.fq", "{dir}/r2.fq", "--extract::read-structures", "8M+T", "+T",
+        "--extract::sample", "s", "--extract::library", "l", "--aligner::preset", "bwa-mem3",
+        "--ref", "{dir}/ref.fa"])]
+    #[case::correct(&["--start-from", "correct", "--stop-after", "correct", "-i", "{dir}/in.bam",
+        "--correct::umi-files", "{dir}/umis.txt", "--correct::min-distance", "1",
+        "--correct::max-mismatches", "1"])]
+    #[case::align(&["--start-from", "align", "--stop-after", "zipper", "-i", "{dir}/in.bam",
+        "--aligner::preset", "bwa-mem3", "--ref", "{dir}/ref.fa"])]
+    #[case::zipper(&["--start-from", "zipper", "--stop-after", "zipper", "-i", "{dir}/in.bam",
+        "--unmapped", "{dir}/u.bam", "--ref", "{dir}/ref.fa"])]
+    #[case::sort(&["--start-from", "sort", "--stop-after", "sort", "-i", "{dir}/in.bam"])]
+    #[case::group(&["--start-from", "group", "--stop-after", "group", "-i", "{dir}/in.bam",
+        "--group::strategy", "adjacency"])]
+    #[case::consensus(&["--start-from", "consensus", "--stop-after", "consensus", "--consensus",
+        "simplex", "-i", "{dir}/in.bam", "--simplex::min-reads", "1"])]
+    #[case::filter(&["--start-from", "filter", "--stop-after", "filter", "-i", "{dir}/in.bam",
+        "--filter::min-reads", "1", "--filter::ref", "{dir}/ref.fa"])]
+    #[case::dedup(&["--start-from", "dedup", "--stop-after", "dedup", "-i", "{dir}/in.bam"])]
+    fn plan_without_file_checks_needs_no_files(#[case] args: &[&str]) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = args.to_vec();
+        args.extend(["-o", "{dir}/out.bam"]);
+        let run = parse_in(dir.path(), &args);
+        run.plan(FileChecks::None).expect("explain needs no file");
+        assert!(run.plan(FileChecks::All).is_err(), "a run needs the files");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "nothing was created");
+    }
+
+    #[rstest]
+    #[case::align_chain(
+        &["--start-from", "align", "--stop-after", "zipper", "-i", "in.bam", "-o", "out.bam",
+            "--aligner::preset", "bwa-mem3", "--ref", "{dir}/ref.fa"],
+        vec!["no sequence-dictionary file found next to --ref {dir}/ref.fa: fgumi zipper and the \
+              run fail without it (samtools dict {dir}/ref.fa -o {dir}/ref.fa.dict)"]
+    )]
+    #[case::sort_chain(&["--start-from", "sort", "--stop-after", "sort", "-i", "in.bam", "-o",
+        "out.bam"], vec![])]
+    fn plan_notes_a_missing_dict(#[case] args: &[&str], #[case] expected: Vec<&str>) {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = parse_in(dir.path(), args).plan(FileChecks::None).unwrap();
+        let expected: Vec<String> = expected
+            .iter()
+            .map(|n| n.replace("{dir}", &dir.path().display().to_string()))
+            .collect();
+        assert_eq!(plan.notes, expected);
+    }
+
+    /// Argument errors are the same whether or not files are checked (the
+    /// inputs exist, so only the argument error can fail either). `--ref`
+    /// without `--methylation-mode` is not here: with `cram`, whether it fails
+    /// depends on the input's content, which explain does not read (see
+    /// `explain`'s `ref_only_if_cram`).
+    #[rstest]
+    #[case::backwards_stages(&["--start-from", "group", "--stop-after", "sort", "-i",
+        "{dir}/in.bam"])]
+    #[case::group_output_on_last_stage(&["--start-from", "group", "--stop-after", "group", "-i",
+        "{dir}/in.bam", "--group::strategy", "adjacency", "--group::output", "{dir}/g.bam"])]
+    #[case::realign_stopping_at_group(&["--start-from", "group", "--stop-after", "group", "-i",
+        "{dir}/in.bam", "--group::strategy", "adjacency", "--realign", "--aligner::preset",
+        "bwa-mem3", "--ref", "{dir}/ref.fa"])]
+    #[case::output_is_rejects(&["--start-from", "group", "--stop-after", "consensus",
+        "--consensus", "simplex", "-i", "{dir}/in.bam", "--group::strategy", "adjacency",
+        "--simplex::min-reads", "1", "--rejects", "{dir}/out.bam"])]
+    #[case::missing_group_strategy(&["--start-from", "group", "--stop-after", "group", "-i",
+        "{dir}/in.bam"])]
+    #[case::preset_and_command(&["--start-from", "align", "--stop-after", "zipper", "-i",
+        "{dir}/in.bam", "--ref", "{dir}/ref.fa", "--aligner::preset", "bwa-mem3",
+        "--aligner::command", "x {ref}"])]
+    fn plan_argument_errors_do_not_depend_on_file_checks(#[case] args: &[&str]) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("in.bam"), b"x").unwrap();
+        std::fs::write(dir.path().join("ref.fa"), b">chr1\nACGT\n").unwrap();
+        std::fs::write(dir.path().join("ref.fa.dict"), b"@HD\tVN:1.6\n").unwrap();
+        let mut args = args.to_vec();
+        args.extend(["-o", "{dir}/out.bam"]);
+        let run = parse_in(dir.path(), &args);
+        // The whole chain, so a shared context over different causes differs.
+        let all = format!("{:#}", run.plan(FileChecks::All).err().expect("an argument error"));
+        let none = format!("{:#}", run.plan(FileChecks::None).err().expect("an argument error"));
+        assert_eq!(none, all);
     }
 }

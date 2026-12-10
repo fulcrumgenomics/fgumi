@@ -88,6 +88,8 @@ Tune any stage with prefixed flags of the form `--<stage>::<flag>`. These mirror
 
 Cross-cutting options stay at the top level: `--threads`, `--compression-level`, `--max-memory`, `--ref`, `--rejects`, `--stats`, `--methylation-mode`. Run `fgumi runall --help` for the full, grouped list.
 
+To see a run's options on the standalone commands, add `--explain` (see [Seeing the equivalent standalone commands](#seeing-the-equivalent-standalone-commands)).
+
 ## Examples
 
 Each example chains two or more stages, so each one is a job for `runall` rather than a sequence of standalone commands.
@@ -222,6 +224,82 @@ Things to know:
 - **Creation and failure.** A BAM file is created when the run starts, with the other outputs; if it cannot be created, the run fails before writing anything and removes the outputs it created. A CRAM file is created when its writer first runs: a run that fails before then leaves a pre-existing file of that name alone. If the run fails before consensus finishes, the file is left without its end-of-file marker, so readers report it as truncated. A run that fails later (in filter or realign) can leave a complete file, so check the run's exit status, not only the file.
 - **Cost.** Each consensus block is copied once for the side file, and compressing it shares the worker pool with the rest of the run. The copy also adds one queue to the main path's share of the queue-memory budget. Consensus reads are far fewer than raw reads, so this costs much less than `--group::output`.
 
+## Seeing the equivalent standalone commands
+
+`--explain` prints, on stdout, a shell script of the standalone commands that reproduce the run, then exits without reading an input, creating an output or starting an aligner. Each stage is one command, reading the file the previous one wrote. Logs and warnings stay on stderr, so `fgumi runall ... --explain > run.sh` captures only the script.
+
+For the three-BAM run in [Keeping the unfiltered consensus BAM](#keeping-the-unfiltered-consensus-bam), with `--explain` added:
+
+```bash
+fgumi runall \
+  --start-from sort --stop-after filter --consensus simplex \
+  --input unsorted.bam --output filtered.bam \
+  --group::strategy adjacency --group::edits 1 \
+  --group::output grouped.bam \
+  --consensus::output consensus.bam \
+  --simplex::min-reads 1 \
+  --filter::min-reads 1 \
+  --threads 8 \
+  --explain
+```
+
+prints:
+
+```bash
+#!/usr/bin/env bash
+# fgumi runall --explain: the standalone commands equivalent to this run.
+# Stages: sort -> group -> consensus (simplex) -> filter
+# Intermediate files the fused run does not write: filtered.sort.bam
+# Headers differ from the fused run only in @PG: each command adds its own record.
+set -euo pipefail
+
+# sort
+fgumi sort \
+  --input unsorted.bam \
+  --output filtered.sort.bam \
+  --order template-coordinate \
+  --threads 8
+
+# group
+fgumi group \
+  --input filtered.sort.bam \
+  --output grouped.bam \
+  --strategy adjacency \
+  --edits 1 \
+  --threads 8
+
+# consensus (simplex)
+fgumi simplex \
+  --input grouped.bam \
+  --output consensus.bam \
+  --min-reads 1 \
+  --threads 8
+
+# filter
+fgumi filter \
+  --input consensus.bam \
+  --output filtered.bam \
+  --min-reads 1 \
+  --threads 8
+```
+
+The fused run writes `grouped.bam`, `consensus.bam` and `filtered.bam`; the script also writes `filtered.sort.bam`.
+
+What it prints:
+
+- **Intermediate names.** Each stage that is not the last writes `<output>.<stage>.bam` beside `--output`, where `<output>` is `--output` without a trailing `.bam`, `.sam` or `.cram`, and `<stage>` is the runall stage (`extract`, `correct`, `zipper` for the align step's output, `sort`, `group`, `consensus`, `filter`, `realign`). When `--output` is stdout or the null device (`/dev/null`, or another name for it), the names start with `runall` in the current directory. A name that is already one of the run's own files (an input, `--rejects`, a metrics file) is an error, as two outputs on one path are for a run.
+- **Side outputs.** With `--group::output` or `--consensus::output`, that command writes the given path instead of a derived name and the next command reads it, so the script writes the side outputs too. A side output on `/dev/null` (or another name for it) cannot be read back, so that command writes the derived name instead, with a note; any other path that exists and is not a regular file (a FIFO, a device) is an error. A `.cram` side output is read back through a CRAM round trip, which is not lossless, so a note says to name a `.bam` file to reproduce the run exactly. `--group::compression-level` and `--consensus::compression-level` are printed as `--compression-level` on the command that writes that file; every other command keeps the run's `--compression-level`.
+- **Options.** Per-stage options are printed as typed, under their standalone names (`--group::strategy adjacency` becomes `fgumi group --strategy adjacency`); a comma-separated value such as `--duplex::min-reads 3,1,1` stays one word, and a single value starting with `-` is printed as `--flag=-value`; a value starting with `-` among several values of one option has no standalone form and is an error. Top-level options go on each command that takes them. Values runall chooses are printed explicitly: the sort orders (`template-coordinate`, and `coordinate` for the sort after `--realign`), `--max-memory 768M` for a fused `--sort::max-memory auto`, every path `--all-metrics` derives, `fgumi group --realign-window true` under `--realign`, and the aligner command.
+- **The align step** is one pipe, `fgumi fastq | <aligner> | fgumi zipper`, with `fgumi zipper --unmapped` naming the file `fgumi fastq` reads. `fgumi fastq` gets `--no-read-suffix true` because runall sends the aligner read names without `/1` `/2`. A preset prints its command as runall builds it; an `--aligner::command` is printed as `/bin/bash -c '<command>'`, which is how runall runs it, so a pipe or comment in it stays inside the aligner step. `--aligner::preset star` prints `fgumi fastq --format sam`, after a `mkdir -p fgumi-star.work` block: STAR's logs and temporary files go to that directory in the current directory, which the script leaves behind (remove it before running the script again if a failed run left `fgumi-star.work/tmp`, which STAR requires not to exist). An `--input` read from stdin or a FIFO is saved first to `<output>.input.bam`, because `fgumi fastq` and `fgumi zipper` both read it: stdin with `cat > <output>.input.bam`, so the script reads its own stdin and runs as `bash run.sh < input.bam`; a FIFO with `cat -- <fifo> > <output>.input.bam`, so feed the FIFO again when the script runs. A `/dev/fd/N` input is a descriptor of the runall process, which the script does not have, so it is an error. `--realign` prints `fgumi realign` with your `--aligner::*` options as typed, then `fgumi sort --order coordinate`.
+- **`# NOTE:` lines** explain what has no standalone form or could not be checked: a missing `.dict` beside `--ref` (the script and the run fail without it), a per-stage option for a stage the chain does not run, a top-level option a command does not take, or takes with another meaning (`--max-memory` is not passed to `fgumi sort`, whose `--max-memory` is the sort buffer), `--pipeline-trace-out` and `--pipeline-telemetry-out` (each command would overwrite the same file, so they are not printed), `--aligner::*` options that only tune how runall feeds the aligner, aligner options on a chain with no align or realign stage, a top-level option no stage of the chain takes (`--rejects`, `--stats`, `--read-name-prefix`, `--read-group-id`, `--aligner-bin`), `--aligner::preset bwa-mem3-inproc` (the equivalent `bwa-mem3` command is printed), STAR's scratch directory, stdout as `--output`, CRAM files, and `--ref` on a chain that uses it only for a CRAM input.
+
+Limits:
+
+- **`@PG` differs.** Each command adds its own `@PG` record; the records and the rest of the header match the fused run.
+- **Options before `runall` are not echoed.** `fgumi --reference <fasta> runall ...` and `fgumi -v runall ...` are parsed by `fgumi` itself, not by `runall`; add them to the printed commands yourself (a command that reads or writes CRAM takes the reference as `fgumi --reference <fasta> <subcommand>`).
+- **Comment lines hold no line breaks.** A path or value with a newline or carriage return that would appear in a `#` line is an error, as it would end the comment and run the rest.
+- **Validated from the arguments only.** An invalid combination of options fails as it would for a run, but a missing input, reference index or aligner binary shows up only when the script runs.
+
 ## `runall` vs. individual commands
 
 | | `runall` | Individual commands |
@@ -231,6 +309,8 @@ Things to know:
 | Per-stage metrics/histograms | the stages' own, opt-in (`--correct::metrics`, `--group::metrics`, `--dedup::metrics`, or `--all-metrics`); not `simplex-metrics`/`duplex-metrics` | available (e.g. `fgumi group --metrics`) |
 | Inspect/reuse an intermediate | the grouped BAM (`--group::output`) and the unfiltered consensus BAM (`--consensus::output`) only | yes — the BAM is on disk |
 | Best for | production runs, multi-stage chains | single stages, debugging, metrics, experimentation |
+
+`--explain` converts a `runall` command into the individual ones (see [Seeing the equivalent standalone commands](#seeing-the-equivalent-standalone-commands)).
 
 For the recommended end-to-end pipelines and parameter choices, see [Best Practices](best-practices.md).
 
