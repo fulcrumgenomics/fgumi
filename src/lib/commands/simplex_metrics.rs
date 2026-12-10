@@ -5,7 +5,7 @@
 //! - Family size distributions (CS and SS families)
 //! - Yield curves at each downsampling fraction
 //! - UMI observation frequencies
-//! - Optional PDF plots via an embedded R script
+//! - PDF plots of the above (see `metrics_plots`)
 
 use crate::commands::common::{
     CompressionOptions, QueueMemoryOptions, SchedulerOptions, ThreadingOptions,
@@ -18,13 +18,12 @@ use crate::validation::validate_input_exists;
 use anyhow::Result;
 use clap::Parser;
 use log::info;
-use std::ffi::OsStr;
 use std::path::PathBuf;
 
 use super::command::Command;
 use super::shared_metrics::{
-    DOWNSAMPLING_FRACTIONS, execute_r_script, is_r_available, parse_intervals,
-    process_templates_from_bam, record_simplex_coordinate_group,
+    DOWNSAMPLING_FRACTIONS, parse_intervals, process_templates_from_bam,
+    record_simplex_coordinate_group,
 };
 
 /// Projected options the chain builder needs for the simplex-metrics stage.
@@ -43,9 +42,6 @@ pub struct SimplexMetricsOptions {
     /// Optional intervals file (BED or Picard interval-list) restricting analysis.
     pub intervals: Option<PathBuf>,
 }
-
-/// Embedded R script for PDF plot generation (bundled with binary).
-const R_SCRIPT: &str = include_str!("../../../resources/CollectSimplexSeqMetrics.R");
 
 /// Collects comprehensive QC metrics for simplex sequencing experiments.
 #[derive(Parser, Debug)]
@@ -77,8 +73,7 @@ The following output files are produced:
 2. **<output>.simplex_yield_metrics.txt**: summary QC metrics produced using 5%, 10%, 15%...100% of the data
 3. **<output>.umi_counts.txt**: metrics on the frequency of observations of UMIs within reads and tag families
 4. **<output>.simplex_qc.pdf**: (optional) a series of plots generated from the preceding metrics files for
-                               visualization. This file is only produced if R is available with the required
-                               packages (ggplot2 and scales). Use `--description` to customize plot titles.
+                               visualization. Use `--description` to customize plot titles.
                                NOTE: the PDF (and `--description`) are not produced on the parallel
                                `--threads` path, which writes only the metrics TSVs; omit `--threads` for the PDF.
 
@@ -206,12 +201,12 @@ impl Command for SimplexMetrics {
         // With `--threads`, run the parallel typed-step chain (parallel decode +
         // MI-grouping + per-thread metric accumulation). It writes the SAME TSV
         // files (family_sizes/umi_counts/simplex_yield_metrics) byte-identically
-        // via the chain's finalize hook. The R/PDF step is chain-independent and
-        // not reproduced there yet, so the chain path emits the three metrics
-        // TSVs only (no PDF); the default (serial) path below keeps the PDF.
+        // via the chain's finalize hook. The PDF plots are not drawn there yet, so
+        // the chain path emits the three metrics TSVs only (no PDF); the default
+        // (serial) path below writes the PDF.
         if self.threading.threads.is_some() {
             // The parallel path writes the metrics TSVs only — it does not run the
-            // R/PDF plot step. Surface that (and the resulting `--description`
+            // PDF plot step. Surface that (and the resulting `--description`
             // no-op) so the flags read as inert rather than silently dropped,
             // mirroring the `warn_unwired_pipeline_flags` diagnostics.
             log::warn!(
@@ -292,35 +287,18 @@ impl Command for SimplexMetrics {
         info!("Wrote UMI metrics to {}", paths.umi_counts.display());
         info!("Wrote yield metrics to {}", paths.yield_metrics.display());
 
-        // Generate PDF plots using R script (optional)
-        if is_r_available() {
-            let description = self.description.as_deref().unwrap_or("Sample");
-            match execute_r_script(
-                R_SCRIPT,
-                &[
-                    paths.family_sizes.as_os_str(),
-                    paths.yield_metrics.as_os_str(),
-                    paths.umi_counts.as_os_str(),
-                    pdf_path.as_os_str(),
-                    OsStr::new(description),
-                ],
-                "fgumi_CollectSimplexSeqMetrics.R",
-            ) {
-                Ok(()) => info!("Generated PDF plots: {}", pdf_path.display()),
-                Err(e) => {
-                    log::warn!("Failed to generate PDF plots: {e}. Continuing without plots.");
-                    log::warn!(
-                        "To enable PDF generation, ensure R is installed with ggplot2 and scales packages:"
-                    );
-                    log::warn!("  install.packages(c(\"ggplot2\", \"scales\"))");
-                }
-            }
-        } else {
-            log::warn!(
-                "R or required packages (ggplot2, scales) not available. Skipping PDF generation."
-            );
-            log::warn!("To enable PDF generation, install R and required packages:");
-            log::warn!("  install.packages(c(\"ggplot2\", \"scales\"))");
+        // The plots are a convenience on top of the metrics files already written, so a
+        // failure to draw them is reported but does not fail the command.
+        let description = self.description.as_deref().unwrap_or("Sample");
+        match crate::commands::metrics_plots::write_simplex_qc_pdf(
+            &main_collector.family_size_metrics(),
+            &yield_metrics,
+            &main_collector.umi_metrics(),
+            description,
+            &pdf_path,
+        ) {
+            Ok(()) => info!("Generated PDF plots: {}", pdf_path.display()),
+            Err(e) => log::warn!("Failed to generate PDF plots: {e:#}. Continuing without plots."),
         }
 
         info!("Done!");
@@ -599,7 +577,7 @@ mod tests {
         };
         cmd.execute("test")?;
 
-        // The serial path may also write `out.simplex_qc.pdf` when R is installed.
+        // The serial path also writes `out.simplex_qc.pdf`; the `--threads` path does not.
         let mut produced: Vec<String> = std::fs::read_dir(dir.path())?
             .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
             .collect::<std::io::Result<Vec<_>>>()?
