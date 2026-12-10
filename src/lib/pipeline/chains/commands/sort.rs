@@ -7,7 +7,7 @@
 //! `[Stage::Sort]` chain. A `SinkSpec::BamWithIndex` request needs no
 //! finalize hook here: `ChainBuilder::add_sink` attaches an inline BAI
 //! indexer directly to the `WriteBgzfFile` sink
-//! (`WriteBgzfFile::with_bai_index`), which builds the `.bai` from the
+//! (`WriteBgzfFile::new_with_bai_index`), which builds the `.bai` from the
 //! `BamIndexManifest`s each `BgzfCompress`-produced block carries, as the sink
 //! drains — no post-pipeline re-read of the finished BAM.
 //!

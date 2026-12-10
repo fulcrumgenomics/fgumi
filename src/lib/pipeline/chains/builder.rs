@@ -2807,10 +2807,10 @@ impl<'a> ChainBuilder<'a> {
     /// Appends `BgzfCompress` + `WriteBgzfFile`. Reads `spec.sink` for the
     /// output path and uses the output header from `self.header`. For
     /// `SinkSpec::BamWithIndex`, also builds `BgzfCompress` with inline
-    /// indexing enabled and attaches
-    /// [`WriteBgzfFile::with_bai_index`](crate::pipeline::steps::sink::write_bgzf::WriteBgzfFile::with_bai_index)
-    /// to the sink, so the `.bai` sidecar is produced as the BAM is written
-    /// rather than by a post-pipeline re-read.
+    /// indexing enabled and builds the sink with
+    /// [`WriteBgzfFile::new_with_bai_index`](crate::pipeline::steps::sink::write_bgzf::WriteBgzfFile::new_with_bai_index),
+    /// so the `.bai` sidecar is produced as the BAM is written rather than by
+    /// a post-pipeline re-read.
     ///
     /// # Errors
     ///
@@ -2854,7 +2854,7 @@ impl<'a> ChainBuilder<'a> {
 
         // `SinkSpec::BamWithIndex` selects the inline BAI indexer: `BgzfCompress`
         // emits a `BamIndexManifest` alongside each block it produces, and
-        // `WriteBgzfFile::with_bai_index` joins those manifests against its own
+        // `WriteBgzfFile::new_with_bai_index` joins those manifests against its own
         // cumulative compressed offset as it writes, building the `.bai`
         // in-band rather than re-reading the finished BAM afterward.
         let index = self.spec.sink.index();
@@ -2869,7 +2869,7 @@ impl<'a> ChainBuilder<'a> {
                 self.pending_header_handle.is_none(),
                 "inline {index_kind} indexing requires a resolved (non-deferred) header"
             );
-            // The inline BAI indexer (`WriteBgzfFile::with_bai_index`) position-bins
+            // The inline BAI indexer (`WriteBgzfFile::new_with_bai_index`) position-bins
             // records purely by arrival order and does not itself verify sort order
             // — see that method's doc. Coordinate-only is already enforced above us:
             // `validate_cross_stage_constraints` (Rule 3) rejects a non-coordinate
@@ -2946,23 +2946,19 @@ impl<'a> ChainBuilder<'a> {
                 self.pending_header_transform.take(),
             )
             .map_err(|e| anyhow!("WriteBgzfFile::new_with_handle: {e}"))?
+        } else if let Some((_, bai_path)) = index {
+            let num_refs = self.header.reference_sequences().len();
+            // The derived `.bai` sidecar's collision with the BAM or a rejects
+            // branch is rejected up front by `validate_cross_stage_constraints`
+            // (before any sink opens and truncates a file), not here. The sink
+            // removes an earlier run's `.bai` before it truncates the BAM.
+            WriteBgzfFile::new_with_bai_index(output_path, &self.header, level, bai_path, num_refs)
+                .map_err(|e| anyhow!("WriteBgzfFile::new_with_bai_index: {e}"))?
         } else {
             WriteBgzfFile::new(output_path, &self.header, self.tuning.compression_level)
                 .map_err(|e| anyhow!("WriteBgzfFile::new: {e}"))?
         };
         self.created_outputs.record(output_path);
-        // `want_index` is only ever true on the eager-header branch above (the
-        // `ensure!` on `pending_header_handle` guarantees it), so
-        // `with_bai_index`'s eager-header requirement always holds here.
-        let write_step = if let Some((_, bai_path)) = index {
-            let num_refs = self.header.reference_sequences().len();
-            // The derived `.bai` sidecar's collision with the BAM or a rejects
-            // branch is rejected up front by `validate_cross_stage_constraints`
-            // (before any sink opens and truncates a file), not here.
-            write_step.with_bai_index(bai_path, num_refs)
-        } else {
-            write_step
-        };
         // Lever 2: on the standalone-sort terminal only, run the writer on the
         // sort's I/O driver thread (legacy "N + 2"), sharing it with the phase-1
         // `SpillWrite`. Every other chain keeps the pool-scheduled Serial +
@@ -5104,7 +5100,7 @@ impl<'a> ChainBuilder<'a> {
                 //
                 // A `SinkSpec::BamWithIndex` request needs no finalize hook here:
                 // `add_sink` wires the inline BAI indexer directly onto the
-                // `WriteBgzfFile` sink (`with_bai_index`), so the `.bai` is
+                // `WriteBgzfFile` sink (`new_with_bai_index`), so the `.bai` is
                 // produced as part of the sink's own drained-finish, not by a
                 // post-pipeline re-read step queued from this branch.
                 if let Some(slot) = sort_stats_slot {

@@ -695,3 +695,48 @@ fn arena_bam_with_index_detached_writer_is_deterministic_and_correct() {
         "idxstats via the inline .bai must match samtools' idxstats over the identical bytes"
     );
 }
+
+/// A `.bai` left beside the output by an earlier run is removed when the
+/// indexed sink opens, so a chain that then fails mid-run (a truncated input)
+/// leaves no index beside its truncated BAM, and one that succeeds writes the
+/// same index bytes as a run that found no sidecar. Catches: the stale `.bai`
+/// surviving until the drained finish renamed the new one over it.
+#[rstest::rstest]
+#[case::failed_run(true)]
+#[case::successful_run(false)]
+fn a_stale_bai_does_not_outlive_the_sink_opening(#[case] truncate_input: bool) {
+    let dir = TempDir::new().expect("create temp dir");
+    let input_bam = dir.path().join("in.bam");
+    write_bam(&input_bam, &create_minimal_header("chr1", 1_000_000), &unsorted_records(20_000));
+    let fresh_bam = dir.path().join("fresh.bam");
+    let run = |output: &Path| {
+        let options = sort_options(MemoryLimit::Fixed(64 * 1024 * 1024), Vec::new());
+        let spec = bam_with_index_spec(input_bam.clone(), output.to_path_buf(), options, Some(2));
+        build_for(spec).expect("build_for accepts a Sort-terminal BamWithIndex chain").run()
+    };
+    if truncate_input {
+        let bytes = std::fs::read(&input_bam).unwrap();
+        std::fs::write(&input_bam, &bytes[..bytes.len() * 3 / 5]).unwrap();
+    } else {
+        run(&fresh_bam).expect("a run with no stale sidecar succeeds");
+    }
+
+    let output_bam = dir.path().join("out.bam");
+    let bai = fgumi_bam_io::bai_sidecar_path(&output_bam);
+    std::fs::write(&output_bam, b"previous bam").unwrap();
+    std::fs::write(&bai, b"previous bai").unwrap();
+    let result = run(&output_bam);
+
+    if truncate_input {
+        assert!(result.is_err(), "a truncated input must fail the chain");
+        assert!(!bai.exists(), "a failed run left the earlier run's .bai beside its output");
+    } else {
+        result.expect("the chain succeeds over a stale sidecar");
+        assert_eq!(
+            std::fs::read(&bai).unwrap(),
+            std::fs::read(fgumi_bam_io::bai_sidecar_path(&fresh_bam)).unwrap(),
+            "a stale sidecar changed the index written"
+        );
+        assert_inline_bai_valid(&bai, 1);
+    }
+}
