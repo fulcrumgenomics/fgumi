@@ -373,7 +373,7 @@ fgumi simplex-metrics \
 ```
 
 This produces `simplex_metrics.family_sizes.txt`, `simplex_metrics.simplex_yield_metrics.txt`,
-`simplex_metrics.umi_counts.txt`, and optionally a PDF plot. The yield metrics show how the
+`simplex_metrics.umi_counts.txt`, and QC plots in `simplex_metrics.simplex_qc.pdf`. The yield metrics show how the
 number of callable consensus reads scales with sequencing depth (computed at 5%, 10%, …, 100%
 of reads), so you can assess whether deeper sequencing would materially improve yield.
 

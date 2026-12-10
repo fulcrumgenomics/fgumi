@@ -9,7 +9,9 @@
 use crate::commands::common::{
     CompressionOptions, QueueMemoryOptions, SchedulerOptions, ThreadingOptions,
 };
-use crate::inline_metrics_collector::{DuplexMetricsPaths, write_duplex_metrics};
+use crate::inline_metrics_collector::{
+    DEFAULT_PDF_DESCRIPTION, DuplexMetricsPaths, write_duplex_metrics,
+};
 use crate::logging::OperationTimer;
 use crate::metrics::duplex::DuplexMetricsCollector;
 use crate::simple_umi_consensus::SimpleUmiConsensusCaller;
@@ -17,17 +19,13 @@ use crate::validation::validate_input_exists;
 use anyhow::Result;
 use clap::Parser;
 use log::info;
-use std::ffi::OsStr;
 use std::path::PathBuf;
 
 use super::command::Command;
 use super::shared_metrics::{
-    DOWNSAMPLING_FRACTIONS, execute_r_script, is_r_available, parse_intervals,
-    process_templates_from_bam, record_duplex_coordinate_group,
+    DOWNSAMPLING_FRACTIONS, parse_intervals, process_templates_from_bam,
+    record_duplex_coordinate_group,
 };
-
-/// Embedded R script for PDF plot generation (bundled with binary)
-const R_SCRIPT: &str = include_str!("../../../resources/CollectDuplexSeqMetrics.R");
 
 /// Projected options the chain builder needs for the duplex-metrics stage.
 ///
@@ -48,6 +46,8 @@ pub struct DuplexMetricsOptions {
     pub duplex_umi_counts: bool,
     /// Optional intervals file (BED or Picard interval-list) restricting analysis.
     pub intervals: Option<PathBuf>,
+    /// Sample description for the QC PDF's page titles (`Sample` when unset).
+    pub description: Option<String>,
 }
 
 /// Collects comprehensive QC metrics for duplex sequencing experiments
@@ -94,11 +94,8 @@ The following output files are produced:
                                        `--duplex-umi-counts` option is used as it requires significantly more
                                        memory to track all pairs of UMIs seen when a large number of UMI
                                        sequences are present.
-6. **<output>.duplex_qc.pdf**: (optional) a series of plots generated from the preceding metrics files for
-                               visualization. This file is only produced if R is available with the required
-                               packages (ggplot2 and scales). Use `--description` to customize plot titles.
-                               NOTE: the PDF (and `--description`) are not produced on the parallel
-                               `--threads` path, which writes only the metrics TSVs; omit `--threads` for the PDF.
+6. **<output>.duplex_qc.pdf**: a series of plots generated from the preceding metrics files for
+                               visualization. Use `--description` to customize plot titles.
 
 Within the metrics files the prefixes `CS`, `SS` and `DS` are used to mean:
 
@@ -171,6 +168,7 @@ impl DuplexMetrics {
             min_ba_reads: self.min_ba_reads,
             duplex_umi_counts: self.duplex_umi_counts,
             intervals: self.intervals.clone(),
+            description: self.description.clone(),
         }
     }
 
@@ -237,30 +235,11 @@ impl Command for DuplexMetrics {
         // Derive every output name up front, so a prefix that names no file fails here rather
         // than after the whole BAM has been read (on either path).
         let paths = DuplexMetricsPaths::new(&self.output)?;
-        let pdf_path = crate::commands::common::append_suffix(&self.output, "duplex_qc.pdf")?;
 
-        // With `--threads`, run the parallel typed-step chain (parallel decode +
-        // MI-grouping + per-thread metric accumulation). It writes the SAME TSV
-        // files byte-identically via the chain's finalize hook. The R/PDF step
-        // is not reproduced on the chain path (and R is chain-independent), so
-        // the chain emits the metrics TSVs only; the default (serial) path below
-        // keeps the PDF.
+        // With `--threads`, run the parallel typed-step chain (parallel decode, MI grouping and
+        // per-thread metric accumulation). Its finalize hook writes the same metrics files and QC
+        // PDF as the serial path below, byte for byte.
         if self.threading.threads.is_some() {
-            // The parallel path writes the metrics TSVs only — it does not run the
-            // R/PDF plot step. Surface that (and the resulting `--description`
-            // no-op) so the flags read as inert rather than silently dropped,
-            // mirroring the `warn_unwired_pipeline_flags` diagnostics.
-            log::warn!(
-                "--threads runs metrics on the parallel pipeline, which writes the metrics \
-                 TSVs only and does not generate the *.duplex_qc.pdf plot; run without \
-                 --threads to produce the PDF"
-            );
-            if self.description.is_some() {
-                log::warn!(
-                    "--description customizes the PDF plot title only, so it is ignored on \
-                     the --threads path (no PDF is generated)"
-                );
-            }
             return self.execute_chain(command_line);
         }
 
@@ -336,7 +315,13 @@ impl Command for DuplexMetrics {
         // Write the metrics with the same writer and file names the `--threads` chain path's
         // finalize hook uses, so both paths write identical files.
         info!("Writing metrics...");
-        write_duplex_metrics(&main_collector, &yield_metrics, self.duplex_umi_counts, &paths)?;
+        write_duplex_metrics(
+            &main_collector,
+            &yield_metrics,
+            self.duplex_umi_counts,
+            &paths,
+            Some(self.description.as_deref().unwrap_or(DEFAULT_PDF_DESCRIPTION)),
+        )?;
         info!("Wrote family size metrics to {}", paths.family_sizes.display());
         info!("Wrote duplex family size metrics to {}", paths.duplex_family_sizes.display());
         info!("Wrote UMI metrics to {}", paths.umi_counts.display());
@@ -344,38 +329,6 @@ impl Command for DuplexMetrics {
             info!("Wrote duplex UMI metrics to {}", paths.duplex_umi_counts.display());
         }
         info!("Wrote yield metrics to {}", paths.yield_metrics.display());
-
-        // Generate PDF plots using R script (optional)
-        if is_r_available() {
-            let description = self.description.as_deref().unwrap_or("Sample");
-            match execute_r_script(
-                R_SCRIPT,
-                &[
-                    paths.family_sizes.as_os_str(),
-                    paths.duplex_family_sizes.as_os_str(),
-                    paths.yield_metrics.as_os_str(),
-                    paths.umi_counts.as_os_str(),
-                    pdf_path.as_os_str(),
-                    OsStr::new(description),
-                ],
-                "fgumi_CollectDuplexSeqMetrics.R",
-            ) {
-                Ok(()) => info!("Generated PDF plots: {}", pdf_path.display()),
-                Err(e) => {
-                    log::warn!("Failed to generate PDF plots: {e}. Continuing without plots.");
-                    log::warn!(
-                        "To enable PDF generation, ensure R is installed with ggplot2 and scales packages:"
-                    );
-                    log::warn!("  install.packages(c(\"ggplot2\", \"scales\"))");
-                }
-            }
-        } else {
-            log::warn!(
-                "R or required packages (ggplot2, scales) not available. Skipping PDF generation."
-            );
-            log::warn!("To enable PDF generation, install R and required packages:");
-            log::warn!("  install.packages(c(\"ggplot2\", \"scales\"))");
-        }
 
         info!("Done!");
         timer.log_completion(total_template_count as u64);
@@ -536,7 +489,7 @@ mod tests {
     // ==================== Test Cases ====================
 
     /// The typed-step chain path (`--threads N`) must produce byte-identical
-    /// metrics TSVs to the original single-pass serial path (`--threads` absent)
+    /// metrics TSVs and QC PDF to the original single-pass serial path (`--threads` absent)
     /// for `duplex-metrics`, including the optional `duplex_umi_counts.txt`.
     ///
     /// Builds many distinct-coordinate duplex families (an AB and a BA strand
@@ -595,7 +548,10 @@ mod tests {
         let input = create_test_bam(records)?;
         let dir = TempDir::new()?;
 
-        let run = |threads: Option<usize>, prefix: &str| -> Result<std::path::PathBuf> {
+        let run = |threads: Option<usize>,
+                   description: Option<&str>,
+                   prefix: &str|
+         -> Result<std::path::PathBuf> {
             let out = dir.path().join(prefix);
             let cmd = DuplexMetrics {
                 input: input.path().to_path_buf(),
@@ -604,7 +560,7 @@ mod tests {
                 min_ba_reads: 1,
                 duplex_umi_counts: true,
                 intervals: None,
-                description: None,
+                description: description.map(str::to_string),
                 threading: crate::commands::common::ThreadingOptions { threads },
                 scheduler_opts: crate::commands::common::SchedulerOptions::default(),
                 queue_memory: crate::commands::common::QueueMemoryOptions::default(),
@@ -613,20 +569,30 @@ mod tests {
             Ok(out)
         };
 
-        let serial = run(None, "serial")?;
-        let chain = run(Some(4), "chain")?;
+        // Both the given and the default description: each path must title the PDF the same.
+        for description in [Some("sample 1"), None] {
+            let serial = run(None, description, "serial")?;
+            let chain = run(Some(4), description, "chain")?;
 
-        for suffix in [
-            "family_sizes.txt",
-            "duplex_family_sizes.txt",
-            "umi_counts.txt",
-            "duplex_umi_counts.txt",
-            "duplex_yield_metrics.txt",
-        ] {
-            let s = std::fs::read(format!("{}.{suffix}", serial.display()))?;
-            let c = std::fs::read(format!("{}.{suffix}", chain.display()))?;
-            assert_eq!(s, c, "{suffix} differs between the serial and --threads 4 chain paths");
+            for suffix in [
+                "family_sizes.txt",
+                "duplex_family_sizes.txt",
+                "umi_counts.txt",
+                "duplex_umi_counts.txt",
+                "duplex_yield_metrics.txt",
+                "duplex_qc.pdf",
+            ] {
+                let s = std::fs::read(format!("{}.{suffix}", serial.display()))?;
+                let c = std::fs::read(format!("{}.{suffix}", chain.display()))?;
+                assert_eq!(s, c, "{suffix} differs between the serial and --threads 4 chain paths");
+            }
         }
+        // The description reaches the titles: another one draws a different PDF from the
+        // default-titled one written last above.
+        let given = std::fs::read(dir.path().join("serial.duplex_qc.pdf"))?;
+        run(None, Some("another sample"), "serial")?;
+        let other = std::fs::read(dir.path().join("serial.duplex_qc.pdf"))?;
+        assert_ne!(given, other, "--description does not change the PDF");
         Ok(())
     }
 
@@ -659,18 +625,15 @@ mod tests {
         };
         cmd.execute("test")?;
 
-        // The serial path may also write `out.duplex_qc.pdf` when R is installed.
         let mut produced: Vec<String> = std::fs::read_dir(dir.path())?
             .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
-            .collect::<std::io::Result<Vec<_>>>()?
-            .into_iter()
-            .filter(|name| std::path::Path::new(name).extension().is_none_or(|ext| ext != "pdf"))
-            .collect();
+            .collect::<std::io::Result<Vec<_>>>()?;
         produced.sort();
         assert_eq!(
             produced,
             vec![
                 "out.duplex_family_sizes.txt".to_string(),
+                "out.duplex_qc.pdf".to_string(),
                 "out.duplex_umi_counts.txt".to_string(),
                 "out.duplex_yield_metrics.txt".to_string(),
                 "out.family_sizes.txt".to_string(),

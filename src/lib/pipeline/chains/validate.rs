@@ -399,7 +399,7 @@ pub fn validate_stage_opts_present(spec: &ChainSpec) -> Result<()> {
 ///   format's counterpart would silently write a corrupt file.
 /// - **Rule 5b**: `SinkSpec::None` ⟺ terminal `Stage::Metrics`. `Stage::Metrics`
 ///   terminates the chain at its own `Outputs = ()` sink step and writes only
-///   TSVs (via a finalize hook), so `add_sink` must be a no-op; a file sink
+///   metrics files (TSVs and a QC PDF, via a finalize hook), so `add_sink` must be a no-op; a file sink
 ///   would append a `WriteBgzfFile` with no producer, and a `None` sink with any
 ///   BAM/FASTQ-emitting terminal would silently drop that stage's output.
 ///
@@ -1698,6 +1698,7 @@ mod tests {
             output: PathBuf::from("out"),
             min_reads: 1,
             intervals: None,
+            description: None,
         });
         spec.stage_opts.duplex_metrics = Some(DuplexMetricsOptions {
             output: PathBuf::from("out"),
@@ -1705,6 +1706,7 @@ mod tests {
             min_ba_reads: 1,
             duplex_umi_counts: false,
             intervals: None,
+            description: None,
         });
         let err = validate_cross_stage_constraints(&spec).unwrap_err();
         assert!(err.to_string().contains("both simplex_metrics and duplex_metrics"), "got: {err}");
@@ -1726,6 +1728,7 @@ mod tests {
             output: PathBuf::from("out"),
             min_reads: 1,
             intervals: None,
+            description: None,
         });
         spec.stage_opts.duplex_metrics = Some(DuplexMetricsOptions {
             output: PathBuf::from("out"),
@@ -1733,6 +1736,7 @@ mod tests {
             min_ba_reads: 1,
             duplex_umi_counts: false,
             intervals: None,
+            description: None,
         });
         validate_cross_stage_constraints(&spec)
             .expect("a non-metrics chain must not trip the metrics both-slots guard");
