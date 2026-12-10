@@ -1102,6 +1102,22 @@ fn indexing_bam_writer_from_sink(
     Ok(writer)
 }
 
+/// The longest reference sequence, in bp, that a `.bai` can index (BAI's
+/// 2^29 limit); a longer one needs a CSI.
+pub const BAI_MAX_REFERENCE_LENGTH: usize = 1 << 29;
+
+/// The error text for a BAM at `bam_path` that cannot have a `.bai` because a
+/// reference sequence in its header is longer than
+/// [`BAI_MAX_REFERENCE_LENGTH`]. Shared by [`write_bai_sidecar`] and the
+/// pipeline's inline indexer so both refuse in the same words.
+#[must_use]
+pub fn bai_reference_too_long(bam_path: &Path) -> String {
+    format!(
+        "Cannot write a BAI for {}: a reference sequence is longer than 2^29 bp",
+        bam_path.display()
+    )
+}
+
 /// Build a BAI index for a finished coordinate-sorted BAM and write it to the
 /// conventional `<bam_path>.bai` sidecar, returning the path written.
 ///
@@ -1127,10 +1143,7 @@ pub fn write_bai_sidecar<P: AsRef<Path>>(bam_path: P) -> Result<PathBuf> {
         noodles::bam::Index::Bai(index) => index,
         // noodles returns a CSI only when a reference sequence is longer than BAI's
         // 2^29 limit, which a `.bai` sidecar cannot represent.
-        noodles::bam::Index::Csi(_) => anyhow::bail!(
-            "Cannot write a BAI for {}: a reference sequence is longer than 2^29 bp",
-            bam_path.display()
-        ),
+        noodles::bam::Index::Csi(_) => anyhow::bail!(bai_reference_too_long(bam_path)),
     };
 
     let index_path = bai_sidecar_path(bam_path);

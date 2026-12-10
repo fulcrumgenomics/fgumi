@@ -79,6 +79,13 @@ pub(super) fn header_with_refs(refs: usize) -> Header {
     header_text(refs, true).parse().expect("valid SAM header")
 }
 
+/// A sorted header with one reference, `chr0`, `len` bp long.
+fn header_with_reference_of(len: usize) -> Header {
+    format!("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr0\tLN:{len}\n")
+        .parse()
+        .expect("valid SAM header")
+}
+
 /// The fixture's records over `refs` references, coordinate-sorted, as BAM
 /// record bodies: read pairs on references `0`, `1` and `refs - 1`, some
 /// with a placed-but-unmapped mate, then unplaced pairs.
@@ -245,6 +252,12 @@ impl BlockSource {
     /// Set `flag` once the first block was pushed.
     pub(super) fn signalling(mut self, flag: Arc<AtomicBool>) -> Self {
         self.pushed_one = Some(flag);
+        self
+    }
+
+    /// Fail after pushing `n` blocks.
+    pub(super) fn failing_after(mut self, n: usize) -> Self {
+        self.fail_after = Some(n);
         self
     }
 
@@ -1002,4 +1015,657 @@ fn deferred_index_request_touches_nothing_until_opened() {
     drop(sink);
     assert!(!bam.exists() && !sidecar.exists(), "dropping both halves leaves nothing");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// Makes a FIFO at `path` with `mkfifo(1)`.
+fn mkfifo(path: &Path) {
+    let status = Command::new("mkfifo").arg(path).status().expect("mkfifo runs");
+    assert!(status.success(), "mkfifo {}", path.display());
+}
+
+/// Whether `path` is a FIFO (not following a final symlink's target).
+fn is_fifo(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    std::fs::metadata(path).is_ok_and(|m| m.file_type().is_fifo())
+}
+
+/// An index request the sink refuses, and the target it is made on.
+#[derive(Clone, Copy, Debug)]
+enum Refused {
+    StdoutDash,
+    DevStdout,
+    Fifo,
+    NullDevice,
+    NullDeviceAlreadyOpen,
+    Directory,
+    SymlinkToFifo,
+    BecameAFifoBeforeOpen,
+    SidecarIsTheOutput,
+    SidecarIsASymlinkedDirectoryAliasOfTheOutput,
+    SidecarIsADotDotAliasOfTheOutput,
+    SidecarIsAHardLinkToTheOutput,
+    SidecarIsADirectory,
+    SidecarIsStdout,
+    SidecarDirectoryIsMissing,
+    ReferenceTooLong,
+    ReferenceTooLongOnAnOpenSink,
+    RequestedTwice,
+    RequestedAfterWithBaiIndex,
+}
+
+/// R1: a stdout output.
+const R1: &str = "an inline BAI index needs a regular file, but the output is stdout";
+/// R2: an output that exists and is not a regular file.
+const R2: &str = "an inline BAI index needs a regular file, but {output} is not one";
+/// R3: the sidecar is the output.
+const R3: &str = "the index {sidecar} and the output {output} are the same file";
+/// R4: a sidecar that exists and is not a regular file.
+const R4: &str = "the index path {sidecar} exists and is not a regular file";
+/// R5: a second request.
+const R5: &str = "an inline BAI index was already requested for {output}";
+/// R6: a block with records but no manifest reached an indexing sink.
+const R6: &str = "WriteBgzfFile: a block with records reached the indexing sink for {output} without its index manifest";
+/// R7: a stdout sidecar.
+const R7: &str = "the index path {sidecar} is stdout, not a regular file";
+/// R8: a sidecar whose directory does not exist.
+const R8: &str = "the directory of the index {sidecar} does not exist or is not a directory";
+/// R9: a reference longer than a `.bai` can index (the post-hoc indexer's
+/// words, `fgumi_bam_io::write_bai_sidecar`).
+const R9: &str = "Cannot write a BAI for {output}: a reference sequence is longer than 2^29 bp";
+
+/// `template` with `{output}` and `{sidecar}` replaced by the paths.
+fn expand(template: &str, output: &Path, sidecar: &Path) -> String {
+    template
+        .replace("{output}", &output.display().to_string())
+        .replace("{sidecar}", &sidecar.display().to_string())
+}
+
+/// What a request leaves at a path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Left {
+    Missing,
+    Fifo,
+    Directory,
+    /// A regular file holding the bytes it held before.
+    Unchanged(Vec<u8>),
+}
+
+fn left_at(path: &Path) -> Left {
+    if is_fifo(path) {
+        Left::Fifo
+    } else if path.is_dir() {
+        Left::Directory
+    } else if let Ok(bytes) = std::fs::read(path) {
+        Left::Unchanged(bytes)
+    } else {
+        Left::Missing
+    }
+}
+
+/// Each refused target, refused with its whole error text, at the moment the
+/// table names (the request, or the open). A refusal leaves both paths as
+/// they were: nothing created, a FIFO still a FIFO, an open that never blocks
+/// on a FIFO and never reports the file created.
+#[rstest]
+#[case::stdout_dash(Refused::StdoutDash, R1)]
+#[case::dev_stdout(Refused::DevStdout, R1)]
+#[case::fifo(Refused::Fifo, R2)]
+#[case::null_device(Refused::NullDevice, R2)]
+#[case::null_device_already_open(Refused::NullDeviceAlreadyOpen, R2)]
+#[case::directory(Refused::Directory, R2)]
+#[case::symlink_to_fifo(Refused::SymlinkToFifo, R2)]
+#[case::became_a_fifo_before_open(Refused::BecameAFifoBeforeOpen, R2)]
+#[case::sidecar_is_the_output(Refused::SidecarIsTheOutput, R3)]
+#[case::sidecar_is_a_symlinked_directory_alias_of_the_output(
+    Refused::SidecarIsASymlinkedDirectoryAliasOfTheOutput,
+    R3
+)]
+#[case::sidecar_is_a_dot_dot_alias_of_the_output(Refused::SidecarIsADotDotAliasOfTheOutput, R3)]
+#[case::sidecar_is_a_hard_link_to_the_output(Refused::SidecarIsAHardLinkToTheOutput, R3)]
+#[case::sidecar_is_a_directory(Refused::SidecarIsADirectory, R4)]
+#[case::sidecar_is_stdout(Refused::SidecarIsStdout, R7)]
+#[case::sidecar_directory_is_missing(Refused::SidecarDirectoryIsMissing, R8)]
+#[case::reference_too_long(Refused::ReferenceTooLong, R9)]
+#[case::reference_too_long_on_an_open_sink(Refused::ReferenceTooLongOnAnOpenSink, R9)]
+#[case::requested_twice(Refused::RequestedTwice, R5)]
+#[case::requested_after_with_bai_index(Refused::RequestedAfterWithBaiIndex, R5)]
+fn index_request_is_refused(#[case] case: Refused, #[case] expected: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let in_dir = dir.path().join("out.bam");
+    let output: PathBuf = match case {
+        Refused::StdoutDash => "-".into(),
+        Refused::DevStdout => "/dev/stdout".into(),
+        Refused::NullDevice | Refused::NullDeviceAlreadyOpen => "/dev/null".into(),
+        Refused::Directory => dir.path().join("a_directory"),
+        Refused::SymlinkToFifo => dir.path().join("link.bam"),
+        _ => in_dir.clone(),
+    };
+    let sidecar = match case {
+        Refused::SidecarIsTheOutput => output.clone(),
+        Refused::SidecarIsASymlinkedDirectoryAliasOfTheOutput => {
+            dir.path().join("link").join("out.bam")
+        }
+        Refused::SidecarIsADotDotAliasOfTheOutput => dir.path().join("sub/../out.bam"),
+        Refused::SidecarIsStdout => "-".into(),
+        Refused::SidecarDirectoryIsMissing => dir.path().join("missing/out.bam.bai"),
+        _ => dir.path().join("out.bam.bai"),
+    };
+    match case {
+        // `link` is the temporary directory itself, by another name.
+        Refused::SidecarIsASymlinkedDirectoryAliasOfTheOutput => {
+            std::os::unix::fs::symlink(dir.path(), dir.path().join("link")).unwrap();
+        }
+        Refused::SidecarIsADotDotAliasOfTheOutput => {
+            std::fs::create_dir(dir.path().join("sub")).unwrap();
+        }
+        Refused::SidecarIsAHardLinkToTheOutput => {
+            std::fs::write(&output, BAM_SENTINEL).unwrap();
+            std::fs::hard_link(&output, &sidecar).unwrap();
+        }
+        Refused::ReferenceTooLongOnAnOpenSink => {
+            std::fs::write(&sidecar, SIDECAR_SENTINEL).unwrap();
+        }
+        Refused::Fifo => mkfifo(&output),
+        Refused::Directory => std::fs::create_dir(&output).unwrap(),
+        Refused::SymlinkToFifo => {
+            mkfifo(&in_dir);
+            std::os::unix::fs::symlink(&in_dir, &output).unwrap();
+        }
+        Refused::SidecarIsADirectory => std::fs::create_dir(&sidecar).unwrap(),
+        _ => {}
+    }
+    let ours = !matches!(
+        case,
+        Refused::StdoutDash
+            | Refused::DevStdout
+            | Refused::NullDevice
+            | Refused::NullDeviceAlreadyOpen
+    );
+    let before = (ours.then(|| left_at(&output)), left_at(&sidecar));
+
+    let bam_header = match case {
+        Refused::ReferenceTooLong | Refused::ReferenceTooLongOnAnOpenSink => {
+            header_with_reference_of(fgumi_bam_io::BAI_MAX_REFERENCE_LENGTH + 1)
+        }
+        _ => header_with_refs(3),
+    };
+    let header = || SinkHeader::Eager(Box::new(bam_header.clone()));
+    let request = |sink: WriteBgzfFile| sink.with_bai_index_from_header(sidecar.clone());
+    let err = match case {
+        Refused::ReferenceTooLongOnAnOpenSink => {
+            request(WriteBgzfFile::new(&output, &bam_header, 1).unwrap()).err()
+        }
+        Refused::NullDeviceAlreadyOpen => {
+            request(WriteBgzfFile::new(&output, &header_with_refs(3), 1).unwrap()).err()
+        }
+        Refused::RequestedTwice => {
+            let (sink, _open) = WriteBgzfFile::deferred_from(output.clone(), header(), 1);
+            request(request(sink).unwrap()).err()
+        }
+        Refused::RequestedAfterWithBaiIndex => {
+            let sink = WriteBgzfFile::new(&output, &header_with_refs(3), 1)
+                .unwrap()
+                .with_bai_index(sidecar.clone(), 3);
+            request(sink).err()
+        }
+        Refused::BecameAFifoBeforeOpen => {
+            let (sink, open) = WriteBgzfFile::deferred_from(output.clone(), header(), 1);
+            let sink = request(sink).expect("a missing output is accepted");
+            mkfifo(&output);
+            let created = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&created);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let result = open.open_then(|_| seen.store(true, Ordering::Release));
+                tx.send(result).unwrap();
+            });
+            let result = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("a refused open returns without blocking on the FIFO");
+            assert!(
+                !created.load(Ordering::Acquire),
+                "on_created is not called for a refused target"
+            );
+            drop(sink);
+            result.err()
+        }
+        _ => {
+            let (sink, _open) = WriteBgzfFile::deferred_from(output.clone(), header(), 1);
+            request(sink).err()
+        }
+    };
+    let err = err.unwrap_or_else(|| panic!("{case:?}: the request must be refused"));
+    assert_eq!(err.to_string(), expand(expected, &output, &sidecar), "{case:?}");
+
+    let after = (ours.then(|| left_at(&output)), left_at(&sidecar));
+    let before = match case {
+        // The FIFO was made after the request, as the case's name says.
+        Refused::BecameAFifoBeforeOpen => (Some(Left::Fifo), before.1),
+        // The eager sink created the BAM before the request.
+        Refused::RequestedAfterWithBaiIndex | Refused::ReferenceTooLongOnAnOpenSink => {
+            (after.0.clone(), before.1)
+        }
+        _ => before,
+    };
+    assert_eq!(after, before, "{case:?}: the refusal left both paths as they were");
+    if matches!(case, Refused::StdoutDash) {
+        assert!(!Path::new("-").exists(), "no file named `-` was created");
+    }
+}
+
+/// Targets an index request accepts.
+#[derive(Clone, Copy, Debug)]
+enum Accepted {
+    MissingOutput,
+    ExistingRegularOutput,
+    SymlinkToRegularFile,
+    ExistingRegularSidecar,
+    SidecarInTheWorkingDirectory,
+    ReferenceAtTheBaiLimit,
+}
+
+/// A regular file (or a symlink to one), a missing output, an existing
+/// regular sidecar, a bare sidecar name (in the working directory) and a
+/// reference exactly as long as a `.bai` can index are accepted; an unopened
+/// sink touches none of them.
+#[rstest]
+#[case::missing_output(Accepted::MissingOutput)]
+#[case::existing_regular_output(Accepted::ExistingRegularOutput)]
+#[case::symlink_to_regular_file(Accepted::SymlinkToRegularFile)]
+#[case::existing_regular_sidecar(Accepted::ExistingRegularSidecar)]
+#[case::sidecar_in_the_working_directory(Accepted::SidecarInTheWorkingDirectory)]
+#[case::reference_at_the_bai_limit(Accepted::ReferenceAtTheBaiLimit)]
+fn index_request_is_accepted(#[case] case: Accepted) {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target.bam");
+    let output = match case {
+        Accepted::SymlinkToRegularFile => dir.path().join("link.bam"),
+        _ => target.clone(),
+    };
+    let sidecar = match case {
+        Accepted::SidecarInTheWorkingDirectory => PathBuf::from("fgumi-index-test-unused.bam.bai"),
+        _ => dir.path().join("out.bam.bai"),
+    };
+    let header = match case {
+        Accepted::ReferenceAtTheBaiLimit => {
+            header_with_reference_of(fgumi_bam_io::BAI_MAX_REFERENCE_LENGTH)
+        }
+        _ => header_with_refs(3),
+    };
+    match case {
+        Accepted::MissingOutput
+        | Accepted::SidecarInTheWorkingDirectory
+        | Accepted::ReferenceAtTheBaiLimit => {}
+        Accepted::ExistingRegularOutput => std::fs::write(&output, b"old").unwrap(),
+        Accepted::SymlinkToRegularFile => {
+            std::fs::write(&target, b"old").unwrap();
+            std::os::unix::fs::symlink(&target, &output).unwrap();
+        }
+        Accepted::ExistingRegularSidecar => std::fs::write(&sidecar, b"old index").unwrap(),
+    }
+    let before = (left_at(&output), left_at(&sidecar));
+    let header = SinkHeader::Eager(Box::new(header));
+    let (sink, open) = WriteBgzfFile::deferred_from(output.clone(), header, 1);
+    let sink = sink.with_bai_index_from_header(sidecar.clone()).expect("accepted");
+    assert_eq!(open.index_path(), Some(sidecar.clone()), "{case:?}");
+    assert_eq!((left_at(&output), left_at(&sidecar)), before, "{case:?}: nothing touched");
+    drop((sink, open));
+}
+
+/// How a manifest-less block reaches an indexing sink.
+#[derive(Clone, Copy, Debug)]
+enum Manifestless {
+    WithBaiIndex,
+    FromHeader,
+    EmptyBlockWithBaiIndex,
+    EmptyBlockFromHeader,
+}
+
+/// A block with records but no manifest fails an indexing sink (either
+/// method) with R6 and writes no sidecar; an empty block without one is not
+/// an error.
+#[rstest]
+#[case::with_bai_index(Manifestless::WithBaiIndex, Some(R6))]
+#[case::from_header(Manifestless::FromHeader, Some(R6))]
+#[case::empty_block_with_bai_index(Manifestless::EmptyBlockWithBaiIndex, None)]
+#[case::empty_block_from_header(Manifestless::EmptyBlockFromHeader, None)]
+fn manifestless_block_fails_an_indexing_sink(
+    #[case] case: Manifestless,
+    #[case] expected: Option<&str>,
+) {
+    let header = header_with_refs(3);
+    let blocks = sorted_blocks(&header);
+    let block = match case {
+        Manifestless::WithBaiIndex | Manifestless::FromHeader => {
+            blocks.iter().find(|b| !b.bytes.is_empty()).unwrap()
+        }
+        _ => blocks.iter().find(|b| b.bytes.is_empty()).unwrap(),
+    };
+    let unindexed = OutputCompressor::new(1, false)
+        .compress(DecompressedBlock { batch_serial: 0, bytes: block.bytes.clone() })
+        .unwrap();
+    assert!(unindexed.index.is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let bam = dir.path().join("out.bam");
+    let bai = fgumi_bam_io::bai_sidecar_path(&bam);
+    let sink = WriteBgzfFile::new(&bam, &header, 1).unwrap();
+    let sink = match case {
+        Manifestless::WithBaiIndex | Manifestless::EmptyBlockWithBaiIndex => {
+            sink.with_bai_index(bai.clone(), 3)
+        }
+        _ => sink.with_bai_index_from_header(bai.clone()).unwrap(),
+    };
+    let result = run_sink(sink, vec![unindexed], 2);
+    if let Some(text) = expected {
+        let expected = expand(text, &bam, &bai);
+        assert_eq!(result.expect_err("refused").to_string(), expected, "{case:?}");
+        assert!(!bai.exists(), "{case:?}: no sidecar for a failed stream");
+    } else {
+        result.expect("an empty block needs no manifest");
+        assert!(bai.exists(), "{case:?}: the index is written");
+    }
+}
+
+/// How a stream with an index request ends.
+#[derive(Clone, Copy, Debug)]
+enum Ending {
+    NeverOpened,
+    OpenedAfterSinkDropped,
+    RefusedAtOpen,
+    OpenedNotRun,
+    SourceFailsMidStream,
+    HandlePoisoned,
+    PendingReferenceTooLong,
+    DrainedBeforeHeader,
+    EagerRequestedOnOpenSink,
+    Finished,
+}
+
+/// What a stream leaves at its BAM path.
+#[derive(Clone, Copy, Debug)]
+enum BamAfter {
+    /// The sentinel written before the test.
+    Sentinel,
+    /// A FIFO.
+    Fifo,
+    /// The header and no EOF.
+    HeaderOnly,
+    /// The header, possibly some blocks, and no EOF.
+    Truncated,
+    /// Nothing.
+    Empty,
+    /// The eager oracle's BAM.
+    Complete,
+}
+
+/// What a stream leaves at its sidecar path.
+#[derive(Clone, Copy, Debug)]
+enum SidecarAfter {
+    /// The sentinel written before the test.
+    Sentinel,
+    Absent,
+    /// The eager oracle's index.
+    NewIndex,
+}
+
+const BAM_SENTINEL: &[u8] = b"an earlier run's BAM";
+const SIDECAR_SENTINEL: &[u8] = b"an earlier run's index";
+
+/// The error the pipeline reports when its pending header never resolved.
+const DRAINED: &str = "WriteBgzfFile: input drained before HeaderHandle was resolved";
+
+/// A stream that did not finish leaves no sidecar: an old one survives only
+/// while nothing was created, and is removed just before the BAM is created or
+/// truncated; a finished stream replaces it with its own index.
+#[rstest]
+#[case::never_opened(Ending::NeverOpened, BamAfter::Sentinel, SidecarAfter::Sentinel)]
+#[case::opened_after_sink_dropped(
+    Ending::OpenedAfterSinkDropped,
+    BamAfter::Sentinel,
+    SidecarAfter::Sentinel
+)]
+#[case::refused_at_open(Ending::RefusedAtOpen, BamAfter::Fifo, SidecarAfter::Sentinel)]
+#[case::opened_not_run(Ending::OpenedNotRun, BamAfter::HeaderOnly, SidecarAfter::Absent)]
+#[case::source_fails_mid_stream(
+    Ending::SourceFailsMidStream,
+    BamAfter::Truncated,
+    SidecarAfter::Absent
+)]
+#[case::handle_poisoned(Ending::HandlePoisoned, BamAfter::Empty, SidecarAfter::Absent)]
+#[case::pending_reference_too_long(
+    Ending::PendingReferenceTooLong,
+    BamAfter::Empty,
+    SidecarAfter::Absent
+)]
+#[case::drained_before_header(Ending::DrainedBeforeHeader, BamAfter::Empty, SidecarAfter::Absent)]
+#[case::eager_requested_on_open_sink(
+    Ending::EagerRequestedOnOpenSink,
+    BamAfter::HeaderOnly,
+    SidecarAfter::Absent
+)]
+#[case::finished(Ending::Finished, BamAfter::Complete, SidecarAfter::NewIndex)]
+#[allow(clippy::too_many_lines)] // one arm per ending, each with its own expected error
+fn no_sidecar_outlives_a_stream_that_did_not_finish(
+    #[case] ending: Ending,
+    #[case] bam_after: BamAfter,
+    #[case] sidecar_after: SidecarAfter,
+) {
+    let header = header_with_refs(3);
+    let blocks = sorted_blocks(&header);
+    let oracle_dir = tempfile::tempdir().unwrap();
+    let (oracle_bam, oracle_bai) =
+        run_oracle(oracle_dir.path(), &header, indexed_blocks(&blocks, 1), 1, 2);
+
+    let dir = tempfile::tempdir().unwrap();
+    let bam = dir.path().join("out.bam");
+    let sidecar = fgumi_bam_io::bai_sidecar_path(&bam);
+    std::fs::write(&sidecar, SIDECAR_SENTINEL).unwrap();
+    if !matches!(ending, Ending::RefusedAtOpen) {
+        std::fs::write(&bam, BAM_SENTINEL).unwrap();
+    }
+    let eager = || SinkHeader::Eager(Box::new(header.clone()));
+    let request = |sink: WriteBgzfFile| sink.with_bai_index_from_header(sidecar.clone()).unwrap();
+    let handle = HeaderHandle::new();
+    let pending = || SinkHeader::Deferred { handle: handle.clone(), transform: None };
+    let shown = bam.display();
+
+    match ending {
+        Ending::NeverOpened => {
+            let (sink, open) = WriteBgzfFile::deferred_from(bam.clone(), eager(), 1);
+            drop((request(sink), open));
+        }
+        Ending::OpenedAfterSinkDropped => {
+            let (sink, open) = WriteBgzfFile::deferred_from(bam.clone(), eager(), 1);
+            drop(request(sink));
+            let err = open.open().expect_err("the sink was dropped");
+            let expected = format!("cannot open {shown}: its WriteBgzfFile sink was dropped");
+            assert_eq!(err.to_string(), expected);
+        }
+        Ending::RefusedAtOpen => {
+            let (sink, open) = WriteBgzfFile::deferred_from(bam.clone(), eager(), 1);
+            let sink = request(sink);
+            mkfifo(&bam);
+            let err = open.open().expect_err("refused");
+            assert_eq!(err.to_string(), expand(R2, &bam, &sidecar));
+            drop(sink);
+        }
+        Ending::OpenedNotRun => {
+            let (sink, open) = WriteBgzfFile::deferred_from(bam.clone(), eager(), 1);
+            let sink = request(sink);
+            open.open().unwrap();
+            drop(sink);
+        }
+        Ending::SourceFailsMidStream => {
+            let (sink, open) = WriteBgzfFile::deferred_from(bam.clone(), eager(), 1);
+            let sink = request(sink);
+            open.open().unwrap();
+            let source = BlockSource::new(indexed_blocks(&blocks, 1)).failing_after(3);
+            let err = run_source(sink, source, 2).expect_err("the source fails");
+            assert_eq!(err.to_string(), SOURCE_FAILED);
+        }
+        Ending::HandlePoisoned => {
+            let (sink, open) = WriteBgzfFile::deferred_from(bam.clone(), pending(), 1);
+            let sink = request(sink);
+            open.open().unwrap();
+            handle.poison(io::Error::other("the aligner died")).unwrap();
+            let err = run_sink(sink, indexed_blocks(&blocks, 1), 2).expect_err("poisoned");
+            assert_eq!(err.to_string(), "the aligner died");
+        }
+        Ending::PendingReferenceTooLong => {
+            let (sink, open) = WriteBgzfFile::deferred_from(bam.clone(), pending(), 1);
+            let sink = request(sink);
+            open.open().unwrap();
+            let long = header_with_reference_of(fgumi_bam_io::BAI_MAX_REFERENCE_LENGTH + 1);
+            handle.set(long).unwrap();
+            let err = run_sink(sink, indexed_blocks(&blocks, 1), 2).expect_err("too long");
+            assert_eq!(err.to_string(), expand(R9, &bam, &sidecar));
+        }
+        Ending::DrainedBeforeHeader => {
+            let (sink, open) = WriteBgzfFile::deferred_from(bam.clone(), pending(), 1);
+            let sink = request(sink);
+            open.open().unwrap();
+            let err = run_sink(sink, vec![], 2).expect_err("drained before the header");
+            assert_eq!(err.to_string(), DRAINED);
+        }
+        Ending::EagerRequestedOnOpenSink => {
+            drop(request(WriteBgzfFile::new(&bam, &header, 1).unwrap()));
+        }
+        Ending::Finished => {
+            let (sink, open) = WriteBgzfFile::deferred_from(bam.clone(), eager(), 1);
+            let sink = request(sink);
+            open.open().unwrap();
+            run_sink(sink, indexed_blocks(&blocks, 1), 2).unwrap();
+        }
+    }
+
+    let context = format!("{ending:?}");
+    let has_eof = |b: &[u8]| b.len() >= BGZF_EOF.len() && b[b.len() - BGZF_EOF.len()..] == BGZF_EOF;
+    match bam_after {
+        BamAfter::Sentinel => assert_eq!(std::fs::read(&bam).unwrap(), BAM_SENTINEL, "{context}"),
+        BamAfter::Fifo => assert!(is_fifo(&bam), "{context}: still a FIFO"),
+        BamAfter::Empty => assert_eq!(std::fs::read(&bam).unwrap().len(), 0, "{context}"),
+        BamAfter::HeaderOnly => {
+            assert!(!has_eof(&std::fs::read(&bam).unwrap()), "{context}: no EOF");
+            assert_eq!(inflate(&bam), header_bytes(&header), "{context}: the header only");
+        }
+        BamAfter::Truncated => {
+            assert!(!has_eof(&std::fs::read(&bam).unwrap()), "{context}: no EOF");
+            // How many blocks the sink wrote before the failure stopped it
+            // depends on scheduling: anything from none to all but the last.
+            let inflated = inflate(&bam);
+            let expected = [header_bytes(&header), record_bytes(&blocks)].concat();
+            assert!(inflated.len() < expected.len(), "{context}: not every record");
+            assert_eq!(inflated, expected[..inflated.len()], "{context}: a prefix of the stream");
+            assert!(inflated.len() >= header_bytes(&header).len(), "{context}: the header");
+        }
+        BamAfter::Complete => {
+            let bytes = std::fs::read(&bam).unwrap();
+            assert!(bytes == std::fs::read(&oracle_bam).unwrap(), "{context}: the oracle's BAM");
+        }
+    }
+    match sidecar_after {
+        SidecarAfter::Sentinel => {
+            assert_eq!(std::fs::read(&sidecar).unwrap(), SIDECAR_SENTINEL, "{context}");
+        }
+        SidecarAfter::Absent => assert!(!sidecar.exists(), "{context}: no sidecar"),
+        SidecarAfter::NewIndex => assert!(
+            std::fs::read(&sidecar).unwrap() == std::fs::read(&oracle_bai).unwrap(),
+            "{context}: the oracle's index"
+        ),
+    }
+    let temps: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".bai-"))
+        .collect();
+    assert!(temps.is_empty(), "{context}: index temporaries left: {temps:?}");
+}
+
+/// An old sidecar that cannot be removed fails the open with that error
+/// before the BAM is created: nothing is reported to `on_created` and the
+/// output path is untouched.
+#[test]
+fn old_sidecar_that_cannot_be_removed_fails_the_open() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let bam = dir.path().join("out.bam");
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    let sidecar = locked.join("out.bam.bai");
+    std::fs::write(&sidecar, SIDECAR_SENTINEL).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(locked.join("probe"), b"").is_ok() {
+        println!("SKIP old_sidecar_that_cannot_be_removed_fails_the_open: running as root");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+
+    std::fs::write(&bam, BAM_SENTINEL).unwrap();
+    let header = SinkHeader::Eager(Box::new(header_with_refs(3)));
+    let (sink, open) = WriteBgzfFile::deferred_from(bam.clone(), header, 1);
+    let sink = sink.with_bai_index_from_header(sidecar.clone()).unwrap();
+    let mut created = Vec::new();
+    let err = open.open_then(|p| created.push(p.to_path_buf())).expect_err("removal fails");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let expected = format!(
+        "failed to remove the old index {}: {}",
+        sidecar.display(),
+        io::Error::from_raw_os_error(13)
+    );
+    assert_eq!(err.to_string(), expected);
+    assert!(created.is_empty(), "the BAM was not created");
+    assert_eq!(std::fs::read(&bam).unwrap(), BAM_SENTINEL, "the old BAM is untouched");
+    assert_eq!(std::fs::read(&sidecar).unwrap(), SIDECAR_SENTINEL);
+    drop(sink);
+}
+
+/// How the file a deferred open creates becomes its own sidecar.
+#[derive(Clone, Copy, Debug)]
+enum AliasMadeByTheOpen {
+    /// The output is a dangling symlink to the sidecar's path, so creating
+    /// the output creates the sidecar.
+    DanglingSymlinkToTheSidecar,
+    /// The sidecar is hard-linked to the output once it is created.
+    HardLinkedOnceCreated,
+}
+
+/// A sidecar that becomes the output only when the open creates the file
+/// (which no check before the creation can see) is refused once it exists,
+/// by device and inode: the open removes the file at the sidecar's path and
+/// reports the created path to `on_created`, and once the caller removes that
+/// path nothing is left.
+#[rstest]
+#[case::dangling_symlink_to_the_sidecar(AliasMadeByTheOpen::DanglingSymlinkToTheSidecar)]
+#[case::hard_linked_once_created(AliasMadeByTheOpen::HardLinkedOnceCreated)]
+fn alias_made_by_the_open_is_refused_once_created(#[case] case: AliasMadeByTheOpen) {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.bam");
+    let sidecar = dir.path().join("out.bam.bai");
+    if matches!(case, AliasMadeByTheOpen::DanglingSymlinkToTheSidecar) {
+        std::os::unix::fs::symlink(&sidecar, &output).unwrap();
+    }
+    let header = SinkHeader::Eager(Box::new(header_with_refs(3)));
+    let (sink, open) = WriteBgzfFile::deferred_from(output.clone(), header, 1);
+    let sink = sink.with_bai_index_from_header(sidecar.clone()).expect("not yet the same file");
+    let mut created = Vec::new();
+    let err = open
+        .open_then(|path| {
+            created.push(path.to_path_buf());
+            if matches!(case, AliasMadeByTheOpen::HardLinkedOnceCreated) {
+                std::fs::hard_link(path, &sidecar).unwrap();
+            }
+        })
+        .expect_err("the created file is the sidecar");
+    assert_eq!(err.to_string(), expand(R3, &output, &sidecar), "{case:?}");
+    assert_eq!(created, vec![output.clone()], "{case:?}: the created BAM was reported");
+    assert!(!sidecar.exists(), "{case:?}: the open removed the file at the sidecar's path");
+    // The caller's cleanup: remove each path it was told was created.
+    for path in &created {
+        std::fs::remove_file(path).unwrap();
+    }
+    let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().path()).collect();
+    assert!(left.is_empty(), "{case:?}: left after the cleanup: {left:?}");
+    drop(sink);
 }

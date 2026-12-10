@@ -12,7 +12,10 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
-use fgumi_bam_io::{BaiBuilder, OutputSink, close_buffered, open_output_writer, write_bai_index};
+use fgumi_bam_io::{
+    BAI_MAX_REFERENCE_LENGTH, BaiBuilder, OutputSink, bai_reference_too_long, close_buffered,
+    is_stdout_path, open_output_writer, write_bai_index,
+};
 use fgumi_bgzf::{BGZF_EOF, BGZF_MAX_BLOCK_SIZE, InlineBgzfCompressor};
 use noodles::sam::Header;
 use parking_lot::Mutex;
@@ -35,8 +38,8 @@ pub struct WriteBgzfFile {
     /// Shared with the [`DeferredOpen`] of a sink built by [`Self::deferred`],
     /// which moves it from `Unopened` to `Open`.
     state: Arc<Mutex<SinkState>>,
-    /// The output path, named in [`Self::with_bai_index_from_header`]'s
-    /// errors.
+    /// The output path, checked and named by
+    /// [`Self::with_bai_index_from_header`].
     path: PathBuf,
     name: &'static str,
     /// When `Some`, advertise `StepKind::Detached` so the framework drives this
@@ -62,6 +65,9 @@ enum SinkState {
         /// [`WriteBgzfFile::with_bai_index_from_header`] before the open, which
         /// [`DeferredOpen::open_then`] attaches when it creates the file.
         bai_sidecar: Option<PathBuf>,
+        /// The length of the longest reference in the eager header the open
+        /// will write, or `None` for a header resolved at run time.
+        longest_ref: Option<usize>,
     },
     /// The file is open and its header written (or pending on a handle).
     Open(WriterState),
@@ -107,6 +113,9 @@ struct WriterState {
     /// The number of reference sequences in the header this writer wrote, or
     /// `None` while that header is pending on a handle.
     header_refs: Option<usize>,
+    /// The length of the longest reference in the header this writer wrote
+    /// (`0` with no reference, or while that header is pending).
+    longest_ref: usize,
 }
 
 /// Per-writer inline BAI indexing state: the [`BaiBuilder`] accumulating
@@ -168,6 +177,139 @@ struct PendingHeader {
     transform: Option<ResolvedHeaderTransform>,
 }
 
+/// Remove an earlier run's index at `sidecar`, if any, before the BAM it
+/// would sit beside is created (truncated), so an interrupted run never leaves
+/// it beside a new BAM. [`check_indexable`] has already refused a sidecar that
+/// is not a regular file or that is the output.
+fn remove_old_sidecar(sidecar: &Path) -> io::Result<()> {
+    match std::fs::remove_file(sidecar) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io::Error::other(format!(
+            "failed to remove the old index {}: {e}",
+            sidecar.display()
+        ))),
+    }
+}
+
+/// The directory `path` would be created in (`.` for a bare file name).
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
+/// `path` with every symlink and `.`/`..` resolved, or, when it does not
+/// exist, its resolved directory joined with its file name; `None` when
+/// neither resolves.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok().or_else(|| {
+        let name = path.file_name()?;
+        std::fs::canonicalize(parent_dir(path)).ok().map(|dir| dir.join(name))
+    })
+}
+
+/// Whether `a` and `b` name the same file. On Unix: the same device and
+/// inode when both exist (which also catches a hard link), else the same
+/// resolved path (which catches a lexical or symlinked-directory alias of a
+/// path that does not exist yet). Elsewhere, where there is no inode to
+/// compare: the same resolved path, which misses a hard link.
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    if a == b {
+        return true;
+    }
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        // Two names of one file either both resolve to it or neither does.
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) => false,
+        (Err(_), Err(_)) => same_resolved_path(a, b),
+    }
+}
+
+/// Off Unix: the same path, or the same resolved path (see the Unix
+/// version's doc).
+#[cfg(not(unix))]
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || same_resolved_path(a, b)
+}
+
+/// Whether `a` and `b` both resolve ([`resolved`]) to the same path.
+fn same_resolved_path(a: &Path, b: &Path) -> bool {
+    matches!((resolved(a), resolved(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// The error for a sidecar that is the output.
+fn same_file_error(sidecar: &Path, output: &Path) -> io::Error {
+    io::Error::other(format!(
+        "the index {} and the output {} are the same file",
+        sidecar.display(),
+        output.display()
+    ))
+}
+
+/// Refuse to index `output` when its header's longest reference, `longest`
+/// bp, is longer than a `.bai` can index, in the post-hoc indexer's words
+/// ([`bai_reference_too_long`]).
+fn check_bai_reference_length(longest: usize, output: &Path) -> io::Result<()> {
+    if longest > BAI_MAX_REFERENCE_LENGTH {
+        return Err(io::Error::other(bai_reference_too_long(output)));
+    }
+    Ok(())
+}
+
+/// The length of the longest reference in `header` (`0` with none).
+fn longest_ref(header: &Header) -> usize {
+    header.reference_sequences().values().map(|r| r.length().get()).max().unwrap_or(0)
+}
+
+/// Whether `output` can carry an inline BAI index written to `sidecar`
+/// (metadata is read; nothing is opened, so a FIFO never blocks). Refuses stdout (`-`, `/dev/stdout`) as the output or the
+/// sidecar, an existing `output` that is not a regular file (a FIFO, a device
+/// such as `/dev/null`, a directory, a socket, a symlink to any of them), a
+/// `sidecar` that is the output (by device and inode, or by resolved path for
+/// one that does not exist yet), an existing `sidecar` that is not a regular
+/// file, and a `sidecar` whose directory does not exist. An output that does
+/// not exist yet is accepted.
+fn check_indexable(output: &Path, sidecar: &Path) -> io::Result<()> {
+    // First: a `/dev/stdout` redirected to a file is a regular file by metadata.
+    if is_stdout_path(output) {
+        return Err(io::Error::other(
+            "an inline BAI index needs a regular file, but the output is stdout",
+        ));
+    }
+    if is_stdout_path(sidecar) {
+        return Err(io::Error::other(format!(
+            "the index path {} is stdout, not a regular file",
+            sidecar.display()
+        )));
+    }
+    if std::fs::metadata(output).is_ok_and(|m| !m.is_file()) {
+        return Err(io::Error::other(format!(
+            "an inline BAI index needs a regular file, but {} is not one",
+            output.display()
+        )));
+    }
+    if same_file(sidecar, output) {
+        return Err(same_file_error(sidecar, output));
+    }
+    if std::fs::metadata(sidecar).is_ok_and(|m| !m.is_file()) {
+        return Err(io::Error::other(format!(
+            "the index path {} exists and is not a regular file",
+            sidecar.display()
+        )));
+    }
+    if !std::fs::metadata(parent_dir(sidecar)).is_ok_and(|m| m.is_dir()) {
+        return Err(io::Error::other(format!(
+            "the directory of the index {} does not exist or is not a directory",
+            sidecar.display()
+        )));
+    }
+    Ok(())
+}
+
 impl WriteBgzfFile {
     /// Open `path`, BGZF-compress and write the BAM header bytes, return
     /// the sink ready to receive `BgzfBlock`s.
@@ -221,7 +363,12 @@ impl WriteBgzfFile {
         header: SinkHeader,
         compression_level: u32,
     ) -> (Self, DeferredOpen) {
-        let sink = Self::with_state(path.clone(), SinkState::Unopened { bai_sidecar: None });
+        let longest_ref = match &header {
+            SinkHeader::Eager(header) => Some(longest_ref(header)),
+            SinkHeader::Deferred { .. } => None,
+        };
+        let sink =
+            Self::with_state(path.clone(), SinkState::Unopened { bai_sidecar: None, longest_ref });
         let open =
             DeferredOpen { state: Arc::downgrade(&sink.state), path, header, compression_level };
         (sink, open)
@@ -286,6 +433,7 @@ impl WriteBgzfFile {
             coffset,
             bai: None,
             header_refs: Some(header.reference_sequences().len()),
+            longest_ref: longest_ref(header),
         })
     }
 
@@ -351,7 +499,7 @@ impl WriteBgzfFile {
         {
             let mut guard = self.state.lock();
             let indexed = match &*guard {
-                SinkState::Unopened { bai_sidecar } => bai_sidecar.is_some(),
+                SinkState::Unopened { bai_sidecar, .. } => bai_sidecar.is_some(),
                 SinkState::Open(state) => state.bai.is_some(),
                 SinkState::Closed => false,
             };
@@ -388,17 +536,47 @@ impl WriteBgzfFile {
     /// The record stream must be coordinate-sorted, as for
     /// [`Self::with_bai_index`] (see its precondition).
     ///
+    /// The target is checked here, reading metadata only, and again by
+    /// [`DeferredOpen::open_then`] just before it creates the file. An
+    /// existing regular file at `sidecar_path` is removed before the BAM is
+    /// created or truncated at the open (for an open sink, whose BAM was
+    /// truncated when it was built, at once), so an earlier run's index never
+    /// sits beside a new BAM; the new index is written only once the stream
+    /// finishes cleanly. A header with a reference longer than a `.bai` can
+    /// index (2^29 bp) is refused as soon as it is known: here for a header
+    /// known at build time, or when a pending header resolves, before it is
+    /// written. Every block reaching an indexing sink with records must carry
+    /// its index manifest (the compressor must be built to index), or the run
+    /// fails.
+    ///
+    /// Not checked: a `/dev/fd/N` (or other alias) output that resolves to a
+    /// regular file is accepted (refusing such aliases is the command layer's
+    /// job).
+    ///
     /// # Errors
     ///
-    /// An index was already requested or attached, or the stream is already
-    /// finished.
+    /// - the output is stdout (`-` or `/dev/stdout`), or `sidecar_path` is;
+    /// - the output exists and is not a regular file (a FIFO, a device such as
+    ///   `/dev/null`, a directory, a socket, or a symlink to one);
+    /// - `sidecar_path` is the output (the same device and inode, or for a
+    ///   path that does not exist yet the same resolved path);
+    /// - `sidecar_path` exists and is not a regular file;
+    /// - the directory of `sidecar_path` does not exist;
+    /// - the header is known and has a reference longer than 2^29 bp;
+    /// - an index was already requested or attached (by either method);
+    /// - on an open sink, an old sidecar could not be removed;
+    /// - the stream is already finished.
     pub fn with_bai_index_from_header(self, sidecar_path: PathBuf) -> io::Result<Self> {
+        check_indexable(&self.path, &sidecar_path)?;
         {
             let mut guard = self.state.lock();
             match &mut *guard {
-                SinkState::Unopened { bai_sidecar } => {
+                SinkState::Unopened { bai_sidecar, longest_ref } => {
                     if bai_sidecar.is_some() {
                         return Err(self.already_requested());
+                    }
+                    if let Some(longest) = *longest_ref {
+                        check_bai_reference_length(longest, &self.path)?;
                     }
                     *bai_sidecar = Some(sidecar_path);
                 }
@@ -406,6 +584,10 @@ impl WriteBgzfFile {
                     if state.bai.is_some() {
                         return Err(self.already_requested());
                     }
+                    // A pending header is checked when it is written.
+                    check_bai_reference_length(state.longest_ref, &self.path)?;
+                    // The BAM was created (truncated) when the sink was built.
+                    remove_old_sidecar(&sidecar_path)?;
                     state.attach_bai(sidecar_path);
                 }
                 SinkState::Closed => {
@@ -474,10 +656,13 @@ impl WriteBgzfFile {
             coffset: 0,
             bai: None,
             header_refs: None,
+            longest_ref: 0,
         }
     }
 
-    fn try_write_pending_header(state: &mut WriterState) -> io::Result<bool> {
+    /// Write `state`'s pending header, if its handle has resolved; `output`
+    /// names the BAM in an error.
+    fn try_write_pending_header(state: &mut WriterState, output: &Path) -> io::Result<bool> {
         let Some(pending) = state.pending_header.as_ref() else {
             return Ok(true);
         };
@@ -490,6 +675,12 @@ impl WriteBgzfFile {
             return Ok(false);
         };
         let level = pending.compression_level;
+        let longest = longest_ref(&header_clone);
+        // An index attached while the header was pending refuses a reference
+        // it cannot index now, before any byte is written.
+        if state.bai.is_some() {
+            check_bai_reference_length(longest, output)?;
+        }
 
         let mut header_bytes = Vec::new();
         fgumi_bam_io::write_bam_header(&mut header_bytes, &header_clone)
@@ -509,6 +700,7 @@ impl WriteBgzfFile {
 
         let refs = header_clone.reference_sequences().len();
         state.header_refs = Some(refs);
+        state.longest_ref = longest;
         // The index attached while the header was pending counts the header
         // just written. Only `with_bai_index_from_header` can have attached it:
         // `with_bai_index` asserts the header is not pending, so a caller's
@@ -560,20 +752,29 @@ impl DeferredOpen {
         let state = self.state.upgrade()?;
         let guard = state.lock();
         match &*guard {
-            SinkState::Unopened { bai_sidecar } => bai_sidecar.clone(),
+            SinkState::Unopened { bai_sidecar, .. } => bai_sidecar.clone(),
             SinkState::Open(_) | SinkState::Closed => None,
         }
     }
 
     /// Create the file and write its BAM header (or, for a runtime header,
     /// leave it pending on the handle), readying the sink to run. An index
-    /// requested before the open is attached to the opened writer.
+    /// requested before the open is attached to the opened writer: the target
+    /// is re-checked before it is created (it may have become a FIFO, say,
+    /// since the request), an old regular-file sidecar is removed before the
+    /// file is created, and once it is created the sidecar is checked again
+    /// against it by device and inode.
     ///
     /// # Errors
     ///
     /// Returns I/O errors from path open or header write, or an error without
     /// touching the path if the sink has already been dropped (nothing could
-    /// ever write to or finish the file).
+    /// ever write to or finish the file) or, with an index requested, if the
+    /// target can no longer carry one or an old sidecar cannot be removed.
+    /// With an index requested, the old sidecar has already been removed when
+    /// the file cannot be created, so an earlier run's BAM at the path is left
+    /// without its index. Fails after creating the file if the created file
+    /// turns out to be the sidecar.
     pub fn open(self) -> io::Result<()> {
         self.open_then(|_| {})
     }
@@ -581,8 +782,18 @@ impl DeferredOpen {
     /// [`Self::open`], calling `on_created` with the path as soon as the file
     /// is created, before its header is written. A caller that removes the
     /// files it created when a build fails records the path there, so a
-    /// header write that fails leaves no partial file behind. `on_created` is
-    /// not called when the file cannot be created (or the sink was dropped).
+    /// header write (or the check that the file is not the sidecar) that fails
+    /// leaves no partial file behind. When the created file is the sidecar,
+    /// the open also removes it at the sidecar's path, so a file reached
+    /// through an alias of the output (a dangling symlink, say) is not left
+    /// behind once the caller removes the path. `on_created` is not called when the file
+    /// cannot be created, the sink was dropped, the target was refused for an
+    /// inline index, or an old sidecar could not be removed.
+    ///
+    /// `on_created` runs while the sink's state lock (a non-reentrant mutex)
+    /// is held, so that no index request lands between the open and the
+    /// attach: it must not call back into the sink (for example
+    /// [`WriteBgzfFile::with_bai_index_from_header`]), which would deadlock.
     ///
     /// # Errors
     ///
@@ -598,11 +809,35 @@ impl DeferredOpen {
         // between reading it here and storing the open writer.
         let mut guard = state.lock();
         let bai_sidecar = match &*guard {
-            SinkState::Unopened { bai_sidecar } => bai_sidecar.clone(),
+            SinkState::Unopened { bai_sidecar, .. } => bai_sidecar.clone(),
             SinkState::Open(_) | SinkState::Closed => None,
         };
+        if let Some(sidecar) = &bai_sidecar {
+            // Re-check the target just before creating it: it may have changed
+            // since the request (opening a FIFO for writing would block here).
+            // This also refuses a sidecar that is the output, before anything
+            // is removed.
+            check_indexable(&self.path, sidecar)?;
+            // Before the BAM is created (truncated): an index of an earlier
+            // run's BAM must never sit beside the new one, even if the process
+            // dies between the two.
+            remove_old_sidecar(sidecar)?;
+        }
         let out = WriteBgzfFile::create_output(&self.path)?;
         on_created(&self.path);
+        // The check above cannot see every alias of a path that did not exist
+        // (a dangling symlink, say, or a link made since): now that the file
+        // exists, compare device and inode.
+        if let Some(sidecar) = &bai_sidecar
+            && same_file(&self.path, sidecar)
+        {
+            // The caller removes the output path; the file may live at the
+            // sidecar's path (the output a symlink to it), so remove that name
+            // too. It holds nothing yet: it was just created, empty.
+            drop(out);
+            let _ = std::fs::remove_file(sidecar);
+            return Err(same_file_error(sidecar, &self.path));
+        }
         let mut writer = match self.header {
             SinkHeader::Eager(header) => {
                 WriteBgzfFile::write_eager_header(out, &header, self.compression_level)?
@@ -667,8 +902,14 @@ impl Step for WriteBgzfFile {
             }
         };
 
-        let header_ready = Self::try_write_pending_header(state)?;
+        let header_ready = Self::try_write_pending_header(state, &self.path)?;
         if header_ready && let Some(block) = ctx.input.pop() {
+            if state.bai.is_some() && block.index.is_none() && block.uncompressed_size > 0 {
+                return Err(io::Error::other(format!(
+                    "WriteBgzfFile: a block with records reached the indexing sink for {} without its index manifest",
+                    self.path.display()
+                )));
+            }
             // Join this block's manifest into the inline BAI builder, using
             // this writer's own cumulative compressed offset, BEFORE writing
             // the block's bytes — `state.coffset` at this point is exactly the
@@ -718,7 +959,7 @@ impl Step for WriteBgzfFile {
         if ctx.input.is_drained() {
             // The header can be published after the probe above and before
             // this drain observation, so probe again before calling it missing.
-            if !header_ready && !Self::try_write_pending_header(state)? {
+            if !header_ready && !Self::try_write_pending_header(state, &self.path)? {
                 return Err(io::Error::other(
                     "WriteBgzfFile: input drained before HeaderHandle was resolved",
                 ));
@@ -790,6 +1031,7 @@ mod tests {
             coffset: 0,
             bai,
             header_refs: None,
+            longest_ref: 0,
         }
     }
 
@@ -1691,7 +1933,7 @@ mod tests {
             let mut guard = step.state.lock();
             let state = guard.as_mut().expect("state present");
             assert!(state.pending_header.is_some(), "handle still pending");
-            let wrote = WriteBgzfFile::try_write_pending_header(state).unwrap();
+            let wrote = WriteBgzfFile::try_write_pending_header(state, &path).unwrap();
             assert!(!wrote, "unresolved handle should yield without writing");
             assert!(state.pending_header.is_some(), "still pending after no-op probe");
         }
@@ -1702,7 +1944,7 @@ mod tests {
         {
             let mut guard = step.state.lock();
             let state = guard.as_mut().expect("state present");
-            let wrote = WriteBgzfFile::try_write_pending_header(state).unwrap();
+            let wrote = WriteBgzfFile::try_write_pending_header(state, &path).unwrap();
             assert!(wrote, "resolved handle should write");
             assert!(state.pending_header.is_none(), "pending slot cleared");
             state.out.flush().unwrap();
@@ -1736,7 +1978,7 @@ mod tests {
         {
             let mut guard = step.state.lock();
             let state = guard.as_mut().expect("state present");
-            assert!(!WriteBgzfFile::try_write_pending_header(state).unwrap());
+            assert!(!WriteBgzfFile::try_write_pending_header(state, &path).unwrap());
         }
         assert!(seen.lock().unwrap().is_none(), "transform must not run before resolution");
 
@@ -1747,7 +1989,10 @@ mod tests {
         {
             let mut guard = step.state.lock();
             let state = guard.as_mut().expect("state present");
-            assert!(WriteBgzfFile::try_write_pending_header(state).unwrap(), "resolved -> written");
+            assert!(
+                WriteBgzfFile::try_write_pending_header(state, &path).unwrap(),
+                "resolved -> written"
+            );
             state.out.flush().unwrap();
         }
 
@@ -1770,7 +2015,7 @@ mod tests {
         handle.poison(io::Error::new(io::ErrorKind::BrokenPipe, "aligner died")).unwrap();
         let mut guard = step.state.lock();
         let state = guard.as_mut().expect("state present");
-        let err = WriteBgzfFile::try_write_pending_header(state).expect_err("poison");
+        let err = WriteBgzfFile::try_write_pending_header(state, &path).expect_err("poison");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(err.to_string(), "aligner died");
     }

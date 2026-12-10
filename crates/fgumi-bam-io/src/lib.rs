@@ -63,10 +63,11 @@ pub use reader::{
 pub use reorder::{DrainReady, ReorderBuffer};
 pub use sam_input::{cram_input_unsupported, frame_unframed_bam, is_unframed_bam};
 pub use writer::{
-    AlignmentContext, BaiBuilder, BamWriter, BgzfWriterEnum, IndexingBamWriter, RawBamWriter,
-    create_bam_writer, create_indexing_bam_writer, create_optional_bam_writer,
-    create_raw_bam_writer, extract_alignment_context, open_output_writer, reject_cram_output,
-    sam_header_text, write_bai_index, write_bai_sidecar, write_bam_header,
+    AlignmentContext, BAI_MAX_REFERENCE_LENGTH, BaiBuilder, BamWriter, BgzfWriterEnum,
+    IndexingBamWriter, RawBamWriter, bai_reference_too_long, create_bam_writer,
+    create_indexing_bam_writer, create_optional_bam_writer, create_raw_bam_writer,
+    extract_alignment_context, open_output_writer, reject_cram_output, sam_header_text,
+    write_bai_index, write_bai_sidecar, write_bam_header,
 };
 
 /// The message of a caught panic's `payload` (a `&str` or `String`, as

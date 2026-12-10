@@ -887,12 +887,12 @@ impl Review {
 
         // Both output BAMs require BAI sidecars. Reject a header that would make noodles
         // choose CSI here, before either staged BAM can replace an existing output.
-        if header.reference_sequences().values().any(|sequence| sequence.length().get() > (1 << 29))
+        if header
+            .reference_sequences()
+            .values()
+            .any(|sequence| sequence.length().get() > fgumi_bam_io::BAI_MAX_REFERENCE_LENGTH)
         {
-            anyhow::bail!(
-                "Cannot write a BAI for {}: a reference sequence is longer than 2^29 bp",
-                output.display()
-            );
+            anyhow::bail!(fgumi_bam_io::bai_reference_too_long(output));
         }
 
         // Stage beside the output so the final rename stays on one filesystem. The file
