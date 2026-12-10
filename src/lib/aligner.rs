@@ -2954,20 +2954,40 @@ mod tests {
         }
     }
 
+    /// How the backgrounded descendant in
+    /// `test_kill_terminates_grandchild_holding_pipes` responds to SIGTERM.
+    #[cfg(unix)]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum DescendantOnTerm {
+        /// Traps TERM, writes a marker and exits; its sleeper ignores TERM.
+        RunsHandler,
+        /// Ignores TERM, as does its sleeper.
+        Ignores,
+        /// Takes TERM's default action, as does its sleeper.
+        Dies,
+    }
+
     /// Teardown must kill the aligner's whole process group, not only the
     /// `/bin/bash -c` wrapper. The command backgrounds a long-lived grandchild
     /// that inherits the stdout and stderr pipes; with only the wrapper killed,
     /// the grandchild keeps both pipes open, so the stdout reader never sees EOF
     /// (and the stderr relay is left running past its drain grace). The teardown here
     /// is the one `SubprocessAlignStep::drop` runs (`kill()` then `wait()`),
-    /// bounded by a timeout so a regression fails instead of hanging. The
-    /// `ignores_sigterm` case needs the SIGKILL that follows the SIGTERM grace.
+    /// bounded by a timeout so a regression fails instead of hanging.
+    ///
+    /// In `runs_handler` and `ignores` the descendant's sleeper ignores SIGTERM,
+    /// so both need the SIGKILL that follows the grace; `runs_handler` also
+    /// checks the descendant ran its SIGTERM handler first. In `dies` the whole
+    /// group exits on SIGTERM; without a zombie member, the group empties during
+    /// the grace once the system reaper collects the orphans (the test does not
+    /// assert which return path `kill()` took).
     #[cfg(unix)]
     #[rstest]
-    #[case::exits_on_sigterm(true)]
-    #[case::ignores_sigterm(false)]
+    #[case::runs_handler(DescendantOnTerm::RunsHandler)]
+    #[case::ignores(DescendantOnTerm::Ignores)]
+    #[case::dies(DescendantOnTerm::Dies)]
     fn test_kill_terminates_grandchild_holding_pipes(
-        #[case] expect_sigterm: bool,
+        #[case] on_term: DescendantOnTerm,
         #[values(false, true)] zombie_member: bool,
     ) {
         use std::os::unix::process::CommandExt;
@@ -2977,18 +2997,30 @@ mod tests {
         let ready_file = dir.path().join("grandchild.ready");
         let sigterm_file = dir.path().join("grandchild.sigterm");
         let sleeper_pid_file = dir.path().join("sleeper.pid");
-        let term_handler = if expect_sigterm {
-            format!("': > \"{}\"; exit 0'", sigterm_file.display())
-        } else {
-            "''".to_owned()
+        let (trap, sleeper_trap) = match on_term {
+            DescendantOnTerm::RunsHandler => (
+                format!("trap ': > \"{}\"; exit 0' TERM; ", sigterm_file.display()),
+                "trap '' TERM; ",
+            ),
+            DescendantOnTerm::Ignores => ("trap '' TERM; ".to_owned(), "trap '' TERM; "),
+            DescendantOnTerm::Dies => (String::new(), ""),
         };
-        // Keep the shell alive to run its trap: exec would discard the handler.
-        // Bash 3 has no BASHPID, so each parent publishes its child's PID.
+        // Keep the trapping subshell alive (don't exec it): exec would discard
+        // the handler. Bash 3 has no BASHPID, so each parent publishes its
+        // child's PID. When the descendant traps TERM, its sleeper ignores
+        // TERM (an ignored signal stays ignored across exec), so the group
+        // SIGTERM cannot end it: if the sleeper died on TERM, its death could
+        // end the subshell's `wait` as the TERM arrives, and macOS bash 3.2
+        // then exits without running the trap. A subshell resets an inherited
+        // handler trap to the default, so the sleeper writes the ready marker
+        // itself, after ignoring TERM; the descendant's trap was set before the
+        // sleeper was forked. In `Dies` nothing traps or ignores TERM, so there
+        // is no handler to race.
         let command = format!(
-            "(trap {term_handler} TERM; sleep 600 & echo $! > '{}'; \
-             : > '{}'; wait) & echo $! > '{}'; wait",
-            sleeper_pid_file.display(),
+            "( {trap}( {sleeper_trap}: > '{}'; exec sleep 600) & \
+             echo $! > '{}'; wait) & echo $! > '{}'; wait",
             ready_file.display(),
+            sleeper_pid_file.display(),
             pid_file.display(),
         );
         let mut proc = AlignerProcess::spawn(&command, 10).expect("spawn should succeed");
@@ -2999,7 +3031,7 @@ mod tests {
         let mut sleeper_cleanup = KillOnDrop(Some(sleeper_pid));
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !ready_file.exists() {
-            assert!(std::time::Instant::now() < deadline, "descendant handler was not installed");
+            assert!(std::time::Instant::now() < deadline, "descendant was not ready");
             thread::sleep(Duration::from_millis(10));
         }
 
@@ -3041,9 +3073,13 @@ mod tests {
         let (group_confirmed, wrapper_reaped, stdout_closed) =
             result.expect("teardown hung: the grandchild kept the aligner's pipes open");
         assert!(wrapper_reaped, "kill() must reap the owned wrapper");
-        assert!(
-            !zombie_member || !group_confirmed,
-            "an unreaped group member must prevent group confirmation"
+        // Without a zombie member, confirmation relies on the system reaper
+        // (launchd, init or a subreaper) collecting the orphaned descendant and
+        // sleeper within `PROCESS_GROUP_TERM_GRACE` + `KILL_REAP_DEADLINE`. In a
+        // container whose PID 1 does not reap orphans those cases fail.
+        assert_eq!(
+            group_confirmed, !zombie_member,
+            "kill() confirms the group gone exactly when no unreaped member remains"
         );
         assert!(stdout_closed, "stdout must reach EOF once the group is killed");
         assert!(
@@ -3056,7 +3092,7 @@ mod tests {
         );
         assert_eq!(
             sigterm_file.exists(),
-            expect_sigterm,
+            on_term == DescendantOnTerm::RunsHandler,
             "the cooperative descendant must run its SIGTERM handler before exiting"
         );
     }
