@@ -129,10 +129,22 @@ enum Scale {
     Log2,
 }
 
+/// Whether `[lo, hi]` is a single value to within rounding: `scales::zero_range`, which compares
+/// the span with the values' size (`1000 * .Machine$double.eps`).
+fn is_zero_range(lo: f64, hi: f64) -> bool {
+    let size = lo.abs().max(hi.abs());
+    size == 0.0 || (hi - lo).abs() / size < 1000.0 * f64::EPSILON
+}
+
 /// The axis range ggplot2 draws for data spanning `[lo, hi]`: padded by [`AXIS_EXPANSION`] of the
-/// span at each end, or by 0.5 either side when the span is zero (a single value).
+/// span at each end, or by 0.5 either side when the span is zero (a single value, to within
+/// rounding; see [`is_zero_range`]).
 fn expanded_range(lo: f64, hi: f64) -> (f64, f64) {
-    let pad = if hi > lo { (hi - lo) * AXIS_EXPANSION } else { 0.5 };
+    if is_zero_range(lo, hi) {
+        let mid = lo + (hi - lo) / 2.0;
+        return (mid - 0.5, mid + 0.5);
+    }
+    let pad = (hi - lo) * AXIS_EXPANSION;
     (lo - pad, hi + pad)
 }
 
@@ -156,7 +168,7 @@ fn extended_breaks(dmin: f64, dmax: f64) -> Vec<f64> {
     const Q: [f64; 6] = [1.0, 5.0, 2.0, 2.5, 4.0, 3.0];
     const W: [f64; 4] = [0.25, 0.2, 0.5, 0.05];
     const M: f64 = 5.0;
-    if dmax - dmin <= f64::EPSILON * 100.0 || dmax.is_nan() || dmin.is_nan() {
+    if !(dmin.is_finite() && dmax.is_finite()) || is_zero_range(dmin, dmax) {
         return vec![dmin];
     }
     let n = Q.len() as f64;
@@ -198,8 +210,11 @@ fn extended_breaks(dmin: f64, dmax: f64) -> Vec<f64> {
                     }
                     let min_start = (dmax / step).floor() * j - (k - 1.0) * j;
                     let max_start = (dmin / step).ceil() * j;
-                    let mut start = min_start;
-                    while start <= max_start {
+                    // Count candidate starts with an integer: past 2^53, `start += 1.0` would not
+                    // change `start` and the loop would never end.
+                    let candidates = (max_start - min_start).max(-1.0) as i64;
+                    for offset in 0..=candidates {
+                        let start = min_start + offset as f64;
                         let lmin = start * (step / j);
                         let lmax = lmin + step * (k - 1.0);
                         let rem = lmin.rem_euclid(step);
@@ -221,7 +236,6 @@ fn extended_breaks(dmin: f64, dmax: f64) -> Vec<f64> {
                             best_score = score;
                             best = Some((lmin, lmax, step));
                         }
-                        start += 1.0;
                     }
                     z += 1.0;
                 }
@@ -688,10 +702,20 @@ fn umi_page(umis: &[UmiMetric], sample: &str) -> Option<Page> {
 
 /// Logs the outcome of writing a QC PDF to `path`. Plots are a convenience on top of the
 /// metrics files, so a failure to draw them is reported but does not fail the command.
+///
+/// On failure any file at `path` is removed, so neither a partly written PDF nor one left by an
+/// earlier run sits beside the new metrics files as if it plotted them.
 pub(crate) fn log_qc_pdf_result(result: Result<()>, path: &Path) {
     match result {
         Ok(()) => log::info!("Generated PDF plots: {}", path.display()),
-        Err(e) => log::warn!("Failed to generate PDF plots: {e:#}. Continuing without plots."),
+        Err(e) => {
+            log::warn!("Failed to generate PDF plots: {e:#}. Continuing without plots.");
+            match std::fs::remove_file(path) {
+                Ok(()) => log::warn!("Removed the stale or partial {}", path.display()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => log::warn!("Could not remove {}: {err}", path.display()),
+            }
+        }
     }
 }
 
@@ -994,8 +1018,9 @@ fn size_range<I: IntoIterator<Item = usize>>(sizes: I) -> Option<(usize, usize)>
 }
 
 /// The AB/BA duplex family size heatmap of `metrics`: one cell per (AB reads, BA reads), centred
-/// on its sizes, coloured by family count with [`duplex_color_map`], centred at `log10` of the largest count in
-/// `all_metrics` (every duplex family, as the R scripts use for both heatmaps). Families beyond
+/// on its sizes and coloured by family count with [`duplex_color_map`], whose midpoint is `log10`
+/// of the largest count in `all_metrics` (every duplex family, as the R scripts use for both
+/// heatmaps). Families beyond
 /// the grid (see [`heatmap_axis_limit`]) are counted in the x-axis label. Returns `None` when
 /// `metrics` holds no families.
 ///
@@ -1271,6 +1296,8 @@ mod tests {
     #[case::around_zero((-0.5, 0.5), vec![-0.5, -0.25, 0.0, 0.25, 0.5])]
     #[case::narrow((3.0, 3.2), vec![3.0, 3.05, 3.1, 3.15, 3.2])]
     #[case::millions((1e6, 9.5e6), vec![0.0, 2.5e6, 5e6, 7.5e6, 1e7])]
+    // A span within rounding of zero is one value, as `scales::zero_range` decides.
+    #[case::rounding_span((1e7, 1e7 + 4e-9), vec![1e7])]
     fn extended_breaks_match_r(#[case] (lo, hi): (f64, f64), #[case] expected: Vec<f64>) {
         let breaks = extended_breaks(lo, hi);
         assert_eq!(breaks.len(), expected.len(), "{breaks:?}");
@@ -1297,6 +1324,35 @@ mod tests {
     #[case::shared_decimals(&[0.5, 1.0, 1.5], &["0.5", "1.0", "1.5"])]
     fn labels_are_formatted_as_r_formats_them(#[case] values: &[f64], #[case] expected: &[&str]) {
         assert_eq!(format_like_r(values), expected);
+    }
+
+    // Near-constant data far from zero once made the break search loop forever: past 2^53 its
+    // candidate counter stopped advancing. ggplot2 pads such data to one unit.
+    #[rstest]
+    #[case::thousands(1e3)]
+    #[case::ten_millions(1e7)]
+    #[case::huge(1e15)]
+    fn near_constant_data_get_a_one_unit_axis(#[case] value: f64) {
+        let axis = Axis::new(Scale::Linear, (value, value + value * 4.0 * f64::EPSILON), None);
+        assert!(
+            (axis.range.1 - axis.range.0 - 1.0).abs() < 1e-6 * value.max(1.0),
+            "{:?}",
+            axis.range
+        );
+        assert!(!axis.labels.is_empty());
+    }
+
+    #[rstest]
+    #[case::stale_file(true)]
+    #[case::no_file(false)]
+    fn failed_pdf_leaves_no_file_behind(#[case] stale: bool) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("out.simplex_qc.pdf");
+        if stale {
+            std::fs::write(&path, b"%PDF from an earlier run").unwrap();
+        }
+        log_qc_pdf_result(Err(anyhow!("no metrics to plot")), &path);
+        assert!(!path.exists());
     }
 
     #[test]

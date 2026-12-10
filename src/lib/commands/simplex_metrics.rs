@@ -74,7 +74,7 @@ The following output files are produced:
 1. **<output>.family_sizes.txt**: metrics on the frequency of CS and SS families of different sizes
 2. **<output>.simplex_yield_metrics.txt**: summary QC metrics produced using 5%, 10%, 15%...100% of the data
 3. **<output>.umi_counts.txt**: metrics on the frequency of observations of UMIs within reads and tag families
-4. **<output>.simplex_qc.pdf**: (optional) a series of plots generated from the preceding metrics files for
+4. **<output>.simplex_qc.pdf**: a series of plots generated from the preceding metrics files for
                                visualization. Use `--description` to customize plot titles.
 
 Within the metrics files the prefixes `CS` and `SS` are used to mean:
