@@ -5177,6 +5177,8 @@ impl<'a> ChainBuilder<'a> {
         // accounting (`summary`).
         let mut drain_first = false;
         let mut summary_spill_stats = None;
+        #[cfg(test)]
+        let spill_stats_probe: Arc<SpillRunStats>;
         let phase1_tail = {
             let (temp_dirs, alloc) = fgumi_sort::create_sort_temp_dirs(&s.tmp_dirs)
                 .map_err(|e| anyhow!("create spill temp dirs: {e}"))?;
@@ -5345,6 +5347,10 @@ impl<'a> ChainBuilder<'a> {
             if s.summary {
                 summary_spill_stats = Some(Arc::clone(&spill_stats));
             }
+            #[cfg(test)]
+            {
+                spill_stats_probe = Arc::clone(&spill_stats);
+            }
             // The phase-1 front (`ReadBlocks` / `SortBuffer`) owns the index
             // policy: the writer sparsifies or drops the runs' indexes as the
             // stride the front stamps on each run's blocks says.
@@ -5475,6 +5481,7 @@ impl<'a> ChainBuilder<'a> {
                 spill_eligible_clones: spill_eligible,
                 spill_run_index: range_eligibility.can_range(),
                 consolidation_class_table,
+                spill_stats: spill_stats_probe,
             },
         })
     }
@@ -8513,6 +8520,8 @@ struct SortProbes {
     /// probe as it was.
     #[allow(clippy::option_option)]
     consolidation_class_table: Option<Option<Arc<fgumi_sort::QnClassTable>>>,
+    /// The spill writer's run accounting, kept whether or not `summary` is.
+    spill_stats: Arc<crate::pipeline::steps::sort::SpillRunStats>,
 }
 
 /// A merge's class-table probe: the sort's table and the one its merge holds.
@@ -11637,6 +11646,509 @@ mod tests {
         let err = b.add_refill_hint(hint(false), "sort").unwrap_err().to_string();
         assert!(err.contains("sort"), "{err}");
         assert_eq!(b.refill_hints.len(), 2, "a rejected hint is not added");
+    }
+
+    /// A coordinate-unsorted BAM of `n` tie-heavy records in `dir`, with its
+    /// header and records.
+    fn tie_heavy_bam(
+        dir: &std::path::Path,
+        n: usize,
+    ) -> (std::path::PathBuf, Header, Vec<fgumi_raw_bam::RawRecord>) {
+        let (header, records) = fgumi_pipeline_io::sort::testing::tie_heavy_records(n, 7);
+        let path = dir.join("in.bam");
+        let mut writer = fgumi_bam_io::create_raw_bam_writer(&path, &header, 1, 1).unwrap();
+        for record in &records {
+            writer.write_raw_record(record.as_ref()).unwrap();
+        }
+        writer.finish().unwrap();
+        (path, header, records)
+    }
+
+    /// The records of the BAM at `path`, as bytes.
+    fn bam_record_bytes(path: &std::path::Path) -> Vec<Vec<u8>> {
+        let (mut reader, _) = fgumi_bam_io::create_raw_bam_reader(path, 1).unwrap();
+        let mut record = fgumi_raw_bam::RawRecord::default();
+        let mut out = Vec::new();
+        while reader.read_record(&mut record).unwrap() != 0 {
+            out.push(AsRef::<[u8]>::as_ref(&record).to_vec());
+        }
+        out
+    }
+
+    /// How much a hand-wired sort holds in memory.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum HandRegime {
+        /// A 64 MiB budget: nothing spills.
+        InMemory,
+        /// A budget small enough for several spill runs, with
+        /// `--max-temp-files 2`, so runs are consolidated.
+        Consolidates,
+    }
+
+    impl HandRegime {
+        /// The sort's budget (phase 1 and merge).
+        fn budget(self) -> usize {
+            match self {
+                Self::InMemory => 64 << 20,
+                Self::Consolidates => 128 << 10,
+            }
+        }
+
+        /// The sort's `--max-temp-files`.
+        fn max_temp_files(self) -> usize {
+            match self {
+                Self::InMemory => 64,
+                Self::Consolidates => 2,
+            }
+        }
+
+        /// Asserts that the sort whose spill accounting is `stats` ran in
+        /// this regime.
+        fn assert_ran(self, stats: &fgumi_pipeline_io::sort::SpillRunStats, owner: &str) {
+            let (runs, consolidations) = (stats.runs_written(), stats.consolidations());
+            match self {
+                Self::InMemory => assert_eq!((runs, consolidations), (0, 0), "{owner}"),
+                Self::Consolidates => assert!(
+                    runs >= 3 && consolidations >= 1,
+                    "{owner}: {runs} runs, {consolidations} consolidations"
+                ),
+            }
+        }
+    }
+
+    /// Settings for a sort wired by hand: `owner` sorting by `order` and
+    /// spilling under `spill`, with the chain's plan and `regime`'s budget
+    /// and temp-file limit.
+    fn hand_sort_settings(
+        chain: &mut ChainBuilder<'_>,
+        owner: &'static str,
+        order: crate::commands::sort::SortOrderArg,
+        spill: &std::path::Path,
+        regime: HandRegime,
+    ) -> SortSettings {
+        SortSettings {
+            owner,
+            order: order.into(),
+            cell_tag: crate::commands::sort::parse_cell_tag(order).unwrap(),
+            key_types: fgumi_sort::KeyTypesSpec::default(),
+            temp_codec: fgumi_sort::SpillCodec::default(),
+            temp_compression: 1,
+            max_temp_files: regime.max_temp_files(),
+            tmp_dirs: vec![spill.to_path_buf()],
+            sort_stats: false,
+            budget: SortBudget { total: regime.budget(), merge: regime.budget() },
+            plan: chain.sort_plan().unwrap(),
+            threads: chain.spec.threading.num_threads(),
+            io_detached: false,
+            summary: false,
+            spill_reads: fgumi_bam_io::pread::ReadStreamsPolicy::fixed(1),
+            verify_crc: false,
+            byte_limit: chain.tuning.per_step_byte_limit,
+        }
+    }
+
+    /// The edge at the chain's tail, read by a hand-wired sort.
+    fn sort_input<'c>(chain: &'c ChainBuilder<'_>) -> SortInput<'c> {
+        SortInput {
+            tail: chain.current_tail.unwrap(),
+            kind: chain.chain_tail_kind,
+            header: &chain.header,
+            runtime_header: None,
+        }
+    }
+
+    /// Wire one sort's core by hand after the chain's tail, as `add_sort`
+    /// does: claiming the `sort-io` driver if it runs there and registering
+    /// its refill hint under its owner; returns the core and its spill
+    /// accounting.
+    fn wire_hand_sort_core(
+        chain: &mut ChainBuilder<'_>,
+        s: &SortSettings,
+    ) -> (SortCore, Arc<fgumi_pipeline_io::sort::SpillRunStats>) {
+        chain.note_io_detached(s);
+        let core = ChainBuilder::wire_sort_core(&chain.pipeline, &sort_input(chain), s).unwrap();
+        chain.add_refill_hint(core.refill.clone(), s.owner).unwrap();
+        let stats = Arc::clone(&core.probes.spill_stats);
+        (core, stats)
+    }
+
+    /// The class table a sort's consolidation tail holds, if it has a tail
+    /// and the tail holds one.
+    fn consolidation_table_of(core: &SortCore) -> Option<Arc<fgumi_sort::QnClassTable>> {
+        core.probes.consolidation_class_table.clone().flatten()
+    }
+
+    /// Wire one sort stage by hand after the chain's tail; returns its spill
+    /// accounting, its merge's class-table probe and its consolidation
+    /// tail's class table.
+    fn wire_hand_sort_stage(
+        chain: &mut ChainBuilder<'_>,
+        s: &SortSettings,
+    ) -> (
+        Arc<fgumi_pipeline_io::sort::SpillRunStats>,
+        MergeClassTables,
+        Option<Arc<fgumi_sort::QnClassTable>>,
+    ) {
+        let (core, stats) = wire_hand_sort_core(chain, s);
+        let consolidation = consolidation_table_of(&core);
+        let group_key_config = chain.bam_group_key_config().unwrap();
+        let stage = ChainBuilder::wire_sort_stage(&chain.pipeline, core, s, group_key_config, None);
+        chain.current_tail = Some(stage.tail);
+        chain.chain_tail_kind = ChainTailKind::DecodedRecordBatch { closed_under_queryname: false };
+        (stats, stage.merge_class_tables, consolidation)
+    }
+
+    /// How many steps of the built pipeline are named `name`.
+    fn steps_named(built: &BuiltPipeline, name: &str) -> usize {
+        built.pipeline.stats().snapshot().steps.iter().filter(|s| s.0 == name).count()
+    }
+
+    /// The `@HD SO` of `header`.
+    fn sort_order_of(header: &Header) -> Option<String> {
+        use noodles::sam::header::record::value::map::header::tag::SORT_ORDER;
+        header.header().and_then(|hd| hd.other_fields().get(&SORT_ORDER)).map(ToString::to_string)
+    }
+
+    /// Sort stages and a sort sink compose in sequence in one pipeline: each
+    /// is wired from the core plus a finisher, registers its hint under its
+    /// own owner, makes its own spill directory, spills and consolidates (or
+    /// not) as its own regime says, and shares the chain's phase caps, and the
+    /// output is each sort applied in turn. Each sort's merge and
+    /// consolidation tail compare through that sort's own class table, never
+    /// an earlier sort's.
+    ///
+    /// The `queryname_family` cases run two queryname-family sorts in a row.
+    /// Only the first can consolidate. The second's input arrives in
+    /// lexicographic name order, which for these names
+    /// (`A00132:53:HFHJ:<lane>:<tile>:<x>:<y>`, a one-digit lane and a
+    /// four-digit tile) agrees with natural order down to the tile, so each
+    /// sorted chunk starts after the previous chunk's last name, `SpillGather`
+    /// extends one run with every chunk, and one run leaves nothing to
+    /// consolidate (it spills 1 run under `Consolidates`).
+    #[rstest::rstest]
+    #[case::stage_then_sink_in_memory(
+        &[
+            ("first", crate::commands::sort::SortOrderArg::Queryname, HandRegime::InMemory),
+        ],
+        HandRegime::InMemory
+    )]
+    #[case::stage_then_sink_consolidates(
+        &[
+            ("first", crate::commands::sort::SortOrderArg::Queryname, HandRegime::Consolidates),
+        ],
+        HandRegime::Consolidates
+    )]
+    #[case::stage_stage_sink_in_memory(
+        &[
+            ("first", crate::commands::sort::SortOrderArg::Queryname, HandRegime::InMemory),
+            ("second", crate::commands::sort::SortOrderArg::TemplateCoordinate, HandRegime::InMemory),
+        ],
+        HandRegime::InMemory
+    )]
+    #[case::stage_stage_sink_consolidates(
+        &[
+            ("first", crate::commands::sort::SortOrderArg::Queryname, HandRegime::Consolidates),
+            ("second", crate::commands::sort::SortOrderArg::TemplateCoordinate, HandRegime::Consolidates),
+        ],
+        HandRegime::Consolidates
+    )]
+    #[case::queryname_family_in_memory(
+        &[
+            ("first", crate::commands::sort::SortOrderArg::Queryname, HandRegime::InMemory),
+            ("second", crate::commands::sort::SortOrderArg::QuerynameNatural, HandRegime::InMemory),
+        ],
+        HandRegime::InMemory
+    )]
+    #[case::queryname_family_first_consolidates(
+        &[
+            ("first", crate::commands::sort::SortOrderArg::Queryname, HandRegime::Consolidates),
+            ("second", crate::commands::sort::SortOrderArg::QuerynameNatural, HandRegime::InMemory),
+        ],
+        HandRegime::Consolidates
+    )]
+    fn sorts_compose_in_sequence(
+        #[case] stages: &[(&'static str, crate::commands::sort::SortOrderArg, HandRegime)],
+        #[case] last_regime: HandRegime,
+    ) {
+        use crate::commands::sort::SortOrderArg;
+        let tmp = tempfile::tempdir().unwrap();
+        let spill = tmp.path().join("spill");
+        std::fs::create_dir(&spill).unwrap();
+        let (input, header, records) = tie_heavy_bam(tmp.path(), 4_000);
+        let mut spec = sort_chain_spec(tmp.path(), input, vec![Stage::Sort]);
+        let sort = spec.stage_opts.sort.as_mut().unwrap();
+        sort.sort_threads = Some(2);
+        sort.merge_threads = Some(2);
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        chain.add_source().unwrap();
+
+        let mut spill_stats = Vec::new();
+        let mut class_tables = Vec::new();
+        for &(owner, order, regime) in stages {
+            let s = hand_sort_settings(&mut chain, owner, order, &spill, regime);
+            let (stats, tables, consolidation) = wire_hand_sort_stage(&mut chain, &s);
+            spill_stats.push((owner, regime, stats));
+            class_tables.push((tables, consolidation));
+        }
+        let last =
+            hand_sort_settings(&mut chain, "last", SortOrderArg::Coordinate, &spill, last_regime);
+        let (core, stats) = wire_hand_sort_core(&mut chain, &last);
+        spill_stats.push(("last", last_regime, stats));
+        let consolidation = consolidation_table_of(&core);
+        let dest = chain.main_sort_dest(last.order).unwrap();
+        let sink = chain.wire_sort_sink(core, &last, dest).unwrap();
+        class_tables.push((sink.merge_class_tables, consolidation));
+        // Each sort's merge, and its consolidation tail if it has one,
+        // compares through that sort's own class table, and no two sorts
+        // share one.
+        for (i, ((sort, merge), consolidation)) in class_tables.iter().enumerate() {
+            let merge = merge.as_ref().expect("SortMerge carries a class table");
+            assert!(Arc::ptr_eq(sort, merge), "sort {i}: one table for the sort and its merge");
+            if let Some(consolidation) = consolidation {
+                assert!(
+                    Arc::ptr_eq(sort, consolidation),
+                    "sort {i}: one table for the sort and its consolidation"
+                );
+            }
+            for ((other, _), _) in &class_tables[..i] {
+                assert!(!Arc::ptr_eq(sort, other), "sort {i} shares an earlier sort's table");
+            }
+        }
+        chain.current_tail = Some(sink.tail);
+        chain.chain_tail_kind = ChainTailKind::Written;
+        chain.add_sink().unwrap();
+
+        let sorts = stages.len() + 1;
+        assert_eq!(std::fs::read_dir(&spill).unwrap().count(), sorts, "one spill dir per sort");
+        let owners: Vec<&str> = chain.refill_hints.iter().map(|(_, o)| *o).collect();
+        let want_owners: Vec<&str> =
+            stages.iter().map(|(o, _, _)| *o).chain(std::iter::once("last")).collect();
+        assert_eq!(owners, want_owners);
+        assert_eq!(sort_order_of(&chain.header).as_deref(), Some("coordinate"));
+        let plan = chain.sort_plan().unwrap();
+        let built = chain.build().unwrap();
+        assert_eq!(steps_named(&built, "SortMerge"), sorts);
+        assert_eq!(steps_named(&built, "WriteBgzfFile"), 1);
+        assert_eq!(steps_named(&built, "PreadSpillSlices"), sorts);
+        // Every capped step of every sort holds one of the chain's two caps
+        // (a phased supply step holds both).
+        let caps = built.pipeline.phase_caps();
+        assert!(caps.iter().any(|(s, _)| *s == "PreadSpillSlices"), "{caps:?}");
+        let (phase1, phase2) = (plan.caps.phase1.unwrap(), plan.caps.phase2.unwrap());
+        for (step, cap) in &caps {
+            assert!(
+                std::ptr::eq(*cap, Arc::as_ptr(&phase1))
+                    || std::ptr::eq(*cap, Arc::as_ptr(&phase2)),
+                "{step} holds a cap of its own"
+            );
+        }
+
+        built.run().unwrap();
+        for (owner, regime, stats) in &spill_stats {
+            regime.assert_ran(stats, owner);
+        }
+        let mut want: Vec<Vec<u8>> =
+            records.iter().map(|r| AsRef::<[u8]>::as_ref(r).to_vec()).collect();
+        for order in
+            stages.iter().map(|(_, o, _)| *o).chain(std::iter::once(SortOrderArg::Coordinate))
+        {
+            let raw: Vec<fgumi_raw_bam::RawRecord> =
+                want.into_iter().map(fgumi_raw_bam::RawRecord::from).collect();
+            want = fgumi_pipeline_io::sort::testing::reference_sort(
+                order.into(),
+                &header,
+                &raw,
+                crate::commands::sort::parse_cell_tag(order).unwrap(),
+            );
+        }
+        assert_eq!(bam_record_bytes(&tmp.path().join("out.bam")), want);
+    }
+
+    /// Two sort sinks terminate two tails of one pipeline, each fed its own
+    /// records: a sort sink writes the destination its caller names, not only
+    /// the chain's main output, compresses as that destination says, leaves
+    /// the main output's header and its pending runtime transform alone, and
+    /// spills and consolidates (or not) apart from the other sort.
+    #[rstest::rstest]
+    fn two_sort_sinks_terminate_two_tails(
+        #[values(HandRegime::InMemory, HandRegime::Consolidates)] regime: HandRegime,
+    ) {
+        use crate::commands::sort::SortOrderArg;
+        let tmp = tempfile::tempdir().unwrap();
+        let spill = tmp.path().join("spill");
+        std::fs::create_dir(&spill).unwrap();
+        let (header, main_records) = fgumi_pipeline_io::sort::testing::tie_heavy_records(4_000, 11);
+        let (_, second_records) = fgumi_pipeline_io::sort::testing::tie_heavy_records(4_000, 12);
+        assert_ne!(main_records, second_records, "the two streams carry different records");
+        let (tx1, rx1) =
+            crossbeam_channel::unbounded::<fgumi_pipeline_io::source::RecordStreamItem>();
+        let (tx2, rx2) =
+            crossbeam_channel::unbounded::<fgumi_pipeline_io::source::RecordStreamItem>();
+        tx1.send(Ok(main_records.clone())).unwrap();
+        tx2.send(Ok(second_records.clone())).unwrap();
+        drop((tx1, tx2));
+        let mut spec =
+            sort_chain_spec(tmp.path(), tmp.path().join("unused.bam"), vec![Stage::Sort]);
+        spec.source = SourceSpec::RecordStream {
+            header: Box::new(header.clone()),
+            stream: Arc::new(parking_lot::Mutex::new(Some(rx1))),
+        };
+        // The main output's level, apart from the second destination's (1).
+        spec.compression.compression_level = 6;
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        chain.add_source().unwrap();
+        let first_tail = chain.current_tail.unwrap();
+        let second_tail =
+            chain.pipeline.append_source(fgumi_pipeline_io::source::RecordStreamSource::new(
+                rx2,
+                chain.tuning.per_step_byte_limit,
+            ));
+        // The main output's header resolves at run time (as after an
+        // aligner), so its sort-order rewrite is a pending transform.
+        let handle = crate::pipeline::core::header::HeaderHandle::new();
+        chain.pending_header_handle = Some(handle.clone());
+
+        let ((sink, other, main_stats, second_stats), settings) = step_settings::capture(|| {
+            let main =
+                hand_sort_settings(&mut chain, "sort", SortOrderArg::Queryname, &spill, regime);
+            let (core, main_stats) = wire_hand_sort_core(&mut chain, &main);
+            let dest = chain.main_sort_dest(main.order).unwrap();
+            assert!(
+                matches!(dest.header, OutputHeader::Pending { transform: Some(_), .. }),
+                "the main destination waits on the handle and rewrites its sort order"
+            );
+            assert!(
+                chain.pending_header_handle.is_none() && chain.pending_header_transform.is_none()
+            );
+            let sink = chain.wire_sort_sink(core, &main, dest).unwrap();
+            assert_ne!(sink.tail, first_tail);
+
+            chain.current_tail = Some(second_tail);
+            let second = hand_sort_settings(
+                &mut chain,
+                "second-sort",
+                SortOrderArg::Coordinate,
+                &spill,
+                regime,
+            );
+            let (core, second_stats) = wire_hand_sort_core(&mut chain, &second);
+            let second_header =
+                fgumi_sort::create_output_header(SortOrderArg::Coordinate.into(), &header);
+            let dest = OutputDest {
+                path: tmp.path().join("second.bam"),
+                cram_name: None,
+                index: None,
+                header: OutputHeader::Eager(Box::new(second_header)),
+                compression_level: 1,
+            };
+            let other = chain.wire_sort_sink(core, &second, dest).unwrap();
+            (sink, other, main_stats, second_stats)
+        });
+        assert_ne!(other.tail, sink.tail);
+        // The second sink neither rewrote the main output's header nor
+        // installed a pending handle or transform.
+        assert_eq!(sort_order_of(&chain.header).as_deref(), Some("queryname"));
+        assert!(chain.pending_header_handle.is_none() && chain.pending_header_transform.is_none());
+        // Each merge compresses at its own destination's level, as its
+        // output compressor does.
+        let output_settings: Vec<&str> = settings
+            .iter()
+            .map(String::as_str)
+            .filter(|l| l.starts_with("SortMerge") || l.starts_with("BgzfCompress"))
+            .collect();
+        assert_eq!(
+            output_settings,
+            [
+                "SortMerge<CompressibleBlockOutput>: output_compression=Some(OutputCompression { level: 6, index_bam: false })",
+                "BgzfCompress<OutputBlock>: level=6 index=false capped=false",
+                "SortMerge<CompressibleBlockOutput>: output_compression=Some(OutputCompression { level: 1, index_bam: false })",
+                "BgzfCompress<OutputBlock>: level=1 index=false capped=false",
+            ]
+        );
+        chain.current_tail = Some(sink.tail);
+        chain.chain_tail_kind = ChainTailKind::Written;
+        chain.add_sink().unwrap();
+
+        let owners: Vec<&str> = chain.refill_hints.iter().map(|(_, o)| *o).collect();
+        assert_eq!(owners, ["sort", "second-sort"]);
+        let built = chain.build().unwrap();
+        assert_eq!(steps_named(&built, "SortMerge"), 2);
+        assert_eq!(steps_named(&built, "WriteBgzfFile"), 2);
+        for (step, label) in built.pipeline.detached_drivers() {
+            assert!(matches!(label, "sort-coord" | "sort-io"), "{step} on {label}");
+        }
+        handle.set(header.clone()).unwrap();
+        built.run().unwrap();
+        regime.assert_ran(&main_stats, "sort");
+        regime.assert_ran(&second_stats, "second-sort");
+
+        for (path, order, so, records) in [
+            (tmp.path().join("out.bam"), SortOrderArg::Queryname, "queryname", &main_records),
+            (
+                tmp.path().join("second.bam"),
+                SortOrderArg::Coordinate,
+                "coordinate",
+                &second_records,
+            ),
+        ] {
+            let want = fgumi_pipeline_io::sort::testing::reference_sort(
+                order.into(),
+                &header,
+                records,
+                None,
+            );
+            assert_eq!(bam_record_bytes(&path), want, "{}", path.display());
+            let (_, written) = fgumi_bam_io::create_raw_bam_reader(&path, 1).unwrap();
+            assert_eq!(sort_order_of(&written).as_deref(), Some(so), "{}", path.display());
+        }
+    }
+
+    /// Two sorts may not both run their writers on the one `sort-io` driver
+    /// (checked in debug builds).
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "first and second both run their writers on the sort-io driver")]
+    fn a_second_io_detached_sort_is_rejected() {
+        use crate::commands::sort::SortOrderArg;
+        let tmp = tempfile::tempdir().unwrap();
+        let (input, _, _) = tie_heavy_bam(tmp.path(), 300);
+        let spec = sort_chain_spec(tmp.path(), input, vec![Stage::Sort]);
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        chain.add_source().unwrap();
+        for owner in ["first", "second"] {
+            let mut s = hand_sort_settings(
+                &mut chain,
+                owner,
+                SortOrderArg::Queryname,
+                tmp.path(),
+                HandRegime::InMemory,
+            );
+            s.io_detached = true;
+            wire_hand_sort_stage(&mut chain, &s);
+        }
+    }
+
+    /// Two sorts registering their hints under one owner is the existing
+    /// duplicate-owner error.
+    #[test]
+    fn a_second_refill_hint_for_one_owner_is_rejected() {
+        use crate::commands::sort::SortOrderArg;
+        let tmp = tempfile::tempdir().unwrap();
+        let (input, _, _) = tie_heavy_bam(tmp.path(), 300);
+        let spec = sort_chain_spec(tmp.path(), input, vec![Stage::Sort]);
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        chain.add_source().unwrap();
+        let s = hand_sort_settings(
+            &mut chain,
+            "sort",
+            SortOrderArg::Queryname,
+            tmp.path(),
+            HandRegime::InMemory,
+        );
+        wire_hand_sort_stage(&mut chain, &s);
+        let core = ChainBuilder::wire_sort_core(&chain.pipeline, &sort_input(&chain), &s).unwrap();
+        let err = chain.add_refill_hint(core.refill, "sort").unwrap_err();
+        assert_eq!(err.to_string(), "the sort stage added a refill hint twice");
     }
 
     /// Pin the override warning `build` logs: a warning is emitted only when the
