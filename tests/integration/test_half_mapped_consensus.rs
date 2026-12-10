@@ -567,7 +567,7 @@ fn dropped_unmapped_reads_are_not_counted(
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|file| file.extension() != Some(OsStr::new("bam")))
-            .map(|file| (file.file_name().unwrap().to_owned(), fs::read_to_string(&file).unwrap()))
+            .map(|file| (file.file_name().unwrap().to_owned(), fs::read(&file).unwrap()))
             .collect();
         files.sort();
         (read_bam_output(&output).1, read_bam_output(&rejects).1, files)

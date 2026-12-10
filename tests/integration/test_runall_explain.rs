@@ -193,15 +193,15 @@ fn assert_same_records(actual: &Path, expected: &Path, non_empty: bool, context:
 }
 
 /// The metrics files under `dir` (named `m.*`), sorted, with their contents.
-fn metrics_files(dir: &Path) -> Vec<(String, String)> {
-    let mut files: Vec<(String, String)> = std::fs::read_dir(dir)
+fn metrics_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("m."))
         .map(|path| {
             (
                 path.file_name().unwrap().to_string_lossy().into_owned(),
-                std::fs::read_to_string(&path).unwrap(),
+                std::fs::read(&path).unwrap(),
             )
         })
         .collect();
