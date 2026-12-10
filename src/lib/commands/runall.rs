@@ -2453,15 +2453,39 @@ impl RunAll {
     }
 }
 
-impl Command for RunAll {
-    fn execute(&self, command_line: &str) -> Result<()> {
-        use crate::pipeline::chains::{ChainSpec, Stage};
+/// Everything [`RunAll::plan`] decides from the arguments before the chain is
+/// built: the stages, source, sink and option bag the chain spec takes, and the
+/// files the run writes.
+pub(crate) struct RunPlan {
+    /// The derived stage list.
+    pub stages: Vec<crate::pipeline::chains::Stage>,
+    /// What the chain reads.
+    pub source: crate::pipeline::chains::SourceSpec,
+    /// What the chain writes.
+    pub sink: crate::pipeline::chains::SinkSpec,
+    /// The validated per-stage options.
+    pub stage_opts: crate::pipeline::chains::StageOptionsBag,
+    /// `--group::output` / `--consensus::output`.
+    pub side_outputs: Vec<crate::pipeline::chains::SideOutput>,
+    /// Whether the BAM source verifies BGZF CRCs.
+    pub verify_crc: bool,
+    /// `--ref` is accepted only if the input turns out to be CRAM.
+    pub ref_needs_cram_input: bool,
+    /// Every file the chain writes, with the flag that named it.
+    #[expect(dead_code, reason = "read by the explain step, which a later change adds")]
+    pub write_targets: Vec<(PathBuf, String)>,
+}
 
-        let timer = crate::logging::OperationTimer::new(&format!(
-            "runall (--start-from {} --stop-after {})",
-            self.start_from,
-            self.stop_after_stage()
-        ));
+impl RunAll {
+    /// Validates the arguments and decides everything the run needs before the
+    /// chain is built, in the order a run checks them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for any invalid argument combination, a missing input,
+    /// or an output that collides with another output or aliases an input.
+    pub(crate) fn plan(&self) -> Result<RunPlan> {
+        use crate::pipeline::chains::Stage;
 
         // stdin is supported: the input flows into `SourceSpec::Bam`/`Fastqs`
         // and is opened once via `InputSource::open` (BGZF/SAM auto-detected,
@@ -2798,10 +2822,8 @@ impl Command for RunAll {
             BamIoOptions::new(input, &self.output).validate()?;
         }
 
-        // Construct the ChainSpec from the derived stages + spec-construction
-        // helpers. Build `source`/`sink`/`stage_opts` into locals FIRST — the
-        // bag borrows `stages`, so `stages` cannot be moved into the struct
-        // literal before that borrow is done with.
+        // The pieces of the ChainSpec, from the derived stages and the
+        // spec-construction helpers.
         let verify_crc = match &self.input {
             Some(p) => BamIoOptions::new(p, &self.output).effective_check_crc(),
             // FASTQ source: inert. Both FASTQ decode fronts resolve their CRC
@@ -2821,15 +2843,15 @@ impl Command for RunAll {
         // exact paths the chain will open. `--input`/`--unmapped` are read-only
         // and exempt here (the input-aliasing guard below covers them);
         // stdin/`-`/`/dev/null` are handled inside the guard.
-        let mut write_targets: Vec<(&std::path::Path, &str)> =
-            vec![(self.output.as_path(), "--output")];
+        let mut write_targets: Vec<(PathBuf, String)> =
+            vec![(self.output.clone(), "--output".to_string())];
         // Name the flag that actually supplied correct's rejects path (see
         // `correct_rejects_source`), so the collision message points at the flag
         // the user really typed. Held in a local that outlives the borrow.
         let correct_rejects =
             stages.contains(&Stage::Correct).then(|| self.correct_rejects_source()).flatten();
         if let Some((path, label)) = &correct_rejects {
-            write_targets.push((path.as_path(), label));
+            write_targets.push((path.clone(), (*label).to_string()));
         }
         #[cfg(feature = "consensus")]
         {
@@ -2843,7 +2865,7 @@ impl Command for RunAll {
             .into_iter()
             .flatten()
             {
-                write_targets.push((rejects.as_path(), "--rejects"));
+                write_targets.push((rejects.clone(), "--rejects".to_string()));
             }
             for stats in [
                 stage_opts.simplex.as_ref().and_then(|o| o.stats_opts.stats.as_ref()),
@@ -2853,15 +2875,15 @@ impl Command for RunAll {
             .into_iter()
             .flatten()
             {
-                write_targets.push((stats.as_path(), "--stats"));
+                write_targets.push((stats.clone(), "--stats".to_string()));
             }
         }
         if let Some(filter) = stage_opts.filter.as_ref() {
             if let Some(rejects) = filter.rejects.as_ref() {
-                write_targets.push((rejects.as_path(), "--filter::rejects"));
+                write_targets.push((rejects.clone(), "--filter::rejects".to_string()));
             }
             if let Some(stats) = filter.stats.as_ref() {
-                write_targets.push((stats.as_path(), "--filter::stats"));
+                write_targets.push((stats.clone(), "--filter::stats".to_string()));
             }
         }
 
@@ -2870,23 +2892,60 @@ impl Command for RunAll {
         // let the metrics writer and the BAM writer corrupt the same file, so
         // register every *effective* metrics path (see `metrics_write_targets`).
         // These are COMPUTED paths (a prefix fanned out), so the helper hands
-        // back owned `PathBuf`s: hold them in a local that outlives the borrows
-        // pushed into `write_targets` below — a later `write_targets` push could
-        // otherwise dangle a reference into a dropped temporary.
+        // back owned `PathBuf`s.
         let metrics_targets = metrics_write_targets(&stage_opts)?;
         for (path, label) in &metrics_targets {
-            write_targets.push((path.as_path(), *label));
+            write_targets.push((path.clone(), (*label).to_string()));
         }
         let side_outputs = self.side_outputs();
         for side in &side_outputs {
-            write_targets.push((side.path.as_path(), side.flag));
+            write_targets.push((side.path.clone(), side.flag.to_string()));
         }
-        crate::commands::common::reject_output_collisions(&write_targets)?;
+        let borrowed_write_targets: Vec<(&std::path::Path, &str)> =
+            write_targets.iter().map(|(path, label)| (path.as_path(), label.as_str())).collect();
+        crate::commands::common::reject_output_collisions(&borrowed_write_targets)?;
         // A write target aliasing any file the chain reads would truncate it
         // before (or while) it is read — including a rejects path, which the
         // chain opens before the source drains.
         let read_targets = read_targets(&source, &stage_opts, self.reference.as_deref());
-        crate::commands::common::reject_writes_aliasing_inputs(&read_targets, &write_targets)?;
+        crate::commands::common::reject_writes_aliasing_inputs(
+            &read_targets,
+            &borrowed_write_targets,
+        )?;
+
+        Ok(RunPlan {
+            stages,
+            source,
+            sink,
+            stage_opts,
+            side_outputs,
+            verify_crc,
+            ref_needs_cram_input,
+            write_targets,
+        })
+    }
+}
+
+impl Command for RunAll {
+    fn execute(&self, command_line: &str) -> Result<()> {
+        use crate::pipeline::chains::ChainSpec;
+
+        let timer = crate::logging::OperationTimer::new(&format!(
+            "runall (--start-from {} --stop-after {})",
+            self.start_from,
+            self.stop_after_stage()
+        ));
+
+        let RunPlan {
+            stages,
+            source,
+            sink,
+            stage_opts,
+            side_outputs,
+            verify_crc,
+            ref_needs_cram_input,
+            write_targets: _,
+        } = self.plan()?;
 
         let spec = ChainSpec {
             stages,
