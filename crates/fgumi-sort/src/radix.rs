@@ -1,104 +1,11 @@
-//! Radix sort for coordinate-based keys.
-//!
-//! This module provides O(n) radix sort for coordinate sorting, which is
-//! faster than comparison-based O(n log n) sorts for large arrays.
-//!
-//! # Algorithm
-//!
-//! Uses LSD (Least Significant Digit) radix sort with 8-bit radix (256 buckets).
-//! Adaptive: only sorts the bytes actually needed based on max values in dataset.
+//! Sort helpers shared by the sort engine: radix byte-width sizing, insertion
+//! sorts for short slices, and heap primitives.
 
 // Several helpers are written for future use or benchmarking; suppress dead-code
 // warnings for the whole module rather than annotating each item individually.
 #![allow(dead_code)]
 
 use std::cmp::Ordering;
-
-/// Threshold below which we use insertion sort instead of radix sort.
-const RADIX_THRESHOLD: usize = 256;
-
-// ============================================================================
-// Samtools-style Adaptive Radix Sort
-// ============================================================================
-
-/// Adaptive radix sort for coordinate keys, following samtools approach.
-///
-/// Key optimizations from samtools:
-/// 1. Only sort the bytes actually needed (based on max tid/pos in dataset)
-/// 2. Pack pos+reverse+tid into little-endian bytes for LSD radix sort
-/// 3. Unmapped reads (tid=-1) sort to end
-///
-/// # Arguments
-/// * `entries` - Slice of (`packed_key`, `record_index`) pairs to sort in place
-/// * `nref` - Number of reference sequences (for mapping unmapped tid)
-#[allow(clippy::uninit_vec, unsafe_code)]
-pub fn radix_sort_coordinate_adaptive<T: Clone>(
-    entries: &mut [(u64, T)],
-    max_tid: u32,
-    max_pos: u64,
-) {
-    let n = entries.len();
-    if n < RADIX_THRESHOLD {
-        insertion_sort_by_key(entries, |(k, _)| *k);
-        return;
-    }
-
-    // Calculate bytes needed for pos and tid (like samtools)
-    let pos_bytes = bytes_needed_u64(max_pos);
-    let tid_bytes = bytes_needed_u32(max_tid);
-    let total_bytes = pos_bytes + tid_bytes;
-
-    if total_bytes == 0 {
-        return; // All same value, already sorted
-    }
-
-    // Allocate auxiliary buffer
-    let mut aux: Vec<(u64, T)> = Vec::with_capacity(n);
-    unsafe {
-        aux.set_len(n);
-    }
-
-    let mut src = std::ptr::from_mut::<[(u64, T)]>(entries);
-    let mut dst = std::ptr::from_mut::<[(u64, T)]>(aux.as_mut_slice());
-
-    // LSD radix sort - byte by byte from least significant
-    for byte_idx in 0..total_bytes {
-        let src_slice = unsafe { &*src };
-        let dst_slice = unsafe { &mut *dst };
-
-        // Count occurrences of each byte value
-        let mut counts = [0usize; 256];
-        for (key, _) in src_slice {
-            let byte = ((key >> (byte_idx * 8)) & 0xFF) as usize;
-            counts[byte] += 1;
-        }
-
-        // Convert to cumulative offsets
-        let mut total = 0;
-        for count in &mut counts {
-            let c = *count;
-            *count = total;
-            total += c;
-        }
-
-        // Scatter elements to destination
-        for item in src_slice {
-            let byte = ((item.0 >> (byte_idx * 8)) & 0xFF) as usize;
-            let dest_idx = counts[byte];
-            counts[byte] += 1;
-            dst_slice[dest_idx] = item.clone();
-        }
-
-        // Swap src and dst
-        std::mem::swap(&mut src, &mut dst);
-    }
-
-    // If odd number of passes, copy back to original buffer
-    if total_bytes % 2 == 1 {
-        let src_slice = unsafe { &*src };
-        entries.clone_from_slice(src_slice);
-    }
-}
 
 /// Calculate number of bytes needed to represent a u64 value.
 #[inline]
@@ -107,15 +14,6 @@ pub(crate) fn bytes_needed_u64(val: u64) -> usize {
         return 0;
     }
     ((64 - val.leading_zeros()) as usize).div_ceil(8)
-}
-
-/// Calculate number of bytes needed to represent a u32 value.
-#[inline]
-fn bytes_needed_u32(val: u32) -> usize {
-    if val == 0 {
-        return 0;
-    }
-    ((32 - val.leading_zeros()) as usize).div_ceil(8)
 }
 
 // ============================================================================
@@ -310,14 +208,6 @@ mod tests {
         }
     }
 
-    /// Pack coordinate fields for radix sorting (samtools style, test-only).
-    #[allow(clippy::cast_sign_loss)]
-    fn pack_coordinate_for_radix(tid: i32, pos: i32, reverse: bool, nref: u32) -> u64 {
-        let tid_val = if tid < 0 { nref } else { tid as u32 };
-        let pos_val = (((pos + 1) as u64) << 1) | u64::from(reverse);
-        pos_val | (u64::from(tid_val) << 40)
-    }
-
     #[test]
     fn test_packed_coordinate_key() {
         let k1 = PackedCoordinateKey::new(0, 100, false);
@@ -345,18 +235,6 @@ mod tests {
         expected.sort_by_key(|(k, _)| *k);
 
         insertion_sort_by_key(&mut entries, |(k, _)| *k);
-
-        assert_eq!(entries, expected);
-    }
-
-    #[test]
-    fn test_radix_sort_coordinate_adaptive_large() {
-        let mut entries: Vec<(u64, usize)> = (0..1000).rev().map(|i| (i as u64, i)).collect();
-        let mut expected = entries.clone();
-        expected.sort_by_key(|(k, _)| *k);
-
-        // max_tid=100, max_pos large enough to cover all keys
-        radix_sort_coordinate_adaptive(&mut entries, 100, 1000);
 
         assert_eq!(entries, expected);
     }
@@ -398,26 +276,6 @@ mod tests {
     }
 
     #[test]
-    fn test_pack_coordinate_for_radix() {
-        let nref = 100u32;
-
-        // Mapped read
-        let k1 = pack_coordinate_for_radix(0, 100, false, nref);
-        let k2 = pack_coordinate_for_radix(0, 200, false, nref);
-        let k3 = pack_coordinate_for_radix(1, 100, false, nref);
-        let k4 = pack_coordinate_for_radix(0, 100, true, nref);
-
-        assert!(k1 < k2); // Same tid, pos1 < pos2
-        assert!(k1 < k3); // tid1 < tid2
-        assert!(k1 < k4); // Same tid+pos, forward < reverse
-
-        // Unmapped sorts last
-        let unmapped = pack_coordinate_for_radix(-1, -1, false, nref);
-        assert!(k1 < unmapped);
-        assert!(k3 < unmapped);
-    }
-
-    #[test]
     fn test_bytes_needed() {
         assert_eq!(bytes_needed_u64(0), 0);
         assert_eq!(bytes_needed_u64(255), 1);
@@ -425,31 +283,5 @@ mod tests {
         assert_eq!(bytes_needed_u64(65535), 2);
         assert_eq!(bytes_needed_u64(65536), 3);
         assert_eq!(bytes_needed_u64(u64::MAX), 8);
-
-        assert_eq!(bytes_needed_u32(0), 0);
-        assert_eq!(bytes_needed_u32(255), 1);
-        assert_eq!(bytes_needed_u32(256), 2);
-        assert_eq!(bytes_needed_u32(u32::MAX), 4);
-    }
-
-    #[test]
-    fn test_radix_sort_adaptive() {
-        let mut entries: Vec<(u64, usize)> = vec![
-            (pack_coordinate_for_radix(1, 500, false, 100), 0),
-            (pack_coordinate_for_radix(0, 100, true, 100), 1),
-            (pack_coordinate_for_radix(0, 100, false, 100), 2),
-            (pack_coordinate_for_radix(2, 0, false, 100), 3),
-            (pack_coordinate_for_radix(-1, -1, false, 100), 4), // unmapped
-        ];
-
-        // Max tid=2, max pos=(500+1)<<1=1002
-        radix_sort_coordinate_adaptive(&mut entries, 100, 1002);
-
-        // Expected order: (0,100,false), (0,100,true), (1,500,false), (2,0,false), unmapped
-        assert_eq!(entries[0].1, 2); // tid=0, pos=100, rev=false
-        assert_eq!(entries[1].1, 1); // tid=0, pos=100, rev=true
-        assert_eq!(entries[2].1, 0); // tid=1, pos=500, rev=false
-        assert_eq!(entries[3].1, 3); // tid=2, pos=0, rev=false
-        assert_eq!(entries[4].1, 4); // unmapped
     }
 }
