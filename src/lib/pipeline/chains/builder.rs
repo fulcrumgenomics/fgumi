@@ -828,22 +828,6 @@ pub struct ChainBuilder<'a> {
     ///   `BatchedProcessedPositionGroups`).
     chain_tail_kind: ChainTailKind,
 
-    /// Unused: a terminal sort hands its output compression to its own writer
-    /// (`wire_sort_sink`). `add_sink` checks it stays `None`.
-    sort_output_compression: Option<fgumi_pipeline_io::sort::OutputCompression>,
-
-    /// Unused: a terminal sort hands its output-depth gate to its own writer
-    /// (`wire_sort_sink`). `add_sink` checks it stays `None`.
-    sink_output_depth: Option<Arc<fgumi_pipeline_io::output_compress::OutputDepth>>,
-
-    /// Unused: the standalone sort places its own writer
-    /// (`SortSettings::io_detached`). `add_sink` checks it stays `false`.
-    detached_writer: bool,
-
-    /// Unused: the standalone sort caps its own output compressor
-    /// (`WriterPlacement::phase_cap`). `add_sink` checks it stays `None`.
-    sink_phase_cap: Option<Arc<fgumi_pipeline_core::PhaseCap>>,
-
     /// The sort's per-phase counts and caps, resolved once by
     /// [`Self::sort_plan`] — by `add_source` when a SAM source's parse step is
     /// sort ingest (sort-first), otherwise by `add_sort` — so every phase-1 step
@@ -1071,12 +1055,6 @@ impl<'a> ChainBuilder<'a> {
             // Initialise to the default; add_source will set the correct kind
             // based on whether sort is the first intermediate stage.
             chain_tail_kind: ChainTailKind::DecodedRecordBatch { closed_under_queryname: false },
-            // Pool-scheduled writer by default; add_sort opts the standalone
-            // sort terminal into a Detached writer (lever 2).
-            detached_writer: false,
-            sort_output_compression: None,
-            sink_output_depth: None,
-            sink_phase_cap: None,
             sort_plan: None,
             sort_spill_stats: None,
             created_outputs: CreatedOutputs::default(),
@@ -3018,13 +2996,6 @@ impl<'a> ChainBuilder<'a> {
 
         // A terminal sort wired its own writer (`wire_sort_sink`).
         if self.chain_tail_kind == ChainTailKind::Written {
-            debug_assert!(
-                self.sort_output_compression.is_none()
-                    && self.sink_output_depth.is_none()
-                    && !self.detached_writer
-                    && self.sink_phase_cap.is_none(),
-                "a sort set builder-level sink state after wiring its own writer"
-            );
             return Ok(());
         }
 
@@ -9116,10 +9087,6 @@ mod tests {
             #[cfg(feature = "aligner-bwa-mem3")]
             align_index: Arc::new(crate::pipeline::steps::align::SharedIndex::new()),
             chain_tail_kind: ChainTailKind::DecodedRecordBatch { closed_under_queryname: false },
-            detached_writer: false,
-            sort_output_compression: None,
-            sink_output_depth: None,
-            sink_phase_cap: None,
             sort_plan: None,
             sort_spill_stats: None,
             created_outputs: CreatedOutputs::default(),
