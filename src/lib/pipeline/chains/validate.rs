@@ -719,8 +719,9 @@ pub fn validate_cross_stage_constraints(spec: &ChainSpec) -> Result<()> {
     // order, producing a structurally-invalid index.
     //
     // The per-command CLI check (`Sort::execute` rejects `--write-index` for a
-    // non-coordinate `--order`) covers the sort command, and `add_sink` carries
-    // a `debug_assert!` on the produced @HD SO tag — but that assert is skipped
+    // non-coordinate `--order`) covers the sort command, and the output writer
+    // (`ChainBuilder::wire_output_writer`) carries a `debug_assert!` on the
+    // produced @HD SO tag — but that assert is skipped
     // in release. Enforcing the order here, unconditionally and before any sink
     // is constructed, is what protects a *direct* chain (built programmatically
     // rather than through the sort command) from writing an invalid BAI in a
@@ -771,14 +772,16 @@ pub fn validate_cross_stage_constraints(spec: &ChainSpec) -> Result<()> {
 
     // Rule 3b: structural preconditions on an indexed sink
     // (`SinkSpec::BamWithIndex` / `CramWithIndex`) that
-    // `add_sink` also enforces (as `ensure!` guards) but only *after* earlier
-    // stages have run. `build_for` adds the sink last, so a rejects-bearing
-    // stage such as `add_correct` has already created and truncated its rejects
-    // `WriteBgzfFile` by the time `add_sink` would return one of these errors —
+    // the output writer (`ChainBuilder::wire_output_writer`, wired by the
+    // terminal sort's sort sink) also enforces (as `ensure!` guards) but only
+    // *after* earlier stages have run. The terminal sort is wired last, so a
+    // rejects-bearing stage such as `add_correct` has already created and
+    // truncated its rejects `WriteBgzfFile` by the time the writer would
+    // return one of these errors —
     // leaving a clobbered rejects file behind on an input that was invalid from
     // the start. Validating here, before any stage or sink is constructed (so
     // before any `File::create` truncates a file), preserves the
-    // check-then-truncate discipline; the `add_sink` guards remain as defense in
+    // check-then-truncate discipline; the writer's guards remain as defense in
     // depth. This affects `Correct → Sort` and `Correct → Align → Sort`.
     // A `.cram` rejects branch or side output is an alignment output too:
     // refuse it here, before the source opens (which can block on stdin),
@@ -870,7 +873,7 @@ fn validate_index_sink(spec: &ChainSpec) -> Result<()> {
         let index_kind = kind.name();
         // An inline index is a sidecar file joined against the primary
         // output's offsets; it cannot be produced for a streamed stdout output
-        // (there is no seekable file to index). Mirrors `add_sink`'s
+        // (there is no seekable file to index). Mirrors the output writer's
         // `--write-index cannot target stdout` guard.
         let sink_name = spec.sink.name();
         if fgumi_bam_io::is_stdout_path(output) {
@@ -883,9 +886,10 @@ fn validate_index_sink(spec: &ChainSpec) -> Result<()> {
         // The align-like stages (`Stage::Align`, `Stage::Realign`) defer the
         // output header (it is rewritten once the aligner has emitted its @SQ
         // lines), and the inline indexer requires a resolved (non-deferred)
-        // header. Mirrors `add_sink`'s `inline indexing requires a resolved
-        // (non-deferred) header` guard, which fires on
-        // `self.pending_header_handle` — set by every align-like stage
+        // header. Mirrors the output writer's `inline indexing requires a
+        // resolved (non-deferred) header` guard, which fires on a pending
+        // destination header (`self.pending_header_handle`) — set by every
+        // align-like stage
         // (`add_align`, `add_realign`, via `finish_align_like_stage`).
         if let Some(stage) = spec.stages.iter().find(|s| matches!(s, Stage::Align | Stage::Realign))
         {
@@ -1650,7 +1654,7 @@ mod tests {
         // A terminal `Stage::Sort` under `SinkSpec::BamWithIndex` must sort by
         // coordinate — the BAI format indexes a coordinate-sorted BAM. This is
         // a plain `#[test]` (not `#[cfg(debug_assertions)]`), so it runs in
-        // release too, covering the case the `add_sink` `debug_assert!` skips:
+        // release too, covering the case the output writer's `debug_assert!` skips:
         // a direct chain built programmatically with a non-coordinate order.
         let mut spec = empty_spec(vec![Stage::Sort]);
         spec.sink = SinkSpec::BamWithIndex(PathBuf::from("out.bam"));
@@ -1737,7 +1741,7 @@ mod tests {
     fn cross_stage_bam_with_index_rejects_stdout_output(#[case] output: &str) {
         // `Correct → Sort` with an indexed sink aimed at stdout. `add_correct`
         // would create and truncate its rejects file during stage construction,
-        // before `add_sink` returns the stdout error — so validation must reject
+        // before the output writer returns the stdout error — so validation must reject
         // this up front, before `build_for` constructs anything.
         let mut spec = empty_spec(vec![Stage::Correct, Stage::Sort]);
         spec.sink = SinkSpec::BamWithIndex(PathBuf::from(output));
@@ -1747,7 +1751,7 @@ mod tests {
     }
 
     /// An align-like stage defers the output header, which the inline BAI
-    /// indexer cannot use; `add_sink` rejects the deferred header only after
+    /// indexer cannot use; the output writer rejects the deferred header only after
     /// earlier stages (e.g. `add_correct`'s rejects file) have run, so
     /// validation must reject up front. The trailing sort after `Realign` is
     /// rejected for the deferred header, not for the bag's sort order.

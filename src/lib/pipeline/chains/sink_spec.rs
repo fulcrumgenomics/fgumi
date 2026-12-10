@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 /// **Note for programmatic callers constructing a `ChainSpec` directly:**
 /// `Bam` is the default — picking it on a sort-terminal chain produces
 /// a coordinate-sorted BAM with **no** companion `.bai`. If you want a
-/// sidecar BAI, use `BamWithIndex`; the chain builder's `add_sink` attaches an
+/// sidecar BAI, use `BamWithIndex`; the chain builder's terminal sort attaches an
 /// inline indexer directly to the output sink, which builds the `.bai`
 /// alongside the BAM as it writes (no post-pipeline re-read) and emits
 /// `<output>.bam.bai`. There is no "auto-index" inference from sort

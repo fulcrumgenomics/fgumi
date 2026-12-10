@@ -205,8 +205,10 @@ fn standalone_sort_steps_of_one_phase_share_one_counter() {
 
 /// A fused chain's sort is intermediate: its spill steps are still capped, but
 /// the terminal `BgzfCompress` compresses the *group* output and must stay
-/// uncapped — `detached_writer` is false, so `add_sink` never receives a cap,
-/// and an uncapped step shows no `cap=` token at all.
+/// uncapped — only the standalone sort's own writer is capped (its
+/// `WriterPlacement::phase_cap`, set when `SortSettings::io_detached`), so
+/// `add_sink` builds this one without a cap, and an uncapped step shows no
+/// `cap=` token at all.
 #[test]
 fn runall_shaped_chain_leaves_terminal_compress_uncapped() {
     let dir = TempDir::new().expect("tempdir");

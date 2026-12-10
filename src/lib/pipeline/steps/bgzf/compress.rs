@@ -55,8 +55,9 @@ pub struct BgzfCompress<I: CompressInput = DecompressedBlock> {
     /// ([`Self::with_fixed_output_limit`]). Default `false`.
     fixed_output_limit: bool,
     /// Admission cap on how many pool workers compress at once. `None`
-    /// (uncapped) by default. `ChainBuilder::add_sink` sets the standalone
-    /// sort's phase-2 cap (`--merge-threads`) on its terminal, and
+    /// (uncapped) by default. The standalone sort's sort sink
+    /// (`ChainBuilder::wire_sort_sink`) sets its phase-2 cap
+    /// (`--merge-threads`) on its own output compressor, and
     /// `build_merge` caps `fgumi merge`'s terminal at `--threads` so the
     /// merge's extra pool workers only read and decompress; every other
     /// chain's output compressor is untouched.

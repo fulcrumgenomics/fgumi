@@ -5,8 +5,9 @@
 //! This module provides the standalone-sort summary finalize hook
 //! (`SortSummaryFinalizeHook`), registered by `add_sort` for a sole-
 //! `[Stage::Sort]` chain. A `SinkSpec::BamWithIndex` request needs no
-//! finalize hook here: `ChainBuilder::add_sink` attaches an inline BAI
-//! indexer directly to the `WriteBgzfFile` sink
+//! finalize hook here: the terminal sort's sort sink
+//! (`ChainBuilder::wire_sort_sink`) attaches an inline BAI indexer directly to
+//! the `WriteBgzfFile` sink
 //! (`WriteBgzfFile::with_bai_index`), which builds the `.bai` from the
 //! `BamIndexManifest`s each `BgzfCompress`-produced block carries, as the sink
 //! drains — no post-pipeline re-read of the finished BAM.
@@ -15,8 +16,8 @@
 //!
 //! A sole-`[Stage::Sort]` chain runs through the same streaming source → arena
 //! sort ingest → `SpillGather` → `SpillBlockCompress` → `SpillWrite` →
-//! `SortSpillDecompress` → `SortMerge` → sink pipeline as a
-//! fused sort stage, via the normal `add_source` / `add_sink` flow that
+//! `SortSpillDecompress` → `SortMerge` → output writer pipeline as a
+//! fused terminal sort stage, via the normal `add_source` / `add_sink` flow that
 //! [`crate::pipeline::chains::build::build_for`] drives for every stage; there
 //! is no longer a self-contained file→file sort step or a sort-only chain
 //! builder.
