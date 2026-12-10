@@ -112,6 +112,12 @@ where
 
     let mut chain = ChainBuilder::new(&spec)?;
     validate_source(chain.source_is_cram())?;
+    // A standalone sort's header is known from here: refuse a `.bai` it cannot
+    // index before a stage creates anything (a sort's temp directories, which
+    // would leave a user-named `--tmp-dir` behind). Other chains may replace
+    // their header, so only `add_sink` checks them, against the header the
+    // sink writes.
+    chain.check_bai_addressable()?;
     // A request accepted while the chain is being built has no pipeline to
     // cancel yet, so the build polls for it between steps: above all before
     // `add_sink` creates (truncating) the output and `build` opens the rejects

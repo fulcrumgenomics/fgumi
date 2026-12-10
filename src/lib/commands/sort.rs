@@ -38,7 +38,7 @@ use crate::commands::common::{
     SchedulerOptions, ThreadingOptions, log_check_crc, parse_max_temp_files, parse_memory,
     parse_memory_reserve, parse_read_buffer, resolve_check_crc, resolve_memory_budget,
 };
-use crate::pipeline::chains::{ChainSpec, SinkSpec, SourceSpec, Stage, StageOptionsBag, build_for};
+use crate::pipeline::chains::{ChainSpec, SinkSpec, SourceSpec, Stage, StageOptionsBag};
 use crate::pipeline::core::builder::InstrumentationLevel;
 
 /// Sort order for BAM files.
@@ -471,7 +471,10 @@ pub struct Sort {
     ///
     /// Only valid for coordinate sort, and not with output to stdout (`-` /
     /// `/dev/stdout`): an index needs a seekable file and a sidecar path, so
-    /// that combination is rejected rather than silently skipped.
+    /// that combination is rejected rather than silently skipped. A BAI cannot
+    /// address a reference longer than 2^29 bp, so a BAM output whose header has
+    /// one is refused before anything is written; such a BAM needs a CSI index,
+    /// which this option cannot write (`samtools index -c` can).
     ///
     /// The index file will be written to `<output>.bai` (or `<output>.crai`).
     /// Output compression stays multi-threaded (scales with `--threads`); the
@@ -1390,7 +1393,7 @@ impl Sort {
             read_buffer,
             command_line,
         );
-        let built = build_for(spec)?;
+        let built = staged.build(spec)?;
         let slot = built.sort_stats_slot.clone();
         built.run()?;
         staged.finish(&slot.and_then(|s| *s.lock()).unwrap_or_default())?;

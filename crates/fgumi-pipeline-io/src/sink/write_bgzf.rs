@@ -254,6 +254,10 @@ impl WriteBgzfFile {
     /// earlier run's BAM is left without its index: never beside an index
     /// that may not describe it.
     ///
+    /// A `header` a BAI cannot address (a reference longer than 2^29 bp) is
+    /// refused before anything is removed or created, rather than when the
+    /// first record past 2^29 reaches the indexer mid-run.
+    ///
     /// Only the eager-header constructor takes an index: a deferred-header
     /// writer ([`Self::new_with_handle`]) has no fixed `coffset` starting point
     /// until its header resolves, and joining a manifest against a `coffset`
@@ -283,10 +287,11 @@ impl WriteBgzfFile {
     ///
     /// # Errors
     ///
-    /// `path` is stdout (an index needs a file) or a CRAM name, `path` would
-    /// write into `sidecar_path` or its symlink chain cannot be resolved,
-    /// `sidecar_path` cannot be removed (the error names it), or as
-    /// [`Self::new`].
+    /// A reference in `header` is longer than a BAI can address (wrapping
+    /// [`fgumi_bam_io::BaiReferenceTooLong`]; checked first), `path` is stdout
+    /// (an index needs a file) or a CRAM name, `path` would write into
+    /// `sidecar_path` or its symlink chain cannot be resolved, `sidecar_path`
+    /// cannot be removed (the error names it), or as [`Self::new`].
     pub fn new_with_bai_index<P: AsRef<Path>>(
         path: P,
         header: &Header,
@@ -295,6 +300,7 @@ impl WriteBgzfFile {
         num_refs: usize,
     ) -> io::Result<Self> {
         let path = path.as_ref();
+        fgumi_bam_io::ensure_bai_addressable(header, path).map_err(io::Error::other)?;
         if fgumi_bam_io::is_stdout_path(path) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -327,6 +333,11 @@ impl WriteBgzfFile {
     /// beside it until this run's drained finish replaces it, and a run that
     /// fails or is interrupted first leaves that index beside a BAM it does not
     /// describe.
+    ///
+    /// It also does not check the header: a reference longer than a BAI can
+    /// address (2^29 bp) fails only when the first record past 2^29 is indexed,
+    /// mid-run, leaving a truncated BAM. [`Self::new_with_bai_index`] refuses
+    /// such a header before anything is written.
     ///
     /// # Panics
     ///
@@ -747,6 +758,63 @@ mod tests {
 
     fn empty_header() -> Header {
         Header::default()
+    }
+
+    /// A header with one `@SQ` (`chr1`, `chr2`, ...) per length in `lengths`.
+    fn header_with_reference_lengths(lengths: &[usize]) -> Header {
+        use noodles::sam::header::record::value::{Map, map::ReferenceSequence};
+        use std::num::NonZeroUsize;
+
+        let mut header = Header::default();
+        for (i, &length) in lengths.iter().enumerate() {
+            header.reference_sequences_mut().insert(
+                format!("chr{}", i + 1).into(),
+                Map::<ReferenceSequence>::new(NonZeroUsize::new(length).unwrap()),
+            );
+        }
+        header
+    }
+
+    /// An indexed sink refuses a header with a reference a BAI cannot address
+    /// (longer than 2^29 bp), with the shared message, before it removes an
+    /// earlier run's sidecar or creates the BAM; 2^29 bp itself is accepted.
+    #[rstest::rstest]
+    #[case::bai_limit(&[1000, 1 << 29], false)]
+    #[case::requires_csi(&[1000, (1 << 29) + 1], true)]
+    fn new_with_bai_index_refuses_references_past_bai_limit(
+        #[case] lengths: &[usize],
+        #[case] expect_error: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.bam");
+        let sidecar = fgumi_bam_io::bai_sidecar_path(&path);
+        std::fs::write(&path, b"previous bam").unwrap();
+        std::fs::write(&sidecar, b"previous index").unwrap();
+        let header = header_with_reference_lengths(lengths);
+
+        match WriteBgzfFile::new_with_bai_index(&path, &header, 1, sidecar.clone(), lengths.len()) {
+            Ok(_) => {
+                assert!(!expect_error, "{lengths:?} must be refused");
+                assert!(!sidecar.exists(), "an accepted sink removes the stale index");
+            }
+            Err(e) => {
+                assert!(expect_error, "{lengths:?} must be accepted: {e}");
+                assert_eq!(
+                    e.to_string(),
+                    format!(
+                        "Cannot write a BAI for {}: a reference sequence is longer than 2^29 bp; \
+                         it needs a CSI index, which fgumi does not write \
+                         (write the output without an index, then run `samtools index -c`)",
+                        path.display()
+                    )
+                );
+                let inner =
+                    e.get_ref().and_then(|e| e.downcast_ref::<fgumi_bam_io::BaiReferenceTooLong>());
+                assert!(inner.is_some(), "the typed refusal must be recoverable: {e:?}");
+                assert_eq!(std::fs::read(&path).unwrap(), b"previous bam", "BAM untouched");
+                assert_eq!(std::fs::read(&sidecar).unwrap(), b"previous index", "index untouched");
+            }
+        }
     }
 
     fn probe_state(probe: &CloseProbe, bai: Option<BaiSink>) -> WriterState {

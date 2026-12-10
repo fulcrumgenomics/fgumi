@@ -358,3 +358,118 @@ fn test_sort_write_index_matches_samtools_index() {
         "idxstats via fgumi .bai must match samtools"
     );
 }
+
+/// The 8 bp reads `write_bam_with_reference_length` writes.
+const READ_LEN: usize = 8;
+
+/// Write an unsorted BAM whose single reference, `chr1`, is `reference_length`
+/// bp long, with a few reads placed near its start and one ending exactly at its
+/// last base.
+fn write_bam_with_reference_length(path: &Path, reference_length: usize) {
+    use crate::helpers::bam_generator::{create_minimal_header, write_bam};
+    use fgumi_raw_bam::SamBuilder;
+
+    let header = create_minimal_header("chr1", reference_length);
+    // `pos` is 0-based: the last read covers `[reference_length - 7, reference_length]`.
+    let last = i32::try_from(reference_length - READ_LEN).unwrap();
+    let records: Vec<_> = [300, last, 100, 200]
+        .into_iter()
+        .enumerate()
+        .map(|(i, pos)| {
+            let mut b = SamBuilder::new();
+            b.read_name(format!("r{i}").as_bytes())
+                .sequence(b"ACGTACGT")
+                .qualities(&[30; 8])
+                .ref_id(0)
+                .pos(pos)
+                .mapq(60)
+                .cigar_ops(&[8 << 4]);
+            b.build()
+        })
+        .collect();
+    write_bam(path, &header, &records);
+}
+
+/// The names in `dir`, sorted.
+fn dir_entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// `fgumi sort --write-index` refuses a reference longer than a BAI can address
+/// (2^29 bp) before writing anything: the destination and its index keep their
+/// old contents (or stay absent), and no staged output, index or user-named
+/// `--tmp-dir` that did not exist is left behind. A reference of exactly 2^29 bp
+/// is indexed, including a read that ends at its last base.
+#[rstest::rstest]
+#[case::bai_limit(1 << 29, false)]
+#[case::requires_csi((1 << 29) + 1, true)]
+fn test_sort_write_index_reference_limit(
+    #[case] reference_length: usize,
+    #[case] expect_error: bool,
+    #[values(false, true)] output_exists: bool,
+) {
+    let temp_dir = TempDir::new().unwrap();
+    let input = temp_dir.path().join("input.bam");
+    let output = temp_dir.path().join("sorted.bam");
+    let index = temp_dir.path().join("sorted.bam.bai");
+    let tmp_dir = temp_dir.path().join("spill");
+    write_bam_with_reference_length(&input, reference_length);
+    if output_exists {
+        std::fs::write(&output, b"previous output").unwrap();
+        std::fs::write(&index, b"previous index").unwrap();
+    }
+
+    let cmd = Sort::try_parse_from([
+        OsStr::new("sort"),
+        OsStr::new("-i"),
+        input.as_os_str(),
+        OsStr::new("-o"),
+        output.as_os_str(),
+        OsStr::new("--order"),
+        OsStr::new("coordinate"),
+        OsStr::new("--write-index"),
+        OsStr::new("--tmp-dir"),
+        tmp_dir.as_os_str(),
+    ])
+    .expect("parse sort args");
+    let result = cmd.execute("fgumi sort");
+
+    if expect_error {
+        let err = result.expect_err("a reference past 2^29 bp must be refused");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Cannot write a BAI for {}: a reference sequence is longer than 2^29 bp; \
+                 it needs a CSI index, which fgumi does not write \
+                 (write the output without an index, then run `samtools index -c`)",
+                output.display()
+            )
+        );
+        let mut expected = vec!["input.bam".to_string()];
+        if output_exists {
+            expected.extend(["sorted.bam".to_string(), "sorted.bam.bai".to_string()]);
+            assert_eq!(std::fs::read(&output).unwrap(), b"previous output");
+            assert_eq!(std::fs::read(&index).unwrap(), b"previous index");
+        }
+        assert_eq!(dir_entries(temp_dir.path()), expected, "nothing else may be left behind");
+    } else {
+        result.expect("a 2^29 bp reference is within BAI's limit");
+        assert_eq!(
+            dir_entries(temp_dir.path()),
+            ["input.bam", "sorted.bam", "sorted.bam.bai", "spill"]
+        );
+        // The read ending at the reference's last base is found through the index.
+        let mut reader = noodles::bam::io::indexed_reader::Builder::default()
+            .build_from_path(&output)
+            .expect("open the indexed BAM");
+        let header = reader.read_header().unwrap();
+        let region = format!("chr1:{}-{reference_length}", reference_length - 1).parse().unwrap();
+        let hits = reader.query(&header, &region).unwrap().records().count();
+        assert_eq!(hits, 1, "the read ending at {reference_length} is indexed");
+    }
+}

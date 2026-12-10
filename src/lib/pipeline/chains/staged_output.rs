@@ -102,6 +102,25 @@ impl StagedSortOutput {
         SinkSpec::alignment(path, &self.output, self.staged_index.0.is_some())
     }
 
+    /// Build `spec` (whose sink is [`Self::sink`]); a refusal to index the
+    /// output names the destination, not the staged temp the chain writes.
+    ///
+    /// # Errors
+    ///
+    /// Any [`build_for`](crate::pipeline::chains::build_for) error.
+    pub(crate) fn build(
+        &self,
+        spec: crate::pipeline::chains::ChainSpec,
+    ) -> Result<crate::pipeline::chains::BuiltPipeline> {
+        use fgumi_bam_io::BaiReferenceTooLong;
+        crate::pipeline::chains::build_for(spec).map_err(|e| {
+            match e.downcast::<BaiReferenceTooLong>() {
+                Ok(refusal) => refusal.for_path(&self.output).into(),
+                Err(e) => e,
+            }
+        })
+    }
+
     /// The staged output's path.
     #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {

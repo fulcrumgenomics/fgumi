@@ -153,7 +153,9 @@ impl ChainSpec {
     /// chain it runs through `add_source` → sort stage → `add_sink`. This
     /// predicate is the spec classifier for the sole-`[Sort]` layout: `add_sort`
     /// calls it (as `is_standalone_sort`) to honour `--sort::max-memory=auto`
-    /// only when sort owns the whole memory budget, and `validate` uses it.
+    /// only when sort owns the whole memory budget, `validate` uses it, and
+    /// `ChainBuilder::check_bai_addressable` uses it to tell a chain whose sink
+    /// writes the source header carried through.
     #[must_use]
     pub fn is_sort_terminal(&self) -> bool {
         matches!(self.stages.as_slice(), [Stage::Sort])

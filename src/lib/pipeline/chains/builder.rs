@@ -2802,6 +2802,83 @@ impl<'a> ChainBuilder<'a> {
         self.current_tail = Some(tail);
     }
 
+    /// Refuse a `.bai` the output header cannot be indexed into (a reference
+    /// longer than 2^29 bp) as soon as the header is known, before any stage
+    /// creates state (a sort's temp directories) or the sink creates the
+    /// output.
+    ///
+    /// Only for a chain whose sink writes the source header carried through:
+    /// the standalone sort ([`ChainSpec::is_sort_terminal`]), which changes only
+    /// `@HD SO` and `@PG`, with an eager header. Any other chain may replace its
+    /// header (a consensus stage drops `@SQ`) or resolve it at run time (an
+    /// aligner), so its source header is not the one indexed; it is left to
+    /// [`Self::add_sink`], which checks the header the sink writes.
+    ///
+    /// # Errors
+    ///
+    /// [`fgumi_bam_io::BaiReferenceTooLong`] for such a header.
+    pub(crate) fn check_bai_addressable(&self) -> Result<()> {
+        let carries_source_header =
+            self.spec.is_sort_terminal() && self.pending_header_handle.is_none();
+        if carries_source_header
+            && let Some((crate::pipeline::chains::sink_spec::IndexKind::Bai, _)) =
+                self.spec.sink.index()
+        {
+            fgumi_bam_io::ensure_bai_addressable(&self.header, self.spec.sink.output_path())?;
+        }
+        Ok(())
+    }
+
+    /// Preconditions for an inline index (`SinkSpec::BamWithIndex` /
+    /// `CramWithIndex`) on `output_path`, checked before the sink creates it.
+    fn check_inline_index(
+        &self,
+        kind: crate::pipeline::chains::sink_spec::IndexKind,
+        output_path: &std::path::Path,
+    ) -> Result<()> {
+        let index_kind = kind.name();
+        ensure!(!fgumi_bam_io::is_stdout_path(output_path), "--write-index cannot target stdout");
+        ensure!(
+            self.pending_header_handle.is_none(),
+            "inline {index_kind} indexing requires a resolved (non-deferred) header"
+        );
+        // A BAI cannot address a reference longer than 2^29 bp: refuse before
+        // the sink removes a stale sidecar or creates (truncates) the output,
+        // rather than when the first record past 2^29 reaches the indexer hours
+        // into the run. `build_for` already checked a standalone sort's header
+        // (`check_bai_addressable`); this checks the header the sink writes,
+        // for every chain.
+        // The typed error lets a staged-output caller name its destination. A
+        // `.crai` has no such limit.
+        if kind == crate::pipeline::chains::sink_spec::IndexKind::Bai {
+            fgumi_bam_io::ensure_bai_addressable(&self.header, output_path)?;
+        }
+        // The inline BAI indexer (`WriteBgzfFile::new_with_bai_index`) position-bins
+        // records purely by arrival order and does not itself verify sort order
+        // — see that method's doc. Coordinate-only is already enforced above us:
+        // `validate_cross_stage_constraints` (Rule 3) rejects a non-coordinate
+        // terminal sort under `BamWithIndex` unconditionally (release included),
+        // and the command layer rejects `--write-index` for a non-coordinate
+        // `--order`. This `debug_assert!` is a complementary developer-only
+        // guardrail on the *produced* @HD SO header tag, catching a future
+        // producer that advertises the wrong order despite passing spec
+        // validation; it is not the release-mode enforcement point.
+        debug_assert!(
+            self.header
+                .header()
+                .and_then(|hd| {
+                    hd.other_fields()
+                        .get(&noodles::sam::header::record::value::map::header::tag::SORT_ORDER)
+                })
+                .is_some_and(|so| {
+                    AsRef::<[u8]>::as_ref(so)
+                        == noodles::sam::header::record::value::map::header::sort_order::COORDINATE
+                }),
+            "inline {index_kind} indexing requires an @HD SO:coordinate header"
+        );
+        Ok(())
+    }
+
     /// Add the output sink step(s) to the pipeline.
     ///
     /// Appends `BgzfCompress` + `WriteBgzfFile`. Reads `spec.sink` for the
@@ -2817,7 +2894,10 @@ impl<'a> ChainBuilder<'a> {
     /// Returns errors from sink step construction (e.g., cannot create output
     /// file), or if `SinkSpec::BamWithIndex` targets stdout or a chain with a
     /// deferred (not-yet-resolved) header — inline indexing requires an eager
-    /// header, since it needs a fixed starting compressed-byte offset.
+    /// header, since it needs a fixed starting compressed-byte offset — or a
+    /// header with a reference longer than a BAI can address (2^29 bp; a
+    /// [`fgumi_bam_io::BaiReferenceTooLong`], returned before the output is
+    /// created).
     ///
     /// # Panics
     ///
@@ -2860,39 +2940,7 @@ impl<'a> ChainBuilder<'a> {
         let index = self.spec.sink.index();
         let want_index = index.is_some();
         if let Some((kind, _)) = &index {
-            let index_kind = kind.name();
-            ensure!(
-                !fgumi_bam_io::is_stdout_path(output_path),
-                "--write-index cannot target stdout"
-            );
-            ensure!(
-                self.pending_header_handle.is_none(),
-                "inline {index_kind} indexing requires a resolved (non-deferred) header"
-            );
-            // The inline BAI indexer (`WriteBgzfFile::new_with_bai_index`) position-bins
-            // records purely by arrival order and does not itself verify sort order
-            // — see that method's doc. Coordinate-only is already enforced above us:
-            // `validate_cross_stage_constraints` (Rule 3) rejects a non-coordinate
-            // terminal sort under `BamWithIndex` unconditionally (release included),
-            // and the command layer rejects `--write-index` for a non-coordinate
-            // `--order`. This `debug_assert!` is a complementary developer-only
-            // guardrail on the *produced* @HD SO header tag, catching a future
-            // producer that advertises the wrong order despite passing spec
-            // validation; it is not the release-mode enforcement point.
-            debug_assert!(
-                self.header
-                    .header()
-                    .and_then(|hd| {
-                        hd.other_fields().get(
-                            &noodles::sam::header::record::value::map::header::tag::SORT_ORDER,
-                        )
-                    })
-                    .is_some_and(|so| {
-                        AsRef::<[u8]>::as_ref(so)
-                            == noodles::sam::header::record::value::map::header::sort_order::COORDINATE
-                    }),
-                "inline {index_kind} indexing requires an @HD SO:coordinate header"
-            );
+            self.check_inline_index(*kind, output_path)?;
         }
 
         // A `.cram` output is written as CRAM (feature `cram`): packed,
