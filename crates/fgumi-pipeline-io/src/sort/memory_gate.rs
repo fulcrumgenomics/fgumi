@@ -132,7 +132,6 @@ pub struct GateMain {
     gate: Arc<MemoryGate>,
     /// The sort's merge budget, from which the serial merge's read-ahead is
     /// derived.
-    #[allow(dead_code, reason = "SortMerge publishes through it from the next commit")]
     merge_memory: u64,
 }
 
@@ -152,7 +151,6 @@ impl GateMain {
     /// Publish what the merge of `runs` spill runs and `resident_chunks`
     /// in-memory chunks holds as it leaves setup ([`merge_hold_for`]);
     /// returns what is held afterwards.
-    #[allow(dead_code, reason = "SortMerge publishes through it from the next commit")]
     pub(crate) fn publish_merge_hold(
         &self,
         mode: Option<&MergeMode>,
@@ -165,7 +163,6 @@ impl GateMain {
     }
 
     /// Publish `0`: the merge has finished and holds nothing.
-    #[allow(dead_code, reason = "SortMerge publishes through it from the next commit")]
     pub(crate) fn release(&self) {
         self.gate.publish(0);
     }
@@ -289,7 +286,6 @@ pub fn run_limit_for(budget: u64, held: u64, downstream: NonZeroU32, early: u64)
 /// The range figure is not clamped here; [`MemoryGate::publish`] never
 /// raises `held` above the budget.
 #[must_use]
-#[allow(dead_code, reason = "SortMerge publishes through it from the next commit")]
 pub(crate) fn merge_hold_for(
     mode: Option<&MergeMode>,
     resident_chunks: usize,
