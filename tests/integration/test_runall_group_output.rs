@@ -289,7 +289,7 @@ const GROUP_TO_SIMPLEX: &[&str] = &[
 ];
 const GROUP_ONLY: &[&str] =
     &["--start-from", "group", "--stop-after", "group", "--group::strategy", "adjacency"];
-const EXTRACT_TO_SIMPLEX: &[&str] = &[
+pub(crate) const EXTRACT_TO_SIMPLEX: &[&str] = &[
     "--start-from",
     "extract",
     "--stop-after",

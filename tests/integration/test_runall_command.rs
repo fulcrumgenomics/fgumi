@@ -294,7 +294,8 @@ pub(crate) fn write_unique_reference(dir: &Path, len: usize) -> (PathBuf, String
 /// `/A` and `/B` reads, matching the convention
 /// `bam_generator::create_duplex_grouped_family`'s `strand_reads` helper uses
 /// for pre-tagged fixtures — this builds the FASTQ-level equivalent from
-/// scratch so a real `extract` + aligner run derives the same shape.
+/// scratch so a real `extract` + aligner run derives the same shape. Every
+/// base, UMI included, gets quality `I`, so the UMIs may be of any length.
 pub(crate) fn write_duplex_umi_fastq(
     dir: &Path,
     sequence: &str,
@@ -306,7 +307,6 @@ pub(crate) fn write_duplex_umi_fastq(
 
     let r1 = dir.join("duplex_r1.fq.gz");
     let r2 = dir.join("duplex_r2.fq.gz");
-    let qual = "I".repeat(4 + TEMPLATE_LEN);
     let mut r1_records: Vec<(String, String)> = Vec::new();
     let mut r2_records: Vec<(String, String)> = Vec::new();
 
@@ -327,10 +327,18 @@ pub(crate) fn write_duplex_umi_fastq(
         }
     }
 
-    let r1_slices: Vec<(&str, &str, &str)> =
-        r1_records.iter().map(|(n, s)| (n.as_str(), s.as_str(), qual.as_str())).collect();
-    let r2_slices: Vec<(&str, &str, &str)> =
-        r2_records.iter().map(|(n, s)| (n.as_str(), s.as_str(), qual.as_str())).collect();
+    let r1_quals: Vec<String> = r1_records.iter().map(|(_, s)| "I".repeat(s.len())).collect();
+    let r1_slices: Vec<(&str, &str, &str)> = r1_records
+        .iter()
+        .zip(&r1_quals)
+        .map(|((n, s), q)| (n.as_str(), s.as_str(), q.as_str()))
+        .collect();
+    let r2_quals: Vec<String> = r2_records.iter().map(|(_, s)| "I".repeat(s.len())).collect();
+    let r2_slices: Vec<(&str, &str, &str)> = r2_records
+        .iter()
+        .zip(&r2_quals)
+        .map(|((n, s), q)| (n.as_str(), s.as_str(), q.as_str()))
+        .collect();
     write_gzip_fastq(&r1, &r1_slices);
     write_gzip_fastq(&r2, &r2_slices);
     (r1, r2)
