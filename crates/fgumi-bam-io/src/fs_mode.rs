@@ -63,6 +63,26 @@ pub fn restamp_for_persist(temp: &File, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Set `temp`'s permission bits to `mode` (its `0o777` bits) before it is
+/// persisted. No-op on non-Unix targets.
+///
+/// # Errors
+///
+/// Returns the I/O error from `set_permissions` if the mode cannot be applied.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
+pub fn stamp_mode(temp: &File, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (temp, mode);
+    }
+    Ok(())
+}
+
 /// The `0o777` permission bits a `File::create(dest)` would leave `dest` with:
 /// the existing file's permission bits when `dest` exists, else `0o666 & !umask`.
 ///
