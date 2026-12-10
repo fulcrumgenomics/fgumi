@@ -68,6 +68,17 @@ fn assert_metrics_file_eq(
     suffix: &str,
     context: &str,
 ) {
+    if suffix.ends_with("_qc.pdf") {
+        let read = |prefix: &Path| {
+            std::fs::read(suffixed(prefix, suffix)).unwrap_or_else(|e| {
+                panic!("{context}: missing {suffix} at {}: {e}", prefix.display())
+            })
+        };
+        let (actual, expected) = (read(actual_prefix), read(expected_prefix));
+        assert!(expected.starts_with(b"%PDF"), "{context}: ground-truth {suffix} is not a PDF");
+        assert!(actual == expected, "{context}: {suffix} diverges from ground truth");
+        return;
+    }
     let actual = std::fs::read_to_string(suffixed(actual_prefix, suffix)).unwrap_or_else(|e| {
         panic!("{context}: missing {suffix} at {}: {e}", actual_prefix.display())
     });
@@ -621,10 +632,17 @@ fn run_simplex_standalone(
     prefix
 }
 
-const SIMPLEX_SUFFIXES: [&str; 3] =
-    ["family_sizes.txt", "umi_counts.txt", "simplex_yield_metrics.txt"];
-const DUPLEX_SUFFIXES: [&str; 4] =
-    ["family_sizes.txt", "duplex_family_sizes.txt", "umi_counts.txt", "duplex_yield_metrics.txt"];
+// The QC PDFs are compared too: with no `@RG SM` in these inputs, the inline titles fall back
+// to `Sample`, the standalone commands' default, so the PDFs must match byte for byte.
+const SIMPLEX_SUFFIXES: [&str; 4] =
+    ["family_sizes.txt", "umi_counts.txt", "simplex_yield_metrics.txt", "simplex_qc.pdf"];
+const DUPLEX_SUFFIXES: [&str; 5] = [
+    "family_sizes.txt",
+    "duplex_family_sizes.txt",
+    "umi_counts.txt",
+    "duplex_yield_metrics.txt",
+    "duplex_qc.pdf",
+];
 
 #[rstest]
 #[case::singleton(Shape::Singleton)]
@@ -1585,4 +1603,93 @@ fn simplex_umi_counts_tied_position_is_stable_across_repeated_runs() {
         "umi_counts.txt",
         "tied-position T2 repeated run (--threads 8) must be stable run-to-run",
     );
+}
+
+/// Each of the six inline hook sites must forward the input's sample names rather than
+/// hard-code the fallback. The separately titled PDF is the byte-level oracle.
+#[rstest]
+#[case::one_sample(&["S1"], "S1")]
+#[case::shared_sample(&["S1", "S1"], "S1")]
+#[case::two_samples(&["S2", "S1"], "S2,S1")]
+#[case::long_sample(&["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"], &format!("{}...", "x".repeat(97)))]
+fn inline_pdf_titles_follow_input_samples(
+    #[case] samples: &[&str],
+    #[case] expected_title: &str,
+    #[values("simplex", "duplex", "codec")] mode: &str,
+    #[values(1, 2)] threads: usize,
+) {
+    use noodles::sam::header::record::value::Map;
+    use noodles::sam::header::record::value::map::ReadGroup;
+    use noodles::sam::header::record::value::map::read_group::tag::{LIBRARY, SAMPLE};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut header = create_minimal_header("chr1", 10_000);
+    for (i, sample) in samples.iter().enumerate() {
+        header.read_groups_mut().insert(
+            format!("rg{i}").into(),
+            Map::<ReadGroup>::builder()
+                .insert(SAMPLE, *sample)
+                .insert(LIBRARY, "lib")
+                .build()
+                .unwrap(),
+        );
+    }
+    let mut records = if mode == "simplex" {
+        simplex_shape_records(Shape::Small)
+    } else {
+        duplex_shape_records(Shape::Small)
+    };
+    for (i, record) in records.iter_mut().enumerate() {
+        record
+            .tags_editor()
+            .append_string(SamTag::RG, format!("rg{}", (i / 2) % samples.len()).as_bytes());
+    }
+    let input = dir.path().join("in.bam");
+    write_bam(&input, &header, &records);
+    let (grouped, truth, fused, standalone) = match mode {
+        "simplex" => {
+            let (grouped, truth) = simplex_ground_truth(dir.path(), &input, 1, None);
+            let fused = run_simplex_fused(dir.path(), &input, "sample", threads, 1, None);
+            let standalone =
+                run_simplex_standalone(dir.path(), &grouped, "sample", Some(threads), 1, None);
+            (grouped, truth, fused, standalone)
+        }
+        "duplex" => {
+            let (grouped, truth) = duplex_ground_truth(dir.path(), &input, &[1], None);
+            let fused = run_duplex_fused(dir.path(), &input, "sample", threads, &[1], None);
+            let standalone =
+                run_duplex_standalone(dir.path(), &grouped, "sample", Some(threads), &[1], None);
+            (grouped, truth, fused, standalone)
+        }
+        "codec" => {
+            let (grouped, truth) = codec_ground_truth(dir.path(), &input, 1, None);
+            let fused = run_codec_fused(dir.path(), &input, "sample", threads, 1, None);
+            let standalone =
+                run_codec_standalone(dir.path(), &grouped, "sample", Some(threads), 1, None);
+            (grouped, truth, fused, standalone)
+        }
+        _ => unreachable!(),
+    };
+    let (command, suffix) = if mode == "simplex" {
+        ("simplex-metrics", "simplex_qc.pdf")
+    } else {
+        ("duplex-metrics", "duplex_qc.pdf")
+    };
+    let default_pdf = std::fs::read(suffixed(&truth, suffix)).unwrap();
+    run_fgumi(&[
+        command,
+        "-i",
+        grouped.to_str().unwrap(),
+        "-o",
+        truth.to_str().unwrap(),
+        "--description",
+        expected_title,
+    ]);
+    assert_ne!(
+        default_pdf,
+        std::fs::read(suffixed(&truth, suffix)).unwrap(),
+        "oracle must distinguish the sample title from Sample"
+    );
+    assert_metrics_file_eq(&fused, &truth, suffix, "sample-titled fused PDF");
+    assert_metrics_file_eq(&standalone, &truth, suffix, "sample-titled standalone PDF");
 }

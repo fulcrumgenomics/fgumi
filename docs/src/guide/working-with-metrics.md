@@ -147,10 +147,14 @@ The simplex-metrics output files include:
 | `<prefix>.umi_counts.txt` | UMI observation frequencies |
 | `<prefix>.simplex_qc.pdf` | QC plots |
 
-Both commands draw the QC plots themselves, with or without `--threads`; the inline `--metrics`
-option of `simplex`, `duplex` and `codec` writes the metrics files but no plots. The plots are a
-convenience on top of the metrics files: if they cannot be drawn (for example, there is nothing
-to plot), a warning is logged, no PDF is left behind, and the command still succeeds.
+Both commands draw the QC plots themselves, with or without `--threads`. The inline `--metrics`
+option of `simplex`, `duplex` and `codec` (and `runall`'s consensus stages) writes the same plots
+beside its metrics files. Unlike the standalone default title `Sample`, inline plot titles use
+the input's distinct sample names (`@RG SM`), comma-joined, or `Sample` when absent. Titles longer
+than 100 characters are truncated with `...` to keep rendering bounded on pooled inputs. Inline
+commands have no `--description`. The plots are a convenience on top of the metrics files: if
+they cannot be drawn (for example, there is nothing to plot), a warning is logged, no PDF is left
+behind, and the command still succeeds.
 
 Yield metrics are computed at multiple subsampling fractions (5%, 10%, …, 100%), allowing you to
 assess how yield scales with sequencing depth without re-running the full pipeline.

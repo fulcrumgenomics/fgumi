@@ -175,7 +175,7 @@ Consensus reads come out unmapped. `--realign` aligns them at the end of the sam
 |---|----------|---------------------|
 | Intermediate BAMs | none (in-memory) | written to disk between stages |
 | Output | record-identical to the command chain (header `@PG`/`@HD VN` differ) | the same records |
-| Per-stage metrics/histograms | the stages' own, opt-in (`--correct::metrics`, `--group::metrics`, `--dedup::metrics`, or `--all-metrics`); not `simplex-metrics`/`duplex-metrics` | available (e.g. `fgumi group --metrics`) |
+| Per-stage metrics/histograms | the stages' own, opt-in (`--correct::metrics`, `--group::metrics`, `--simplex::metrics`, `--duplex::metrics`, `--codec::metrics`, `--dedup::metrics`, or `--all-metrics`); includes consensus QC PDFs | available (e.g. `fgumi group --metrics`) |
 | Inspect/reuse an intermediate | no | yes — the BAM is on disk |
 | Best for | production runs, multi-stage chains | single stages, debugging, metrics, experimentation |
 
@@ -183,7 +183,7 @@ For the recommended end-to-end pipelines and parameter choices, see [Best Practi
 
 ## Caveats
 
-- **Only the stages' own metrics.** A fused chain writes the metrics a stage exposes as a `--<stage>::` option (`--correct::metrics`, `--group::metrics`, dedup's `--dedup::metrics`, `--dedup::family-size-histogram` and `--dedup::duplication-ladder`), each only when asked for. `--all-metrics` derives the standard metrics and histogram paths, but dedup's duplication ladder remains opt-in via `--dedup::duplication-ladder`. It does not run the separate QC commands `simplex-metrics` and `duplex-metrics`; run those on the output when you need them — see [Working with Metrics](working-with-metrics.md).
+- **Only the stages' own metrics.** A fused chain writes the metrics a stage exposes as a `--<stage>::` option, each only when asked for. Consensus stages' `--simplex::metrics`, `--duplex::metrics` and `--codec::metrics` write the numeric metrics and QC PDF inline, without a separate `simplex-metrics` or `duplex-metrics` pass. `--all-metrics` derives the standard metrics and histogram paths, including those consensus outputs, but dedup's duplication ladder remains opt-in via `--dedup::duplication-ladder`. For standalone-only options such as `--description` or `--duplex-umi-counts`, run the separate metrics command on the grouped input BAM — see [Working with Metrics](working-with-metrics.md).
 - **`dedup` replaces the consensus branch.** A chain ends at either `dedup` or group → consensus → filter, so `--start-from group|consensus|filter --stop-after dedup` and `--start-from dedup --stop-after group|consensus|filter` are rejected, as is `--realign` with `--stop-after dedup` (there are no consensus reads to re-align). Dedup is configured only by `--dedup::*`: `--group::*` options do not apply to it, and `--consensus` is ignored (with a warning).
 - **No `--stop-after align`.** Raw aligner output before the zipper-merge has lost every original tag, so the earliest stop after `--start-from align` is `zipper`.
 - **Input state is not validated** against `--start-from` — see the warning under [Selecting the slice to run](#selecting-the-slice-to-run).

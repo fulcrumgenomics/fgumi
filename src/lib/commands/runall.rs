@@ -1236,7 +1236,9 @@ pub struct RunAll {
     /// `<PREFIX>.group.position_group_sizes.txt`); `--all-metrics` does not
     /// separately derive `--group::family-size-histogram` or
     /// `--group::grouping-metrics`, since doing so would collide with (or
-    /// near-duplicate) that same fan-out. Reject-stream flags
+    /// near-duplicate) that same fan-out. Consensus stages also write their QC PDF:
+    /// `<PREFIX>.simplex.simplex_qc.pdf` or `<PREFIX>.{duplex,codec}.duplex_qc.pdf`.
+    /// Reject-stream flags
     /// (`--*::rejects`, `--rejects`) are never touched by this flag.
     ///
     /// Each suffix is appended to the whole prefix, dots included (`out.v1` →
@@ -4268,6 +4270,7 @@ mod bag_tests {
                 "all.simplex.family_sizes.txt".to_string(),
                 "all.simplex.umi_counts.txt".to_string(),
                 "all.simplex.simplex_yield_metrics.txt".to_string(),
+                "all.simplex.simplex_qc.pdf".to_string(),
             ]
         );
     }
@@ -4305,6 +4308,7 @@ mod bag_tests {
                 "all.duplex.umi_counts.txt".to_string(),
                 "all.duplex.duplex_umi_counts.txt".to_string(),
                 "all.duplex.duplex_yield_metrics.txt".to_string(),
+                "all.duplex.duplex_qc.pdf".to_string(),
             ]
         );
     }
