@@ -2899,6 +2899,15 @@ impl<'a> ChainBuilder<'a> {
             None => CramHeader::Eager(Box::new(self.header.clone())),
         };
         let crai = self.spec.sink.index().map(|(_, sidecar)| sidecar);
+        #[cfg(test)]
+        step_settings::record("CramPack", || {
+            format!(
+                "level={} may_be_mapped={may_be_mapped} crai={} detached={}",
+                self.tuning.compression_level,
+                crai.is_some(),
+                self.detached_writer
+            )
+        });
         let setup = CramSetup {
             path: output_path,
             display: shown_path,
@@ -2958,6 +2967,8 @@ impl<'a> ChainBuilder<'a> {
     /// # Panics
     ///
     /// Panics if called before [`Self::add_source`].
+    // The `step_settings` records (test builds only) take it past the limit.
+    #[allow(clippy::too_many_lines)]
     pub fn add_sink(&mut self) -> Result<()> {
         use crate::pipeline::steps::bgzf::compress::BgzfCompress;
         use crate::pipeline::steps::sink::write_bgzf::WriteBgzfFile;
@@ -3062,11 +3073,24 @@ impl<'a> ChainBuilder<'a> {
             let Some(settings) = self.sort_output_compression.take() else {
                 bail!("a terminal sort's output reached add_sink without its compression settings");
             };
+            #[cfg(test)]
+            step_settings::record("BgzfCompress<OutputBlock>", || {
+                format!(
+                    "level={} index={} capped={}",
+                    settings.level,
+                    settings.index_bam,
+                    cap.is_some()
+                )
+            });
             let step =
                 BgzfCompress::<OutputBlock>::for_input(settings.level, limit, settings.index_bam)
                     .with_output_depth(self.sink_output_depth.take());
             self.pipeline.append_step(step.with_phase_cap(cap), tail)
         } else {
+            #[cfg(test)]
+            step_settings::record("BgzfCompress", || {
+                format!("level={level} index={want_index} capped={}", cap.is_some())
+            });
             let step = BgzfCompress::new(level, limit, want_index);
             self.pipeline.append_step(step.with_phase_cap(cap), tail)
         };
@@ -3089,6 +3113,15 @@ impl<'a> ChainBuilder<'a> {
                 .map_err(|e| anyhow!("WriteBgzfFile::new: {e}"))?
         };
         self.created_outputs.record(output_path);
+        #[cfg(test)]
+        step_settings::record("WriteBgzfFile", || {
+            format!(
+                "level={} bai={} detached={}",
+                self.tuning.compression_level,
+                index.is_some(),
+                self.detached_writer
+            )
+        });
         // `want_index` is only ever true on the eager-header branch above (the
         // `ensure!` on `pending_header_handle` guarantees it), so
         // `with_bai_index`'s eager-header requirement always holds here.
@@ -4790,6 +4823,14 @@ impl<'a> ChainBuilder<'a> {
             let claim_policy = fgumi_pipeline_io::sort::ClaimPolicy::from_env_value(
                 std::env::var("FGUMI_SORT_RANGE_CLAIM").ok().as_deref(),
             );
+            #[cfg(test)]
+            step_settings::record("SpillReadPlanner", || {
+                format!(
+                    "total={total_memory} merge={merge_memory} phase2={} range={}",
+                    phases.phase2,
+                    range_eligibility.can_range()
+                )
+            });
             let planner = SpillReadPlanner::new(
                 total_memory as u64,
                 phases.phase2,
@@ -4960,6 +5001,8 @@ impl<'a> ChainBuilder<'a> {
                     let ledger = RunLedger::new(known_width);
                     // The final run spills (and the arena is freed) when the merge
                     // will run in range mode.
+                    #[cfg(test)]
+                    step_settings::record("ReadBlocks", || format!("total={total_memory}"));
                     let read_blocks =
                         ReadBlocks::new(total_memory, byte_limit, Arc::clone(&ledger))
                             .with_sort_stats(sort.sort_stats)
@@ -5032,6 +5075,13 @@ impl<'a> ChainBuilder<'a> {
                     self.use_drain_first_scheduler = true;
                     out
                 } else {
+                    #[cfg(test)]
+                    step_settings::record("SortBuffer", || {
+                        format!(
+                            "memory_limit={} sort_threads={}",
+                            buffer_config.memory_limit, buffer_config.sort_threads
+                        )
+                    });
                     let mut sort_buffer = SortBuffer::new(buffer_config, &self.header, byte_limit)
                         .map_err(|e| anyhow!("SortBuffer::new: {e}"))?
                         .with_affinity(affinity)
@@ -5059,6 +5109,10 @@ impl<'a> ChainBuilder<'a> {
                 // builds no frames and writes no index footers, so its runs
                 // match the unindexed configuration.
                 let indexable = range_eligibility.can_range();
+                #[cfg(test)]
+                step_settings::record("SpillBlockCompress", || {
+                    format!("codec={temp_codec:?} level={temp_compression} index={indexable}")
+                });
                 let compress = SpillBlockCompress::new(temp_codec, temp_compression, byte_limit)
                     .with_step_cap(phase1_cap.clone().map(fgumi_pipeline_core::StepCap::from))
                     .with_buf_pool(Arc::clone(&spill_bufs))
@@ -5081,6 +5135,18 @@ impl<'a> ChainBuilder<'a> {
                 let write = SpillWrite::new(alloc, temp_codec, byte_limit, temp_dirs)
                     .with_stats(spill_stats)
                     .with_buf_pool(spill_bufs);
+                #[cfg(test)]
+                step_settings::record("SpillWrite", || {
+                    // The limit reaches the writer only with consolidation.
+                    let limit = match &consolidation {
+                        Some(_) => step_settings::max_temp_files(resolved_max_temp_files),
+                        None => "none".to_string(),
+                    };
+                    format!(
+                        "codec={temp_codec:?} max_temp_files={limit} detached={}",
+                        self.detached_writer
+                    )
+                });
                 let write = match &consolidation {
                     Some(tail) => write
                         .with_consolidation(resolved_max_temp_files, Arc::clone(&tail.registry)),
@@ -5143,6 +5209,19 @@ impl<'a> ChainBuilder<'a> {
                         compress = compress
                             .with_step_cap(fgumi_pipeline_core::StepCap::Phased(Arc::clone(p)));
                     }
+                    #[cfg(test)]
+                    step_settings::record("SpillBlockCompressConsolidation", || {
+                        format!(
+                            "codec={:?} level={} index={}",
+                            sort.temp_codec,
+                            sort.temp_compression,
+                            range_eligibility.can_range()
+                        )
+                    });
+                    #[cfg(test)]
+                    step_settings::record("WriteConsolidatedRun", || {
+                        format!("codec={:?}", sort.temp_codec)
+                    });
                     let t = self.pipeline.append_step(consolidate, jobs);
                     let t = self.pipeline.append_step(compress, t);
                     self.pipeline.append_step(
@@ -5189,6 +5268,10 @@ impl<'a> ChainBuilder<'a> {
                 // BGZF-compress any block (as for intermediate sorts).
                 self.sort_output_compression =
                     self.spec.sink.merge_output_compression(self.tuning.compression_level);
+                #[cfg(test)]
+                step_settings::record("SortMerge<CompressibleBlockOutput>", || {
+                    format!("output_compression={:?}", self.sort_output_compression)
+                });
                 let merge_builder = match self.sort_output_compression {
                     Some(settings) => merge_builder.with_output_compression(settings),
                     None => merge_builder,
@@ -8360,6 +8443,52 @@ pub(crate) mod assigner_pool_probe {
 }
 
 #[cfg(test)]
+mod sort_graph_snapshots;
+
+/// The settings the sort and output-writer steps are built with, recorded
+/// where each step is constructed while a test captures them
+/// ([`step_settings::capture`]). The sort graph snapshots render them, so a
+/// refactor that changes a level, an index flag, a codec or a budget shows
+/// up there although the step graph is unchanged.
+#[cfg(test)]
+mod step_settings {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LINES: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+
+    /// Records `step`'s settings, `line()`, when a capture is open on this
+    /// thread.
+    pub(super) fn record(step: &str, line: impl FnOnce() -> String) {
+        LINES.with(|lines| {
+            if let Some(lines) = lines.borrow_mut().as_mut() {
+                lines.push(format!("{step}: {}", line()));
+            }
+        });
+    }
+
+    /// `--max-temp-files` as resolved, `nofile` when it is the host's
+    /// `RLIMIT_NOFILE`-derived limit (`auto`), which differs between hosts.
+    pub(super) fn max_temp_files(resolved: usize) -> String {
+        if resolved == fgumi_sort::temp_file_limit_from_nofile(fgumi_sort::soft_nofile()) {
+            "nofile".to_string()
+        } else {
+            resolved.to_string()
+        }
+    }
+
+    /// Runs `f` with a capture open; returns its result and the settings
+    /// recorded, in construction order.
+    pub(super) fn capture<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+        LINES.with(|lines| *lines.borrow_mut() = Some(Vec::new()));
+        let result = f();
+        let recorded = LINES.with(|lines| lines.borrow_mut().take()).unwrap_or_default();
+        (result, recorded)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::commands::common::PoolScheduler;
@@ -10295,6 +10424,450 @@ mod tests {
         let input_policy = chain.read_streams_policy.clone();
         let slices = chain.spill_inflight_slices.expect("add_sort ran");
         (spill, input_policy, slices, chain.build().unwrap(), tmp)
+    }
+
+    /// Everything about a built sort chain that the sort-sink refactor must not
+    /// change, as one string: the pool size, the installed scheduler, each
+    /// refill hint (owner, the step and branch it is fed through, whether it
+    /// needs drain-first dispatch) in registration order, each `Detached` step
+    /// with its driver label, the settings the sort and output-writer steps
+    /// were built with ([`step_settings`]) in construction order, then
+    /// `Pipeline::dag_at` at the pool size.
+    fn sort_graph(
+        hints: &[(RefillHint, &'static str)],
+        built: &BuiltPipeline,
+        settings: &[String],
+    ) -> String {
+        use std::fmt::Write as _;
+        let names = built.pipeline.stats().snapshot().steps;
+        let mut s = String::new();
+        let _ = writeln!(s, "threads: {}", built.config.threads);
+        let _ = writeln!(s, "scheduler: {}", built.config.scheduler.name());
+        for (hint, owner) in hints {
+            let source = &hint.source;
+            let _ = writeln!(
+                s,
+                "refill: {owner} through [{}] {} branch {} requires_drain_first={}",
+                source.refill_through.0,
+                names[source.refill_through.0].0,
+                source.refill_branch.0,
+                hint.requires_drain_first
+            );
+        }
+        for (step, label) in built.pipeline.detached_drivers() {
+            let _ = writeln!(s, "detached: {step} on {label}");
+        }
+        for line in settings {
+            let _ = writeln!(s, "settings: {line}");
+        }
+        s.push_str(&built.pipeline.dag_at(built.config.threads));
+        s
+    }
+
+    /// A sort chain's graph ([`sort_graph`]) over a header-only input (SAM when
+    /// `sam`), after `edit` adjusts the spec ([`sort_chain_spec`] at
+    /// `--threads 4`, output compression level 5) and `wire` adds the stages and the sink to the chain
+    /// (after `add_source`).
+    fn sort_graph_of(
+        sam: bool,
+        stages: Vec<Stage>,
+        edit: impl FnOnce(&mut ChainSpec, &std::path::Path),
+        wire: impl FnOnce(&mut ChainBuilder<'_>),
+    ) -> String {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = header_only_input(tmp.path(), sam);
+        let mut spec = sort_chain_spec(tmp.path(), input, stages);
+        // An output level apart from the spill level (1), so the settings
+        // lines tell the two apart.
+        spec.compression.compression_level = 5;
+        edit(&mut spec, tmp.path());
+        let ((hints, built), settings) = step_settings::capture(|| {
+            let mut chain = ChainBuilder::new(&spec).unwrap();
+            chain.add_source().unwrap();
+            wire(&mut chain);
+            let hints = chain.refill_hints.clone();
+            (hints, chain.build().unwrap())
+        });
+        sort_graph(&hints, &built, &settings)
+    }
+
+    /// Wire every stage of the chain's spec in order (the last one terminal),
+    /// then the sink.
+    fn wire_spec_stages(chain: &mut ChainBuilder<'_>) {
+        let stages = chain.spec.stages.clone();
+        let last = stages.len() - 1;
+        for (i, &stage) in stages.iter().enumerate() {
+            let position =
+                if i == last { StagePosition::Terminal } else { StagePosition::Intermediate };
+            chain.add_stage(stage, position).unwrap();
+        }
+        chain.add_sink().unwrap();
+    }
+
+    /// Set the sort order of a [`sort_chain_spec`].
+    fn with_order(order: crate::commands::sort::SortOrderArg) -> impl FnOnce(&mut ChainSpec) {
+        move |spec| spec.stage_opts.sort.as_mut().unwrap().order = order
+    }
+
+    /// The correct stage's options with a small known-UMI set.
+    fn correct_opts() -> crate::commands::correct::CorrectOptions {
+        crate::commands::correct::CorrectOptions {
+            metrics: None,
+            target: crate::commands::correct::Target::Umi,
+            max_mismatches: 2,
+            min_distance_diff: 2,
+            umis: vec!["AAAAAA".to_string(), "CCCCCC".to_string()],
+            umi_files: Vec::new(),
+            dont_store_original_umis: false,
+            cache_size: 100_000,
+            min_corrected: None,
+            revcomp: false,
+            rejects_path: None,
+        }
+    }
+
+    /// Build one named sort chain shape and render its graph. Each name is a
+    /// case of [`sort_chain_graph_is_unchanged`].
+    #[allow(clippy::too_many_lines)]
+    fn sort_graph_case(case: &str) -> String {
+        use crate::commands::sort::SortOrderArg;
+        use crate::pipeline::core::header::HeaderHandle;
+        let order = |name: &str| match name {
+            "coordinate" => SortOrderArg::Coordinate,
+            "queryname" => SortOrderArg::Queryname,
+            "queryname_natural" => SortOrderArg::QuerynameNatural,
+            "template_coordinate" => SortOrderArg::TemplateCoordinate,
+            other => panic!("no order {other}"),
+        };
+        let threads = |n: usize| {
+            move |spec: &mut ChainSpec| {
+                spec.threading = crate::commands::common::ThreadingOptions { threads: Some(n) };
+            }
+        };
+        if let Some(o) = case.strip_prefix("standalone_bam_") {
+            return sort_graph_of(
+                false,
+                vec![Stage::Sort],
+                |spec, _| with_order(order(o))(spec),
+                wire_spec_stages,
+            );
+        }
+        if let Some(o) = case.strip_prefix("standalone_sam_") {
+            return sort_graph_of(
+                true,
+                vec![Stage::Sort],
+                |spec, _| with_order(order(o))(spec),
+                wire_spec_stages,
+            );
+        }
+        match case {
+            "standalone_record_stream" => sort_graph_of(
+                false,
+                vec![Stage::Sort],
+                |spec, _| {
+                    let (_tx, rx) = crossbeam_channel::bounded::<
+                        fgumi_pipeline_io::source::RecordStreamItem,
+                    >(1);
+                    let header: Header = "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n".parse().unwrap();
+                    spec.source = SourceSpec::RecordStream {
+                        header: Box::new(header),
+                        stream: Arc::new(parking_lot::Mutex::new(Some(rx))),
+                    };
+                },
+                wire_spec_stages,
+            ),
+            "standalone_index" => sort_graph_of(
+                false,
+                vec![Stage::Sort],
+                |spec, dir| {
+                    with_order(SortOrderArg::Coordinate)(spec);
+                    spec.sink = SinkSpec::BamWithIndex(dir.join("out.bam"));
+                },
+                wire_spec_stages,
+            ),
+            "standalone_caps" => sort_graph_of(
+                false,
+                vec![Stage::Sort],
+                |spec, _| {
+                    threads(8)(spec);
+                    let sort = spec.stage_opts.sort.as_mut().unwrap();
+                    sort.sort_threads = Some(2);
+                    sort.merge_threads = Some(4);
+                },
+                wire_spec_stages,
+            ),
+            "standalone_read_streams_auto" => sort_graph_of(
+                false,
+                vec![Stage::Sort],
+                |spec, _| spec.read_streams = fgumi_bam_io::ReadStreams::Auto,
+                wire_spec_stages,
+            ),
+            "standalone_queryname_caps" => sort_graph_of(
+                false,
+                vec![Stage::Sort],
+                |spec, _| {
+                    threads(8)(spec);
+                    with_order(SortOrderArg::Queryname)(spec);
+                    let sort = spec.stage_opts.sort.as_mut().unwrap();
+                    sort.sort_threads = Some(3);
+                    sort.merge_threads = Some(2);
+                },
+                wire_spec_stages,
+            ),
+            "standalone_one_thread" => sort_graph_of(
+                false,
+                vec![Stage::Sort],
+                |spec, _| threads(1)(spec),
+                wire_spec_stages,
+            ),
+            "standalone_two_threads" => sort_graph_of(
+                false,
+                vec![Stage::Sort],
+                |spec, _| threads(2)(spec),
+                wire_spec_stages,
+            ),
+            "standalone_bgzf_spill" => sort_graph_of(
+                false,
+                vec![Stage::Sort],
+                |spec, _| {
+                    spec.stage_opts.sort.as_mut().unwrap().temp_codec =
+                        fgumi_sort::SpillCodec::Bgzf;
+                },
+                wire_spec_stages,
+            ),
+            #[cfg(feature = "cram")]
+            "standalone_cram" | "standalone_cram_index" => sort_graph_of(
+                false,
+                vec![Stage::Sort],
+                |spec, dir| {
+                    with_order(SortOrderArg::Coordinate)(spec);
+                    let (path, name) = (dir.join("out.cram"), dir.join("out.cram"));
+                    spec.sink = if case == "standalone_cram" {
+                        SinkSpec::Cram { path, name }
+                    } else {
+                        SinkSpec::CramWithIndex { path, name }
+                    };
+                },
+                wire_spec_stages,
+            ),
+            "sort_group" => {
+                sort_graph_of(false, vec![Stage::Sort, Stage::Group], |_, _| {}, wire_spec_stages)
+            }
+            "sort_dedup" => sort_graph_of(
+                false,
+                vec![Stage::Sort, Stage::Dedup],
+                |spec, _| {
+                    use clap::Parser;
+                    let dedup = crate::commands::dedup::MarkDuplicates::try_parse_from([
+                        "dedup", "--input", "in.bam", "--output", "out.bam",
+                    ])
+                    .unwrap();
+                    spec.stage_opts.dedup = Some(dedup.opts);
+                },
+                wire_spec_stages,
+            ),
+            #[cfg(feature = "consensus")]
+            "sort_group_simplex" => sort_graph_of(
+                false,
+                vec![Stage::Sort, Stage::Group, Stage::Simplex],
+                |spec, _| {
+                    spec.stage_opts.simplex =
+                        Some(crate::commands::simplex::SimplexOptions::default());
+                },
+                wire_spec_stages,
+            ),
+            "templates_sort_terminal" => sort_graph_of(
+                false,
+                vec![Stage::Correct, Stage::Sort],
+                |spec, _| {
+                    spec.stage_opts.correct = Some(correct_opts());
+                    spec.stage_opts.sort.as_mut().unwrap().merge_threads = Some(2);
+                },
+                wire_spec_stages,
+            ),
+            "templates_sort_group_pending_header" => sort_graph_of(
+                false,
+                vec![Stage::Correct, Stage::Sort, Stage::Group],
+                |spec, _| spec.stage_opts.correct = Some(correct_opts()),
+                |chain| {
+                    chain.pending_header_handle = Some(HeaderHandle::new());
+                    wire_spec_stages(chain);
+                },
+            ),
+            #[cfg(feature = "consensus")]
+            "two_sorts_trailing" => sort_graph_of(
+                false,
+                vec![Stage::Sort, Stage::Group, Stage::Simplex, Stage::Sort],
+                |spec, _| {
+                    spec.stage_opts.simplex =
+                        Some(crate::commands::simplex::SimplexOptions::default());
+                },
+                |chain| {
+                    chain.add_stage(Stage::Sort, StagePosition::Intermediate).unwrap();
+                    chain.add_stage(Stage::Group, StagePosition::Intermediate).unwrap();
+                    chain.add_stage(Stage::Simplex, StagePosition::Intermediate).unwrap();
+                    // What `add_realign` leaves behind, without an aligner.
+                    chain.realign_added = true;
+                    chain.pending_header_handle = Some(HeaderHandle::new());
+                    chain.add_stage(Stage::Sort, StagePosition::Terminal).unwrap();
+                    chain.add_sink().unwrap();
+                },
+            ),
+            other => panic!("no sort graph case {other}"),
+        }
+    }
+
+    /// Every sort chain shape builds the step graph captured before the
+    /// sort-sink refactor (`sort_graph_snapshots`): same steps, kinds, caps,
+    /// placement, detached groups, branch wiring, queue specs, wake plan,
+    /// scheduler, refill hints and step settings.
+    #[rstest::rstest]
+    #[case::standalone_bam_coordinate(
+        "standalone_bam_coordinate",
+        sort_graph_snapshots::STANDALONE_BAM_COORDINATE
+    )]
+    #[case::standalone_bam_queryname(
+        "standalone_bam_queryname",
+        sort_graph_snapshots::STANDALONE_BAM_QUERYNAME
+    )]
+    #[case::standalone_bam_queryname_natural(
+        "standalone_bam_queryname_natural",
+        sort_graph_snapshots::STANDALONE_BAM_QUERYNAME_NATURAL
+    )]
+    #[case::standalone_bam_template_coordinate(
+        "standalone_bam_template_coordinate",
+        sort_graph_snapshots::STANDALONE_BAM_TEMPLATE_COORDINATE
+    )]
+    #[case::standalone_sam_coordinate(
+        "standalone_sam_coordinate",
+        sort_graph_snapshots::STANDALONE_SAM_COORDINATE
+    )]
+    #[case::standalone_sam_queryname(
+        "standalone_sam_queryname",
+        sort_graph_snapshots::STANDALONE_SAM_QUERYNAME
+    )]
+    #[case::standalone_sam_queryname_natural(
+        "standalone_sam_queryname_natural",
+        sort_graph_snapshots::STANDALONE_SAM_QUERYNAME_NATURAL
+    )]
+    #[case::standalone_sam_template_coordinate(
+        "standalone_sam_template_coordinate",
+        sort_graph_snapshots::STANDALONE_SAM_TEMPLATE_COORDINATE
+    )]
+    #[case::standalone_record_stream(
+        "standalone_record_stream",
+        sort_graph_snapshots::STANDALONE_RECORD_STREAM
+    )]
+    #[case::standalone_index("standalone_index", sort_graph_snapshots::STANDALONE_INDEX)]
+    #[case::standalone_caps("standalone_caps", sort_graph_snapshots::STANDALONE_CAPS)]
+    #[case::standalone_read_streams_auto(
+        "standalone_read_streams_auto",
+        sort_graph_snapshots::STANDALONE_READ_STREAMS_AUTO
+    )]
+    #[case::standalone_queryname_caps(
+        "standalone_queryname_caps",
+        sort_graph_snapshots::STANDALONE_QUERYNAME_CAPS
+    )]
+    #[case::standalone_one_thread(
+        "standalone_one_thread",
+        sort_graph_snapshots::STANDALONE_ONE_THREAD
+    )]
+    #[case::standalone_two_threads(
+        "standalone_two_threads",
+        sort_graph_snapshots::STANDALONE_TWO_THREADS
+    )]
+    #[case::standalone_bgzf_spill(
+        "standalone_bgzf_spill",
+        sort_graph_snapshots::STANDALONE_BGZF_SPILL
+    )]
+    #[cfg_attr(
+        feature = "cram",
+        case::standalone_cram("standalone_cram", sort_graph_snapshots::STANDALONE_CRAM)
+    )]
+    #[cfg_attr(
+        feature = "cram",
+        case::standalone_cram_index(
+            "standalone_cram_index",
+            sort_graph_snapshots::STANDALONE_CRAM_INDEX
+        )
+    )]
+    #[case::sort_group("sort_group", sort_graph_snapshots::SORT_GROUP)]
+    #[case::sort_dedup("sort_dedup", sort_graph_snapshots::SORT_DEDUP)]
+    #[cfg_attr(
+        feature = "consensus",
+        case::sort_group_simplex("sort_group_simplex", sort_graph_snapshots::SORT_GROUP_SIMPLEX)
+    )]
+    #[case::templates_sort_terminal(
+        "templates_sort_terminal",
+        sort_graph_snapshots::TEMPLATES_SORT_TERMINAL
+    )]
+    #[case::templates_sort_group_pending_header(
+        "templates_sort_group_pending_header",
+        sort_graph_snapshots::TEMPLATES_SORT_GROUP_PENDING_HEADER
+    )]
+    #[cfg_attr(
+        feature = "consensus",
+        case::two_sorts_trailing("two_sorts_trailing", sort_graph_snapshots::TWO_SORTS_TRAILING)
+    )]
+    fn sort_chain_graph_is_unchanged(#[case] case: &str, #[case] expected: &str) {
+        assert_eq!(sort_graph_case(case), expected, "sort chain graph of {case}");
+    }
+
+    /// The graph snapshots are not vacuous: the `--realign` shape holds two
+    /// merges and both sorts' refill hints, the standalone sort runs its
+    /// spill writer and output writer on the `sort-io` driver, and the
+    /// settings lines tell an indexed output, a BGZF spill and a CRAM output
+    /// from the plain BAM sort whose graph they share.
+    #[rstest::rstest]
+    #[cfg_attr(
+        feature = "consensus",
+        case::two_sorts_trailing_has_two_merges(
+            sort_graph_snapshots::TWO_SORTS_TRAILING,
+            2,
+            &["refill: sort through", "refill: realign-sort through"]
+        )
+    )]
+    #[case::standalone_writers_on_sort_io(
+        sort_graph_snapshots::STANDALONE_BAM_COORDINATE,
+        1,
+        &["detached: SpillWrite on sort-io", "detached: WriteBgzfFile on sort-io"]
+    )]
+    #[case::index_settings(
+        sort_graph_snapshots::STANDALONE_INDEX,
+        1,
+        &[
+            "settings: SortMerge<CompressibleBlockOutput>: output_compression=Some(OutputCompression { level: 5, index_bam: true })",
+            "settings: BgzfCompress<OutputBlock>: level=5 index=true",
+            "settings: WriteBgzfFile: level=5 bai=true",
+        ]
+    )]
+    #[case::bgzf_spill_settings(
+        sort_graph_snapshots::STANDALONE_BGZF_SPILL,
+        1,
+        &["settings: SpillBlockCompress: codec=Bgzf level=1", "settings: SpillWrite: codec=Bgzf"]
+    )]
+    #[cfg_attr(
+        feature = "cram",
+        case::cram_settings(
+            sort_graph_snapshots::STANDALONE_CRAM_INDEX,
+            1,
+            &[
+                "settings: SortMerge<CompressibleBlockOutput>: output_compression=None",
+                "settings: CramPack: level=5 may_be_mapped=true crai=true",
+            ]
+        )
+    )]
+    fn sort_graph_snapshots_are_not_vacuous(
+        #[case] snapshot: &str,
+        #[case] merges: usize,
+        #[case] lines: &[&str],
+    ) {
+        let found = snapshot.lines().filter(|l| l.contains("] SortMerge ")).count();
+        assert_eq!(found, merges, "SortMerge headers in:\n{snapshot}");
+        for line in lines {
+            let hits = snapshot.lines().filter(|l| l.starts_with(line)).count();
+            assert_eq!(hits, 1, "{line} in:\n{snapshot}");
+        }
     }
 
     /// `add_sort` fans the planner out: read requests (branch 0) to
