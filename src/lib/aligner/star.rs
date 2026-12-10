@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail};
 
 use super::{
     AlignerOptions, AlignerPreset, AlignerScratchDir, ResolvedAligner, ResolvedAlignerMode,
-    ResolvedBackend, SubprocessRuntime,
+    ResolvedBackend, SubprocessRuntime, shell_quote,
 };
 use crate::commands::fastq::UnalignedReadFormat;
 use crate::commands::sort::{TMP_DIRS_ENV, resolve_tmp_dirs};
@@ -320,12 +320,6 @@ fn check_parameter(name: &str, values: &[String]) -> Result<()> {
         );
     }
     Ok(())
-}
-
-/// Single-quote `word` for `/bin/bash -c`, so a path or value is passed as one
-/// argument whatever characters it holds.
-fn shell_quote(word: &str) -> String {
-    format!("'{}'", word.replace('\'', r"'\''"))
 }
 
 /// Create the scratch directory a STAR run writes into: `--outFileNamePrefix`
@@ -787,15 +781,6 @@ mod tests {
     fn extra_args_keep_inline_value_semantics(#[case] args: &str, #[case] expected: &str) {
         let parsed = StarExtraArgs::parse(args).unwrap();
         assert_eq!(parsed.quoted().collect::<Vec<_>>().join(" "), expected);
-    }
-
-    #[rstest]
-    #[case::plain("abc", "'abc'")]
-    #[case::space("my dir", "'my dir'")]
-    #[case::quote("it's", r"'it'\''s'")]
-    #[case::meta("$(rm -rf x);", "'$(rm -rf x);'")]
-    fn shell_quote_makes_one_word(#[case] word: &str, #[case] expected: &str) {
-        assert_eq!(shell_quote(word), expected);
     }
 
     /// Write a STAR-like index directory naming `sequences`.
