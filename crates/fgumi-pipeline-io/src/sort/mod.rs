@@ -22,6 +22,7 @@ pub mod arena_ingest;
 pub mod arena_split;
 pub mod consolidate_runs;
 pub mod consolidation;
+pub mod memory_gate;
 pub mod merge;
 pub mod merge_job;
 pub(crate) mod merge_mode;
@@ -55,6 +56,7 @@ pub use arena_split::{
 };
 pub use consolidate_runs::{ConsolidateRuns, NoConsolidation};
 pub use consolidation::ConsolidationRegistry;
+pub use memory_gate::{GateMain, GateReader, MemoryGate, run_limit_for};
 pub use merge::{
     BlockOutput, ClaimPolicy, CompressibleBlockOutput, MergeBatchBuilder, MergeInputs, MergeOutput,
     OutputCompression, RecordBatchOutput, SortMerge,
