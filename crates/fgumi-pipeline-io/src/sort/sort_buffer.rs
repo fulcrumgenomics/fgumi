@@ -10,13 +10,16 @@
 //! spill steps, which compress + write spills and pass the residual through.
 //! When the merge will run in range mode (see
 //! [`SortBuffer::with_range_eligibility`]) the final run is emitted as one
-//! more `Spill` instead, so the merge holds no residual.
+//! more `Spill` instead, so the merge holds no residual. The upstream sort
+//! of a chain with a memory hand-off gate
+//! ([`SortBuffer::with_memory_gate_main`]) spills it too, unindexed, whenever
+//! a run is already on disk.
 //!
 //! Spill chunks are emitted **as the buffer fills** (not accumulated to the
 //! end), and `try_run` drains the staged-events queue before popping the next
 //! input batch, so staged chunks never accumulate *across* batches. Within a
 //! single batch, `ingest_one_batch` seals one chunk each time the arena reaches
-//! `memory_limit`. In production this fires at most once per batch — each input
+//! the run's limit. In production this fires at most once per batch — each input
 //! `RecordBatch` is block-bounded (`ParseBamRecords` emits one batch per
 //! decompressed BGZF block, orders of magnitude below the 512 MB default
 //! `memory_limit`) — so peak memory stays at ~one spill chunk plus the live
@@ -25,6 +28,13 @@
 //! `pending` in one `ingest_one_batch` call; this only raises transient peak
 //! memory — every sealed chunk is still emitted in order and no records are
 //! dropped.
+//!
+//! A run's limit is the configured `memory_limit`, unless the buffer is a
+//! downstream sort of a chain with a memory hand-off gate
+//! ([`SortBuffer::with_memory_gate_reader`]): then each run reads its limit
+//! from the gate when it starts (after each mid-stream seal, and at the top of a batch
+//! while the run is empty), at most `memory_limit`, and keeps it until it
+//! seals.
 //!
 //! All four sort orders (coordinate, template-coordinate, queryname lex +
 //! natural) route through this step via the `ChunkSorter` order enum.
@@ -42,6 +52,7 @@ use fgumi_sort::{
 };
 use noodles::sam::Header;
 
+use crate::sort::memory_gate::{GateMain, GateReader};
 use crate::sort::merge_mode::{RangeEligibility, RunIndexPolicy, SpillEstimate};
 use crate::sort::protocol::{MemoryChunkErased, SortChunkEvent};
 use crate::sort::{ArenaSortStrategy, CoordinateStrategy, QuerynameStrategy, TemplateStrategy};
@@ -67,7 +78,14 @@ const MAX_EVENTS_PER_LOCK: usize = 8;
 struct ArenaAccum<S: ArenaSortStrategy> {
     strategy: S,
     arena: SegmentedBuf,
+    /// The open run's limit: the configured `memory_limit`, or, with a gate
+    /// reader, the limit read from the gate when the run started.
     memory_limit: usize,
+    /// The configured `memory_limit`: a gated run's limit never exceeds it.
+    ceiling: usize,
+    /// The hand-off gate a downstream sort sizes each run from (`None`: every
+    /// run's limit is `ceiling`).
+    gate: Option<GateReader>,
     memory_used: usize,
     /// The current run's largest record (bytes, no length prefix).
     run_max_record: usize,
@@ -84,6 +102,8 @@ impl<S: ArenaSortStrategy> ArenaAccum<S> {
             strategy,
             arena: SegmentedBuf::new(),
             memory_limit,
+            ceiling: memory_limit,
+            gate: None,
             memory_used: 0,
             run_max_record: 0,
             total_records: 0,
@@ -93,7 +113,7 @@ impl<S: ArenaSortStrategy> ArenaAccum<S> {
     }
 
     /// Copy one record into the arena and accumulate its sort ref. Returns `true`
-    /// once the run's byte budget (`memory_limit`) is reached.
+    /// once the run's limit (`memory_limit`) is reached.
     #[allow(clippy::cast_possible_truncation)] // offset/len fit usize on all supported (64-bit) targets
     fn push(&mut self, bam_bytes: &[u8]) -> Result<bool> {
         let len =
@@ -159,6 +179,22 @@ impl<S: ArenaSortStrategy> ArenaAccum<S> {
         )
     }
 
+    /// Start a run: with a gate reader, read the run's limit from the gate
+    /// (at most `ceiling`); fixed until the run seals. Without one the limit
+    /// stays `ceiling`.
+    fn start_run(&mut self) {
+        if let Some(reader) = self.gate.as_mut() {
+            self.memory_limit = reader.run_limit(self.ceiling);
+        }
+    }
+
+    /// [`Self::start_run`] if nothing was pushed since the last seal.
+    fn start_run_if_empty(&mut self) {
+        if self.memory_used == 0 {
+            self.start_run();
+        }
+    }
+
     fn total_records(&self) -> u64 {
         self.total_records
     }
@@ -180,7 +216,9 @@ impl<S: ArenaSortStrategy> ArenaAccum<S> {
 pub struct SortBufferConfig {
     /// The order to sort into.
     pub sort_order: SortOrder,
-    /// In-memory budget, in bytes, before a sorted run is emitted.
+    /// In-memory budget, in bytes, before a sorted run is emitted. Under a
+    /// memory hand-off gate ([`SortBuffer::with_memory_gate_reader`]) it is
+    /// the ceiling of each run's limit.
     pub memory_limit: usize,
     /// Phase-1 (in-memory sort) worker count.
     pub sort_threads: usize,
@@ -262,7 +300,30 @@ impl ChunkSorter {
         *slot = cap;
     }
 
-    /// Push one record; `true` once the run hits the memory limit.
+    /// Size every run from `reader` (see [`ArenaAccum::start_run`]); `None`
+    /// keeps the configured limit.
+    fn set_gate_reader(&mut self, reader: Option<GateReader>) {
+        let slot = match self {
+            Self::Coordinate(s) => &mut s.gate,
+            Self::Template(s) => &mut s.gate,
+            Self::QuerynameLex(s) => &mut s.gate,
+            Self::QuerynameNatural(s) => &mut s.gate,
+        };
+        *slot = reader;
+    }
+
+    /// Read the run's limit from the gate if the open run is still empty
+    /// (a publish between batches is seen by the next run to start).
+    fn start_run_if_empty(&mut self) {
+        match self {
+            Self::Coordinate(s) => s.start_run_if_empty(),
+            Self::Template(s) => s.start_run_if_empty(),
+            Self::QuerynameLex(s) => s.start_run_if_empty(),
+            Self::QuerynameNatural(s) => s.start_run_if_empty(),
+        }
+    }
+
+    /// Push one record; `true` once the run hits its limit.
     fn push(&mut self, bam_bytes: &[u8]) -> Result<bool> {
         match self {
             Self::Coordinate(s) => s.push(bam_bytes),
@@ -474,6 +535,9 @@ fn ingest_batch_records(
                 // was not sorted, so nothing is staged.
                 Err(e) => return (batch_records, Some(e)),
             };
+            // The next run starts here, mid-stream: a gated run reads its
+            // limit now. A seal at `finalize` starts no run, so reads nothing.
+            sorter.start_run_if_empty();
             if !chunk.is_empty() {
                 let run_records = chunk.len() as u64;
                 spilled.raw_bytes += run_bytes;
@@ -541,6 +605,14 @@ pub struct SortBuffer {
     policy: RunIndexPolicy,
     /// What the mid-stream spills have written (the policy's inputs).
     spilled: SpilledTotals,
+    /// The hand-off gate this sort sizes its runs from, as a downstream
+    /// sort; installed in the sorter, and again in one rebuilt for a
+    /// runtime header.
+    gate_reader: Option<GateReader>,
+    /// Spill the final run even when the policy's EOF rule keeps it
+    /// resident, once a run is on disk: set for the upstream sort of a chain
+    /// with a memory hand-off gate ([`Self::with_memory_gate_main`]).
+    spill_final_run: bool,
 }
 
 impl SortBuffer {
@@ -567,6 +639,8 @@ impl SortBuffer {
             cap: None,
             policy: RunIndexPolicy::new(None),
             spilled: SpilledTotals::default(),
+            gate_reader: None,
+            spill_final_run: false,
         })
     }
 
@@ -595,6 +669,40 @@ impl SortBuffer {
             sorter.set_phase_cap(cap.clone());
         }
         self.cap = cap;
+        self
+    }
+
+    /// Size each run from `reader` instead of the fixed `memory_limit`, which
+    /// becomes the ceiling: the run's limit is read from the hand-off gate
+    /// when the run starts (after each mid-stream seal, and at the top of a batch while
+    /// the run is empty) and fixed until it seals. For a downstream sort of a
+    /// chain whose upstream sort publishes to the gate. Call before the step
+    /// runs.
+    #[must_use]
+    pub fn with_memory_gate_reader(mut self, reader: GateReader) -> Self {
+        debug_assert!(!self.spill_final_run, "a sort is the gate's main or its reader, not both");
+        if let Some(sorter) = self.sorter.as_mut() {
+            sorter.set_gate_reader(Some(reader.clone()));
+        }
+        self.gate_reader = Some(reader);
+        self
+    }
+
+    /// Make this the upstream (main) sort of a chain with a memory hand-off
+    /// gate: when a run is already on disk, the final run is spilled too,
+    /// unindexed (stride 0) when the policy's EOF rule would keep it
+    /// resident, so the serial merge reads every run from disk and holds no
+    /// sort buffer while the downstream sorts grow. A sort of one run keeps
+    /// it in memory. Takes the handle the sort's merge publishes through
+    /// (`SortMerge::with_memory_gate_main`), so a front cannot spill for a
+    /// gate its merge does not publish to. Call before the step runs.
+    #[must_use]
+    pub fn with_memory_gate_main(mut self, _main: &GateMain) -> Self {
+        debug_assert!(
+            self.gate_reader.is_none(),
+            "a sort is the gate's main or its reader, not both"
+        );
+        self.spill_final_run = true;
         self
     }
 
@@ -704,6 +812,9 @@ impl SortBuffer {
         // `pending` / `next_seq` / `spilled` are passed alongside as disjoint
         // borrows.
         let sorter = self.sorter.as_mut().expect("ingest_one_batch after finalize");
+        // A gated run reads its limit when it starts: a publish since the
+        // last seal is seen by a run that has not taken a record yet.
+        sorter.start_run_if_empty();
         let (batch_records, push_error) = ingest_batch_records(
             sorter,
             &batch,
@@ -725,8 +836,10 @@ impl SortBuffer {
 
     /// Take the residual chunk and enqueue it (if non-empty) followed by the
     /// terminal `AllAnnounced` — or, when the final run spills
-    /// ([`Self::final_run_stride`]), enqueue it as one more `Spill` (none if
-    /// it is empty) and announce every run with no residual chunk. Consumes
+    /// ([`Self::final_run_stride`], or at stride 0 for a gated upstream sort
+    /// with a run on disk, [`Self::with_memory_gate_main`]), enqueue it as
+    /// one more `Spill` (none if it is empty) and announce every run with no
+    /// residual chunk. Consumes
     /// the sorter (`self.sorter` becomes `None`), freeing the buffer + rayon
     /// pool.
     ///
@@ -746,7 +859,12 @@ impl SortBuffer {
         let run_records = total_records.saturating_sub(self.spilled.records);
         let k = self.next_seq + u32::from(run_bytes > 0);
         let run_max = sorter.run_max_record();
-        if let Some(index_stride) = self.final_run_stride(k, run_bytes, run_records, run_max) {
+        // A gated main sort with a run on disk spills the final run whatever
+        // the EOF rule says; unindexed, since the rule just found no fit.
+        let stride = self
+            .final_run_stride(k, run_bytes, run_records, run_max)
+            .or_else(|| (self.spill_final_run && self.next_seq > 0).then_some(0));
+        if let Some(index_stride) = stride {
             if run_bytes > 0 {
                 let chunk = match sorter.take_sorted_chunk() {
                     Ok(chunk) => chunk,
@@ -843,6 +961,7 @@ impl Step for SortBuffer {
             };
             let mut sorter = ChunkSorter::new(*config, header?).map_err(io::Error::other)?;
             sorter.set_phase_cap(self.cap.clone());
+            sorter.set_gate_reader(self.gate_reader.clone());
             self.sorter = Some(sorter);
             self.runtime_header = None;
         }
@@ -1476,5 +1595,439 @@ mod tests {
     /// [`eligible`] with a merge memory of `bytes` and a 1 MiB `R` floor.
     fn budget(bytes: u64) -> crate::sort::RangeEligibility {
         crate::sort::RangeEligibility { merge_memory: bytes, serial_r: 1 << 20, ..eligible() }
+    }
+
+    // ── The hand-off gate ───────────────────────────────────────────────────
+
+    /// One step of a [`drive_script`].
+    #[derive(Clone, Copy, Debug)]
+    enum Act {
+        /// Push the next `k` records as one batch, then run the step until
+        /// the batch is ingested and every staged event is emitted.
+        Push(usize),
+        /// Main's merge publishes a hold of this many bytes.
+        Publish(u64),
+        /// Main's merge releases.
+        Release,
+    }
+
+    /// Drive `step` through `script` with one [`StepProbe`], acting on `gate`
+    /// between dispatches, then close the input and run it to the end; every
+    /// event, in order.
+    ///
+    /// [`StepProbe`]: fgumi_pipeline_core::testing::StepProbe
+    fn drive_script(
+        step: &mut SortBuffer,
+        gate: &crate::sort::MemoryGate,
+        records: &[Vec<u8>],
+        script: &[Act],
+    ) -> Vec<SortChunkEvent> {
+        use fgumi_pipeline_core::step::InputHandle as _;
+        use fgumi_pipeline_core::testing::StepProbe;
+        let mut probe = StepProbe::new(&*step);
+        let out = probe.take_output::<SortChunkEvent>(0);
+        let mut events = Vec::new();
+        let mut next = 0usize;
+        for act in script {
+            match *act {
+                Act::Push(k) => {
+                    probe.push_input(batch_of(&records[next..next + k]));
+                    next += k;
+                    for _ in 0..1000 {
+                        let outcome = probe.try_run(step).expect("try_run");
+                        events.extend(std::iter::from_fn(|| out.pop()));
+                        if probe.input_is_empty() && outcome == StepOutcome::NoProgress {
+                            break;
+                        }
+                    }
+                }
+                Act::Publish(bytes) => {
+                    gate.publish(bytes);
+                }
+                Act::Release => {
+                    gate.publish(0);
+                }
+            }
+        }
+        assert_eq!(next, records.len(), "the script pushes every record");
+        probe.close_input();
+        for _ in 0..1000 {
+            let outcome = probe.try_run(step).expect("try_run");
+            events.extend(std::iter::from_fn(|| out.pop()));
+            if outcome == StepOutcome::Finished {
+                return events;
+            }
+        }
+        panic!("SortBuffer never finished");
+    }
+
+    /// The record count of each `Residual` event.
+    fn residuals(events: &[SortChunkEvent]) -> Vec<usize> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                SortChunkEvent::Residual { chunk, .. } => Some(chunk.len()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A gated `SortBuffer` sizes each run from the gate when the run starts:
+    /// after each mid-stream seal, and at the top of a batch while the run is empty. A
+    /// publish mid-run waits for the next run. 65-byte coordinate records
+    /// charge 89 bytes each (their 24-byte ref); the gate's budget is
+    /// `89 × 1_200 = 106_800` and `E = 89 × 100 = 8_900`, so main holding
+    /// everything gives 100-record runs, a publish of 17,800 leaves
+    /// `106_800 − 17_800 = 89_000` (1,000 records), and a release the whole
+    /// budget (1,200 records; 600 for each of two downstream sorts). Columns:
+    /// downstream sorts, the sort's own `memory_limit` (in records), the
+    /// script, the records of each spill, the residual's records.
+    #[rstest]
+    #[case::never_published(1, 1_200, vec![Act::Push(250)], vec![100, 100], 50)]
+    #[case::released_before_the_first_batch(
+        1, 1_200, vec![Act::Release, Act::Push(2_500)], vec![1_200, 1_200], 100
+    )]
+    #[case::published_before_the_first_batch(
+        1, 1_200, vec![Act::Publish(17_800), Act::Push(2_100)], vec![1_000, 1_000], 100
+    )]
+    #[case::publish_mid_run_waits_for_the_next_run(
+        1, 1_200, vec![Act::Push(50), Act::Publish(17_800), Act::Push(1_100)], vec![100, 1_000], 50
+    )]
+    #[case::publish_at_a_run_boundary_is_seen_by_the_next_batch(
+        1, 1_200, vec![Act::Push(100), Act::Publish(17_800), Act::Push(1_050)], vec![100, 1_000], 50
+    )]
+    #[case::release_mid_run(
+        1,
+        1_200,
+        vec![Act::Publish(17_800), Act::Push(500), Act::Release, Act::Push(1_800)],
+        vec![1_000, 1_200],
+        100
+    )]
+    #[case::one_batch_seals_several_runs(1, 1_200, vec![Act::Push(350)], vec![100, 100, 100], 50)]
+    #[case::two_downstream_sorts_early(2, 1_200, vec![Act::Push(250)], vec![100, 100], 50)]
+    // 106_800 / 2 = 53_400: 600 records.
+    #[case::two_downstream_sorts_released(
+        2, 1_200, vec![Act::Release, Act::Push(1_300)], vec![600, 600], 100
+    )]
+    #[case::the_sorts_own_limit_is_the_ceiling(
+        1, 300, vec![Act::Release, Act::Push(700)], vec![300, 300], 100
+    )]
+    fn gated_sort_buffer_reads_the_gate_at_each_run_start(
+        #[case] downstream: u32,
+        #[case] limit_records: usize,
+        #[case] script: Vec<Act>,
+        #[case] expected_spills: Vec<usize>,
+        #[case] expected_residual: usize,
+    ) {
+        const CHARGE: usize = 89;
+        let total: usize = script.iter().map(|a| if let Act::Push(k) = a { *k } else { 0 }).sum();
+        let records = same_size_records(total);
+        assert_eq!(records[0].len() + 24, CHARGE);
+        let gate = crate::sort::MemoryGate::new((CHARGE * 1_200) as u64);
+        let reader = crate::sort::GateReader::new(
+            &gate,
+            std::num::NonZeroU32::new(downstream).unwrap(),
+            (CHARGE * 100) as u64,
+            "test",
+        );
+        let config = SortBufferConfig {
+            sort_order: SortOrder::Coordinate,
+            memory_limit: CHARGE * limit_records,
+            sort_threads: 1,
+            cell_tag: None,
+            key_types: KeyTypesSpec::Auto,
+        };
+        let mut step = SortBuffer::new(config, &Header::default(), 1 << 30)
+            .expect("SortBuffer")
+            .with_memory_gate_reader(reader.clone());
+        let events = drive_script(&mut step, &gate, &records, &script);
+        let spilled: Vec<usize> = spills(&events).iter().map(|&(n, _)| n).collect();
+        assert_eq!(spilled, expected_spills);
+        assert_eq!(residuals(&events), vec![expected_residual]);
+        let reads = reader.reads_for_test();
+        assert!(!reads.is_empty());
+        assert!(reads.windows(2).all(|w| w[0].1 <= w[1].1), "limits fell: {reads:?}");
+    }
+
+    /// A gated `SortBuffer` reads the gate only when a run starts: at the top
+    /// of a batch while the run is empty, and after a mid-stream seal, never
+    /// at `finalize`, whose seal starts no run. Records and limits as in
+    /// [`gated_sort_buffer_reads_the_gate_at_each_run_start`] (100-record
+    /// runs while main holds everything). Columns: the script, the expected
+    /// reads.
+    #[rstest]
+    // The first batch's top, then the seals at 100 and 200; the final 50
+    // records' seal reads nothing.
+    #[case::one_batch_and_a_residual(vec![Act::Push(250)], 3)]
+    // The first batch's top (the second batch's run is not empty), then the
+    // seal at 100; the empty final run reads nothing.
+    #[case::two_batches_filling_one_run(vec![Act::Push(50), Act::Push(50)], 2)]
+    fn finalize_reads_nothing(#[case] script: Vec<Act>, #[case] expected_reads: usize) {
+        const CHARGE: u64 = 89;
+        let total: usize = script.iter().map(|a| if let Act::Push(k) = a { *k } else { 0 }).sum();
+        let records = same_size_records(total);
+        let gate = crate::sort::MemoryGate::new(CHARGE * 1_200);
+        let reader = crate::sort::GateReader::new(
+            &gate,
+            std::num::NonZeroU32::new(1).unwrap(),
+            CHARGE * 100,
+            "test",
+        );
+        let config = SortBufferConfig {
+            sort_order: SortOrder::Coordinate,
+            memory_limit: usize::try_from(CHARGE * 1_200).unwrap(),
+            sort_threads: 1,
+            cell_tag: None,
+            key_types: KeyTypesSpec::Auto,
+        };
+        let mut step = SortBuffer::new(config, &Header::default(), 1 << 30)
+            .expect("SortBuffer")
+            .with_memory_gate_reader(reader.clone());
+        drive_script(&mut step, &gate, &records, &script);
+        assert_eq!(reader.reads_for_test(), vec![(CHARGE * 1_200, CHARGE * 100); expected_reads]);
+    }
+
+    /// The run-index policy's decisions replayed over a gated sort's sealed
+    /// runs, as `ingest_batch_records` and `finalize` make them: each sealed
+    /// run's stride, the final run's stride when it spills (`None`:
+    /// resident), and the policy's last stride (the one a resident final
+    /// run's `AllAnnounced` carries). `sealed` are `(record bytes, records, largest record)` of the
+    /// sealed runs, then of the final run.
+    fn replay_policy(
+        elig: crate::sort::RangeEligibility,
+        kind: SpillKeyKind,
+        sealed: &[(u64, u64, u64)],
+        last: (u64, u64, u64),
+    ) -> (Vec<u32>, Option<u32>, u32) {
+        let mut policy = RunIndexPolicy::new(Some(elig));
+        let mut spilled = SpilledTotals::default();
+        let mut strides = Vec::new();
+        for (seq, &(bytes, records, max)) in sealed.iter().enumerate() {
+            strides.push(policy.stride());
+            spilled.raw_bytes += bytes;
+            spilled.records += records;
+            spilled.max_record = spilled.max_record.max(max);
+            spilled.key_kind = Some(kind);
+            let estimate = spilled.estimate_with(0, 0, 0);
+            let next = SpillEstimate::framed_bytes(Some(kind), bytes + 4 * records, records);
+            policy.at_run(seq + 2, Some(kind), SpillEstimate { unbounded: next, ..estimate });
+        }
+        let (bytes, records, max) = last;
+        let k = sealed.len() + usize::from(bytes > 0);
+        let fin = policy.final_stride(k, Some(kind), spilled.estimate_with(bytes, records, max));
+        (strides, fin, policy.stride())
+    }
+
+    /// The gate changes a run's size and nothing else the run-index policy
+    /// sees: a run that jumps from 100 records (main holding everything) to
+    /// 1,200 (main released) costs the policy at most the one estimate it
+    /// made at the last small run's size. Every `Spill`'s stride, the final
+    /// run's disposition and the announced stride equal a replay of the
+    /// policy over the runs' real sizes. Runs: 100, 100, 100 (the third
+    /// spans the release), 1,200, 1,200, and a final 50 (89 bytes charged
+    /// per 65-byte record, as in
+    /// [`gated_sort_buffer_reads_the_gate_at_each_run_start`]). Columns:
+    /// eligibility, the final run spills.
+    #[rstest]
+    #[case::roomy(eligible(), true)]
+    // At 8 workers the fit is bound by the run count (cursors), not by these
+    // runs' bytes: replaying the policy over these runs at a 1 MiB `R`
+    // floor, `k = 6` fits from 52 MiB of merge memory, `k = 5` from 43 MiB
+    // and `k = 4` from 35 MiB. At 48 MiB the five sealed runs are indexed
+    // and the final run (the sixth) does not fit, so it stays resident.
+    #[case::tight(budget(48 << 20), false)]
+    fn a_jump_in_run_size_costs_the_index_policy_one_estimate(
+        #[case] elig: crate::sort::RangeEligibility,
+        #[case] final_spills: bool,
+    ) {
+        const CHARGE: usize = 89;
+        let records = same_size_records(2_750);
+        let len = records[0].len() as u64;
+        let gate = crate::sort::MemoryGate::new((CHARGE * 1_200) as u64);
+        let reader = crate::sort::GateReader::new(
+            &gate,
+            std::num::NonZeroU32::new(1).unwrap(),
+            (CHARGE * 100) as u64,
+            "test",
+        );
+        let config = SortBufferConfig {
+            sort_order: SortOrder::Coordinate,
+            memory_limit: CHARGE * 1_200,
+            sort_threads: 1,
+            cell_tag: None,
+            key_types: KeyTypesSpec::Auto,
+        };
+        let mut step = SortBuffer::new(config, &Header::default(), 1 << 30)
+            .expect("SortBuffer")
+            .with_range_eligibility(elig)
+            .with_memory_gate_reader(reader);
+        let events = drive_script(
+            &mut step,
+            &gate,
+            &records,
+            &[Act::Push(250), Act::Release, Act::Push(2_500)],
+        );
+        let sealed: Vec<(u64, u64, u64)> =
+            [100u64, 100, 100, 1_200, 1_200].iter().map(|&n| (n * len, n, len)).collect();
+        let (strides, final_stride, last_stride) =
+            replay_policy(elig, SpillKeyKind::Coordinate, &sealed, (50 * len, 50, len));
+        let mut expected: Vec<(usize, u32)> = sealed
+            .iter()
+            .zip(&strides)
+            .map(|(&(_, n, _), &s)| (usize::try_from(n).unwrap(), s))
+            .collect();
+        if let Some(stride) = final_stride {
+            expected.push((50, stride));
+        }
+        assert_eq!(spills(&events), expected);
+        assert_eq!(final_stride.is_some(), final_spills);
+        let Some(SortChunkEvent::AllAnnounced { memory_chunk_count, index_stride, .. }) =
+            events.last()
+        else {
+            panic!("the last event is the announcement");
+        };
+        assert_eq!(*memory_chunk_count, u32::from(!final_spills));
+        assert_eq!(*index_stride, final_stride.unwrap_or(last_stride));
+        if final_spills {
+            assert!(expected.iter().all(|&(_, stride)| stride == 1), "{expected:?}");
+            assert_eq!(*memory_chunk_count, 0);
+        }
+    }
+
+    /// A sorter rebuilt for a runtime header (template-coordinate from an
+    /// aligner) keeps the gate reader: its first run seals at the early
+    /// limit, exactly where an ungated buffer whose `memory_limit` is that
+    /// limit seals, not at the sort's own `memory_limit`.
+    #[test]
+    fn a_runtime_header_sorter_keeps_the_reader() {
+        let records: Vec<Vec<u8>> =
+            (0..200).map(|i| record_with_mi(1_000 - i, format!("rd_{i}").as_bytes(), 1)).collect();
+        let early = 20 * (records[0].len() + 56);
+        let config = |memory_limit: usize| SortBufferConfig {
+            sort_order: SortOrder::TemplateCoordinate,
+            memory_limit,
+            sort_threads: 1,
+            cell_tag: None,
+            key_types: KeyTypesSpec::Auto,
+        };
+        let first_spill = |events: &[SortChunkEvent]| {
+            spills(events).first().map(|&(n, _)| n).expect("a run spilled")
+        };
+        let mut ungated = SortBuffer::new(config(early), &Header::default(), 1 << 30).unwrap();
+        let want = first_spill(&drive(&mut ungated, &records));
+        assert!(want < records.len());
+
+        let gate = crate::sort::MemoryGate::new(1 << 20);
+        let reader = crate::sort::GateReader::new(
+            &gate,
+            std::num::NonZeroU32::new(1).unwrap(),
+            early as u64,
+            "test",
+        );
+        let handle = fgumi_pipeline_core::header::HeaderHandle::new();
+        let mut step = SortBuffer::new(config(1 << 20), &Header::default(), 1 << 30)
+            .unwrap()
+            .with_runtime_header(handle.clone(), config(1 << 20))
+            .with_memory_gate_reader(reader.clone());
+        handle.set(Header::default()).unwrap();
+        assert_eq!(first_spill(&drive(&mut step, &records)), want);
+        assert_eq!(reader.reads_for_test().first(), Some(&(1 << 20, early as u64)));
+    }
+
+    /// `n` coordinate-shaped records with long names, as
+    /// [`three_record_runs_in`] makes seven of them.
+    fn long_name_records(n: usize) -> Vec<Vec<u8>> {
+        (0..n)
+            .map(|i| {
+                fgumi_raw_bam::testutil::make_bam_bytes(
+                    0,
+                    100 - i32::try_from(i).unwrap(),
+                    0,
+                    format!("rd_{i}_{}", "x".repeat(200)).as_bytes(),
+                    &[],
+                    20,
+                    -1,
+                    -1,
+                    &[],
+                )
+            })
+            .collect()
+    }
+
+    /// A gated main sort's buffer spills its final run, unindexed, whenever a
+    /// run is already on disk and the policy's EOF rule would keep it
+    /// resident, so the serial merge reads every run from disk; a run that
+    /// fits the range rule keeps its stride, a single-run sort stays in
+    /// memory, and an empty final run adds no chunk. Seven or eight records,
+    /// runs of three (four for template order, whose budget is sized for the
+    /// widest ref). Columns: records, order, ref width the budget is sized
+    /// for, eligibility, expected `(records, stride)` per spill, expected
+    /// announced `(slots, residual chunks, stride)`.
+    #[rstest]
+    #[case::forced_serial(
+        7, SortOrder::Coordinate, 24,
+        crate::sort::RangeEligibility { force_serial: true, ..eligible() },
+        vec![(3, 0), (3, 0), (1, 0)], (3, 0, 0)
+    )]
+    #[case::no_policy(7, SortOrder::Coordinate, 24, None, vec![(3, 0), (3, 0), (1, 0)], (3, 0, 0))]
+    #[case::fit_fails_at_the_final_run(
+        7, SortOrder::Coordinate, 24, budget(30 << 20), vec![(3, 1), (3, 1), (1, 0)], (3, 0, 0)
+    )]
+    #[case::fit_fails_at_the_last_seal(
+        6, SortOrder::Coordinate, 24, budget(30 << 20), vec![(3, 1), (3, 1)], (2, 0, 0)
+    )]
+    #[case::range_fits_is_unchanged(
+        7, SortOrder::Coordinate, 24, eligible(), vec![(3, 1), (3, 1), (1, 1)], (3, 0, 1)
+    )]
+    #[case::a_single_run_stays_resident(
+        2, SortOrder::Coordinate, 24,
+        crate::sort::RangeEligibility { force_serial: true, ..eligible() },
+        vec![], (0, 1, 0)
+    )]
+    #[case::template_order_spills_it_whole(
+        7, SortOrder::TemplateCoordinate, 56,
+        crate::sort::RangeEligibility { force_serial: true, ..eligible() },
+        vec![(4, 0), (3, 0)], (2, 0, 0)
+    )]
+    #[case::empty_final_run_announces_no_chunk(
+        8, SortOrder::TemplateCoordinate, 56,
+        crate::sort::RangeEligibility { force_serial: true, ..eligible() },
+        vec![(4, 0), (4, 0)], (2, 0, 0)
+    )]
+    fn a_gated_main_buffer_spills_its_last_run_when_one_is_on_disk(
+        #[case] n: usize,
+        #[case] order: SortOrder,
+        #[case] ref_width: usize,
+        #[case] elig: impl Into<Option<crate::sort::RangeEligibility>>,
+        #[case] expected_spills: Vec<(usize, u32)>,
+        #[case] expected_announced: (u32, u32, u32),
+    ) {
+        let records = long_name_records(n);
+        let config = SortBufferConfig {
+            sort_order: order,
+            memory_limit: 3 * (records[0].len() + ref_width),
+            sort_threads: 4,
+            cell_tag: None,
+            key_types: KeyTypesSpec::Auto,
+        };
+        let gate = crate::sort::MemoryGate::new(1 << 30);
+        let main = crate::sort::GateMain::new(&gate, 1 << 30);
+        let step = SortBuffer::new(config, &Header::default(), 1 << 30)
+            .expect("SortBuffer")
+            .with_memory_gate_main(&main);
+        let mut step = match elig.into() {
+            Some(elig) => step.with_range_eligibility(elig),
+            None => step,
+        };
+        let events = drive(&mut step, &records);
+        assert_eq!(spills(&events), expected_spills);
+        let Some(SortChunkEvent::AllAnnounced {
+            slot_count, memory_chunk_count, index_stride, ..
+        }) = events.last()
+        else {
+            panic!("the last event is the announcement");
+        };
+        assert_eq!((*slot_count, *memory_chunk_count, *index_stride), expected_announced);
+        assert!(gate.published_for_test().is_empty(), "the front never publishes");
     }
 }
