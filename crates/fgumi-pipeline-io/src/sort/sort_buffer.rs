@@ -10,7 +10,10 @@
 //! spill steps, which compress + write spills and pass the residual through.
 //! When the merge will run in range mode (see
 //! [`SortBuffer::with_range_eligibility`]) the final run is emitted as one
-//! more `Spill` instead, so the merge holds no residual.
+//! more `Spill` instead, so the merge holds no residual. The upstream sort
+//! of a chain with a memory hand-off gate
+//! ([`SortBuffer::with_memory_gate_main`]) spills it too, unindexed, whenever
+//! a run is already on disk.
 //!
 //! Spill chunks are emitted **as the buffer fills** (not accumulated to the
 //! end), and `try_run` drains the staged-events queue before popping the next
@@ -49,7 +52,7 @@ use fgumi_sort::{
 };
 use noodles::sam::Header;
 
-use crate::sort::memory_gate::GateReader;
+use crate::sort::memory_gate::{GateMain, GateReader};
 use crate::sort::merge_mode::{RangeEligibility, RunIndexPolicy, SpillEstimate};
 use crate::sort::protocol::{MemoryChunkErased, SortChunkEvent};
 use crate::sort::{ArenaSortStrategy, CoordinateStrategy, QuerynameStrategy, TemplateStrategy};
@@ -606,6 +609,10 @@ pub struct SortBuffer {
     /// sort; installed in the sorter, and again in one rebuilt for a
     /// runtime header.
     gate_reader: Option<GateReader>,
+    /// Spill the final run even when the policy's EOF rule keeps it
+    /// resident, once a run is on disk: set for the upstream sort of a chain
+    /// with a memory hand-off gate ([`Self::with_memory_gate_main`]).
+    spill_final_run: bool,
 }
 
 impl SortBuffer {
@@ -633,6 +640,7 @@ impl SortBuffer {
             policy: RunIndexPolicy::new(None),
             spilled: SpilledTotals::default(),
             gate_reader: None,
+            spill_final_run: false,
         })
     }
 
@@ -672,10 +680,29 @@ impl SortBuffer {
     /// runs.
     #[must_use]
     pub fn with_memory_gate_reader(mut self, reader: GateReader) -> Self {
+        debug_assert!(!self.spill_final_run, "a sort is the gate's main or its reader, not both");
         if let Some(sorter) = self.sorter.as_mut() {
             sorter.set_gate_reader(Some(reader.clone()));
         }
         self.gate_reader = Some(reader);
+        self
+    }
+
+    /// Make this the upstream (main) sort of a chain with a memory hand-off
+    /// gate: when a run is already on disk, the final run is spilled too,
+    /// unindexed (stride 0) when the policy's EOF rule would keep it
+    /// resident, so the serial merge reads every run from disk and holds no
+    /// sort buffer while the downstream sorts grow. A sort of one run keeps
+    /// it in memory. Takes the handle the sort's merge publishes through
+    /// (`SortMerge::with_memory_gate_main`), so a front cannot spill for a
+    /// gate its merge does not publish to. Call before the step runs.
+    #[must_use]
+    pub fn with_memory_gate_main(mut self, _main: &GateMain) -> Self {
+        debug_assert!(
+            self.gate_reader.is_none(),
+            "a sort is the gate's main or its reader, not both"
+        );
+        self.spill_final_run = true;
         self
     }
 
@@ -809,8 +836,10 @@ impl SortBuffer {
 
     /// Take the residual chunk and enqueue it (if non-empty) followed by the
     /// terminal `AllAnnounced` — or, when the final run spills
-    /// ([`Self::final_run_stride`]), enqueue it as one more `Spill` (none if
-    /// it is empty) and announce every run with no residual chunk. Consumes
+    /// ([`Self::final_run_stride`], or at stride 0 for a gated upstream sort
+    /// with a run on disk, [`Self::with_memory_gate_main`]), enqueue it as
+    /// one more `Spill` (none if it is empty) and announce every run with no
+    /// residual chunk. Consumes
     /// the sorter (`self.sorter` becomes `None`), freeing the buffer + rayon
     /// pool.
     ///
@@ -830,7 +859,12 @@ impl SortBuffer {
         let run_records = total_records.saturating_sub(self.spilled.records);
         let k = self.next_seq + u32::from(run_bytes > 0);
         let run_max = sorter.run_max_record();
-        if let Some(index_stride) = self.final_run_stride(k, run_bytes, run_records, run_max) {
+        // A gated main sort with a run on disk spills the final run whatever
+        // the EOF rule says; unindexed, since the rule just found no fit.
+        let stride = self
+            .final_run_stride(k, run_bytes, run_records, run_max)
+            .or_else(|| (self.spill_final_run && self.next_seq > 0).then_some(0));
+        if let Some(index_stride) = stride {
             if run_bytes > 0 {
                 let chunk = match sorter.take_sorted_chunk() {
                     Ok(chunk) => chunk,
@@ -1898,5 +1932,102 @@ mod tests {
         handle.set(Header::default()).unwrap();
         assert_eq!(first_spill(&drive(&mut step, &records)), want);
         assert_eq!(reader.reads_for_test().first(), Some(&(1 << 20, early as u64)));
+    }
+
+    /// `n` coordinate-shaped records with long names, as
+    /// [`three_record_runs_in`] makes seven of them.
+    fn long_name_records(n: usize) -> Vec<Vec<u8>> {
+        (0..n)
+            .map(|i| {
+                fgumi_raw_bam::testutil::make_bam_bytes(
+                    0,
+                    100 - i32::try_from(i).unwrap(),
+                    0,
+                    format!("rd_{i}_{}", "x".repeat(200)).as_bytes(),
+                    &[],
+                    20,
+                    -1,
+                    -1,
+                    &[],
+                )
+            })
+            .collect()
+    }
+
+    /// A gated main sort's buffer spills its final run, unindexed, whenever a
+    /// run is already on disk and the policy's EOF rule would keep it
+    /// resident, so the serial merge reads every run from disk; a run that
+    /// fits the range rule keeps its stride, a single-run sort stays in
+    /// memory, and an empty final run adds no chunk. Seven or eight records,
+    /// runs of three (four for template order, whose budget is sized for the
+    /// widest ref). Columns: records, order, ref width the budget is sized
+    /// for, eligibility, expected `(records, stride)` per spill, expected
+    /// announced `(slots, residual chunks, stride)`.
+    #[rstest]
+    #[case::forced_serial(
+        7, SortOrder::Coordinate, 24,
+        crate::sort::RangeEligibility { force_serial: true, ..eligible() },
+        vec![(3, 0), (3, 0), (1, 0)], (3, 0, 0)
+    )]
+    #[case::no_policy(7, SortOrder::Coordinate, 24, None, vec![(3, 0), (3, 0), (1, 0)], (3, 0, 0))]
+    #[case::fit_fails_at_the_final_run(
+        7, SortOrder::Coordinate, 24, budget(30 << 20), vec![(3, 1), (3, 1), (1, 0)], (3, 0, 0)
+    )]
+    #[case::fit_fails_at_the_last_seal(
+        6, SortOrder::Coordinate, 24, budget(30 << 20), vec![(3, 1), (3, 1)], (2, 0, 0)
+    )]
+    #[case::range_fits_is_unchanged(
+        7, SortOrder::Coordinate, 24, eligible(), vec![(3, 1), (3, 1), (1, 1)], (3, 0, 1)
+    )]
+    #[case::a_single_run_stays_resident(
+        2, SortOrder::Coordinate, 24,
+        crate::sort::RangeEligibility { force_serial: true, ..eligible() },
+        vec![], (0, 1, 0)
+    )]
+    #[case::template_order_spills_it_whole(
+        7, SortOrder::TemplateCoordinate, 56,
+        crate::sort::RangeEligibility { force_serial: true, ..eligible() },
+        vec![(4, 0), (3, 0)], (2, 0, 0)
+    )]
+    #[case::empty_final_run_announces_no_chunk(
+        8, SortOrder::TemplateCoordinate, 56,
+        crate::sort::RangeEligibility { force_serial: true, ..eligible() },
+        vec![(4, 0), (4, 0)], (2, 0, 0)
+    )]
+    fn a_gated_main_buffer_spills_its_last_run_when_one_is_on_disk(
+        #[case] n: usize,
+        #[case] order: SortOrder,
+        #[case] ref_width: usize,
+        #[case] elig: impl Into<Option<crate::sort::RangeEligibility>>,
+        #[case] expected_spills: Vec<(usize, u32)>,
+        #[case] expected_announced: (u32, u32, u32),
+    ) {
+        let records = long_name_records(n);
+        let config = SortBufferConfig {
+            sort_order: order,
+            memory_limit: 3 * (records[0].len() + ref_width),
+            sort_threads: 4,
+            cell_tag: None,
+            key_types: KeyTypesSpec::Auto,
+        };
+        let gate = crate::sort::MemoryGate::new(1 << 30);
+        let main = crate::sort::GateMain::new(&gate, 1 << 30);
+        let step = SortBuffer::new(config, &Header::default(), 1 << 30)
+            .expect("SortBuffer")
+            .with_memory_gate_main(&main);
+        let mut step = match elig.into() {
+            Some(elig) => step.with_range_eligibility(elig),
+            None => step,
+        };
+        let events = drive(&mut step, &records);
+        assert_eq!(spills(&events), expected_spills);
+        let Some(SortChunkEvent::AllAnnounced {
+            slot_count, memory_chunk_count, index_stride, ..
+        }) = events.last()
+        else {
+            panic!("the last event is the announcement");
+        };
+        assert_eq!((*slot_count, *memory_chunk_count, *index_stride), expected_announced);
+        assert!(gate.published_for_test().is_empty(), "the front never publishes");
     }
 }

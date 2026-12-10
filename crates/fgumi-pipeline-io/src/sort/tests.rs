@@ -43,6 +43,8 @@ use fgumi_pipeline_core::{
     step::{Step, StepCtx, StepKind, StepOutcome, StepProfile},
 };
 
+mod gate;
+
 // ── In-memory source / sink test steps ──────────────────────────────────────
 
 /// `Exclusive` source that drains a `Vec<RecordBatch>` one batch per `try_run` call.
@@ -314,6 +316,9 @@ struct ChainCaps {
     /// Make the block source a `Serial` reader-affinity step (worker 0), as
     /// production's input reader is.
     reader_source: bool,
+    /// The memory hand-off gate the merge publishes to, as a chain's
+    /// upstream sort (`None`: ungated).
+    gate_main: Option<crate::sort::GateMain>,
 }
 
 /// What a test chain's taps and sinks collect while it runs; read back by
@@ -410,7 +415,7 @@ fn attach_spill_and_merge(
         .into_sink_marker();
     match sink {
         MergeSink::Batches(kind) => crate::sort::merge_job::serial_merge_output(
-            fan.b1.chain(
+            fan.b1.chain(gate_merge(
                 SortMerge::<RecordBatchOutput>::with_target_batch_count(
                     sort_order,
                     output_byte_limit,
@@ -419,12 +424,13 @@ fn attach_spill_and_merge(
                 .with_stats_slot(Arc::clone(&merge_stats))
                 .with_merge_demand(demand)
                 .with_class_table(Arc::clone(class_table)),
-            ),
+                caps,
+            )),
         )
         .chain(VecSink { received: Arc::clone(&batches), kind, progress: None })
         .into_sink_marker(),
         MergeSink::Blocks(kind) => crate::sort::merge_job::serial_merge_output(
-            fan.b1.chain(
+            fan.b1.chain(gate_merge(
                 SortMerge::<BlockOutput>::with_target_batch_count(
                     sort_order,
                     output_byte_limit,
@@ -433,7 +439,8 @@ fn attach_spill_and_merge(
                 .with_stats_slot(Arc::clone(&merge_stats))
                 .with_merge_demand(demand)
                 .with_class_table(Arc::clone(class_table)),
-            ),
+                caps,
+            )),
         )
         .chain(BlockSink { received: Arc::clone(&blocks), kind })
         .into_sink_marker(),
@@ -446,6 +453,14 @@ fn attach_spill_and_merge(
         batches,
         blocks,
     })
+}
+
+/// `merge` publishing to `caps`' hand-off gate, when it has one.
+fn gate_merge<O: MergeOutput>(merge: SortMerge<O>, caps: &ChainCaps) -> SortMerge<O> {
+    match &caps.gate_main {
+        Some(main) => merge.with_memory_gate_main(main.clone()),
+        None => merge,
+    }
 }
 
 /// Drive the record-input front: `VecSource` → `SortBuffer` → the spill and

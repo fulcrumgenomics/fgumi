@@ -48,7 +48,14 @@
 //! [`RunLedger`](super::RunLedger), so a reader that sees a publish also
 //! sees whatever main did before it.
 //!
-//! No chain creates a gate yet.
+//! The upstream sort takes a [`GateMain`] on its front
+//! (`SortBuffer::with_memory_gate_main` / `ReadBlocks::with_memory_gate_main`,
+//! which spill the final run whenever a run is on disk, so a multi-run merge
+//! holds its read-ahead ceiling, not the buffer) and on its merge
+//! (`SortMerge::with_memory_gate_main`, which publishes); a downstream sort
+//! takes a [`GateReader`] on its `SortBuffer`
+//! (`SortBuffer::with_memory_gate_reader`). No chain creates a gate yet:
+//! nothing outside tests calls those methods.
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
