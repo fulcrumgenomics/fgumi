@@ -16,7 +16,7 @@ pub mod copy_umi_fixtures;
 pub mod cutover;
 pub mod fastq;
 pub mod merge_fixtures;
-pub mod rscript;
+pub mod qc_pdf;
 pub mod umi_routing;
 
 pub use aligner::*;

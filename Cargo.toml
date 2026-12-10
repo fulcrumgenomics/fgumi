@@ -183,6 +183,8 @@ fgumi-pipeline-core = { workspace = true }
 fgumi-pipeline-io = { workspace = true }
 fgumi-cli-macros = { workspace = true }
 which = { workspace = true }
+# Pure-Rust PDF plots for `simplex-metrics` and `duplex-metrics`, replacing the R/ggplot2 scripts.
+kuva = { version = "0.6.0", default-features = false, features = ["pdf"], optional = true }
 
 # `process` gives `aligner.rs` a safe `killpg` (`kill_process_group`) to tear
 # down the aligner's whole process group. `fgumi-sort` already builds rustix
@@ -224,7 +226,7 @@ default = ["consensus"]
 # has other always-on references (e.g. the methylation path) that a bare
 # `--no-default-features` build still fails on. Enabled by default and by
 # `simulate`.
-consensus = ["fgumi-consensus/simplex", "fgumi-consensus/duplex", "fgumi-consensus/codec"]
+consensus = ["fgumi-consensus/simplex", "fgumi-consensus/duplex", "fgumi-consensus/codec", "dep:kuva"]
 dhat-heap = ["dep:dhat"]
 # Enable comprehensive memory debugging infrastructure (monitor thread, hot-path atomics, CLI args)
 memory-debug = ["fgumi-sort/memory-debug"]

@@ -11,7 +11,7 @@ use crate::read_info::LibraryIndex;
 use crate::sam::SamTag;
 use crate::simple_umi_consensus::SimpleUmiConsensusCaller;
 use crate::template::TemplateIterator;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use fgumi_bam_io::ProgressTracker;
 use fgumi_bam_io::create_raw_bam_reader;
 use fgumi_raw_bam::{
@@ -19,21 +19,13 @@ use fgumi_raw_bam::{
     flags as raw_flags, unclipped_5prime_from_raw_bam,
 };
 
-use log::info;
 use std::path::Path;
-use std::sync::OnceLock;
 
 /// Standard downsampling fractions: 5%, 10%, 15%, ..., 100%.
 pub const DOWNSAMPLING_FRACTIONS: [f64; 20] = [
     0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80,
     0.85, 0.90, 0.95, 1.00,
 ];
-
-/// Cached R availability check (computed once per process).
-static R_AVAILABLE: OnceLock<bool> = OnceLock::new();
-
-/// Cached check for R's reproducible `pdf()` arguments (computed once per process).
-static R_PDF_REPRODUCIBLE: OnceLock<bool> = OnceLock::new();
 
 /// Genomic interval for filtering, stored as 0-based half-open coordinates.
 #[derive(Clone, Debug)]
@@ -346,90 +338,6 @@ pub(crate) fn ensure_not_consensus_record(raw: &RawRecord, input: &Path) -> Resu
     }
 
     Ok(())
-}
-
-/// Checks if R and required packages (ggplot2, scales) are available.
-///
-/// Result is cached for the lifetime of the process to avoid repeated subprocess spawns.
-pub fn is_r_available() -> bool {
-    use std::process::Command;
-
-    *R_AVAILABLE.get_or_init(|| {
-        Command::new("Rscript")
-            .args(["-e", "stopifnot(require(ggplot2)); stopifnot(require(scales))"])
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false)
-    })
-}
-
-/// Checks if R's `pdf()` can leave out the dates and R version, through the `timestamp` and
-/// `producer` arguments R 4.5.0 added, so a rerun writes a byte-identical PDF.
-///
-/// Result is cached for the lifetime of the process to avoid repeated subprocess spawns.
-pub fn is_r_pdf_reproducible() -> bool {
-    use std::process::Command;
-
-    *R_PDF_REPRODUCIBLE.get_or_init(|| {
-        Command::new("Rscript")
-            .args(["-e", r#"stopifnot("timestamp" %in% names(formals(grDevices::pdf)))"#])
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false)
-    })
-}
-
-/// Executes an R script with the given arguments.
-///
-/// The R script content is written to a temporary file for execution. This ensures
-/// the script is always available regardless of working directory or installation
-/// location. Each call writes into its own temporary directory, so concurrent runs
-/// cannot delete each other's script.
-///
-/// # Arguments
-///
-/// * `r_script_content` - The R script source code to execute
-/// * `args` - Command-line arguments to pass to the R script; `OsStr`-like, so a
-///   non-UTF-8 output path reaches R unchanged
-/// * `temp_file_name` - Base name for the temporary R script file
-///
-/// # Errors
-///
-/// Returns an error if the script cannot be written or R execution fails.
-pub fn execute_r_script<S: AsRef<std::ffi::OsStr>>(
-    r_script_content: &str,
-    args: &[S],
-    temp_file_name: &str,
-) -> Result<()> {
-    use std::process::Command;
-
-    let temp_dir =
-        tempfile::tempdir().context("Failed to create temp dir for embedded R script")?;
-    let r_script_path = temp_dir.path().join(temp_file_name);
-    std::fs::write(&r_script_path, r_script_content)
-        .context("Failed to write embedded R script to temp file")?;
-
-    info!("Executing R script to generate PDF plots...");
-    if !is_r_pdf_reproducible() {
-        info!("R is older than 4.5.0, so the PDF records its creation date and R version");
-    }
-
-    let output = Command::new("Rscript")
-        .arg(&r_script_path)
-        .args(args)
-        .output()
-        .context("Failed to execute Rscript command")?;
-
-    if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!(
-            "R script execution failed with exit code {:?}. Error: {}",
-            output.status.code(),
-            stderr
-        )
-    }
 }
 
 /// Pre-computes metadata for each template in a coordinate group.
