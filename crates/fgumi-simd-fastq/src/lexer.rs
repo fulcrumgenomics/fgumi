@@ -169,16 +169,12 @@ use std::arch::aarch64::uint8x16_t;
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[inline]
-#[allow(unsafe_code)]
-unsafe fn neon_movemask(cmp: uint8x16_t) -> u64 {
+fn neon_movemask(cmp: uint8x16_t) -> u64 {
     use std::arch::aarch64::{
         vaddv_u8, vcreate_u8, vget_high_u8, vget_low_u8, vmul_u8, vshrq_n_u8,
     };
 
-    // SAFETY: every intrinsic below is register-only -- none dereferences a
-    // pointer -- so the sole precondition is NEON availability, which the
-    // `target_feature(enable = "neon")` attribute makes the caller's obligation
-    // and which is architecturally guaranteed on aarch64.
+    // Every intrinsic below is register-only, so with NEON enabled none needs `unsafe`.
     let shifted = vshrq_n_u8(cmp, 7);
     let weights = vcreate_u8(u64::from_le_bytes([1, 2, 4, 8, 16, 32, 64, 128]));
     let low = vget_low_u8(shifted);
@@ -232,24 +228,27 @@ unsafe fn lex_block_neon(block: &[u8; 64]) -> FastqBitmask {
     };
 
     /// Extract 2-bit encoding from 16 bytes, returning a u32 (16 bases * 2 bits = 32 bits).
+    #[target_feature(enable = "neon")]
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
-    unsafe fn neon_two_bits(v: uint8x16_t, lut: uint8x16_t) -> u32 {
-        unsafe {
-            let idx = vandq_u8(vshrq_n_u8::<1>(v), vdupq_n_u8(0x0F));
-            let encoded = vqtbl1q_u8(lut, idx);
+    fn neon_two_bits(v: uint8x16_t, lut: uint8x16_t) -> u32 {
+        let idx = vandq_u8(vshrq_n_u8::<1>(v), vdupq_n_u8(0x0F));
+        let encoded = vqtbl1q_u8(lut, idx);
 
-            let bit0_mask = vdupq_n_u8(0x01);
-            let bit0 = vandq_u8(encoded, bit0_mask);
-            let bit1 = vandq_u8(vshrq_n_u8::<1>(encoded), bit0_mask);
+        let bit0_mask = vdupq_n_u8(0x01);
+        let bit0 = vandq_u8(encoded, bit0_mask);
+        let bit1 = vandq_u8(vshrq_n_u8::<1>(encoded), bit0_mask);
 
-            let bit0_packed = neon_movemask(vceqq_u8(bit0, bit0_mask)) as u32;
-            let bit1_packed = neon_movemask(vceqq_u8(bit1, bit0_mask)) as u32;
+        let bit0_packed = neon_movemask(vceqq_u8(bit0, bit0_mask)) as u32;
+        let bit1_packed = neon_movemask(vceqq_u8(bit1, bit0_mask)) as u32;
 
-            interleave_bits(bit0_packed as u16, bit1_packed as u16)
-        }
+        interleave_bits(bit0_packed as u16, bit1_packed as u16)
     }
 
+    // SAFETY: NEON is enabled by this function's `target_feature`. The only loads
+    // are `vld1q_u8` of the 16-byte `ENCODE_LUT` and of `block` at offsets 0, 16,
+    // 32 and 48, each 16 bytes, all within the `&[u8; 64]`; `vld1q_u8` needs no
+    // alignment beyond `u8`.
     unsafe {
         let newline_vec = vdupq_n_u8(b'\n');
         let case_mask = vdupq_n_u8(0xDF);
@@ -346,22 +345,26 @@ unsafe fn lex_block_avx2(block: &[u8; 64]) -> FastqBitmask {
     };
 
     /// Extract 2-bit encoding from 32 bytes, returning a u64 (32 bases * 2 bits).
+    #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn avx2_two_bits(v: __m256i, lut: __m256i, one_mask: __m256i) -> u64 {
-        unsafe {
-            let idx = _mm256_and_si256(_mm256_srli_epi16(v, 1), _mm256_set1_epi8(0x0F));
-            let encoded = _mm256_shuffle_epi8(lut, idx);
+    fn avx2_two_bits(v: __m256i, lut: __m256i, one_mask: __m256i) -> u64 {
+        let idx = _mm256_and_si256(_mm256_srli_epi16(v, 1), _mm256_set1_epi8(0x0F));
+        let encoded = _mm256_shuffle_epi8(lut, idx);
 
-            let bit0 = _mm256_and_si256(encoded, one_mask);
-            let bit1 = _mm256_and_si256(_mm256_srli_epi16(encoded, 1), one_mask);
+        let bit0 = _mm256_and_si256(encoded, one_mask);
+        let bit1 = _mm256_and_si256(_mm256_srli_epi16(encoded, 1), one_mask);
 
-            let bit0_mask = movemask_u32(_mm256_movemask_epi8(_mm256_cmpeq_epi8(bit0, one_mask)));
-            let bit1_mask = movemask_u32(_mm256_movemask_epi8(_mm256_cmpeq_epi8(bit1, one_mask)));
+        let bit0_mask = movemask_u32(_mm256_movemask_epi8(_mm256_cmpeq_epi8(bit0, one_mask)));
+        let bit1_mask = movemask_u32(_mm256_movemask_epi8(_mm256_cmpeq_epi8(bit1, one_mask)));
 
-            interleave_bits_32(bit0_mask, bit1_mask)
-        }
+        interleave_bits_32(bit0_mask, bit1_mask)
     }
 
+    // SAFETY: AVX2 is enabled by this function's `target_feature`, and both callers
+    // check `is_x86_feature_detected!("avx2")` first. The only loads are
+    // `_mm256_loadu_si256` of the 32-byte `[ENCODE_LUT, ENCODE_LUT]` and of `block`
+    // at offsets 0 and 32, each 32 bytes, all within the `&[u8; 64]`; `loadu` needs
+    // no alignment.
     unsafe {
         let newline = _mm256_set1_epi8(byte_as_i8(b'\n'));
         let case_mask = _mm256_set1_epi8(byte_as_i8(0xDF));

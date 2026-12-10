@@ -1,7 +1,7 @@
 [alias]
 ci-test = "nextest run --workspace --features compare,simulate,profile-adjacency --locked --no-tests=pass"
 ci-fmt = "fmt --all -- --check"
-ci-lint = "clippy --workspace --all-targets --features compare,simulate,profile-adjacency -- -D warnings -W clippy::pedantic"
+ci-lint = "clippy --workspace --all-targets --features compare,simulate,profile-adjacency -- -D warnings -W clippy::pedantic -W clippy::undocumented_unsafe_blocks"
 ci-tag-literals = "run --package xtask -- check-tag-literals"
 # Validate the crates.io publish list against the workspace: it must name every
 # publishable workspace crate (those without `publish = false`), name nothing

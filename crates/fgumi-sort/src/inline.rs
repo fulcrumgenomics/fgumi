@@ -1733,7 +1733,6 @@ fn max_non_sentinel_key(refs: &[RecordRef]) -> u64 {
 /// *mapped* key (~5–6 bytes) instead of the full 8 even when unmapped reads are
 /// present. A key strictly between `max_key` and `u64::MAX` would under-size the
 /// byte count and mis-order records — debug builds assert against this.
-#[allow(clippy::uninit_vec, unsafe_code)]
 pub fn radix_sort_record_refs_with_max(refs: &mut [RecordRef], max_key: u64) {
     let n = refs.len();
     if n < RADIX_THRESHOLD {
@@ -1777,18 +1776,16 @@ fn radix_sort_sized(
         aux.set_len(n);
     }
 
-    // SAFETY: `src`/`dst` always point at the disjoint, properly-aligned
-    // `[RecordRef]` storage of `refs`/`aux` (same length `n`); each pass writes
-    // every `dst` slot exactly once (the scatter loop) before that buffer is read
-    // as `src` on the next pass. See CLAUDE.md "Approved hot-path unsafe".
-    let mut src = std::ptr::from_mut::<[RecordRef]>(refs);
-    let mut dst = std::ptr::from_mut::<[RecordRef]>(aux.as_mut_slice());
+    // Ping-pong between `refs` and `aux`: each pass reads `src` and writes every
+    // `dst` slot exactly once, then the two swap roles.
+    let mut src: &mut [RecordRef] = &mut *refs;
+    let mut dst: &mut [RecordRef] = &mut aux;
     let mut precomputed = first_counts.copied();
 
     // LSD radix sort - byte by byte from least significant
     for byte_idx in 0..bytes_needed {
-        let src_slice = unsafe { &*src };
-        let dst_slice = unsafe { &mut *dst };
+        let src_slice: &[_] = &*src;
+        let dst_slice: &mut [_] = &mut *dst;
 
         // Count occurrences of each byte value, unless the caller already did.
         let mut counts = precomputed.take().unwrap_or_else(|| {
@@ -1822,8 +1819,8 @@ fn radix_sort_sized(
 
     // If odd number of passes, copy back to original buffer
     if bytes_needed % 2 == 1 {
-        let src_slice = unsafe { &*src };
-        refs.copy_from_slice(src_slice);
+        // After an odd number of swaps the sorted data is in `aux`.
+        refs.copy_from_slice(&aux);
     }
 }
 
@@ -1886,6 +1883,7 @@ fn merge_sorted_chunks(refs: &mut [RecordRef], chunk_ranges: &[std::ops::Range<u
     use crate::radix::{heap_make, heap_sift_down};
 
     // Heap entry: (sort_key, chunk_idx, position_in_chunk)
+    #[derive(Clone, Copy)]
     struct HeapEntry {
         key: u64,
         chunk_idx: usize,
@@ -2056,8 +2054,7 @@ fn sub_sort_runs<K: TemplateLaneKey>(
     }
 }
 
-/// Radix sort a single u64 field of `TemplateRecordRef` using raw pointers.
-#[allow(clippy::uninit_vec, unsafe_code)]
+/// Radix sort a single u64 field of `TemplateRecordRef`, ping-ponging between `refs` and `aux`.
 fn radix_sort_template_field<K: TemplateLaneKey>(
     refs: &mut [TemplateRecordRef<K>],
     aux: &mut [TemplateRecordRef<K>],
@@ -2066,18 +2063,14 @@ fn radix_sort_template_field<K: TemplateLaneKey>(
 ) {
     let n = refs.len();
 
-    // Use raw pointers to avoid borrow checker issues with swapping.
-    // SAFETY: `src`/`dst` always point at the disjoint, properly-aligned
-    // `[TemplateRecordRef<K>]` storage of `refs`/`aux` (same length `n`); each
-    // pass writes every `dst` slot exactly once (the scatter loop) before that
-    // buffer is read as `src` on the next pass. Unchanged invariant from the
-    // non-generic version — see CLAUDE.md "Approved hot-path unsafe".
-    let mut src = std::ptr::from_mut::<[TemplateRecordRef<K>]>(refs);
-    let mut dst = std::ptr::from_mut::<[TemplateRecordRef<K>]>(aux);
+    // Ping-pong between `refs` and `aux`: each pass reads `src` and writes every
+    // `dst` slot exactly once, then the two swap roles.
+    let mut src: &mut [TemplateRecordRef<K>] = &mut *refs;
+    let mut dst: &mut [TemplateRecordRef<K>] = &mut *aux;
 
     for byte_idx in 0..bytes_needed {
-        let src_slice = unsafe { &*src };
-        let dst_slice = unsafe { &mut *dst };
+        let src_slice: &[_] = &*src;
+        let dst_slice: &mut [_] = &mut *dst;
 
         // Count occurrences of each byte value
         let mut counts = [0usize; 256];
@@ -2108,8 +2101,8 @@ fn radix_sort_template_field<K: TemplateLaneKey>(
 
     // If odd number of passes, copy back to original buffer
     if bytes_needed % 2 == 1 {
-        let src_slice = unsafe { &*src };
-        refs.copy_from_slice(src_slice);
+        // After an odd number of swaps the sorted data is in `aux`.
+        refs.copy_from_slice(aux);
     }
 }
 
@@ -2251,6 +2244,7 @@ fn merge_sorted_template_runs<K: TemplateLaneKey>(
 ) {
     use crate::radix::{heap_make, heap_sift_down};
 
+    #[derive(Clone, Copy)]
     struct HeapEntry<K> {
         key: K,
         chunk_idx: usize,
@@ -2517,6 +2511,26 @@ mod tests {
             // Within same key group, offsets should be in order
             if refs[i - 1].sort_key == refs[i].sort_key {
                 assert!(refs[i - 1].offset < refs[i].offset, "Stability violated at index {i}");
+            }
+        }
+    }
+
+    /// Equal keys spread across every chunk, so the k-way merge must break ties
+    /// by chunk index to keep the sort stable. A fixed 4-thread pool makes the
+    /// chunked path run whatever the host's core count.
+    #[test]
+    fn test_parallel_radix_sort_stable_across_chunks() {
+        let mut refs: Vec<RecordRef> = (0..20_000u64)
+            .map(|i| RecordRef { sort_key: i % 3, offset: i, len: 10, padding: 0 })
+            .collect();
+
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        pool.install(|| parallel_radix_sort_record_refs(&mut refs));
+
+        for i in 1..refs.len() {
+            assert!(refs[i - 1].sort_key <= refs[i].sort_key, "not sorted at index {i}");
+            if refs[i - 1].sort_key == refs[i].sort_key {
+                assert!(refs[i - 1].offset < refs[i].offset, "stability violated at index {i}");
             }
         }
     }

@@ -702,13 +702,18 @@ mod tests {
         assert_eq!(o0, 0);
         assert_eq!(buf.len(), 60);
         assert_eq!(buf.num_segments(), 1);
+        // SAFETY: the range comes from `grow_uninit` above, and no other borrow of the
+        // buffer is live while this one is.
         unsafe { buf.slice_mut(o0, 60) }.fill(0xAB);
 
         // 60 used, a 60-byte slot won't fit in the remaining 40 → gap to seg 1.
+        // SAFETY: the slot is fully written below, before anything reads it.
         let o1 = unsafe { buf.grow_uninit(60) };
         assert_eq!(o1, 100, "gap-padded to the segment boundary (matches reserve_contiguous)");
         assert_eq!(buf.num_segments(), 2);
         assert_eq!(buf.len(), 160);
+        // SAFETY: the range comes from `grow_uninit` above, and no other borrow of the
+        // buffer is live while this one is.
         unsafe { buf.slice_mut(o1, 60) }.fill(0xCD);
 
         // Both slots read back exactly through the safe slice() path.
@@ -729,6 +734,8 @@ mod tests {
             a.extend_in_place(&vec![0u8; n]);
             // SAFETY: slot fully written immediately below.
             let rb = unsafe { b.grow_uninit(n) };
+            // SAFETY: the range comes from `grow_uninit` above, and no other borrow of the
+            // buffer is live while this one is.
             unsafe { b.slice_mut(rb, n) }.fill(0);
             assert_eq!(ra, rb, "grow_uninit offset diverged from reserve_contiguous for n={n}");
         }
@@ -955,6 +962,8 @@ mod tests {
             // SAFETY: every reserved slot is fully written immediately below,
             // before anything reads it.
             let off = unsafe { buf.grow_uninit(len) };
+            // SAFETY: the range comes from `grow_uninit` above, and no other borrow of the
+            // buffer is live while this one is.
             unsafe { buf.slice_mut(off, len) }.fill(u8::try_from(i).expect("few slots"));
             if i == 0 {
                 first = off;
@@ -1016,15 +1025,22 @@ mod tests {
 
         // SAFETY: each slot is fully written before any read; offsets are distinct.
         let off0 = unsafe { buf.grow_uninit(100) };
+        // SAFETY: the range comes from `grow_uninit` above and no other borrow of the
+        // buffer is live; only its address is taken, and the slot is filled below.
         let ptr0 = unsafe { buf.slice_mut(off0, 100) }.as_ptr() as usize;
+        // SAFETY: the range comes from `grow_uninit` above, and no other borrow of the
+        // buffer is live while this one is.
         unsafe { buf.slice_mut(off0, 100) }.fill(0xA1);
 
         // Grow several more blocks; total stays under segment_size → one segment.
         let mut prev_end = off0 + 100;
         for i in 0..20u8 {
             let n = 100usize;
+            // SAFETY: the slot is fully written below, before anything reads it.
             let off = unsafe { buf.grow_uninit(n) };
             assert_eq!(off, prev_end, "no gap: offsets are contiguous within one segment");
+            // SAFETY: the range comes from `grow_uninit` above, and no other borrow of the
+            // buffer is live while this one is.
             unsafe { buf.slice_mut(off, n) }.fill(0xB0 + i);
             prev_end = off + n;
         }
@@ -1048,8 +1064,13 @@ mod tests {
         // First fill: two 40-byte slots (both in segment 0; 40 + 40 <= 100).
         // SAFETY: each slot is fully written via slice_mut before any read.
         let a0 = unsafe { buf.grow_uninit(40) };
+        // SAFETY: the range comes from `grow_uninit` above, and no other borrow of the
+        // buffer is live while this one is.
         unsafe { buf.slice_mut(a0, 40) }.fill(0x11);
+        // SAFETY: the slot is fully written below, before anything reads it.
         let a1 = unsafe { buf.grow_uninit(40) };
+        // SAFETY: the range comes from `grow_uninit` above, and no other borrow of the
+        // buffer is live while this one is.
         unsafe { buf.slice_mut(a1, 40) }.fill(0x22);
         assert_eq!(buf.slice(a0, 40), &[0x11; 40][..]);
         assert_eq!(buf.slice(a1, 40), &[0x22; 40][..]);
@@ -1063,8 +1084,13 @@ mod tests {
         // in the reused segment's capacity.
         // SAFETY: each slot is fully written before any read.
         let b0 = unsafe { buf.grow_uninit(40) };
+        // SAFETY: the range comes from `grow_uninit` above, and no other borrow of the
+        // buffer is live while this one is.
         unsafe { buf.slice_mut(b0, 40) }.fill(0x33);
+        // SAFETY: the slot is fully written below, before anything reads it.
         let b1 = unsafe { buf.grow_uninit(40) };
+        // SAFETY: the range comes from `grow_uninit` above, and no other borrow of the
+        // buffer is live while this one is.
         unsafe { buf.slice_mut(b1, 40) }.fill(0x44);
         assert_eq!(b0, a0, "post-reset grow_uninit reproduces the first-fill offset");
         assert_eq!(b1, a1, "post-reset grow_uninit reproduces the first-fill offset");

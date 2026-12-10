@@ -68,8 +68,8 @@ mod platform_ffi {
     /// mimalloc's current purge delay in milliseconds (`-1`: never purge).
     #[must_use]
     pub fn mi_purge_delay_ms() -> i64 {
-        // SAFETY: mi_option_get only reads mimalloc's option table.
         #[allow(clippy::useless_conversion)] // `c_long` is `i32` on Windows
+        // SAFETY: mi_option_get only reads mimalloc's option table.
         i64::from(unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) })
     }
 

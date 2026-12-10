@@ -32,13 +32,16 @@ pub(crate) fn bytes_needed_u64(val: u64) -> usize {
 /// * `i` - Index to sift down from
 /// * `n` - Heap size (may be less than array length)
 /// * `lt` - Less-than comparator (for max-heap, swap if child > parent)
+///
+/// `T: Copy` lets the element being sifted be held in a local while children
+/// move up, with no unsafe code and nothing to drop twice if `lt` panics.
 #[inline]
-#[allow(unsafe_code)]
 pub fn heap_sift_down<T, F>(heap: &mut [T], mut i: usize, n: usize, lt: &F)
 where
+    T: Copy,
     F: Fn(&T, &T) -> bool,
 {
-    let tmp = unsafe { std::ptr::read(&raw const heap[i]) };
+    let tmp = heap[i];
 
     loop {
         let left = 2 * i + 1;
@@ -59,21 +62,18 @@ where
         }
 
         // Move child up
-        unsafe {
-            std::ptr::copy_nonoverlapping(&raw const heap[child], &raw mut heap[i], 1);
-        }
+        heap[i] = heap[child];
         i = child;
     }
 
-    unsafe {
-        std::ptr::write(&raw mut heap[i], tmp);
-    }
+    heap[i] = tmp;
 }
 
 /// Build a heap from an unsorted array (heapify).
 #[inline]
 pub fn heap_make<T, F>(heap: &mut [T], lt: &F)
 where
+    T: Copy,
     F: Fn(&T, &T) -> bool,
 {
     let n = heap.len();
@@ -85,45 +85,6 @@ where
     for i in (0..n / 2).rev() {
         heap_sift_down(heap, i, n, lt);
     }
-}
-
-/// Pop the top element and restore heap property.
-///
-/// Returns the new heap size (n - 1). The popped element is moved to heap[n-1].
-#[inline]
-pub fn heap_pop<T, F>(heap: &mut [T], n: usize, lt: &F) -> usize
-where
-    F: Fn(&T, &T) -> bool,
-{
-    if n == 0 {
-        return 0;
-    }
-    if n == 1 {
-        return 0;
-    }
-
-    // Swap top with last element
-    heap.swap(0, n - 1);
-
-    // Sift down the new top
-    let new_n = n - 1;
-    if new_n > 0 {
-        heap_sift_down(heap, 0, new_n, lt);
-    }
-
-    new_n
-}
-
-/// Replace the top element and restore heap property.
-///
-/// More efficient than pop + push when the heap size stays the same.
-#[inline]
-pub fn heap_replace_top<T, F>(heap: &mut [T], new_value: T, n: usize, lt: &F)
-where
-    F: Fn(&T, &T) -> bool,
-{
-    heap[0] = new_value;
-    heap_sift_down(heap, 0, n, lt);
 }
 
 // ============================================================================
@@ -178,6 +139,34 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pop the top element and restore heap property.
+    ///
+    /// Returns the new heap size (n - 1). The popped element is moved to heap[n-1].
+    #[inline]
+    fn heap_pop<T, F>(heap: &mut [T], n: usize, lt: &F) -> usize
+    where
+        T: Copy,
+        F: Fn(&T, &T) -> bool,
+    {
+        if n == 0 {
+            return 0;
+        }
+        if n == 1 {
+            return 0;
+        }
+
+        // Swap top with last element
+        heap.swap(0, n - 1);
+
+        // Sift down the new top
+        let new_n = n - 1;
+        if new_n > 0 {
+            heap_sift_down(heap, 0, new_n, lt);
+        }
+
+        new_n
+    }
 
     /// Packed coordinate key for testing radix sort.
     ///

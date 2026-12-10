@@ -14,7 +14,8 @@
 #
 # WHAT CI ALREADY ENFORCES — never spend a review comment re-deriving any of it.
 # `.github/workflows/check.yml` runs, on every PR: `cargo ci-lint` (clippy
-# `-D warnings -W clippy::pedantic`, all targets, all features), `cargo ci-fmt`,
+# `-D warnings -W clippy::pedantic -W clippy::undocumented_unsafe_blocks`, so a
+# missing `// SAFETY:` comment already fails; all targets, all features), `cargo ci-fmt`,
 # `cargo ci-doc` with `RUSTDOCFLAGS=-D warnings` (broken intra-doc links fail),
 # `cargo ci-test` + doctests via nextest, llvm-cov with a 90% patch-coverage
 # gate, `cargo audit`, an MSRV-lockstep check, four feature-combination `cargo
@@ -243,8 +244,8 @@ reviews:
     - path: "crates/fgumi-sort/**/*.rs"
       instructions: >-
         This is the sort engine, including approved `unsafe` hot paths (LSD radix
-        sort with `Vec::set_len` + raw-pointer ping-pong in `inline.rs`, the heap
-        helpers in `radix.rs`, and the natural-order queryname comparator via
+        sort scratch buffers via `Vec::set_len` in `inline.rs`, and the
+        natural-order queryname comparator via
         `RawQuerynameKey::cmp` in `keys.rs`). For every `unsafe` block require a
         `// SAFETY:` comment whose invariant actually holds (buffer written
         exactly once before read; pointers disjoint and properly aligned; read
@@ -504,7 +505,8 @@ reviews:
         multi-step writes, where a crash between steps leaves a phantom row or a
         truncated-but-valid output file.
 
-  # `cargo ci-lint` runs clippy with `-D warnings -W clippy::pedantic` over all
+  # `cargo ci-lint` runs clippy with `-D warnings -W clippy::pedantic
+  # -W clippy::undocumented_unsafe_blocks` over all
   # targets and all features, and `cargo audit` runs on every PR, so both of
   # these tools can only restate a check that has already failed the build.
   # zizmor is deliberately left ENABLED: nothing in fgumi CI lints workflows, and

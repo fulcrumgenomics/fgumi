@@ -4,7 +4,8 @@
 //! `ReadBlocks`: serial step that consumes raw `BgzfBlock`s, uses an [`ArenaPool`]
 //! (capacity 1) to acquire/reuse arenas, reserves a fixed front region
 //! `[0, FRONT_REGION)` per run for the straddler carry (Task 2), reserves an
-//! uninit slot per block via `grow_uninit` at offsets `>= FRONT_REGION`, and
+//! uninit slot per block at offsets `>= FRONT_REGION` (carved from the segment
+//! that `ensure_arena` grows once with `grow_uninit`), and
 //! seals a run when its cumulative uncompressed bytes reach the run's charged cap
 //! ([`run_cap_for`]: `--max-memory` less room for the
 //! run's sort refs).
@@ -942,17 +943,17 @@ impl ReadBlocks {
 /// Input to `InflateToArena`.
 ///
 /// Carries a grown-but-uninit slot `(offset, len)` in `arena` plus the full
-/// raw BGZF `block` bytes to inflate into it.  The slot was reserved by
-/// `grow_uninit` on the serial admit path; it must be fully written by the
-/// inflate worker before any read.
+/// raw BGZF `block` bytes to inflate into it.  The slot is carved by the serial
+/// admit path from the segment `ensure_arena` grew with `grow_uninit`; it must be
+/// fully written by the inflate worker before any read.
 pub struct ArenaBlock {
     /// The shared arena into which this block's bytes will be inflated.
     pub arena: Arc<PooledSegmentedBuf>,
     /// Global ordinal, used by `ByItemOrdinal` reordering so downstream steps
     /// receive blocks in the original file order.
     pub ordinal: u64,
-    /// Byte offset of this block's slot within the arena (returned by
-    /// `grow_uninit`).
+    /// Byte offset of this block's slot within the arena (assigned by
+    /// `admit_block` from the running run offset).
     pub offset: u64,
     /// Uncompressed size (ISIZE from the BGZF footer == slot length).
     pub len: u32,
@@ -1146,7 +1147,8 @@ impl InflateToArena {
     /// # Safety (caller contract)
     ///
     /// See the `#[allow(unsafe_code)]` block inside — the caller must have
-    /// reserved the slot via `grow_uninit` before constructing the `ArenaBlock`.
+    /// placed the slot inside a region already grown with `grow_uninit` before
+    /// constructing the `ArenaBlock`.
     // `pub(crate)` so the unit test below can call it directly without wiring up
     // the full pipeline framework.
     pub(crate) fn inflate_one(&mut self, item: ArenaBlock) -> io::Result<InflatedBlock> {
@@ -1162,15 +1164,6 @@ impl InflateToArena {
             index_stride,
         } = item;
 
-        // SAFETY: `(offset, len)` was reserved by `grow_uninit` on the serial
-        // ReadBlocks admit path before this `ArenaBlock` was enqueued, so the
-        // slot is live within the arena's allocated storage.  The ISIZE
-        // prefix-sum partitions the arena into non-overlapping slots, so this
-        // `&mut [u8]` aliases no other concurrent inflate worker's slice.
-        // `u8` has no validity invariant, so writing before reading is the only
-        // required contract — `decompress_into_slice_with_crc` below fills every
-        // byte (the exact-fill guarantee is unconditional; `verify_crc` gates
-        // only the CRC32 compare).
         // `offset` is a u64 byte offset into the arena; on a 64-bit platform
         // this always fits in usize — the arena itself cannot exceed
         // `isize::MAX` bytes, which is the Rust allocation bound.
@@ -1178,6 +1171,14 @@ impl InflateToArena {
             usize::try_from(offset).expect("arena offset must fit in usize on this platform");
         let len_usize = len as usize; // u32 always fits in usize
 
+        // SAFETY: `ensure_arena` grew the whole segment with one `grow_uninit`
+        // before any block was admitted, and the serial `admit_block` hands each
+        // block the next `len` bytes of it, so `(offset, len)` lies in that live
+        // region.  Those ISIZE-sized slots never overlap, so this `&mut [u8]`
+        // aliases no other concurrent inflate worker's slice.
+        // The slot is uninitialized until `decompress_into_slice_with_crc` below
+        // fills every byte, and nothing reads it before then (the exact-fill
+        // guarantee is unconditional; `verify_crc` gates only the CRC32 compare).
         #[allow(unsafe_code)]
         let slot = unsafe { arena.slice_mut(offset_usize, len_usize) };
 
