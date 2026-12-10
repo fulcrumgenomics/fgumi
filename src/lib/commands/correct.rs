@@ -580,24 +580,15 @@ fn emit_umi_line(
 }
 
 impl CorrectOptions {
-    /// Validates these options, then reads and validates the known-UMI set from
-    /// `--umis` and `--umi-files`.
-    ///
-    /// `--umis` values and `--umi-files` lines are trimmed and upper-cased. Blank
-    /// file lines are skipped, but an empty `--umis` value (e.g. `--umis ""`) is
-    /// an error, since it can never match a read. UMI files may be plain text or
-    /// gzip/BGZF-compressed (detected by content, as fgbio's `Io.readLines`
-    /// decompresses `.gz` paths); each is opened and read exactly once, so a FIFO
-    /// or process-substitution path is safe. UMI files are streamed and checked
-    /// line by line, so the first non-text line or length mismatch is reported by
-    /// file and line number without reading the rest of the file.
+    /// The part of [`Self::resolve_umi_set`] that reads no file: validates these
+    /// options, then trims and upper-cases the `--umis` values and checks that
+    /// none is empty and all have one length. `runall --explain` runs it.
     ///
     /// # Errors
     ///
-    /// Returns an error if [`Self::validate`] fails, a `--umis` value is empty, a
-    /// UMI file cannot be read or is not text, no UMIs are found, or the UMIs
-    /// differ in length.
-    pub(crate) fn resolve_umi_set(&self) -> Result<ResolvedUmiSet> {
+    /// Returns an error if [`Self::validate`] fails, a `--umis` value is empty,
+    /// or the `--umis` values differ in length.
+    pub(crate) fn check_inline_umis(&self) -> Result<std::collections::HashSet<String>> {
         self.validate()?;
 
         let mut umi_set: std::collections::HashSet<String> =
@@ -622,7 +613,29 @@ impl CorrectOptions {
                 lengths.join(", ")
             );
         }
-        let mut umi_length = umis_lengths.first().copied();
+        Ok(umi_set)
+    }
+
+    /// Validates these options, then reads and validates the known-UMI set from
+    /// `--umis` and `--umi-files`.
+    ///
+    /// `--umis` values and `--umi-files` lines are trimmed and upper-cased. Blank
+    /// file lines are skipped, but an empty `--umis` value (e.g. `--umis ""`) is
+    /// an error, since it can never match a read. UMI files may be plain text or
+    /// gzip/BGZF-compressed (detected by content, as fgbio's `Io.readLines`
+    /// decompresses `.gz` paths); each is opened and read exactly once, so a FIFO
+    /// or process-substitution path is safe. UMI files are streamed and checked
+    /// line by line, so the first non-text line or length mismatch is reported by
+    /// file and line number without reading the rest of the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if [`Self::validate`] fails, a `--umis` value is empty, a
+    /// UMI file cannot be read or is not text, no UMIs are found, or the UMIs
+    /// differ in length.
+    pub(crate) fn resolve_umi_set(&self) -> Result<ResolvedUmiSet> {
+        let mut umi_set = self.check_inline_umis()?;
+        let mut umi_length = umi_set.iter().next().map(String::len);
 
         for file in &self.umi_files {
             for_each_umi_in_file(file, |umi, line_number| {

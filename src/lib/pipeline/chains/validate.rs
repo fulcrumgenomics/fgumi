@@ -4,10 +4,159 @@
 //! 2. [`validate_stage_opts_present`] — each stage has its options in the bag.
 //! 3. [`validate_cross_stage_constraints`] — Zipper source, Duplex/Group
 //!    strategy, indexed-sink terminal-sort, and Extract source rules.
+//!
+//! `validate_spec` runs all three, then the source's own invariants;
+//! `validate_stage_arguments` runs the per-stage argument checks the chain
+//! builder makes as it adds each stage. Neither reads a file.
 
 use anyhow::{Result, bail};
 
 use crate::pipeline::chains::{ChainSpec, Stage};
+
+/// The checks [`super::build::build_for`] makes on `spec` before it opens
+/// anything: the three validators, then the source's own invariants. Reads no
+/// file, so `runall --explain` runs them too.
+///
+/// # Errors
+///
+/// The first violated rule.
+pub(crate) fn validate_spec(spec: &ChainSpec) -> Result<()> {
+    validate_stage_progression(spec)?;
+    validate_stage_opts_present(spec)?;
+    validate_cross_stage_constraints(spec)?;
+    // Re-check source invariants the variant types cannot encode (e.g. a
+    // struct-literal `Fastqs` with mismatched paths/read_structures lengths),
+    // so the safety net documented on `SourceSpec::validate` is delivered on
+    // the build path rather than left to construction-site discipline.
+    spec.source.validate()
+}
+
+/// The argument checks the chain builder makes for `spec` without reading a
+/// file, for `runall --explain`, which builds no chain: `ChainBuilder::new`'s
+/// thread-count and inline correct-UMI checks, then each stage's own checks
+/// as its `add_<stage>` makes them. Each check is the same function the
+/// builder calls. The UMI files and every other file are not read. Call after
+/// [`validate_spec`].
+///
+/// # Errors
+///
+/// The first argument error, in the order the builder reports them.
+pub(crate) fn validate_stage_arguments(spec: &ChainSpec) -> Result<()> {
+    use crate::pipeline::chains::SourceSpec;
+
+    let opts = &spec.stage_opts;
+    validate_thread_count(spec.threading.num_threads())?;
+    // `ChainBuilder::new` resolves the correct stage's UMI set before the
+    // stages are added (see `resolve_chain_umi_set`).
+    if spec.stages.contains(&Stage::Correct)
+        && let Some(correct) = &opts.correct
+    {
+        correct.check_inline_umis()?;
+    }
+    for &stage in &spec.stages {
+        match stage {
+            Stage::Extract => {
+                if let Some(extract) = &opts.extract {
+                    extract.validate()?;
+                }
+                if let SourceSpec::Fastqs { read_structures, .. }
+                | SourceSpec::InterleavedFastq { read_structures, .. } = &spec.source
+                {
+                    crate::commands::extract::validate_template_count(read_structures)?;
+                }
+            }
+            Stage::Group => {
+                if let Some(group) = &opts.group {
+                    validate_group_arguments(group)?;
+                }
+            }
+            #[cfg(feature = "consensus")]
+            Stage::Simplex => {
+                if let Some(simplex) = &opts.simplex {
+                    validate_reference_has_methylation_mode(
+                        simplex.reference.as_deref(),
+                        simplex.methylation_mode,
+                    )?;
+                    simplex.validate()?;
+                }
+            }
+            #[cfg(feature = "consensus")]
+            Stage::Duplex => {
+                if let Some(duplex) = &opts.duplex {
+                    validate_reference_has_methylation_mode(
+                        duplex.reference.as_deref(),
+                        duplex.methylation_mode,
+                    )?;
+                    duplex.validate_numeric()?;
+                }
+            }
+            #[cfg(feature = "consensus")]
+            Stage::Codec => {
+                if let Some(codec) = &opts.codec {
+                    codec.validate()?;
+                }
+            }
+            Stage::Filter => {
+                if let Some(filter) = &opts.filter {
+                    filter.validate_parameters()?;
+                }
+            }
+            Stage::Dedup => {
+                if let Some(dedup) = &opts.dedup {
+                    crate::umi::validate_min_umi_length(dedup.min_umi_length, dedup.strategy)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `ChainBuilder::new`'s thread-count check.
+///
+/// # Errors
+///
+/// When `num_threads` is 0.
+pub(crate) fn validate_thread_count(num_threads: usize) -> Result<()> {
+    if num_threads == 0 {
+        bail!("--threads must be at least 1");
+    }
+    Ok(())
+}
+
+/// The flag combinations standalone `fgumi group` rejects up front, which
+/// `add_group` rejects too. They read the user-supplied `strategy`, `no_umi`
+/// and `min_umi_length` (not the derived `effective_*`), as
+/// `GroupReadsByUmi::execute` does.
+///
+/// # Errors
+///
+/// A `--min-umi-length` the strategy does not allow, or `--no-umi` with
+/// `--strategy paired`.
+pub(crate) fn validate_group_arguments(group: &crate::commands::group::GroupOptions) -> Result<()> {
+    crate::umi::validate_min_umi_length(group.min_umi_length, group.strategy)?;
+    if group.no_umi && matches!(group.strategy, crate::assigner::Strategy::Paired) {
+        bail!("--no-umi cannot be used with --strategy paired");
+    }
+    Ok(())
+}
+
+/// The check standalone simplex and duplex make, and `add_simplex` and
+/// `add_duplex` repeat: `--ref` is read only with `--methylation-mode`.
+///
+/// # Errors
+///
+/// When a reference is given and methylation is disabled.
+#[cfg(feature = "consensus")]
+pub(crate) fn validate_reference_has_methylation_mode(
+    reference: Option<&std::path::Path>,
+    methylation_mode: fgumi_consensus::MethylationMode,
+) -> Result<()> {
+    if reference.is_some() && methylation_mode == fgumi_consensus::MethylationMode::Disabled {
+        bail!("--ref requires --methylation-mode to be set");
+    }
+    Ok(())
+}
 
 /// Linear position of a stage in the canonical pipeline order. Used
 /// by [`validate_stage_progression`] to enforce that stages appear

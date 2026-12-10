@@ -358,10 +358,20 @@ struct StarCommand<'a> {
     index: &'a Path,
     /// `--runThreadN`.
     threads: usize,
-    /// The scratch directory (see [`AlignerScratchDir`]).
-    work_dir: &'a Path,
+    /// The scratch directory.
+    work_dir: StarWorkDir<'a>,
     /// `--aligner::extra-args`.
     extra_args: &'a StarExtraArgs,
+}
+
+/// Where [`build_star_command`] points STAR's side files.
+#[derive(Clone, Copy)]
+enum StarWorkDir<'a> {
+    /// A directory runall created (see [`AlignerScratchDir`]), printed quoted.
+    Path(&'a Path),
+    /// A shell word printed as is that expands to the directory when the
+    /// `runall --explain` script runs.
+    ScriptWord(&'a str),
 }
 
 /// The STAR scratch subdirectory passed as `--outTmpDir`; it must not exist
@@ -376,10 +386,15 @@ const STAR_TMP_SUBDIR: &str = "tmp";
 ///
 /// Returns an error if an index or scratch path is not UTF-8.
 fn build_star_command(cmd: &StarCommand<'_>) -> Result<String> {
-    let tmp = cmd.work_dir.join(STAR_TMP_SUBDIR);
     // `--outFileNamePrefix` is a prefix, not a directory: the trailing
     // separator puts `Log.out` etc. inside `work_dir`.
-    let prefix = format!("{}/", utf8_path(cmd.work_dir)?);
+    let (tmp, prefix) = match cmd.work_dir {
+        StarWorkDir::Path(dir) => {
+            let prefix = shell_quote(&format!("{}/", utf8_path(dir)?));
+            (shell_quote(utf8_path(&dir.join(STAR_TMP_SUBDIR))?), prefix)
+        }
+        StarWorkDir::ScriptWord(word) => (format!("{word}/{STAR_TMP_SUBDIR}"), format!("{word}/")),
+    };
     let mut words = vec![
         shell_quote(cmd.binary),
         "--runMode alignReads".to_string(),
@@ -392,8 +407,8 @@ fn build_star_command(cmd: &StarCommand<'_>) -> Result<String> {
         "--outSAMtype SAM".to_string(),
         "--outSAMorder PairedKeepInputOrder".to_string(),
         "--outSAMunmapped Within".to_string(),
-        format!("--outTmpDir {}", shell_quote(utf8_path(&tmp)?)),
-        format!("--outFileNamePrefix {}", shell_quote(&prefix)),
+        format!("--outTmpDir {tmp}"),
+        format!("--outFileNamePrefix {prefix}"),
     ];
     words.extend(cmd.extra_args.quoted());
     Ok(words.join(" "))
@@ -568,27 +583,15 @@ pub(super) fn resolve_star(
 ) -> Result<ResolvedAligner> {
     let preset = AlignerPreset::Star;
     preset.validate_with_methylation(reference, aligner_bin, opts.methylation_mode)?;
-    if opts.threads == Some(0) {
-        bail!("--aligner::threads must be greater than 0 (got 0)");
-    }
-    let threads = opts.threads.unwrap_or(top_threads);
-    let index = opts.index.as_deref().context(
-        "--aligner::preset star requires --aligner::index <DIR>, the STAR genome directory \
-         built by `STAR --runMode genomeGenerate` from the same FASTA as --ref",
-    )?;
-    let startup_timeout = opts.startup_timeout.unwrap_or(900);
-    if startup_timeout == 0 {
-        bail!("--aligner::startup-timeout must be at least 1 second");
-    }
+    let StarArguments { threads, index, startup_timeout } = star_arguments(opts, top_threads)?;
     check_index(index, reference)?;
-    let extra_args = StarExtraArgs::parse(opts.extra_args.as_deref().unwrap_or(""))?;
-    let input_chunk_bytes = extra_args.input_chunk_bytes()?;
+    let (extra_args, input_chunk_bytes) = star_extra_args(opts)?;
     let work_dir = create_work_dir()?;
     let command = build_star_command(&StarCommand {
         binary: aligner_bin.map(utf8_path).transpose()?.unwrap_or(preset.binary_name()),
         index,
         threads,
-        work_dir: work_dir.path(),
+        work_dir: StarWorkDir::Path(work_dir.path()),
         extra_args: &extra_args,
     })?;
     Ok(ResolvedAligner {
@@ -609,6 +612,98 @@ pub(super) fn resolve_star(
         chunk_size: opts.chunk_size,
         threads: Some(threads),
         mode: ResolvedAlignerMode::Preset(preset),
+    })
+}
+
+/// [`resolve_star`]'s argument checks that need no file, in its order:
+/// `--aligner::threads`, `--aligner::index` and `--aligner::startup-timeout`.
+struct StarArguments<'a> {
+    /// `--runThreadN`: `--aligner::threads`, else runall's `--threads`.
+    threads: usize,
+    /// `--aligner::index`.
+    index: &'a Path,
+    /// `--aligner::startup-timeout`, in seconds.
+    startup_timeout: u64,
+}
+
+/// Checks `--aligner::threads`, `--aligner::index` and
+/// `--aligner::startup-timeout` (shared by [`resolve_star`] and
+/// [`explain_star`]).
+///
+/// # Errors
+///
+/// A zero thread count or startup timeout, or no `--aligner::index`.
+fn star_arguments(opts: &AlignerOptions, top_threads: usize) -> Result<StarArguments<'_>> {
+    let threads = super::preset_threads(opts.threads, top_threads)?;
+    let index = opts.index.as_deref().context(
+        "--aligner::preset star requires --aligner::index <DIR>, the STAR genome directory \
+         built by `STAR --runMode genomeGenerate` from the same FASTA as --ref",
+    )?;
+    let startup_timeout = opts.startup_timeout.unwrap_or(900);
+    if startup_timeout == 0 {
+        bail!("--aligner::startup-timeout must be at least 1 second");
+    }
+    Ok(StarArguments { threads, index, startup_timeout })
+}
+
+/// `--aligner::extra-args`, parsed, and the input chunk size it sets
+/// (shared by [`resolve_star`] and [`explain_star`]).
+///
+/// # Errors
+///
+/// An extra argument STAR's command cannot take.
+fn star_extra_args(opts: &AlignerOptions) -> Result<(StarExtraArgs, u64)> {
+    let extra_args = StarExtraArgs::parse(opts.extra_args.as_deref().unwrap_or(""))?;
+    let input_chunk_bytes = extra_args.input_chunk_bytes()?;
+    Ok((extra_args, input_chunk_bytes))
+}
+
+/// The scratch directory `runall --explain` prints in the STAR command, in
+/// place of the one runall creates for each run: `star` in the script's own
+/// scratch directory ([`super::EXPLAIN_SCRIPT_WORK_DIR`]), which each execution
+/// of the script creates afresh and removes when it exits.
+fn explain_work_dir() -> String {
+    format!("{}/star", super::EXPLAIN_SCRIPT_WORK_DIR)
+}
+
+/// The note `runall --explain` prints with the STAR command.
+pub(crate) const STAR_EXPLAIN_NOTE: &str = "runall runs STAR in a scratch directory it creates \
+     and removes; these commands run it in $work_dir/star, which the script removes with its \
+     scratch directory when it exits";
+
+/// [`resolve_star`]'s argument checks and command, for `runall --explain`:
+/// nothing on disk is read and no scratch directory is created; the command
+/// names [`explain_work_dir`] instead, and a setup command creates it.
+///
+/// # Errors
+///
+/// Every argument error [`resolve_star`] reports.
+pub(super) fn explain_star(
+    opts: &AlignerOptions,
+    top_threads: usize,
+    aligner_bin: Option<&Path>,
+) -> Result<super::ExplainedAligner> {
+    let preset = AlignerPreset::Star;
+    // `validate_with_methylation`'s argument checks, in its order.
+    preset.reject_without_bisulfite_mode(opts.methylation_mode)?;
+    if let Some(path) = aligner_bin {
+        super::check_shell_safe_path(path, "--aligner-bin")?;
+    }
+    let StarArguments { threads, index, .. } = star_arguments(opts, top_threads)?;
+    let (extra_args, _) = star_extra_args(opts)?;
+    let work_dir = explain_work_dir();
+    let shell = build_star_command(&StarCommand {
+        binary: aligner_bin.map(utf8_path).transpose()?.unwrap_or(preset.binary_name()),
+        index,
+        threads,
+        work_dir: StarWorkDir::ScriptWord(&work_dir),
+        extra_args: &extra_args,
+    })?;
+    Ok(super::ExplainedAligner {
+        shell,
+        input_format: UnalignedReadFormat::Sam,
+        setup: vec![format!("mkdir -- {work_dir}")],
+        notes: vec![STAR_EXPLAIN_NOTE.to_string()],
     })
 }
 
@@ -757,7 +852,7 @@ mod tests {
             binary: "STAR",
             index: Path::new("/idx/star with spaces"),
             threads: 12,
-            work_dir: Path::new("/scratch/fgumi star.abc"),
+            work_dir: StarWorkDir::Path(Path::new("/scratch/fgumi star.abc")),
             extra_args: &extra,
         })
         .unwrap();
@@ -907,7 +1002,7 @@ mod tests {
             binary: "STAR",
             index: if bad_index { invalid } else { Path::new("/idx/star") },
             threads: 1,
-            work_dir: if bad_index { Path::new("/tmp/star") } else { invalid },
+            work_dir: StarWorkDir::Path(if bad_index { Path::new("/tmp/star") } else { invalid }),
             extra_args: &extra,
         });
         let error = result.unwrap_err();
@@ -1041,6 +1136,32 @@ mod tests {
         change(&mut opts);
         let msg = format!("{:#}", opts.resolve(&reference, 4, Some(&bin)).unwrap_err());
         assert!(msg.contains(needle), "got: {msg}");
+    }
+
+    /// `runall --explain`'s STAR command fails as `resolve` fails, cause for
+    /// cause, on each argument error (every file `resolve` reads is present).
+    #[rstest]
+    #[case::zero_threads(|o: &mut AlignerOptions| o.threads = Some(0), "aligner")]
+    #[case::no_index(|o: &mut AlignerOptions| o.index = None, "aligner")]
+    #[case::zero_startup_timeout(|o: &mut AlignerOptions| o.startup_timeout = Some(0), "aligner")]
+    #[case::bad_extra_args(
+        |o: &mut AlignerOptions| o.extra_args = Some("--twopassMode Basic".into()),
+        "aligner"
+    )]
+    #[case::em_seq(
+        |o: &mut AlignerOptions| o.methylation_mode = fgumi_consensus::MethylationMode::EmSeq,
+        "aligner"
+    )]
+    #[case::shell_unsafe_aligner_bin(|_: &mut AlignerOptions| {}, "my aligner")]
+    fn explain_fails_like_resolve(#[case] change: fn(&mut AlignerOptions), #[case] bin_name: &str) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut opts, reference, bin) = star_setup(tmp.path());
+        let bin_named = tmp.path().join(bin_name);
+        std::fs::rename(&bin, &bin_named).unwrap();
+        change(&mut opts);
+        let explained = opts.explain_command(&reference, 4, Some(&bin_named)).unwrap_err();
+        let resolved = opts.resolve(&reference, 4, Some(&bin_named)).unwrap_err();
+        assert_eq!(format!("{explained:#}"), format!("{resolved:#}"));
     }
 
     /// `--aligner::chunk-size` never reaches STAR (it only sizes the budget),

@@ -50,6 +50,11 @@ use crate::pipeline::core::topology::{BranchIdx, StepIdx};
 use crate::pipeline::refill::RefillHint;
 use crate::pipeline::steps::tuning::BamPipelineTuning;
 
+/// The order of the sort after `Realign` (`runall --realign`'s trailing sort),
+/// whatever order the bag's sort options carry for the raw-read sort.
+pub(crate) const SORT_ORDER_AFTER_REALIGN: crate::commands::sort::SortOrderArg =
+    crate::commands::sort::SortOrderArg::Coordinate;
+
 /// Where a BAM-record preamble reads from (see `ChainBuilder::append_record_front`).
 enum RecordFront {
     /// A BGZF BAM byte stream, header included.
@@ -963,9 +968,7 @@ impl<'a> ChainBuilder<'a> {
         // already created — so a degenerate `--threads 0` would otherwise
         // destroy an existing output before erroring. Checking here keeps it
         // check-then-truncate.
-        if num_threads == 0 {
-            bail!("--threads must be at least 1");
-        }
+        crate::pipeline::chains::validate::validate_thread_count(num_threads)?;
         let tuning = BamPipelineTuning::auto_tuned(num_threads)
             .with_compression_level(spec.compression.compression_level);
 
@@ -4498,7 +4501,7 @@ impl<'a> ChainBuilder<'a> {
         // validator allows a `Sort` after `Realign` only as the chain's last stage.
         let after_realign = self.realign_added;
         if after_realign {
-            sort.order = crate::commands::sort::SortOrderArg::Coordinate;
+            sort.order = SORT_ORDER_AFTER_REALIGN;
         }
 
         {
@@ -5380,10 +5383,7 @@ impl<'a> ChainBuilder<'a> {
         // (S5c2-003). These read the user-supplied `strategy`/`no_umi`/
         // `min_umi_length` (not the derived `effective_*`), matching
         // `GroupReadsByUmi::execute`.
-        crate::umi::validate_min_umi_length(group.min_umi_length, group.strategy)?;
-        if group.no_umi && matches!(group.strategy, crate::assigner::Strategy::Paired) {
-            bail!("--no-umi cannot be used with --strategy paired");
-        }
+        crate::pipeline::chains::validate::validate_group_arguments(group)?;
 
         let tail = self.current_tail.expect("add_group called before add_source");
 
@@ -5934,11 +5934,10 @@ impl<'a> ChainBuilder<'a> {
         // M5 fix: mirrors the same check in Simplex::execute's CLI pre-flight.
         // Enforced here so runall's execute_consensus_only path also rejects
         // --ref without --methylation-mode.
-        if simplex.reference.is_some()
-            && simplex.methylation_mode == fgumi_consensus::MethylationMode::Disabled
-        {
-            bail!("--ref requires --methylation-mode to be set");
-        }
+        crate::pipeline::chains::validate::validate_reference_has_methylation_mode(
+            simplex.reference.as_deref(),
+            simplex.methylation_mode,
+        )?;
 
         // V5 fix: runall never calls Simplex::execute, so mirror its
         // --min-reads / --max-reads range and --min-consensus-base-quality
@@ -6312,11 +6311,10 @@ impl<'a> ChainBuilder<'a> {
         // M5 fix: mirrors the same check in Duplex::execute's CLI pre-flight.
         // Enforced here so runall's execute_consensus_only path also rejects
         // --ref without --methylation-mode.
-        if duplex.reference.is_some()
-            && duplex.methylation_mode == fgumi_consensus::MethylationMode::Disabled
-        {
-            bail!("--ref requires --methylation-mode to be set");
-        }
+        crate::pipeline::chains::validate::validate_reference_has_methylation_mode(
+            duplex.reference.as_deref(),
+            duplex.methylation_mode,
+        )?;
 
         // Validate the numeric options UP FRONT via the same
         // `DuplexOptions::validate_numeric` Duplex::execute's CLI pre-flight runs,

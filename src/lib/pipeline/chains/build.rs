@@ -30,9 +30,6 @@ use anyhow::{Result, bail};
 use crate::pipeline::chains::{
     BuiltPipeline, ChainSpec,
     builder::{ChainBuilder, StagePosition},
-    validate::{
-        validate_cross_stage_constraints, validate_stage_opts_present, validate_stage_progression,
-    },
 };
 
 /// Construct a [`BuiltPipeline`] from a [`ChainSpec`]. See the design
@@ -93,14 +90,7 @@ where
     // a termination signal during the build cancels the pipeline once it
     // exists instead of killing the process with that state left behind.
     let termination_scope = crate::termination::scope();
-    validate_stage_progression(&spec)?;
-    validate_stage_opts_present(&spec)?;
-    validate_cross_stage_constraints(&spec)?;
-    // Re-check source invariants the variant types cannot encode (e.g. a
-    // struct-literal `Fastqs` with mismatched paths/read_structures lengths),
-    // so the safety net documented on `SourceSpec::validate` is delivered on
-    // the build path rather than left to construction-site discipline.
-    spec.source.validate()?;
+    crate::pipeline::chains::validate::validate_spec(&spec)?;
 
     // Defensive: `validate_stage_progression` above already rejects an empty
     // `stages`, so this guard is unreachable in practice. It is kept to
