@@ -251,3 +251,157 @@ fn template_lanes_survive_a_forced_spill_with_an_empty_final_run() {
     assert_eq!(gate.published_for_test(), vec![serial_hold(gated.runs), 0]);
     assert_eq!(gated.merge_sources, gated.runs as u64, "no residual is merged");
 }
+
+/// How the main sort of a two-sort gate case runs.
+#[derive(Clone, Copy, Debug)]
+enum MainSort {
+    /// Its input fits one run.
+    FitsInMemory,
+    /// Its input spills several runs.
+    Spills,
+}
+
+/// What two chained sorts wrote: the downstream sort's output, and the runs
+/// the main sort's merge read.
+struct TwoSorts {
+    records: RecordBytes,
+    main_runs: usize,
+}
+
+/// `VecSource → SortBuffer` (main: template-coordinate, gated main) `→` its
+/// spill and merge steps `→ SortBuffer` (downstream: coordinate, gate reader)
+/// `→` its spill and merge steps `→ VecSink`. Both buffers sort at
+/// `memory_limit`; `gate` is `None` for the ungated pipeline.
+fn two_sorts(
+    (header, records): (&Header, &[RawRecord]),
+    memory_limit: usize,
+    threads: usize,
+    gate: Option<(&GateMain, &crate::sort::GateReader)>,
+) -> TwoSorts {
+    let main_config = buffer_config(SortOrder::TemplateCoordinate, memory_limit, threads);
+    let down_config = buffer_config(SortOrder::Coordinate, memory_limit, threads);
+    let main_keys = fgumi_sort::QnSortState::new(false);
+    let down_keys = fgumi_sort::QnSortState::new(false);
+    let main_caps = ChainCaps { gate_main: gate.map(|(m, _)| m.clone()), ..ChainCaps::default() };
+    let builder = Pipeline::builder();
+    let mut main = SortBuffer::new(main_config, header, OUTPUT_BYTE_LIMIT)
+        .expect("main SortBuffer")
+        .with_queryname_keys(main_keys.clone());
+    if let Some((m, _)) = gate {
+        main = main.with_memory_gate_main(m);
+    }
+    let front =
+        builder.chain(VecSource::new(pack_batches(records, 256), OUTPUT_BYTE_LIMIT)).chain(main);
+    let SortStage { out: main_out, merge_stats: main_stats, .. } = sort_stage::<RecordBatchOutput>(
+        front,
+        &main_keys.table,
+        SortOrder::TemplateCoordinate,
+        OUTPUT_BYTE_LIMIT,
+        threads,
+        SupplyTuning::default(),
+        ZSTD_1,
+        &main_caps,
+    )
+    .expect("main sort stage");
+    let mut down = SortBuffer::new(down_config, header, OUTPUT_BYTE_LIMIT)
+        .expect("downstream SortBuffer")
+        .with_queryname_keys(down_keys.clone());
+    if let Some((_, reader)) = gate {
+        down = down.with_memory_gate_reader(reader.clone());
+    }
+    let taps = attach_spill_and_merge(
+        main_out.chain(down),
+        &down_keys.table,
+        SortOrder::Coordinate,
+        OUTPUT_BYTE_LIMIT,
+        threads,
+        MergeSink::Batches(StepKind::Serial),
+        SupplyTuning::default(),
+        ZSTD_1,
+        &ChainCaps::default(),
+    )
+    .expect("downstream sort");
+    builder
+        .build()
+        .expect("build")
+        .run(PipelineConfig { threads, ..Default::default() })
+        .expect("the two sorts run");
+    let main_runs = main_stats.lock().take().map_or(0, |s| s.runs_written);
+    TwoSorts { records: taps.collect().records, main_runs }
+}
+
+/// Two sorts chained through one gate on the pipeline runtime: the output is
+/// the oracle's and the ungated pipeline's, main publishes its hold and then
+/// releases, and the downstream sort's reads only see published values,
+/// follow the rule and only rise. When each read lands relative to the
+/// release is up to the scheduler, so this test asserts only what holds at
+/// any timing; `a_downstream_sort_sees_each_hand_off` (`merge/tests.rs`)
+/// steps a gated merge and a downstream sort to pin each hand-off.
+///
+/// `main_fits_in_memory`: both sorts at 1 MiB and a gate over `M = 1 MiB`, so
+/// main's single resident run holds `M` and the downstream sort runs at
+/// `E = M / 16 = 64 KiB` until main releases. `main_spills`: both sorts at
+/// 96 KiB, so main spills, and a gate over `M = 1 GiB`, so main's
+/// all-on-disk serial merge holds its read-ahead ceiling ([`serial_hold`]),
+/// not `M` (at a gate of 96 KiB the two would both be `M`); the downstream
+/// sort's own 96 KiB limit is then the ceiling of every run limit, as
+/// `E = 64 MiB` is above it. Columns: main's regime, sort limit, gate
+/// budget.
+#[rstest]
+#[case::main_fits_in_memory(MainSort::FitsInMemory, 1 << 20, 1 << 20)]
+#[case::main_spills(MainSort::Spills, 96 * 1024, 1 << 30)]
+fn two_sorts_hand_memory_through_the_gate(
+    #[case] regime: MainSort,
+    #[case] memory_limit: usize,
+    #[case] budget: u64,
+    #[values(1usize, 4)] threads: usize,
+) {
+    let (header, records) = synthesize_records(3_000, 37);
+    let input = (&header, records.as_slice());
+    let gate = MemoryGate::new(budget);
+    let main = GateMain::new(&gate, budget);
+    let early = MemoryGate::default_early_limit(budget);
+    let reader = crate::sort::GateReader::new(
+        &gate,
+        std::num::NonZeroU32::new(1).expect("one downstream sort"),
+        early,
+        "downstream",
+    );
+    let gated = two_sorts(input, memory_limit, threads, Some((&main, &reader)));
+    let ungated = two_sorts(input, memory_limit, threads, None);
+    let history = match regime {
+        MainSort::FitsInMemory => {
+            assert_eq!(gated.main_runs, 0, "main fits one run");
+            vec![budget, 0]
+        }
+        MainSort::Spills => {
+            assert!(gated.main_runs >= 3, "main spills: {}", gated.main_runs);
+            vec![serial_hold(gated.main_runs), 0]
+        }
+    };
+    // 1. The oracle: the downstream order's stable sort of the main order's.
+    let main_sorted: Vec<RawRecord> =
+        reference_sort(SortOrder::TemplateCoordinate, &header, &records, None)
+            .into_iter()
+            .map(RawRecord::from)
+            .collect();
+    assert_eq!(gated.records, reference_sort(SortOrder::Coordinate, &header, &main_sorted, None));
+    // 2. The same output as without a gate.
+    assert_eq!(gated.records, ungated.records);
+    // 3. Main published its hold, then released.
+    assert_eq!(gate.published_for_test(), history);
+    // 4. Every read saw a published value and kept the rule and its bound.
+    let reads = reader.reads_for_test();
+    let one = std::num::NonZeroU32::new(1).expect("one");
+    for &(held, limit) in &reads {
+        assert!(history.contains(&held), "read held {held}, not in {history:?}");
+        let rule = crate::sort::run_limit_for(budget, held, one, early);
+        assert_eq!(limit, rule.min(memory_limit as u64), "held {held}");
+        assert!(held + limit <= budget.max(held + early), "held {held}, limit {limit}");
+    }
+    // 5. Limits only rise, and the downstream sort read at least once.
+    assert!(!reads.is_empty(), "the downstream sort read the gate");
+    assert!(reads.windows(2).all(|w| w[0].1 <= w[1].1), "limits fell: {reads:?}");
+    // 6. Main's merge released everything.
+    assert_eq!(gate.held(), 0);
+}
