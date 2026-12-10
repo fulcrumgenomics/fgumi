@@ -151,9 +151,12 @@ pub struct Duplex {
     pub max_reads_per_strand: Option<usize>,
 
     /// Optional prefix for inline consensus QC metrics (CS/SS/DS family
-    /// sizes, UMI counts, downsampling yield curve) — same numeric output as
-    /// running `duplex-metrics` separately, computed inline during this call
-    /// with no second BAM read. One exception: the inline path does not emit
+    /// sizes, UMI counts, downsampling yield curve, and the
+    /// `<prefix>.duplex_qc.pdf` plots). The numeric metrics match `duplex-metrics`,
+    /// computed inline with no second BAM read. Unlike the standalone default
+    /// title `Sample`, inline plot titles use the input's distinct `@RG SM` values,
+    /// comma-joined (or `Sample` when absent), truncated to 100 characters with `...`
+    /// if longer. The inline path does not emit
     /// `<prefix>.duplex_umi_counts.txt` (the per-duplex-UMI tally that
     /// `duplex-metrics` gates behind its own `--duplex-umi-counts` flag); it
     /// has no inline equivalent, so run `duplex-metrics` separately if you
@@ -841,8 +844,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn metrics_prefix_colliding_with_output_rejected() -> anyhow::Result<()> {
+    #[rstest]
+    #[case::metrics_file("result.duplex_family_sizes.txt")]
+    #[case::qc_pdf("result.duplex_qc.pdf")]
+    fn metrics_prefix_colliding_with_output_rejected(
+        #[case] clobbered: &str,
+    ) -> anyhow::Result<()> {
         // Regression: `--metrics <prefix>` derives the duplex artifact set
         // (`<prefix>.duplex_family_sizes.txt` etc.), written AFTER the BAM sink.
         // A derived path equal to `--output` must be rejected at pre-flight
@@ -851,14 +858,11 @@ mod tests {
         let dir = tempfile::TempDir::new()?;
         let input = dir.path().join("in.bam");
         std::fs::write(&input, b"")?;
-        let output = dir.path().join("result.duplex_family_sizes.txt");
+        let output = dir.path().join(clobbered);
         let mut cmd = create_duplex_with_paths(input, output);
         cmd.metrics = Some(dir.path().join("result"));
         let err = cmd.execute("test").unwrap_err().to_string();
-        assert!(
-            err.contains("result.duplex_family_sizes.txt"),
-            "collision must name the clobbered path: {err}"
-        );
+        assert!(err.contains(clobbered), "collision must name the clobbered path: {err}");
         Ok(())
     }
 

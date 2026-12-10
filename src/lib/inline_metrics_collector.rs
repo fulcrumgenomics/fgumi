@@ -291,9 +291,9 @@ pub(crate) enum MetricsThresholds {
 /// `reorder.submit`, so `reorder.finish()` returns `None` for that path — the
 /// same hook handles both cases uniformly.
 pub(crate) struct ConsensusMetricsFinalizeHook {
-    /// The sample description to title the QC PDF with, or `None` to write no PDF. Only the
-    /// standalone `simplex-metrics` and `duplex-metrics` commands draw one; inline `--metrics`
-    /// writes the TSVs alone.
+    /// The sample description to title the QC PDF with, or `None` to write no PDF. The
+    /// standalone commands pass `--description`; inline `--metrics` passes
+    /// [`qc_pdf_description`] of its input header.
     pub(crate) pdf_description: Option<String>,
     pub(crate) accumulators: Arc<PerThreadAccumulator<ConsensusMetricsSlot>>,
     pub(crate) output_prefix: PathBuf,
@@ -304,6 +304,24 @@ pub(crate) struct ConsensusMetricsFinalizeHook {
     /// any — every other boundary group was already closed and recorded
     /// on a worker as batches completed (§6.3/§6.4).
     pub(crate) reorder: Arc<BoundaryReorder>,
+}
+
+impl ConsensusMetricsFinalizeHook {
+    /// Build an inline hook for either capture tier, deriving its title from the stage input.
+    pub(crate) fn inline(
+        captures: &ConsensusMetricsCaptures,
+        input_header: &noodles::sam::Header,
+        thresholds: MetricsThresholds,
+    ) -> Self {
+        Self {
+            pdf_description: Some(qc_pdf_description(input_header)),
+            accumulators: Arc::clone(&captures.accumulator),
+            output_prefix: captures.output_prefix.clone(),
+            intervals: captures.intervals.clone(),
+            thresholds,
+            reorder: Arc::clone(&captures.reorder),
+        }
+    }
 }
 
 impl FinalizeHook for ConsensusMetricsFinalizeHook {
@@ -375,6 +393,23 @@ impl FinalizeHook for ConsensusMetricsFinalizeHook {
 /// The QC PDF titles' sample description when the user gives none.
 pub(crate) const DEFAULT_PDF_DESCRIPTION: &str = "Sample";
 
+/// The sample description for the QC PDF's page titles when the user gave none: the input's
+/// sample names (`@RG SM`, distinct values comma-joined, as the consensus output header collapses
+/// them), or [`DEFAULT_PDF_DESCRIPTION`] when no read group names one. Truncated to 100
+/// characters including `...`, so a pooled header cannot send an unbounded title to the renderer.
+pub(crate) fn qc_pdf_description(header: &noodles::sam::Header) -> String {
+    let description = crate::commands::consensus_runner::collapse_read_group_tag(
+        header,
+        noodles::sam::header::record::value::map::read_group::tag::SAMPLE,
+    )
+    .unwrap_or_else(|| DEFAULT_PDF_DESCRIPTION.to_string());
+    if description.chars().count() > 100 {
+        format!("{}...", description.chars().take(97).collect::<String>())
+    } else {
+        description
+    }
+}
+
 /// Non-capturing fallback constructor for `ConsensusMetricsFinalizeHook`'s
 /// `Duplex` `into_slots_with` `init` argument — see the SAFETY-style comment
 /// at that call site for why the `duplex_umi_counts` value here (`false`)
@@ -393,7 +428,7 @@ pub(crate) struct SimplexMetricsPaths {
     pub(crate) umi_counts: PathBuf,
     /// `<prefix>.simplex_yield_metrics.txt`
     pub(crate) yield_metrics: PathBuf,
-    /// `<prefix>.simplex_qc.pdf`, written only by `simplex-metrics`
+    /// `<prefix>.simplex_qc.pdf`
     pub(crate) qc_pdf: PathBuf,
 }
 
@@ -423,10 +458,9 @@ impl SimplexMetricsPaths {
 ///
 /// Returns an error if `output_prefix` does not name a file (see [`append_suffix`]).
 pub(crate) fn simplex_metrics_paths(output_prefix: &Path) -> Result<Vec<PathBuf>> {
-    // Inline `--metrics` writes no QC PDF, so the PDF is not among its outputs.
-    let SimplexMetricsPaths { family_sizes, umi_counts, yield_metrics, qc_pdf: _ } =
+    let SimplexMetricsPaths { family_sizes, umi_counts, yield_metrics, qc_pdf } =
         SimplexMetricsPaths::new(output_prefix)?;
-    Ok(vec![family_sizes, umi_counts, yield_metrics])
+    Ok(vec![family_sizes, umi_counts, yield_metrics, qc_pdf])
 }
 
 /// The files a duplex metrics prefix names; the duplex counterpart of
@@ -443,7 +477,7 @@ pub(crate) struct DuplexMetricsPaths {
     pub(crate) duplex_umi_counts: PathBuf,
     /// `<prefix>.duplex_yield_metrics.txt`
     pub(crate) yield_metrics: PathBuf,
-    /// `<prefix>.duplex_qc.pdf`, written only by `duplex-metrics`
+    /// `<prefix>.duplex_qc.pdf`
     pub(crate) qc_pdf: PathBuf,
 }
 
@@ -482,10 +516,16 @@ pub(crate) fn duplex_metrics_paths(output_prefix: &Path) -> Result<Vec<PathBuf>>
         umi_counts,
         duplex_umi_counts,
         yield_metrics,
-        // Inline `--metrics` writes no QC PDF, so the PDF is not among its outputs.
-        qc_pdf: _,
+        qc_pdf,
     } = DuplexMetricsPaths::new(output_prefix)?;
-    Ok(vec![family_sizes, duplex_family_sizes, umi_counts, duplex_umi_counts, yield_metrics])
+    Ok(vec![
+        family_sizes,
+        duplex_family_sizes,
+        umi_counts,
+        duplex_umi_counts,
+        yield_metrics,
+        qc_pdf,
+    ])
 }
 
 /// Write the simplex metrics file set from the 100% fraction collector and the
@@ -580,9 +620,8 @@ pub(crate) fn write_duplex_metrics(
 /// `<prefix>.umi_counts.txt`, `<prefix>.simplex_yield_metrics.txt`. The 100%
 /// fraction collector (the last slot) supplies the family-size and UMI
 /// metrics; the yield curve is built across all 20 fraction slots, each paired
-/// with its running per-fraction template count. With a `pdf_description`
-/// (only the `simplex-metrics --threads` hook gives one) it also draws
-/// `<prefix>.simplex_qc.pdf`.
+/// with its running per-fraction template count. With a `pdf_description` it
+/// also draws `<prefix>.simplex_qc.pdf`.
 pub(crate) fn write_simplex_metrics_files(
     merged: &ConsensusMetricsAccumulator,
     output_prefix: &Path,
@@ -616,8 +655,7 @@ pub(crate) fn write_simplex_metrics_files(
 /// via the shared [`write_duplex_metrics`]: `<prefix>.family_sizes.txt`,
 /// `<prefix>.duplex_family_sizes.txt`, `<prefix>.umi_counts.txt`, optionally
 /// `<prefix>.duplex_umi_counts.txt` (only when `duplex_umi_counts` is on), and
-/// `<prefix>.duplex_yield_metrics.txt`. With a `pdf_description` (only the
-/// `duplex-metrics --threads` hook gives one) it also draws
+/// `<prefix>.duplex_yield_metrics.txt`. With a `pdf_description` it also draws
 /// `<prefix>.duplex_qc.pdf`.
 pub(crate) fn write_duplex_metrics_files(
     merged: &ConsensusMetricsAccumulator,
@@ -2155,5 +2193,57 @@ mod boundary_reorder_tests {
 
             prop_assert_eq!(group_mis(&closed), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod qc_pdf_description_tests {
+    use super::qc_pdf_description;
+    use bstr::BString;
+    use noodles::sam::Header;
+    use noodles::sam::header::record::value::Map;
+    use noodles::sam::header::record::value::map::ReadGroup;
+    use noodles::sam::header::record::value::map::read_group::tag::SAMPLE;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::no_read_groups(&[], "Sample")]
+    #[case::no_sample_name(&[("rg1", None)], "Sample")]
+    #[case::one_sample(&[("rg1", Some("NA12878"))], "NA12878")]
+    #[case::shared_sample(&[("rg1", Some("NA12878")), ("rg2", Some("NA12878"))], "NA12878")]
+    #[case::two_samples(&[("rg1", Some("S1")), ("rg2", Some("S2"))], "S1,S2")]
+    fn titles_name_the_input_samples(
+        #[case] read_groups: &[(&str, Option<&str>)],
+        #[case] expected: &str,
+    ) {
+        let mut builder = Header::builder();
+        for &(id, sample) in read_groups {
+            let mut rg = Map::<ReadGroup>::builder();
+            if let Some(sample) = sample {
+                rg = rg.insert(SAMPLE, sample.to_string());
+            }
+            builder = builder.add_read_group(BString::from(id), rg.build().unwrap());
+        }
+        assert_eq!(qc_pdf_description(&builder.build()), expected);
+    }
+
+    #[rstest]
+    #[case::at_limit(vec!["x".repeat(100)], "x".repeat(100))]
+    #[case::just_over_limit(vec!["x".repeat(101)], format!("{}...", "x".repeat(97)))]
+    #[case::long_sample(vec!["x".repeat(1000)], format!("{}...", "x".repeat(97)))]
+    #[case::unicode_sample(vec!["é".repeat(1000)], format!("{}...", "é".repeat(97)))]
+    #[case::many_samples(
+        (0..300).map(|i| format!("sample_{i:04}")).collect(),
+        "sample_0000,sample_0001,sample_0002,sample_0003,sample_0004,sample_0005,sample_0006,sample_0007,s...".to_string()
+    )]
+    fn inline_titles_have_bounded_length(#[case] samples: Vec<String>, #[case] expected: String) {
+        let mut builder = Header::builder();
+        for (i, sample) in samples.into_iter().enumerate() {
+            builder = builder.add_read_group(
+                BString::from(format!("rg{i}")),
+                Map::<ReadGroup>::builder().insert(SAMPLE, sample).build().unwrap(),
+            );
+        }
+        assert_eq!(qc_pdf_description(&builder.build()), expected);
     }
 }

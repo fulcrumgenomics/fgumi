@@ -5948,16 +5948,13 @@ impl<'a> ChainBuilder<'a> {
         let t1_captures = self.consensus_metrics_captures.take();
         if let Some(existing) = &t1_captures {
             self.finalize_on_success.push(Box::new(
-                crate::inline_metrics_collector::ConsensusMetricsFinalizeHook {
-                    pdf_description: None,
-                    accumulators: Arc::clone(&existing.accumulator),
-                    output_prefix: existing.output_prefix.clone(),
-                    intervals: existing.intervals.clone(),
-                    reorder: Arc::clone(&existing.reorder),
-                    thresholds: crate::inline_metrics_collector::MetricsThresholds::Simplex {
+                crate::inline_metrics_collector::ConsensusMetricsFinalizeHook::inline(
+                    existing,
+                    &input_header,
+                    crate::inline_metrics_collector::MetricsThresholds::Simplex {
                         min_reads: simplex.min_reads,
                     },
-                },
+                ),
             ));
         }
         let metrics_on = t1_captures.is_none() && simplex.metrics.is_some();
@@ -5988,16 +5985,13 @@ impl<'a> ChainBuilder<'a> {
                 crate::inline_metrics_collector::ConsensusMetricsSlot::new_simplex,
             )?);
             self.finalize_on_success.push(Box::new(
-                crate::inline_metrics_collector::ConsensusMetricsFinalizeHook {
-                    pdf_description: None,
-                    accumulators: Arc::clone(&captures.accumulator),
-                    output_prefix: captures.output_prefix.clone(),
-                    intervals: captures.intervals.clone(),
-                    reorder: Arc::clone(&captures.reorder),
-                    thresholds: crate::inline_metrics_collector::MetricsThresholds::Simplex {
+                crate::inline_metrics_collector::ConsensusMetricsFinalizeHook::inline(
+                    &captures,
+                    &input_header,
+                    crate::inline_metrics_collector::MetricsThresholds::Simplex {
                         min_reads: simplex.min_reads,
                     },
-                },
+                ),
             ));
             Some(captures)
         } else {
@@ -6324,17 +6318,14 @@ impl<'a> ChainBuilder<'a> {
         let t1_captures = self.consensus_metrics_captures.take();
         if let Some(existing) = &t1_captures {
             self.finalize_on_success.push(Box::new(
-                crate::inline_metrics_collector::ConsensusMetricsFinalizeHook {
-                    pdf_description: None,
-                    accumulators: Arc::clone(&existing.accumulator),
-                    output_prefix: existing.output_prefix.clone(),
-                    intervals: existing.intervals.clone(),
-                    reorder: Arc::clone(&existing.reorder),
-                    thresholds: crate::inline_metrics_collector::MetricsThresholds::Duplex {
+                crate::inline_metrics_collector::ConsensusMetricsFinalizeHook::inline(
+                    existing,
+                    &input_header,
+                    crate::inline_metrics_collector::MetricsThresholds::Duplex {
                         min_ab_reads,
                         min_ba_reads,
                     },
-                },
+                ),
             ));
         }
         let metrics_on = t1_captures.is_none() && duplex.metrics.is_some();
@@ -6362,17 +6353,14 @@ impl<'a> ChainBuilder<'a> {
                 || crate::inline_metrics_collector::ConsensusMetricsSlot::new_duplex(false),
             )?);
             self.finalize_on_success.push(Box::new(
-                crate::inline_metrics_collector::ConsensusMetricsFinalizeHook {
-                    pdf_description: None,
-                    accumulators: Arc::clone(&captures.accumulator),
-                    output_prefix: captures.output_prefix.clone(),
-                    intervals: captures.intervals.clone(),
-                    reorder: Arc::clone(&captures.reorder),
-                    thresholds: crate::inline_metrics_collector::MetricsThresholds::Duplex {
+                crate::inline_metrics_collector::ConsensusMetricsFinalizeHook::inline(
+                    &captures,
+                    &input_header,
+                    crate::inline_metrics_collector::MetricsThresholds::Duplex {
                         min_ab_reads,
                         min_ba_reads,
                     },
-                },
+                ),
             ));
             Some(captures)
         } else {
@@ -6717,17 +6705,14 @@ impl<'a> ChainBuilder<'a> {
         let t1_captures = self.consensus_metrics_captures.take();
         if let Some(existing) = &t1_captures {
             self.finalize_on_success.push(Box::new(
-                crate::inline_metrics_collector::ConsensusMetricsFinalizeHook {
-                    pdf_description: None,
-                    accumulators: Arc::clone(&existing.accumulator),
-                    output_prefix: existing.output_prefix.clone(),
-                    intervals: existing.intervals.clone(),
-                    reorder: Arc::clone(&existing.reorder),
-                    thresholds: crate::inline_metrics_collector::MetricsThresholds::Duplex {
+                crate::inline_metrics_collector::ConsensusMetricsFinalizeHook::inline(
+                    existing,
+                    &input_header,
+                    crate::inline_metrics_collector::MetricsThresholds::Duplex {
                         min_ab_reads: min_reads,
                         min_ba_reads: min_reads,
                     },
-                },
+                ),
             ));
         }
         let metrics_on = t1_captures.is_none() && codec.metrics.is_some();
@@ -6755,17 +6740,14 @@ impl<'a> ChainBuilder<'a> {
                 || crate::inline_metrics_collector::ConsensusMetricsSlot::new_duplex(false),
             )?);
             self.finalize_on_success.push(Box::new(
-                crate::inline_metrics_collector::ConsensusMetricsFinalizeHook {
-                    pdf_description: None,
-                    accumulators: Arc::clone(&captures.accumulator),
-                    output_prefix: captures.output_prefix.clone(),
-                    intervals: captures.intervals.clone(),
-                    reorder: Arc::clone(&captures.reorder),
-                    thresholds: crate::inline_metrics_collector::MetricsThresholds::Duplex {
+                crate::inline_metrics_collector::ConsensusMetricsFinalizeHook::inline(
+                    &captures,
+                    &input_header,
+                    crate::inline_metrics_collector::MetricsThresholds::Duplex {
                         min_ab_reads: min_reads,
                         min_ba_reads: min_reads,
                     },
-                },
+                ),
             ));
             Some(captures)
         } else {

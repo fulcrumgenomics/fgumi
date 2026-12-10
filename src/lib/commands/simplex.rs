@@ -160,9 +160,11 @@ pub struct Simplex {
     pub max_reads: Option<usize>,
 
     /// Optional prefix for inline consensus QC metrics (CS/SS family sizes,
-    /// UMI counts, downsampling yield curve) — same numeric output as
-    /// running `simplex-metrics` separately, computed inline during this
-    /// call with no second BAM read.
+    /// UMI counts, downsampling yield curve, and the `<prefix>.simplex_qc.pdf`
+    /// plots). The numeric metrics match `simplex-metrics`, computed inline
+    /// with no second BAM read. Unlike the standalone default title `Sample`,
+    /// inline plot titles use the input's distinct `@RG SM` values, comma-joined
+    /// (or `Sample` when absent), truncated to 100 characters with `...` if longer.
     ///
     /// Each suffix is appended to the whole prefix, dots included (`out.v1` →
     /// `out.v1.<suffix>`). A trailing path separator is dropped, so `out/` writes
@@ -441,7 +443,8 @@ impl Command for Simplex {
         // ---- reader-free pre-flight (runs on BOTH paths) ----
         self.io.validate()?;
         // `--metrics <prefix>` derives `<prefix>.{family_sizes,umi_counts,
-        // simplex_yield_metrics}.txt`, written by `ConsensusMetricsFinalizeHook`
+        // simplex_yield_metrics}.txt` and `<prefix>.simplex_qc.pdf`, written by
+        // `ConsensusMetricsFinalizeHook`
         // AFTER the BAM sink. Those derived paths must join the collision check,
         // else `--metrics result` + `-o result.family_sizes.txt` passes here and
         // the metrics write later clobbers the BAM. Reuses the same
@@ -843,8 +846,10 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn metrics_prefix_colliding_with_output_rejected() -> Result<()> {
+    #[rstest]
+    #[case::metrics_file("result.family_sizes.txt")]
+    #[case::qc_pdf("result.simplex_qc.pdf")]
+    fn metrics_prefix_colliding_with_output_rejected(#[case] clobbered: &str) -> Result<()> {
         // Regression: `--metrics <prefix>` derives `<prefix>.family_sizes.txt`
         // (etc.), written AFTER the BAM sink by `ConsensusMetricsFinalizeHook`.
         // If a derived path equals `--output`, the metrics write later clobbers
@@ -854,14 +859,11 @@ mod tests {
         let dir = tempfile::TempDir::new()?;
         let input = dir.path().join("in.bam");
         std::fs::write(&input, b"")?;
-        let output = dir.path().join("result.family_sizes.txt");
+        let output = dir.path().join(clobbered);
         let mut cmd = create_simplex_with_paths(input, output);
         cmd.metrics = Some(dir.path().join("result"));
         let err = cmd.execute("test").unwrap_err().to_string();
-        assert!(
-            err.contains("result.family_sizes.txt"),
-            "collision must name the clobbered path: {err}"
-        );
+        assert!(err.contains(clobbered), "collision must name the clobbered path: {err}");
         Ok(())
     }
 
