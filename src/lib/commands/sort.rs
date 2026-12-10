@@ -327,7 +327,7 @@ pub struct Sort {
     /// Raising this value does not raise the queues' per-stage backpressure marks,
     /// so a large or `auto` value bounds the queues at those marks, not the full
     /// total; only a value below them tightens the queues.
-    #[arg(short = 'm', long = "max-memory", default_value = "768M", value_parser = parse_memory)]
+    #[arg(short = 'm', long = "max-memory", default_value = DEFAULT_SORT_MAX_MEMORY, value_parser = parse_memory)]
     pub max_memory: MemoryLimit,
 
     /// Memory to reserve for other processes when --max-memory=auto.
@@ -660,7 +660,7 @@ pub struct SortOptions {
     /// min(`--sort::sort-threads`, worker pool) when that flag is set, else
     /// --threads — and the queue budget by --threads (the width of the
     /// ingest/output plumbing), so their resolved totals can differ.
-    #[arg(short = 'm', long = "max-memory", default_value = "768M", value_parser = parse_memory)]
+    #[arg(short = 'm', long = "max-memory", default_value = DEFAULT_SORT_MAX_MEMORY, value_parser = parse_memory)]
     pub max_memory: MemoryLimit,
 
     /// Memory to reserve for other processes when --max-memory=auto.
@@ -802,7 +802,7 @@ impl Default for SortOptions {
         Self {
             order: SortOrderArg::TemplateCoordinate,
             key_types: None,
-            max_memory: parse_memory("768M").expect("valid default"),
+            max_memory: parse_memory(DEFAULT_SORT_MAX_MEMORY).expect("valid default"),
             memory_reserve: parse_memory_reserve("auto").expect("valid default"),
             memory_per_thread: true,
             tmp_dirs: Vec::new(),
@@ -1008,6 +1008,10 @@ impl Sort {
 /// Environment variable name for the fallback temp-dir list, parsed as a
 /// `PATH`-style list when no `-T/--tmp-dir` flags are passed.
 pub(crate) const TMP_DIRS_ENV: &str = "FGUMI_TMP_DIRS";
+
+/// `--max-memory`'s default (samtools-compatible), and the value a fused
+/// runall sort uses for `--sort::max-memory auto`.
+pub(crate) const DEFAULT_SORT_MAX_MEMORY: &str = "768M";
 
 /// Resolve the final list of temp directories for a sort run.
 ///

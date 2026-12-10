@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail};
 
 use super::{
     AlignerOptions, AlignerPreset, AlignerScratchDir, ResolvedAligner, ResolvedAlignerMode,
-    ResolvedBackend, SubprocessRuntime,
+    ResolvedBackend, SubprocessRuntime, shell_quote,
 };
 use crate::commands::fastq::UnalignedReadFormat;
 use crate::commands::sort::{TMP_DIRS_ENV, resolve_tmp_dirs};
@@ -322,12 +322,6 @@ fn check_parameter(name: &str, values: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Single-quote `word` for `/bin/bash -c`, so a path or value is passed as one
-/// argument whatever characters it holds.
-fn shell_quote(word: &str) -> String {
-    format!("'{}'", word.replace('\'', r"'\''"))
-}
-
 /// Create the scratch directory a STAR run writes into: `--outFileNamePrefix`
 /// (its `Log.*` and `SJ.out.tab` files) and, beneath it, `--outTmpDir` (which
 /// STAR must create itself). It is placed in the first `FGUMI_TMP_DIRS` entry,
@@ -574,21 +568,9 @@ pub(super) fn resolve_star(
 ) -> Result<ResolvedAligner> {
     let preset = AlignerPreset::Star;
     preset.validate_with_methylation(reference, aligner_bin, opts.methylation_mode)?;
-    if opts.threads == Some(0) {
-        bail!("--aligner::threads must be greater than 0 (got 0)");
-    }
-    let threads = opts.threads.unwrap_or(top_threads);
-    let index = opts.index.as_deref().context(
-        "--aligner::preset star requires --aligner::index <DIR>, the STAR genome directory \
-         built by `STAR --runMode genomeGenerate` from the same FASTA as --ref",
-    )?;
-    let startup_timeout = opts.startup_timeout.unwrap_or(900);
-    if startup_timeout == 0 {
-        bail!("--aligner::startup-timeout must be at least 1 second");
-    }
+    let StarArguments { threads, index, startup_timeout } = star_arguments(opts, top_threads)?;
     check_index(index, reference)?;
-    let extra_args = StarExtraArgs::parse(opts.extra_args.as_deref().unwrap_or(""))?;
-    let input_chunk_bytes = extra_args.input_chunk_bytes()?;
+    let (extra_args, input_chunk_bytes) = star_extra_args(opts)?;
     let work_dir = create_work_dir()?;
     let command = build_star_command(&StarCommand {
         binary: aligner_bin.map(utf8_path).transpose()?.unwrap_or(preset.binary_name()),
@@ -615,6 +597,94 @@ pub(super) fn resolve_star(
         chunk_size: opts.chunk_size,
         threads: Some(threads),
         mode: ResolvedAlignerMode::Preset(preset),
+    })
+}
+
+/// [`resolve_star`]'s argument checks that need no file, in its order:
+/// `--aligner::threads`, `--aligner::index` and `--aligner::startup-timeout`.
+struct StarArguments<'a> {
+    /// `--runThreadN`: `--aligner::threads`, else runall's `--threads`.
+    threads: usize,
+    /// `--aligner::index`.
+    index: &'a Path,
+    /// `--aligner::startup-timeout`, in seconds.
+    startup_timeout: u64,
+}
+
+/// Checks `--aligner::threads`, `--aligner::index` and
+/// `--aligner::startup-timeout` (shared by [`resolve_star`] and
+/// [`explain_star`]).
+///
+/// # Errors
+///
+/// A zero thread count or startup timeout, or no `--aligner::index`.
+fn star_arguments(opts: &AlignerOptions, top_threads: usize) -> Result<StarArguments<'_>> {
+    let threads = super::preset_threads(opts.threads, top_threads)?;
+    let index = opts.index.as_deref().context(
+        "--aligner::preset star requires --aligner::index <DIR>, the STAR genome directory \
+         built by `STAR --runMode genomeGenerate` from the same FASTA as --ref",
+    )?;
+    let startup_timeout = opts.startup_timeout.unwrap_or(900);
+    if startup_timeout == 0 {
+        bail!("--aligner::startup-timeout must be at least 1 second");
+    }
+    Ok(StarArguments { threads, index, startup_timeout })
+}
+
+/// `--aligner::extra-args`, parsed, and the input chunk size it sets
+/// (shared by [`resolve_star`] and [`explain_star`]).
+///
+/// # Errors
+///
+/// An extra argument STAR's command cannot take.
+fn star_extra_args(opts: &AlignerOptions) -> Result<(StarExtraArgs, u64)> {
+    let extra_args = StarExtraArgs::parse(opts.extra_args.as_deref().unwrap_or(""))?;
+    let input_chunk_bytes = extra_args.input_chunk_bytes()?;
+    Ok((extra_args, input_chunk_bytes))
+}
+
+/// The scratch directory `runall --explain` prints in the STAR command, in
+/// place of the one runall creates for each run.
+pub(super) const EXPLAIN_WORK_DIR: &str = "fgumi-star.work";
+
+/// The note `runall --explain` prints with the STAR command.
+pub(crate) const STAR_EXPLAIN_NOTE: &str = "runall runs STAR in a scratch directory it creates \
+     and removes; these commands create fgumi-star.work instead and leave it behind with \
+     STAR's logs (remove it before running them again if a failed run left its tmp \
+     subdirectory, which STAR requires not to exist)";
+
+/// [`resolve_star`]'s argument checks and command, for `runall --explain`:
+/// nothing on disk is read and no scratch directory is created; the command
+/// names [`EXPLAIN_WORK_DIR`] instead, and a setup command creates it.
+///
+/// # Errors
+///
+/// Every argument error [`resolve_star`] reports.
+pub(super) fn explain_star(
+    opts: &AlignerOptions,
+    top_threads: usize,
+    aligner_bin: Option<&Path>,
+) -> Result<super::ExplainedAligner> {
+    let preset = AlignerPreset::Star;
+    // `validate_with_methylation`'s argument checks, in its order.
+    preset.reject_without_bisulfite_mode(opts.methylation_mode)?;
+    if let Some(path) = aligner_bin {
+        super::check_shell_safe_path(path, "--aligner-bin")?;
+    }
+    let StarArguments { threads, index, .. } = star_arguments(opts, top_threads)?;
+    let (extra_args, _) = star_extra_args(opts)?;
+    let shell = build_star_command(&StarCommand {
+        binary: aligner_bin.map(utf8_path).transpose()?.unwrap_or(preset.binary_name()),
+        index,
+        threads,
+        work_dir: Path::new(EXPLAIN_WORK_DIR),
+        extra_args: &extra_args,
+    })?;
+    Ok(super::ExplainedAligner {
+        shell,
+        input_format: UnalignedReadFormat::Sam,
+        setup: vec![format!("mkdir -p {EXPLAIN_WORK_DIR}")],
+        notes: vec![STAR_EXPLAIN_NOTE.to_string()],
     })
 }
 
@@ -787,15 +857,6 @@ mod tests {
     fn extra_args_keep_inline_value_semantics(#[case] args: &str, #[case] expected: &str) {
         let parsed = StarExtraArgs::parse(args).unwrap();
         assert_eq!(parsed.quoted().collect::<Vec<_>>().join(" "), expected);
-    }
-
-    #[rstest]
-    #[case::plain("abc", "'abc'")]
-    #[case::space("my dir", "'my dir'")]
-    #[case::quote("it's", r"'it'\''s'")]
-    #[case::meta("$(rm -rf x);", "'$(rm -rf x);'")]
-    fn shell_quote_makes_one_word(#[case] word: &str, #[case] expected: &str) {
-        assert_eq!(shell_quote(word), expected);
     }
 
     /// Write a STAR-like index directory naming `sequences`.
@@ -1056,6 +1117,32 @@ mod tests {
         change(&mut opts);
         let msg = format!("{:#}", opts.resolve(&reference, 4, Some(&bin)).unwrap_err());
         assert!(msg.contains(needle), "got: {msg}");
+    }
+
+    /// `runall --explain`'s STAR command fails as `resolve` fails, cause for
+    /// cause, on each argument error (every file `resolve` reads is present).
+    #[rstest]
+    #[case::zero_threads(|o: &mut AlignerOptions| o.threads = Some(0), "aligner")]
+    #[case::no_index(|o: &mut AlignerOptions| o.index = None, "aligner")]
+    #[case::zero_startup_timeout(|o: &mut AlignerOptions| o.startup_timeout = Some(0), "aligner")]
+    #[case::bad_extra_args(
+        |o: &mut AlignerOptions| o.extra_args = Some("--twopassMode Basic".into()),
+        "aligner"
+    )]
+    #[case::em_seq(
+        |o: &mut AlignerOptions| o.methylation_mode = fgumi_consensus::MethylationMode::EmSeq,
+        "aligner"
+    )]
+    #[case::shell_unsafe_aligner_bin(|_: &mut AlignerOptions| {}, "my aligner")]
+    fn explain_fails_like_resolve(#[case] change: fn(&mut AlignerOptions), #[case] bin_name: &str) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut opts, reference, bin) = star_setup(tmp.path());
+        let bin_named = tmp.path().join(bin_name);
+        std::fs::rename(&bin, &bin_named).unwrap();
+        change(&mut opts);
+        let explained = opts.explain_command(&reference, 4, Some(&bin_named)).unwrap_err();
+        let resolved = opts.resolve(&reference, 4, Some(&bin_named)).unwrap_err();
+        assert_eq!(format!("{explained:#}"), format!("{resolved:#}"));
     }
 
     /// `--aligner::chunk-size` never reaches STAR (it only sizes the budget),

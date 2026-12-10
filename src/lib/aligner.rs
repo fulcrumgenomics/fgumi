@@ -39,8 +39,11 @@ use crate::commands::fastq::UnalignedReadFormat;
 
 mod scoring;
 mod star;
+
 pub(crate) use scoring::{BwaScoring, command_passes_meth};
 use scoring::{mem_option_words, mem_word_end};
+#[cfg(test)]
+pub(crate) use star::STAR_EXPLAIN_NOTE;
 
 /// A scratch directory an aligner subprocess writes into (`star`'s logs and
 /// per-chunk files), kept until the aligner has exited and then removed when
@@ -2178,6 +2181,180 @@ impl AlignerOptions {
         top_threads: usize,
         aligner_bin: Option<&Path>,
     ) -> Result<ResolvedAligner> {
+        match self.checked_mode()? {
+            AlignerMode::Preset(AlignerPreset::Star) => {
+                star::resolve_star(&self, reference, top_threads, aligner_bin)
+            }
+            AlignerMode::Preset(AlignerPreset::BwaMem3InProc) => resolve_inproc(
+                reference,
+                self.threads,
+                aligner_bin,
+                self.sub_batch_templates,
+                self.dedup_reads,
+                self.chunk_size,
+                self.methylation_mode,
+            ),
+            AlignerMode::Preset(preset) => {
+                // Preset mode: validate indexes + binary, build argv.
+                preset.validate_with_methylation(reference, aligner_bin, self.methylation_mode)?;
+                let threads = preset_threads(self.threads, top_threads)?;
+                let command = preset.build_command(
+                    reference,
+                    threads,
+                    self.chunk_size,
+                    aligner_bin,
+                    self.methylation_mode,
+                );
+                Ok(ResolvedAligner {
+                    // Both subprocess presets run `mem -p -K`, whose smart
+                    // pairing splits a pair across a chunk cut (bwa and
+                    // bwa-mem3 share `bseq_read`'s even-count cut and
+                    // `bseq_classify`).
+                    backend: ResolvedBackend::Subprocess {
+                        command,
+                        accept_mid_pair_split: true,
+                        input_format: UnalignedReadFormat::Fastq,
+                        max_read_ahead: self.max_read_ahead,
+                        runtime: SubprocessRuntime::default(),
+                    },
+                    chunk_size: self.chunk_size,
+                    threads: Some(threads),
+                    mode: ResolvedAlignerMode::Preset(preset),
+                })
+            }
+            AlignerMode::Command(template) => {
+                let command =
+                    self.command_mode_command(template, reference, top_threads, aligner_bin)?;
+                Ok(ResolvedAligner {
+                    backend: ResolvedBackend::Subprocess {
+                        command,
+                        accept_mid_pair_split: false,
+                        input_format: self.input_format.unwrap_or_default(),
+                        max_read_ahead: self.max_read_ahead,
+                        runtime: SubprocessRuntime::default(),
+                    },
+                    chunk_size: self.chunk_size,
+                    threads: None,
+                    mode: ResolvedAlignerMode::Command,
+                })
+            }
+        }
+    }
+}
+
+/// The aligner as a shell command, built from the arguments alone (see
+/// [`AlignerOptions::explain_command`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExplainedAligner {
+    /// Shell text for the pipe: a preset's command, or
+    /// `/bin/bash -c '<command>'` for `--aligner::command`.
+    pub shell: String,
+    /// What `fgumi fastq --format` must be for this aligner.
+    pub input_format: UnalignedReadFormat,
+    /// Shell commands to run before the pipe (STAR's scratch directory).
+    pub setup: Vec<String>,
+    /// What the standalone command does differently from runall's aligner.
+    pub notes: Vec<String>,
+}
+
+/// The note for `--aligner::preset bwa-mem3-inproc`, whose standalone form is
+/// the `bwa-mem3` preset's command.
+#[cfg_attr(not(feature = "aligner-bwa-mem3"), allow(dead_code))]
+pub(crate) const INPROC_EXPLAIN_NOTE: &str = "--aligner::preset bwa-mem3-inproc aligns inside \
+     fgumi; the standalone equivalent is this bwa-mem3 command";
+
+impl AlignerOptions {
+    /// The aligner command [`Self::resolve`] would build, from the arguments
+    /// alone, for `runall --explain`: the same argument checks in the same
+    /// order and with the same messages, but nothing on disk is read (no
+    /// reference, index, binary or STAR genome directory needs to exist) and no
+    /// scratch directory is created.
+    ///
+    /// # Errors
+    ///
+    /// Every argument error [`Self::resolve`] reports.
+    pub(crate) fn explain_command(
+        &self,
+        reference: &Path,
+        top_threads: usize,
+        aligner_bin: Option<&Path>,
+    ) -> Result<ExplainedAligner> {
+        match self.checked_mode()? {
+            AlignerMode::Preset(AlignerPreset::Star) => {
+                star::explain_star(self, top_threads, aligner_bin)
+            }
+            AlignerMode::Preset(AlignerPreset::BwaMem3InProc) => {
+                check_inproc_arguments(self.threads, aligner_bin, self.sub_batch_templates)?;
+                #[cfg(not(feature = "aligner-bwa-mem3"))]
+                {
+                    bail!(
+                        "--aligner::preset bwa-mem3-inproc requires fgumi built with \
+                         `--features aligner-bwa-mem3`; this binary was built without \
+                         it (use --aligner::preset bwa-mem3 for the subprocess aligner)"
+                    )
+                }
+                #[cfg(feature = "aligner-bwa-mem3")]
+                {
+                    check_header_safe_path(reference, "--ref")?;
+                    // The in-process backend does not need a shell-safe path, but
+                    // the printed command does: quote it when needed.
+                    let quoted = shell_word(&reference.to_string_lossy());
+                    Ok(ExplainedAligner {
+                        shell: AlignerPreset::BwaMem3.build_command(
+                            Path::new(&quoted),
+                            top_threads,
+                            self.chunk_size,
+                            None,
+                            self.methylation_mode,
+                        ),
+                        input_format: UnalignedReadFormat::Fastq,
+                        setup: Vec::new(),
+                        notes: vec![INPROC_EXPLAIN_NOTE.to_string()],
+                    })
+                }
+            }
+            AlignerMode::Preset(preset) => {
+                // `validate_with_methylation`'s argument checks, in its order.
+                preset.reject_without_bisulfite_mode(self.methylation_mode)?;
+                check_shell_safe_path(reference, "--ref")?;
+                if let Some(path) = aligner_bin {
+                    check_shell_safe_path(path, "--aligner-bin")?;
+                }
+                Ok(ExplainedAligner {
+                    shell: preset.build_command(
+                        reference,
+                        preset_threads(self.threads, top_threads)?,
+                        self.chunk_size,
+                        aligner_bin,
+                        self.methylation_mode,
+                    ),
+                    input_format: UnalignedReadFormat::Fastq,
+                    setup: Vec::new(),
+                    notes: Vec::new(),
+                })
+            }
+            AlignerMode::Command(template) => {
+                let command =
+                    self.command_mode_command(template, reference, top_threads, aligner_bin)?;
+                Ok(ExplainedAligner {
+                    shell: format!("/bin/bash -c {}", shell_quote(&command)),
+                    input_format: self.input_format.unwrap_or_default(),
+                    setup: Vec::new(),
+                    notes: Vec::new(),
+                })
+            }
+        }
+    }
+
+    /// The argument checks [`Self::resolve`] and [`Self::explain_command`]
+    /// make before anything else, in order, and the mode they leave.
+    ///
+    /// # Errors
+    ///
+    /// A zero or (with a bwa preset) oversized `--aligner::chunk-size`, a
+    /// backend-specific flag on the wrong backend, or neither or both of
+    /// `--aligner::preset` and `--aligner::command`.
+    fn checked_mode(&self) -> Result<AlignerMode<'_>> {
         // A zero chunk size reaches the aligner as `-K 0` in preset mode and
         // zeroes the pipeline's in-flight unmapped budget in both modes;
         // attribute the failure to the flag rather than to a cryptic aligner
@@ -2204,7 +2381,7 @@ impl AlignerOptions {
             );
         }
         self.check_backend_specific_flags()?;
-        match (self.preset, self.command.clone()) {
+        match (self.preset, self.command.as_deref()) {
             (None, None) => bail!(
                 "aligning requires one of `--aligner::preset` \
                  (e.g. bwa-mem3, bwa) or `--aligner::command \"...\"`"
@@ -2213,95 +2390,72 @@ impl AlignerOptions {
                 "--aligner::preset and --aligner::command are mutually exclusive; \
                  pass only one"
             ),
-            (Some(AlignerPreset::Star), None) => {
-                star::resolve_star(&self, reference, top_threads, aligner_bin)
-            }
-            (Some(AlignerPreset::BwaMem3InProc), None) => resolve_inproc(
-                reference,
-                self.threads,
-                aligner_bin,
-                self.sub_batch_templates,
-                self.dedup_reads,
-                self.chunk_size,
-                self.methylation_mode,
-            ),
-            (Some(preset), None) => {
-                // Preset mode: validate indexes + binary, build argv.
-                preset.validate_with_methylation(reference, aligner_bin, self.methylation_mode)?;
-                // An explicit `--aligner::threads 0` would reach the aligner as
-                // `-t 0`. `None` means "default to runall's --threads" (not
-                // zero), so only reject an explicit zero.
-                if self.threads == Some(0) {
-                    bail!("--aligner::threads must be greater than 0 (got 0)");
-                }
-                let threads = self.threads.unwrap_or(top_threads);
-                let command = preset.build_command(
-                    reference,
-                    threads,
-                    self.chunk_size,
-                    aligner_bin,
-                    self.methylation_mode,
-                );
-                Ok(ResolvedAligner {
-                    // Both subprocess presets run `mem -p -K`, whose smart
-                    // pairing splits a pair across a chunk cut (bwa and
-                    // bwa-mem3 share `bseq_read`'s even-count cut and
-                    // `bseq_classify`).
-                    backend: ResolvedBackend::Subprocess {
-                        command,
-                        accept_mid_pair_split: true,
-                        input_format: UnalignedReadFormat::Fastq,
-                        max_read_ahead: self.max_read_ahead,
-                        runtime: SubprocessRuntime::default(),
-                    },
-                    chunk_size: self.chunk_size,
-                    threads: Some(threads),
-                    mode: ResolvedAlignerMode::Preset(preset),
-                })
-            }
-            (None, Some(template)) => {
-                // Command mode: only `--aligner-bin` and
-                // `--aligner::threads` are preset-only knobs; rejecting
-                // them surfaces the misuse loud.
-                //
-                // `--aligner::chunk-size` is NOT preset-only — the chain
-                // builder derives the AAM step's
-                // `in_flight_unmapped_budget` from it regardless of mode
-                // (see `in_flight_budget_for_chunk_size`), and
-                // command-mode users may legitimately want to align it
-                // with their `-K` choice in the template.
-                if aligner_bin.is_some() {
-                    bail!(
-                        "--aligner-bin is only valid with --aligner::preset; \
-                         pass the binary path inside --aligner::command \"...\" instead"
-                    );
-                }
-                if self.threads.is_some() {
-                    bail!(
-                        "--aligner::threads is only valid with --aligner::preset; \
-                         hardcode the thread count in --aligner::command \"...\" \
-                         or use the `{{threads}}` placeholder"
-                    );
-                }
-                // Substitute {ref} / {threads}. {ref} is required;
-                // {threads} is optional in command mode (the user may
-                // hardcode any thread count).
-                let command = substitute_template(&template, reference, top_threads)?;
-                Ok(ResolvedAligner {
-                    backend: ResolvedBackend::Subprocess {
-                        command,
-                        accept_mid_pair_split: false,
-                        input_format: self.input_format.unwrap_or_default(),
-                        max_read_ahead: self.max_read_ahead,
-                        runtime: SubprocessRuntime::default(),
-                    },
-                    chunk_size: self.chunk_size,
-                    threads: None,
-                    mode: ResolvedAlignerMode::Command,
-                })
-            }
+            (Some(preset), None) => Ok(AlignerMode::Preset(preset)),
+            (None, Some(template)) => Ok(AlignerMode::Command(template)),
         }
     }
+
+    /// The `--aligner::command` template with `{ref}` and `{threads}`
+    /// substituted, after the command-mode argument checks.
+    ///
+    /// # Errors
+    ///
+    /// `--aligner-bin` or `--aligner::threads` given (both preset-only), or a
+    /// template without `{ref}`.
+    fn command_mode_command(
+        &self,
+        template: &str,
+        reference: &Path,
+        top_threads: usize,
+        aligner_bin: Option<&Path>,
+    ) -> Result<String> {
+        // Command mode: only `--aligner-bin` and `--aligner::threads` are
+        // preset-only knobs; rejecting them surfaces the misuse loud.
+        //
+        // `--aligner::chunk-size` is NOT preset-only — the chain builder
+        // derives the AAM step's `in_flight_unmapped_budget` from it regardless
+        // of mode (see `in_flight_budget_for_chunk_size`), and command-mode
+        // users may legitimately want to align it with their `-K` choice in the
+        // template.
+        if aligner_bin.is_some() {
+            bail!(
+                "--aligner-bin is only valid with --aligner::preset; \
+                 pass the binary path inside --aligner::command \"...\" instead"
+            );
+        }
+        if self.threads.is_some() {
+            bail!(
+                "--aligner::threads is only valid with --aligner::preset; \
+                 hardcode the thread count in --aligner::command \"...\" \
+                 or use the `{{threads}}` placeholder"
+            );
+        }
+        // Substitute {ref} / {threads}. {ref} is required; {threads} is
+        // optional in command mode (the user may hardcode any thread count).
+        substitute_template(template, reference, top_threads)
+    }
+}
+
+/// How the aligner is chosen: a preset, or a free-form command template.
+#[derive(Clone, Copy, Debug)]
+enum AlignerMode<'a> {
+    /// `--aligner::preset`.
+    Preset(AlignerPreset),
+    /// `--aligner::command`, the template.
+    Command(&'a str),
+}
+
+/// A preset's thread count: `--aligner::threads`, else runall's `--threads`.
+///
+/// # Errors
+///
+/// An explicit `--aligner::threads 0`, which would reach the aligner as
+/// `-t 0` (`None` means "default to runall's --threads", not zero).
+fn preset_threads(threads: Option<usize>, top_threads: usize) -> Result<usize> {
+    if threads == Some(0) {
+        bail!("--aligner::threads must be greater than 0 (got 0)");
+    }
+    Ok(threads.unwrap_or(top_threads))
 }
 
 /// Resolve `--aligner::preset bwa-mem3-inproc` into a [`ResolvedAligner`].
@@ -2332,28 +2486,7 @@ fn resolve_inproc(
     chunk_size: u64,
     methylation: MethylationMode,
 ) -> Result<ResolvedAligner> {
-    if threads.is_some() {
-        bail!(
-            "--aligner::threads is not valid with --aligner::preset \
-             bwa-mem3-inproc: the in-process aligner has a single \
-             budget with the rest of runall (set --threads instead)"
-        );
-    }
-    if aligner_bin.is_some() {
-        bail!(
-            "--aligner-bin is not valid with --aligner::preset \
-             bwa-mem3-inproc: the in-process backend links bwa-mem3 \
-             directly, so there is no binary to override"
-        );
-    }
-    if sub_batch_templates == Some(0) {
-        bail!("--aligner::sub-batch-templates must be greater than 0 (got 0)");
-    }
-    if let Some(n) = sub_batch_templates
-        && n > MAX_SUB_BATCH_TEMPLATES
-    {
-        bail!("--aligner::sub-batch-templates must be at most {MAX_SUB_BATCH_TEMPLATES} (got {n})");
-    }
+    check_inproc_arguments(threads, aligner_bin, sub_batch_templates)?;
 
     #[cfg(not(feature = "aligner-bwa-mem3"))]
     {
@@ -2383,6 +2516,38 @@ fn resolve_inproc(
             mode: ResolvedAlignerMode::Preset(AlignerPreset::BwaMem3InProc),
         })
     }
+}
+
+/// The argument checks for `--aligner::preset bwa-mem3-inproc` that need no
+/// file and no `aligner-bwa-mem3` feature (see [`resolve_inproc`]).
+fn check_inproc_arguments(
+    threads: Option<usize>,
+    aligner_bin: Option<&Path>,
+    sub_batch_templates: Option<usize>,
+) -> Result<()> {
+    if threads.is_some() {
+        bail!(
+            "--aligner::threads is not valid with --aligner::preset \
+             bwa-mem3-inproc: the in-process aligner has a single \
+             budget with the rest of runall (set --threads instead)"
+        );
+    }
+    if aligner_bin.is_some() {
+        bail!(
+            "--aligner-bin is not valid with --aligner::preset \
+             bwa-mem3-inproc: the in-process backend links bwa-mem3 \
+             directly, so there is no binary to override"
+        );
+    }
+    if sub_batch_templates == Some(0) {
+        bail!("--aligner::sub-batch-templates must be greater than 0 (got 0)");
+    }
+    if let Some(n) = sub_batch_templates
+        && n > MAX_SUB_BATCH_TEMPLATES
+    {
+        bail!("--aligner::sub-batch-templates must be at most {MAX_SUB_BATCH_TEMPLATES} (got {n})");
+    }
+    Ok(())
 }
 
 /// Append a suffix to a path without replacing the existing extension.
@@ -2440,6 +2605,25 @@ fn check_shell_safe_path(path: &Path, flag_label: &str) -> Result<()> {
     Ok(())
 }
 
+/// Single-quote `word` for `/bin/bash -c`, so a path or value is passed as one
+/// argument whatever characters it holds.
+fn shell_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+/// `word` as one shell word: as is when every character is in
+/// `[A-Za-z0-9_@%+=:,./-]` (none of which the shell interprets there), else
+/// [`shell_quote`]d.
+#[must_use]
+pub(crate) fn shell_word(word: &str) -> String {
+    let bare = !word.is_empty()
+        && word.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/' | '-')
+        });
+    if bare { word.to_string() } else { shell_quote(word) }
+}
+
 /// Reject a path containing a control character (tab, newline, ...): the
 /// in-process backend writes the reference path into the `@PG CL:` header
 /// line, where a tab would start a new field and a newline a new record.
@@ -2472,6 +2656,15 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::plain("abc", "'abc'")]
+    #[case::space("my dir", "'my dir'")]
+    #[case::quote("it's", r"'it'\''s'")]
+    #[case::meta("$(rm -rf x);", "'$(rm -rf x);'")]
+    fn shell_quote_makes_one_word(#[case] word: &str, #[case] expected: &str) {
+        assert_eq!(shell_quote(word), expected);
+    }
 
     /// A user-set purge delay (either name, any case) wins: the delay is not
     /// set.
@@ -5026,5 +5219,213 @@ mod tests {
             "got: {:?}",
             resolved.backend
         );
+    }
+
+    /// A reference with every bwa and bwa-mem3 index file (plain and `--meth`)
+    /// beside it, and an executable stand-in aligner binary.
+    fn explain_files(dir: &Path, reference_name: &str) -> (PathBuf, PathBuf) {
+        let reference = dir.join(reference_name);
+        std::fs::write(&reference, b">chr1\nACGT\n").unwrap();
+        let seed = append_extension(&reference, BWA_MEM3_METH_INDEX_SUFFIX);
+        for ext in AlignerPreset::Bwa
+            .index_extensions()
+            .iter()
+            .chain(AlignerPreset::BwaMem3.index_extensions())
+        {
+            std::fs::write(append_extension(&reference, ext), b"x").unwrap();
+            std::fs::write(append_extension(&seed, ext), b"x").unwrap();
+        }
+        let bin = dir.join("aligner");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (reference, bin)
+    }
+
+    /// `args`, flag/value pairs whose flags lack the `aligner::` prefix, parsed
+    /// as runall parses `--aligner::*`, with `methylation`.
+    fn aligner_from(args: &[&str], methylation: MethylationMode) -> AlignerOptions {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            opts: MultiAlignerOptions,
+        }
+        assert!(args.len().is_multiple_of(2), "flag/value pairs");
+        let words =
+            std::iter::once("x".to_string()).chain(args.iter().enumerate().map(|(i, a)| {
+                if i.is_multiple_of(2) {
+                    format!("--aligner::{}", &a[2..])
+                } else {
+                    (*a).to_string()
+                }
+            }));
+        let cli = <Cli as clap::Parser>::try_parse_from(words).expect("valid --aligner::* args");
+        let mut opts = cli.opts.validate().expect("valid --aligner::* args");
+        opts.methylation_mode = methylation;
+        opts
+    }
+
+    /// The subprocess command `resolve` builds.
+    fn resolved_command(resolved: ResolvedAligner) -> String {
+        match resolved.backend {
+            ResolvedBackend::Subprocess { command, .. } => command,
+            ResolvedBackend::InProcessBwaMem3 { .. } => panic!("expected a subprocess backend"),
+        }
+    }
+
+    #[rstest]
+    #[case::bwa(&["--preset", "bwa"], true, MethylationMode::Disabled)]
+    #[case::bwa_mem3(&["--preset", "bwa-mem3"], true, MethylationMode::Disabled)]
+    #[case::bwa_mem3_threads(&["--preset", "bwa-mem3", "--threads", "3"], true, MethylationMode::Disabled)]
+    #[case::bwa_mem3_chunk(&["--preset", "bwa-mem3", "--chunk-size", "1000"], true, MethylationMode::Disabled)]
+    #[case::bwa_mem3_em_seq(&["--preset", "bwa-mem3"], true, MethylationMode::EmSeq)]
+    #[case::bwa_mem3_taps(&["--preset", "bwa-mem3"], true, MethylationMode::Taps)]
+    #[case::bwa_taps(&["--preset", "bwa"], true, MethylationMode::Taps)]
+    #[case::command_mode(&["--command", "bwa mem -p -t {threads} {ref} /dev/stdin | cat # x"], false, MethylationMode::Disabled)]
+    fn explain_command_matches_resolve(
+        #[case] args: &[&str],
+        #[case] with_bin: bool,
+        #[case] methylation: MethylationMode,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (reference, bin) = explain_files(dir.path(), "ref.fa");
+        let bin = with_bin.then_some(bin.as_path());
+        let opts = aligner_from(args, methylation);
+        let explained = opts.explain_command(&reference, 4, bin).unwrap();
+        let resolved = resolved_command(opts.resolve(&reference, 4, bin).unwrap());
+        let expected = if args[0] == "--command" {
+            format!("/bin/bash -c {}", shell_quote(&resolved))
+        } else {
+            resolved
+        };
+        assert_eq!(
+            explained,
+            ExplainedAligner {
+                shell: expected,
+                input_format: UnalignedReadFormat::Fastq,
+                setup: Vec::new(),
+                notes: Vec::new()
+            }
+        );
+    }
+
+    /// Explain reads no reference, index, binary or STAR genome directory:
+    /// each is missing here. (STAR's scratch directory, which `resolve` creates
+    /// under `FGUMI_TMP_DIRS` or the system temporary directory rather than
+    /// here, is covered by the integration test `explain_creates_no_star_scratch`.)
+    #[rstest]
+    #[case::bwa(&["--preset", "bwa"], true)]
+    #[case::bwa_mem3(&["--preset", "bwa-mem3"], true)]
+    #[case::bwa_mem3_on_path(&["--preset", "bwa-mem3"], false)]
+    #[case::command_mode(&["--command", "bwa mem {ref} /dev/stdin"], false)]
+    #[case::star_index_missing(&["--preset", "star", "--index", "no-such-dir"], false)]
+    fn explain_command_needs_no_files(#[case] args: &[&str], #[case] with_bin: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_bin = dir.path().join("no-such-aligner");
+        let bin = with_bin.then_some(missing_bin.as_path());
+        let opts = aligner_from(args, MethylationMode::Disabled);
+        opts.explain_command(&dir.path().join("no-such-ref.fa"), 4, bin).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "a file was created");
+    }
+
+    #[cfg(feature = "aligner-bwa-mem3")]
+    #[test]
+    fn explain_command_inproc() {
+        let reference = Path::new("ref.fa");
+        let inproc = aligner_from(&["--preset", "bwa-mem3-inproc"], MethylationMode::Disabled)
+            .explain_command(reference, 4, None)
+            .unwrap();
+        let preset = aligner_from(&["--preset", "bwa-mem3"], MethylationMode::Disabled)
+            .explain_command(reference, 4, None)
+            .unwrap();
+        assert_eq!(inproc.shell, preset.shell);
+        assert_eq!(inproc.notes, vec![INPROC_EXPLAIN_NOTE.to_string()]);
+    }
+
+    /// The in-process preset needs no shell-safe `--ref`, so its printed
+    /// command quotes one that is not; a control character, which the `@PG`
+    /// header cannot hold, fails as `resolve` fails.
+    #[cfg(feature = "aligner-bwa-mem3")]
+    #[test]
+    fn explain_command_inproc_quotes_the_reference() {
+        let opts = aligner_from(&["--preset", "bwa-mem3-inproc"], MethylationMode::Disabled);
+        let dir = tempfile::tempdir().unwrap();
+        let spaced = dir.path().join("my ref.fa");
+        let explained = opts.explain_command(&spaced, 4, None).unwrap();
+        let quoted = format!(" '{}' /dev/stdin", spaced.display());
+        assert!(explained.shell.ends_with(&quoted), "{}", explained.shell);
+
+        let (tabbed, _) = explain_files(dir.path(), "tab\tref.fa");
+        let explained = opts.explain_command(&tabbed, 4, None).unwrap_err();
+        let resolved = opts.resolve(&tabbed, 4, None).unwrap_err();
+        assert_eq!(format!("{explained:#}"), format!("{resolved:#}"));
+    }
+
+    #[test]
+    fn explain_command_star() {
+        let explained = aligner_from(
+            &["--preset", "star", "--index", "star idx", "--extra-args", "--outSAMmapqUnique 60"],
+            MethylationMode::Disabled,
+        )
+        .explain_command(Path::new("ref.fa"), 4, None)
+        .unwrap();
+        assert_eq!(
+            explained,
+            ExplainedAligner {
+                shell: "'STAR' --runMode alignReads --runThreadN 4 --genomeDir 'star idx' \
+                        --readFilesType SAM PE --readFilesIn /dev/stdin --readNameSeparator none \
+                        --outStd SAM --outSAMtype SAM --outSAMorder PairedKeepInputOrder \
+                        --outSAMunmapped Within --outTmpDir 'fgumi-star.work/tmp' \
+                        --outFileNamePrefix 'fgumi-star.work/' '--outSAMmapqUnique' '60'"
+                    .to_string(),
+                input_format: UnalignedReadFormat::Sam,
+                setup: vec!["mkdir -p fgumi-star.work".to_string()],
+                notes: vec![STAR_EXPLAIN_NOTE.to_string()],
+            }
+        );
+    }
+
+    /// Every argument error is the one `resolve` reports, computed here from
+    /// the same arguments with every file present.
+    #[rstest]
+    #[case::no_mode(&[], false, "ref.fa", MethylationMode::Disabled)]
+    #[case::both_modes(&["--preset", "bwa-mem3", "--command", "x {ref}"], false, "ref.fa", MethylationMode::Disabled)]
+    #[case::zero_chunk(&["--preset", "bwa-mem3", "--chunk-size", "0"], true, "ref.fa", MethylationMode::Disabled)]
+    #[case::chunk_past_i32_with_preset(&["--preset", "bwa", "--chunk-size", "2147483648"], true, "ref.fa", MethylationMode::Disabled)]
+    #[case::command_with_aligner_bin(&["--command", "x {ref}"], true, "ref.fa", MethylationMode::Disabled)]
+    #[case::command_with_threads(&["--command", "x {ref}", "--threads", "2"], false, "ref.fa", MethylationMode::Disabled)]
+    #[case::command_without_ref_placeholder(&["--command", "bwa mem x"], false, "ref.fa", MethylationMode::Disabled)]
+    #[case::zero_threads(&["--preset", "bwa-mem3", "--threads", "0"], true, "ref.fa", MethylationMode::Disabled)]
+    #[case::sub_batch_without_inproc(&["--preset", "bwa-mem3", "--sub-batch-templates", "8"], true, "ref.fa", MethylationMode::Disabled)]
+    #[case::dedup_reads_without_inproc(&["--preset", "bwa", "--dedup-reads", "off"], true, "ref.fa", MethylationMode::Disabled)]
+    #[case::sam_format_with_bwa(&["--preset", "bwa", "--input-format", "sam"], true, "ref.fa", MethylationMode::Disabled)]
+    #[case::star_without_index(&["--preset", "star"], true, "ref.fa", MethylationMode::Disabled)]
+    #[case::star_zero_threads(&["--preset", "star", "--threads", "0"], true, "ref.fa", MethylationMode::Disabled)]
+    #[case::star_em_seq(&["--preset", "star", "--index", "idx"], true, "ref.fa", MethylationMode::EmSeq)]
+    #[case::bwa_em_seq(&["--preset", "bwa"], true, "ref.fa", MethylationMode::EmSeq)]
+    #[case::inproc_threads(&["--preset", "bwa-mem3-inproc", "--threads", "2"], false, "ref.fa", MethylationMode::Disabled)]
+    #[case::inproc_aligner_bin(&["--preset", "bwa-mem3-inproc"], true, "ref.fa", MethylationMode::Disabled)]
+    #[case::shell_unsafe_reference(&["--preset", "bwa-mem3"], true, "my ref.fa", MethylationMode::Disabled)]
+    fn explain_command_argument_errors(
+        #[case] args: &[&str],
+        #[case] with_bin: bool,
+        #[case] reference_name: &str,
+        #[case] methylation: MethylationMode,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (reference, bin) = explain_files(dir.path(), reference_name);
+        let bin = with_bin.then_some(bin.as_path());
+        let opts = aligner_from(args, methylation);
+        assert_same_error(&opts, &reference, bin);
+    }
+
+    /// `explain_command` and `resolve` fail alike on `opts`, cause for cause.
+    fn assert_same_error(opts: &AlignerOptions, reference: &Path, bin: Option<&Path>) {
+        let explained = opts.explain_command(reference, 4, bin).unwrap_err();
+        let resolved = opts.clone().resolve(reference, 4, bin).unwrap_err();
+        assert_eq!(format!("{explained:#}"), format!("{resolved:#}"));
     }
 }

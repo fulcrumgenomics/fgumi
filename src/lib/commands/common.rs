@@ -787,7 +787,7 @@ fn resolve_output_identity_owned(path: &Path) -> (PathBuf, Option<OsString>) {
 ///
 /// Off Unix there is no null device to compare against, so nothing is exempt.
 #[cfg(unix)]
-fn is_null_device(path: &Path) -> bool {
+pub(crate) fn is_null_device(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
 
     let (Ok(candidate), Ok(null)) = (std::fs::metadata(path), std::fs::metadata(NULL_DEVICE_PATH))
@@ -798,7 +798,7 @@ fn is_null_device(path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_null_device(_path: &Path) -> bool {
+pub(crate) fn is_null_device(_path: &Path) -> bool {
     false
 }
 
@@ -915,15 +915,26 @@ pub(crate) fn reject_writes_aliasing_inputs(
                 std::fs::metadata(input).is_ok() && paths_refer_to_same_file(input, path)
             };
             if aliases {
-                anyhow::bail!(
-                    "{flag} '{}' is the same file as {input_flag} '{}'; choose a different path",
-                    path.display(),
-                    input.display()
-                );
+                return Err(output_aliases_input(path, flag, input, input_flag));
             }
         }
     }
     Ok(())
+}
+
+/// The error for an output `path` (named by `flag`) that is the same file as
+/// `input` (named by `input_flag`).
+pub(crate) fn output_aliases_input(
+    path: &Path,
+    flag: &str,
+    input: &Path,
+    input_flag: &str,
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{flag} '{}' is the same file as {input_flag} '{}'; choose a different path",
+        path.display(),
+        input.display()
+    )
 }
 
 /// Whether this process's stdin is the existing file at `path`, by fstat of a

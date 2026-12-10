@@ -102,6 +102,11 @@ use crate::pipeline::steps::align::{
 use crate::pipeline::steps::types::BamTemplateBatch;
 use crate::template::Template;
 
+/// Whether the aligner is fed read names without a `/1` `/2` mate suffix
+/// (FASTQ input): it is, so `runall --explain` prints `fgumi fastq
+/// --no-read-suffix` from this.
+pub(crate) const FEED_NO_READ_SUFFIX: bool = true;
+
 /// Number of aligner stderr lines retained for failure diagnostics.
 const ALIGNER_STDERR_RING_SIZE: usize = 50;
 
@@ -714,7 +719,7 @@ fn writer_loop(
                         &mut encoded,
                         record,
                         flags,
-                        /* no_suffix */ true,
+                        FEED_NO_READ_SUFFIX,
                         &mut fastq_buffers,
                         /* umi_header */ None,
                     ),

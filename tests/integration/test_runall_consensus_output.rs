@@ -54,7 +54,7 @@ fn mixed_depth_sorted_bam(dir: &Path) -> PathBuf {
 
 /// A template-coordinate-sorted BAM of CODEC-shaped pairs: two molecules (one
 /// UMI each) of three overlapping pairs, at two positions.
-fn codec_sorted_bam(dir: &Path) -> PathBuf {
+pub(crate) fn codec_sorted_bam(dir: &Path) -> PathBuf {
     let header = create_minimal_header("chr1", 10_000);
     let mut records = Vec::new();
     for (molecule, start, umi) in [("m1", 500, "ACGT"), ("m2", 1_500, "TTGG")] {
