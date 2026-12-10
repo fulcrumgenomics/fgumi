@@ -8,7 +8,10 @@
 //!   4. Walks `spec.stages`, calling `add_stage(stage, position)` for each,
 //!      where `position` is `Terminal` for the last stage and `Intermediate` for all
 //!      earlier ones.
-//!   5. Calls `add_sink`.
+//!   5. Calls `add_sink`, which wires the output writer (`BgzfCompress →
+//!      WriteBgzfFile`, or the CRAM writer). A chain that ends in a sort has
+//!      its writer already: the terminal sort wires its own (its sort sink),
+//!      so `add_sink` adds nothing.
 //!   6. Calls `build()` to produce the [`BuiltPipeline`]; its last step creates
 //!      the rejects files the stages queued.
 //!
@@ -18,12 +21,12 @@
 //! before the error is returned, so a failed build leaves nothing behind.
 //!
 //! Every chain — including the sole-`[Stage::Sort]` standalone sort — runs
-//! through this uniform `add_source` → stages → `add_sink` topology on the
+//! through this uniform `add_source` → stages → output writer topology on the
 //! work-stealing pool. There is no longer a Sort-terminal special case: the
 //! former self-contained file→file `SortBamFile` step was removed, and
 //! standalone sort now streams (`ParseBamRecords` → arena sort ingest →
 //! `SpillGather` → `SpillBlockCompress` → `SpillWrite` → `SortSpillDecompress` →
-//! `SortMerge` → sink) like every other command.
+//! `SortMerge` → its output writer) like every other command.
 
 use anyhow::{Result, bail};
 
@@ -104,8 +107,10 @@ where
     validate_source(chain.source_is_cram())?;
     // A request accepted while the chain is being built has no pipeline to
     // cancel yet, so the build polls for it between steps: above all before
-    // `add_sink` creates (truncating) the output and `build` opens the rejects
-    // files, so an interrupted build never clobbers an existing output.
+    // the output writer creates (truncating) the output — in `add_sink`, or in
+    // a terminal sort's sort sink, which polls again itself — and `build`
+    // opens the rejects files, so an interrupted build never clobbers an
+    // existing output.
     crate::termination::check()?;
 
     // NOTE: `--threads 1` whole-chain fusion is NOT wired here. It is applied
@@ -115,8 +120,9 @@ where
     // same staged chain regardless of thread count; the runtime fuses it.
     //
     // Every chain — including the sole-`[Stage::Sort]` chain — runs through the
-    // normal `add_source` → stages → `add_sink` topology on the work-stealing
-    // pool. The former Sort-terminal special case (which skipped source/sink so
+    // normal `add_source` → stages → output writer topology on the
+    // work-stealing pool (the writer from `add_sink`, or from a terminal
+    // sort's sort sink, after which `add_sink` adds nothing). The former Sort-terminal special case (which skipped source/sink so
     // a self-contained `SortBamFile` could read/write files itself) was removed:
     // standalone sort now streams like every other command.
     chain.add_source()?;

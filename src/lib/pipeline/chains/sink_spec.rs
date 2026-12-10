@@ -172,20 +172,6 @@ impl SinkSpec {
         }
     }
 
-    /// The BGZF compression settings a terminal sort's merge may compress its
-    /// output with for this sink: `None` for CRAM (the CRAM sink takes raw
-    /// blocks), else BAM at `level`, indexing when the sink writes a `.bai`.
-    #[must_use]
-    pub fn merge_output_compression(
-        &self,
-        level: u32,
-    ) -> Option<fgumi_pipeline_io::sort::OutputCompression> {
-        (!self.is_cram()).then(|| fgumi_pipeline_io::sort::OutputCompression {
-            level,
-            index_bam: self.has_index(),
-        })
-    }
-
     /// A representative output path for the sink, used for logging (and
     /// available to a caller's input-clobber guard). For [`SinkSpec::FastqPaired`]
     /// this is `out1`; the chains layer itself does not currently guard against
