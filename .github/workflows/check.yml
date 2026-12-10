@@ -149,7 +149,7 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets \
             --features compare,simulate,profile-adjacency,aligner-bwa-mem3 --locked \
-            -- -D warnings -W clippy::pedantic
+            -- -D warnings -W clippy::pedantic -W clippy::undocumented_unsafe_blocks
       - name: Rustdoc (aligner-bwa-mem3, -D warnings)
         # `cargo ci-doc` (the `docs` job) does not enable `aligner-bwa-mem3`, so
         # the feature-gated in-process backend's docs are rendered only here.
@@ -203,7 +203,7 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets \
             --features compare,simulate,profile-adjacency,cram --locked \
-            -- -D warnings -W clippy::pedantic
+            -- -D warnings -W clippy::pedantic -W clippy::undocumented_unsafe_blocks
       - name: Rustdoc (cram, -D warnings)
         env:
           RUSTDOCFLAGS: "-D warnings"

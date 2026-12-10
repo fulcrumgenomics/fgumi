@@ -280,28 +280,18 @@ covered by a `// SAFETY:` comment that documents the invariant. These are approv
 because the hot path runs once per record (BAM workloads are millions to billions
 of records) and a safe rewrite measurably regresses sort throughput.
 
-- **`crates/fgumi-sort/src/inline.rs`** — three `#[allow(unsafe_code)]` regions:
-  the `radix_sort_record_refs_with_max` (coordinate; `radix_sort_record_refs`
-  delegates to it after scanning for the max) and `radix_sort_template_refs` /
-  `radix_sort_template_field` (template) LSD radix sorts use `Vec::set_len` to
-  skip per-element initialization on the auxiliary scratch buffer, plus
-  raw-pointer slice swaps to avoid double-borrow restrictions across the
-  source/destination ping-pong. The template path is now generic over the
-  `TemplateLaneKey` trait (`TemplateKey24`/`32`/`40`), so the buffers are
-  `Vec<TemplateRecordRef<K>>`; the field scatter was extracted into
-  `radix_sort_template_field` to keep the per-field getter type fixed across the
-  generic recursion. The unsafe invariant is unchanged by going generic. SAFETY
-  relies on (a) the buffer being written exactly once per pass before being read,
-  and (b) the pointers always referring to disjoint, properly-aligned
-  `Vec<RecordRef>` / `Vec<TemplateRecordRef<K>>` storage (`TemplateRecordRef<K>`
-  is `Copy`/`Pod` for any `K: TemplateLaneKey`).
+- **`crates/fgumi-sort/src/inline.rs`** — two `#[allow(unsafe_code)]` sites:
+  `radix_sort_sized` (coordinate; reached from `radix_sort_record_refs_with_max`)
+  and `radix_sort_template_refs` (template, generic over `TemplateLaneKey`) call
+  `Vec::set_len` to skip per-element initialization of the auxiliary scratch
+  buffer. SAFETY relies on the first scatter pass writing every slot of that
+  buffer exactly once before anything reads it. The source/destination
+  ping-pong between passes swaps two `&mut` slices and needs no `unsafe`.
 - **`crates/fgumi-sort/src/keys.rs`** — `RawQuerynameKey::cmp` calls
   `natural_compare_nul` (defined in `fgumi-raw-bam`) over raw `*const u8`
   pointers. SAFETY: the names that back these pointers are always
   null-terminated by construction (see `extract_queryname_key` and
   `RawQuerynameKey::new`).
-- **`crates/fgumi-sort/src/radix.rs`** — internal radix-sort helpers; see file
-  comments for the `SAFETY:` invariants.
 - **`crates/fgumi-sort/src/ref_sort.rs`** — one `#[allow(unsafe_code)]` site in
   `sort_coordinate_refs`: a pointer cast reinterpreting `&mut [RecordRef]` as
   `&mut [CoordSortRef]` to feed the parallel `voracious_mt_sort` radix on the
@@ -540,10 +530,9 @@ storing a reference whose real lifetime the struct cannot name.
 
 The counts above are **production** sites. Tests carry their own
 `#[allow(unsafe_code)]` where they exercise an already-approved `unsafe` API
-directly. In `fgumi-sort` those are `segmented_buf.rs` (8), `ref_sort.rs` (3),
-and `chunk_sorter.rs` (1), all of them driving `SegmentedBuf::grow_uninit` /
-`slice_mut` to check a reserve-then-write round-trip, or that a sorted chunk
-matches its oracle. In `fgumi-raw-bam` they are the `compare_nul` helper and the
+directly. In `fgumi-sort` those are the 8 in `segmented_buf.rs`, all of them
+driving `SegmentedBuf::grow_uninit` / `slice_mut` to check a reserve-then-write
+round-trip. In `fgumi-raw-bam` they are the `compare_nul` helper and the
 `proptest` agreement test in `src/sort.rs`, both already named above. In
 `fgumi-pipeline-io` they are the three test functions in `sort/arena_ingest.rs`
 that build an arena by hand with `grow_uninit` / `slice_mut`. They add no new

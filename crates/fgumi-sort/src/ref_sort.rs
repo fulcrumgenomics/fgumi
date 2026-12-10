@@ -286,7 +286,6 @@ mod tests {
         b
     }
 
-    #[allow(unsafe_code)]
     #[test]
     fn ref_sort_matches_copy_based_sorter_byte_for_byte() {
         // Records deliberately out of coordinate order.
@@ -318,11 +317,8 @@ mod tests {
         for r in &recs {
             // store verbatim record: 4-byte block_size (= body len) then body.
             let block_size = u32::try_from(r.len()).unwrap();
-            // SAFETY: each slot fully written before any read.
-            let prefix_off = unsafe { arena.grow_uninit(4) };
-            unsafe { arena.slice_mut(prefix_off, 4) }.copy_from_slice(&block_size.to_le_bytes());
-            let body_off = unsafe { arena.grow_uninit(r.len()) };
-            unsafe { arena.slice_mut(body_off, r.len()) }.copy_from_slice(r);
+            arena.extend_from_slice(&block_size.to_le_bytes());
+            let body_off = arena.extend_from_slice(r);
             bodies.push((body_off as u64, block_size)); // ref points at the BODY, len = block_size
         }
         let arena_arc = Arc::new(PooledSegmentedBuf::unpooled(arena));
@@ -373,7 +369,6 @@ mod tests {
         // For any multiset of (refId, pos) records — including ties and unmapped —
         // the ref-sort produces the same sorted body sequence as the copy sorter.
         #[test]
-        #[allow(unsafe_code)]
         fn prop_ref_sort_matches_copy_sorter(
             // `-1` tids exercise the unmapped → `nref` sentinel (`u64::MAX`)
             // ordering path, which `0..5` alone never reaches despite the header.
@@ -400,14 +395,8 @@ mod tests {
             let mut bodies = Vec::new();
             for r in &recs {
                 let bs = u32::try_from(r.len()).unwrap();
-                // SAFETY: each slot is fully written (via `slice_mut`) before any
-                // read — the 4-byte prefix and the body are copied in immediately
-                // after each `grow_uninit`, satisfying the write-before-read contract.
-                let po = unsafe { arena.grow_uninit(4) };
-                unsafe { arena.slice_mut(po, 4) }.copy_from_slice(&bs.to_le_bytes());
-                // SAFETY: as above — the body slot is fully written before any read.
-                let bo = unsafe { arena.grow_uninit(r.len()) };
-                unsafe { arena.slice_mut(bo, r.len()) }.copy_from_slice(r);
+                arena.extend_from_slice(&bs.to_le_bytes());
+                let bo = arena.extend_from_slice(r);
                 bodies.push((bo as u64, bs));
             }
             let arena_arc = Arc::new(PooledSegmentedBuf::unpooled(arena));

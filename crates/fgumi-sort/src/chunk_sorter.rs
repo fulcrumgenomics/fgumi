@@ -1063,7 +1063,6 @@ mod tests {
     /// `TemplateKey40`) widths. This pins the arena front (Inc 3) to the legacy
     /// path before it is wired into the pipeline.
     #[test]
-    #[allow(unsafe_code)]
     fn template_arena_accumulator_matches_owned_sorter() {
         use crate::arena_pool::PooledSegmentedBuf;
         use crate::segmented_buf::SegmentedBuf;
@@ -1099,9 +1098,7 @@ mod tests {
             let mut acc =
                 TemplateArenaAccumulator::from_header(&Header::default(), None, key_types);
             for r in &records {
-                // SAFETY: each slot is fully written (copy_from_slice) before any read.
-                let off = unsafe { arena.grow_uninit(r.len()) };
-                unsafe { arena.slice_mut(off, r.len()) }.copy_from_slice(r);
+                let off = arena.extend_from_slice(r);
                 acc.push(r, off as u64, u32::try_from(r.len()).unwrap()).expect("arena push");
             }
             let arena_arc = Arc::new(PooledSegmentedBuf::unpooled(arena));
