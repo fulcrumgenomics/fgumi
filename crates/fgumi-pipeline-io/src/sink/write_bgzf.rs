@@ -1783,3 +1783,6 @@ mod tests {
         assert_eq!(bytes.len(), 0, "Drop with unresolved handle must skip EOF — see Drop doc");
     }
 }
+
+#[cfg(test)]
+mod index_tests;
