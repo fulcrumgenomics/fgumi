@@ -18,6 +18,7 @@ pub mod fastq;
 pub mod merge_fixtures;
 pub mod rscript;
 pub mod umi_routing;
+pub mod zipper;
 
 pub use aligner::*;
 pub use assertions::*;

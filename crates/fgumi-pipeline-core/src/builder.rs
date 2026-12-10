@@ -1169,6 +1169,22 @@ impl Pipeline {
             .collect()
     }
 
+    /// Each `Detached` step's name and the driver label it runs under (its shared
+    /// group's label, or its own name for a per-step driver), in chain order.
+    /// The label is the one `dag_at` renders as `host=driver(<label>)` and the
+    /// driver thread is named from. Test support only.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[must_use]
+    pub fn detached_drivers(&self) -> Vec<(&'static str, &'static str)> {
+        self.steps
+            .iter()
+            .filter(|s| s.kind() == super::step::StepKind::Detached)
+            .map(|s| {
+                (s.name(), super::runtime::detached::driver_label(s.detached_group(), s.name()))
+            })
+            .collect()
+    }
+
     /// Each `Parallel` step's name and clone count at `n_threads`, from the
     /// placement plan the runtime itself builds (the same
     /// `plan_parallel_hosts`
@@ -7840,6 +7856,35 @@ mod tests {
         assert!(h4.ends_with(" placement=ExcludeReader") && !h4.contains("host="), "{h4}");
         let sink = dag_header(&s4, "ParallelSink");
         assert!(!sink.contains("placement=") && !sink.contains("host="), "{sink}");
+    }
+
+    /// `detached_drivers` lists each `Detached` step with the label of the
+    /// driver it runs under: the shared group's label, or the step's own name
+    /// for a per-step driver; a chain with no `Detached` step lists nothing.
+    #[rstest::rstest]
+    #[case::shared("shared", &[("CoordPassThrough", "coordtest"), ("CoordPassThrough", "coordtest")])]
+    #[case::per_step("per_step", &[("PerStepPass", "PerStepPass")])]
+    #[case::none("none", &[])]
+    fn detached_drivers_lists_each_detached_step_with_its_label(
+        #[case] shape: &str,
+        #[case] expected: &[(&str, &str)],
+    ) {
+        let b = PipelineBuilder::new();
+        let sink = ParallelCountingSink::new(&Arc::new(AtomicU32::new(0)));
+        let source = b.chain(ReaderSource::new(1));
+        match shape {
+            "shared" => source
+                .chain(CoordPassThrough { held: None })
+                .chain(CoordPassThrough { held: None })
+                .chain(sink)
+                .into_sink_marker(),
+            "per_step" => {
+                source.chain(PerStepPassThrough { held: None }).chain(sink).into_sink_marker();
+            }
+            _ => source.chain(sink).into_sink_marker(),
+        }
+        let p = b.build().unwrap();
+        assert_eq!(p.detached_drivers(), expected.to_vec());
     }
 
     /// A `PerStep` Detached producer's driver is labelled by the producer's

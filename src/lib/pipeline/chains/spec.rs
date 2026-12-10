@@ -222,7 +222,8 @@ impl ChainSpec {
     /// Whether this is the standalone sort chain (`[Stage::Sort]` only).
     ///
     /// Standalone sort no longer has a special build path — like every other
-    /// chain it runs through `add_source` → sort stage → `add_sink`. This
+    /// chain it runs through `add_source` → sort stage (which wires the output
+    /// writer itself) → `add_sink`. This
     /// predicate is the spec classifier for the sole-`[Sort]` layout: `add_sort`
     /// calls it (as `is_standalone_sort`) to honour `--sort::max-memory=auto`
     /// only when sort owns the whole memory budget, and `validate` uses it.

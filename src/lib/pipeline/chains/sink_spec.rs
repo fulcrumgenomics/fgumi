@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 /// **Note for programmatic callers constructing a `ChainSpec` directly:**
 /// `Bam` is the default — picking it on a sort-terminal chain produces
 /// a coordinate-sorted BAM with **no** companion `.bai`. If you want a
-/// sidecar BAI, use `BamWithIndex`; the chain builder's `add_sink` attaches an
+/// sidecar BAI, use `BamWithIndex`; the chain builder's terminal sort attaches an
 /// inline indexer directly to the output sink, which builds the `.bai`
 /// alongside the BAM as it writes (no post-pipeline re-read) and emits
 /// `<output>.bam.bai`. There is no "auto-index" inference from sort
@@ -170,20 +170,6 @@ impl SinkSpec {
             SinkSpec::FastqPaired { .. } => "SinkSpec::FastqPaired",
             SinkSpec::None => "SinkSpec::None",
         }
-    }
-
-    /// The BGZF compression settings a terminal sort's merge may compress its
-    /// output with for this sink: `None` for CRAM (the CRAM sink takes raw
-    /// blocks), else BAM at `level`, indexing when the sink writes a `.bai`.
-    #[must_use]
-    pub fn merge_output_compression(
-        &self,
-        level: u32,
-    ) -> Option<fgumi_pipeline_io::sort::OutputCompression> {
-        (!self.is_cram()).then(|| fgumi_pipeline_io::sort::OutputCompression {
-            level,
-            index_bam: self.has_index(),
-        })
     }
 
     /// A representative output path for the sink, used for logging (and
