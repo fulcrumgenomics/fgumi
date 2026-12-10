@@ -2092,6 +2092,18 @@ impl<'a> ChainBuilder<'a> {
     /// `FindBamBoundaries`/`ParseBamRecords` is needed — yielding
     /// [`DecodedRecordBatch`].
     ///
+    /// With a `--consensus::output` side output, an intermediate consensus
+    /// stage first gets a `TeeConsensus` byte tee
+    /// ([`build_tee_consensus_step`](crate::pipeline::steps::tee::build_tee_consensus_step))
+    /// on the consensus step's branch 0, before `DecodeRecords`: the main
+    /// branch passes the consensus block on unchanged, the side branch writes a
+    /// copy of its bytes ([`Self::wire_stage_tee`]). That adds one budgeted
+    /// edge to the main path, fixed-limit side queues (two for a BAM side
+    /// output: the tee's branch B and `BgzfCompress`; three for CRAM: branch B,
+    /// `CramPack` and `CramEncode`), and one copy of each in-flight consensus
+    /// block. A terminal consensus stage never gets a tee:
+    /// its output is `--output` (the validator rejects that side output).
+    ///
     /// [`DecompressedBlock`]: crate::pipeline::steps::types::DecompressedBlock
     /// [`DecodedRecordBatch`]: crate::pipeline::steps::types::DecodedRecordBatch
     /// [`DecodeRecords`]: crate::pipeline::steps::parse::decode::DecodeRecords
@@ -2115,7 +2127,28 @@ impl<'a> ChainBuilder<'a> {
             }
             StagePosition::Intermediate => {
                 use crate::pipeline::steps::parse::decode::DecodeRecords;
+                use crate::pipeline::steps::tee::build_tee_consensus_step;
                 let group_key_config = self.bam_group_key_config()?;
+                // `--consensus::output`: tee the consensus blocks to the side
+                // writer before they are decoded for the next stage.
+                let spec: &ChainSpec = self.spec;
+                let side_output =
+                    spec.side_output(crate::pipeline::chains::SideBoundary::Consensus);
+                let tail = match side_output {
+                    Some(side) => {
+                        // The side file takes `self.header` eagerly: the
+                        // consensus caller installed its own header
+                        // (`replace_header`) before finishing its tail, which
+                        // also dropped any aligner handle.
+                        debug_assert!(
+                            self.pending_header_handle.is_none(),
+                            "a consensus stage replaces the header before its tail is finished"
+                        );
+                        let tee = build_tee_consensus_step(self.tuning.per_step_byte_limit);
+                        self.wire_stage_tee(tee, tail, side)
+                    }
+                    None => tail,
+                };
                 // Consensus output is closed under queryname by construction: one
                 // block per batch, molecule names (`<prefix>:<MI>`) never split
                 // across blocks. Mark the decoded batches closed so a downstream
@@ -2214,13 +2247,17 @@ impl<'a> ChainBuilder<'a> {
 
     /// Append a stage tee (`tee_step`, a two-output step) after `tail`: its
     /// branch 1 goes to a side writer for `side`, its branch 0 is returned as
-    /// the new tail for the next stage.
+    /// the new tail for the next stage. Used at the group boundary
+    /// (`--group::output`, `TeeGroups`) and the consensus boundary
+    /// (`--consensus::output`, `TeeConsensus`).
     ///
     /// The side output's header is the one `add_sink` would write if the chain
     /// stopped here: the aligner's runtime header with the transform pending
     /// at this boundary when an aligner runs upstream, else the build-time
     /// header. Both builder fields are cloned, never taken, so the main sink
-    /// still gets them.
+    /// still gets them. A consensus tee always takes the build-time header:
+    /// the consensus caller has replaced it, and dropped any aligner handle,
+    /// by then.
     ///
     /// The side branch (the tee's branch 1 and the side writer) is outside
     /// the queue budget, but the tee's branch 0 is an ordinary budgeted edge:
@@ -2233,6 +2270,8 @@ impl<'a> ChainBuilder<'a> {
         side: &crate::pipeline::chains::SideOutput,
     ) -> (StepIdx, BranchIdx) {
         use fgumi_pipeline_io::sink::write_bgzf::SinkHeader;
+        let description = format!("{} ({})", side.boundary.output_noun(), side.flag);
+        log::info!("Writing {description} to {}", side.path.display());
         let tee = self.pipeline.append_step(tee_step, tail);
         let header = match &self.pending_header_handle {
             Some(handle) => SinkHeader::Deferred {
@@ -2246,7 +2285,7 @@ impl<'a> ChainBuilder<'a> {
             header,
             compression_level: side.compression_level,
             level_flag: side.level_flag,
-            description: format!("{} ({})", side.boundary.output_noun(), side.flag),
+            description,
             stage_tee: true,
         };
         self.wire_side_writer((tee.0, BranchIdx(1)), writer);
@@ -5540,10 +5579,7 @@ impl<'a> ChainBuilder<'a> {
         // side output on a terminal group, whose output is `--output`, and a
         // second side output at this boundary).
         let spec: &ChainSpec = self.spec;
-        let side_output = spec
-            .side_outputs
-            .iter()
-            .find(|side| side.boundary == crate::pipeline::chains::SideBoundary::Group);
+        let side_output = spec.side_output(crate::pipeline::chains::SideBoundary::Group);
         let side_output_path = side_output.map(|side| side.path.clone());
 
         if position == StagePosition::Terminal {
@@ -5566,7 +5602,6 @@ impl<'a> ChainBuilder<'a> {
             let tail = match side_output {
                 Some(side) => {
                     use crate::pipeline::steps::serialize_processed::build_tee_processed_groups_step;
-                    info!("Writing grouped reads to {} (--group::output)", side.path.display());
                     let tee = build_tee_processed_groups_step(
                         self.tuning.per_step_byte_limit,
                         assign_tag_bytes,
@@ -8330,6 +8365,7 @@ pub(crate) mod assigner_pool_probe {
 mod tests {
     use super::*;
     use crate::commands::common::PoolScheduler;
+    use crate::pipeline::chains::SideBoundary;
     use crate::pipeline::core::runtime::WalkDirection;
     use crate::pipeline::steps::align::subprocess::SubprocessBackend;
 
@@ -8497,23 +8533,56 @@ mod tests {
         side: Option<std::path::PathBuf>,
         rejects: Option<std::path::PathBuf>,
     ) -> ChainSpec {
+        use crate::pipeline::chains::SideBoundary;
+        let sides = side.into_iter().map(|path| (SideBoundary::Group, path)).collect();
+        stage_chain_spec(dir, vec![Stage::Group, Stage::Simplex], sides, rejects)
+    }
+
+    /// A chain of `stages` over a header-only template-coordinate BAM in
+    /// `dir`, writing `out.bam`, with one side output per `sides` entry (its
+    /// boundary's `runall` flag) and `rejects` as the consensus stage's rejects
+    /// file. Every stage the chain may hold gets default options (group with
+    /// the paired strategy when a duplex stage follows).
+    fn stage_chain_spec(
+        dir: &std::path::Path,
+        stages: Vec<Stage>,
+        sides: Vec<(crate::pipeline::chains::SideBoundary, std::path::PathBuf)>,
+        rejects: Option<std::path::PathBuf>,
+    ) -> ChainSpec {
+        use crate::commands::codec::CodecOptions;
+        use crate::commands::duplex::DuplexOptions;
         use crate::commands::simplex::SimplexOptions;
         use crate::pipeline::chains::{SideBoundary, SideOutput};
-        let mut spec = empty_spec(vec![Stage::Group, Stage::Simplex]);
-        spec.command_line = "fgumi runall <group tee test>".to_string();
+        let duplex = stages.contains(&Stage::Duplex);
+        let mut spec = empty_spec(stages);
+        spec.command_line = "fgumi runall <stage tee test>".to_string();
         spec.source = SourceSpec::Bam(template_coordinate_input(dir));
         spec.sink = crate::pipeline::chains::SinkSpec::Bam(dir.join("out.bam"));
-        spec.stage_opts.group = Some(crate::commands::group::GroupOptions::default());
+        let mut group = crate::commands::group::GroupOptions::default();
+        if duplex {
+            group.strategy = crate::assigner::Strategy::Paired;
+        }
+        spec.stage_opts.group = Some(group);
         let mut simplex = SimplexOptions::default();
-        simplex.rejects_opts.rejects = rejects;
+        simplex.rejects_opts.rejects.clone_from(&rejects);
         spec.stage_opts.simplex = Some(simplex);
-        spec.side_outputs = side
+        let mut duplex = DuplexOptions::default();
+        duplex.rejects_opts.rejects.clone_from(&rejects);
+        spec.stage_opts.duplex = Some(duplex);
+        let mut codec = CodecOptions::default();
+        codec.rejects_opts.rejects = rejects;
+        spec.stage_opts.codec = Some(codec);
+        spec.stage_opts.filter = Some(crate::commands::filter::FilterOptions::default());
+        spec.side_outputs = sides
             .into_iter()
-            .map(|path| SideOutput {
-                boundary: SideBoundary::Group,
+            .map(|(boundary, path)| SideOutput {
+                boundary,
                 path,
                 compression_level: 1,
-                flag: "--group::output",
+                flag: match boundary {
+                    SideBoundary::Group => "--group::output",
+                    SideBoundary::Consensus => "--consensus::output",
+                },
                 level_flag: "--compression-level",
             })
             .collect();
@@ -8535,6 +8604,22 @@ mod tests {
         assert_eq!(step_names(&built), GROUP_SIMPLEX_STEPS);
     }
 
+    /// With no side output the `group → simplex → filter` chain is exactly
+    /// what it was before the consensus tee existed: no `TeeConsensus`, and
+    /// the same steps.
+    #[test]
+    fn consensus_tee_is_absent_without_a_side_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = stage_chain_spec(
+            tmp.path(),
+            vec![Stage::Group, Stage::Simplex, Stage::Filter],
+            Vec::new(),
+            None,
+        );
+        let built = crate::pipeline::chains::build_for(spec).expect("chain builds");
+        assert_eq!(step_names(&built), GROUP_SIMPLEX_FILTER_STEPS);
+    }
+
     /// Wiring the tee clones the pending aligner header handle and transform;
     /// both stay on the builder for the main sink (`add_sink`).
     #[test]
@@ -8552,31 +8637,57 @@ mod tests {
     }
 
     /// The side output is created only once the whole chain has built: not by
-    /// `add_group`, and not at all if its creation fails, in which case the
-    /// build fails naming it and leaves neither `--output` nor the rejects
-    /// file behind.
+    /// the stage that tees it (`add_group`, or the consensus caller), and not
+    /// at all if its creation fails, in which case the build fails naming it
+    /// and leaves neither `--output` nor the rejects file behind.
     #[rstest::rstest]
-    #[case::created(false)]
-    #[case::missing_directory(true)]
-    fn side_output_is_created_only_at_the_end_of_build(#[case] missing_directory: bool) {
+    #[case::created(SideBoundary::Group, false, "grouped BAM (--group::output)")]
+    #[case::missing_directory(SideBoundary::Group, true, "grouped BAM (--group::output)")]
+    #[case::consensus_created(
+        SideBoundary::Consensus,
+        false,
+        "unfiltered consensus BAM (--consensus::output)"
+    )]
+    #[case::consensus_missing_directory(
+        SideBoundary::Consensus,
+        true,
+        "unfiltered consensus BAM (--consensus::output)"
+    )]
+    fn side_output_is_created_only_at_the_end_of_build(
+        #[case] boundary: SideBoundary,
+        #[case] missing_directory: bool,
+        #[case] description: &str,
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let side = if missing_directory {
-            tmp.path().join("missing").join("grouped.bam")
+            tmp.path().join("missing").join("side.bam")
         } else {
-            tmp.path().join("grouped.bam")
+            tmp.path().join("side.bam")
         };
         let rejects = tmp.path().join("rejects.bam");
-        let spec = group_simplex_spec(tmp.path(), Some(side.clone()), Some(rejects.clone()));
+        let stages = match boundary {
+            SideBoundary::Group => vec![Stage::Group, Stage::Simplex],
+            SideBoundary::Consensus => vec![Stage::Group, Stage::Simplex, Stage::Filter],
+        };
+        let spec = stage_chain_spec(
+            tmp.path(),
+            stages.clone(),
+            vec![(boundary, side.clone())],
+            Some(rejects.clone()),
+        );
         let mut chain = ChainBuilder::new(&spec).unwrap();
         chain.add_source().unwrap();
-        chain.add_stage(Stage::Group, StagePosition::Intermediate).unwrap();
-        assert!(!side.exists(), "add_group must not create the side output");
-        chain.add_stage(Stage::Simplex, StagePosition::Terminal).unwrap();
+        let (last, intermediate) = stages.split_last().unwrap();
+        for stage in intermediate {
+            chain.add_stage(*stage, StagePosition::Intermediate).unwrap();
+            assert!(!side.exists(), "{stage:?} must not create the side output");
+        }
+        chain.add_stage(*last, StagePosition::Terminal).unwrap();
         chain.add_sink().unwrap();
         let result = chain.build();
         if missing_directory {
             let message = format!("{:#}", result.err().expect("the side output cannot be created"));
-            let expected = format!("creating grouped BAM (--group::output) {}", side.display());
+            let expected = format!("creating {description} {}", side.display());
             assert!(message.starts_with(&expected), "{message}");
             assert!(!tmp.path().join("out.bam").exists(), "--output is removed");
             assert!(!rejects.exists(), "the rejects file is removed or never created");
@@ -8587,50 +8698,180 @@ mod tests {
     }
 
     /// The side branch's queues are outside the queue budget and its writer is
-    /// not sticky; the tee's main branch is budgeted, so the chain has exactly
-    /// one more budgeted queue than without the side output; and every other
-    /// step declares the same queues and stickiness as in the chain without it.
-    #[test]
-    fn group_tee_side_steps_are_fixed_and_non_sticky() {
+    /// not sticky; each tee's main branch is budgeted, so the chain has exactly
+    /// one more budgeted queue per tee than without the side outputs; and
+    /// every other step declares the same queues and stickiness as in the
+    /// chain without them.
+    #[rstest::rstest]
+    #[case::group(&[SideBoundary::Group], &["TeeGroups"])]
+    #[case::consensus(&[SideBoundary::Consensus], &["TeeConsensus"])]
+    #[case::both(&[SideBoundary::Group, SideBoundary::Consensus], &["TeeGroups", "TeeConsensus"])]
+    fn stage_tee_side_steps_are_fixed_and_non_sticky(
+        #[case] boundaries: &[SideBoundary],
+        #[case] tees: &[&str],
+    ) {
         use crate::pipeline::core::queues::QueueSpec;
         let tmp = tempfile::tempdir().unwrap();
-        let without =
-            crate::pipeline::chains::build_for(group_simplex_spec(tmp.path(), None, None))
-                .expect("chain builds")
-                .pipeline
-                .step_profiles();
-        let side = tmp.path().join("grouped.bam");
+        let stages = vec![Stage::Group, Stage::Simplex, Stage::Filter];
+        let without = crate::pipeline::chains::build_for(stage_chain_spec(
+            tmp.path(),
+            stages.clone(),
+            Vec::new(),
+            None,
+        ))
+        .expect("chain builds")
+        .pipeline
+        .step_profiles();
+        let sides = boundaries
+            .iter()
+            .enumerate()
+            .map(|(i, boundary)| (*boundary, tmp.path().join(format!("side{i}.bam"))))
+            .collect();
         let mut with =
-            crate::pipeline::chains::build_for(group_simplex_spec(tmp.path(), Some(side), None))
+            crate::pipeline::chains::build_for(stage_chain_spec(tmp.path(), stages, sides, None))
                 .expect("chain builds")
                 .pipeline
                 .step_profiles();
         let budgeted = |profiles: &[crate::pipeline::core::step::StepProfile]| {
             profiles.iter().flat_map(|p| &p.output_queues).filter(|q| q.is_budgeted()).count()
         };
-        assert_eq!(budgeted(&with), budgeted(&without) + 1, "the tee adds one budgeted edge");
-        let tee = with.iter().position(|p| p.name == "TeeGroups").expect("the tee is wired");
-        let side_steps: Vec<_> = with.drain(tee..tee + 3).collect();
-        assert!(
-            matches!(
-                side_steps[0].output_queues.as_slice(),
-                [QueueSpec::ByteBounded { .. }, QueueSpec::FixedByteBounded { .. }]
-            ),
-            "{:?}",
-            side_steps[0]
+        assert_eq!(
+            budgeted(&with),
+            budgeted(&without) + tees.len(),
+            "each tee adds one budgeted edge"
         );
-        assert_eq!(side_steps[1].name, "BgzfCompress");
-        assert!(
-            matches!(side_steps[1].output_queues.as_slice(), [QueueSpec::FixedByteBounded { .. }]),
-            "{:?}",
-            side_steps[1]
-        );
-        assert_eq!(side_steps[2].name, "WriteBgzfFile");
-        assert!(!side_steps[2].sticky, "the side writer must not take the sticky slot");
+        for name in tees {
+            let tee = with.iter().position(|p| p.name == *name).expect("the tee is wired");
+            let side_steps: Vec<_> = with.drain(tee..tee + 3).collect();
+            assert!(
+                matches!(
+                    side_steps[0].output_queues.as_slice(),
+                    [QueueSpec::ByteBounded { .. }, QueueSpec::FixedByteBounded { .. }]
+                ),
+                "{:?}",
+                side_steps[0]
+            );
+            assert_eq!(side_steps[1].name, "BgzfCompress");
+            assert!(
+                matches!(
+                    side_steps[1].output_queues.as_slice(),
+                    [QueueSpec::FixedByteBounded { .. }]
+                ),
+                "{:?}",
+                side_steps[1]
+            );
+            assert_eq!(side_steps[2].name, "WriteBgzfFile");
+            assert!(!side_steps[2].sticky, "the side writer must not take the sticky slot");
+        }
         let shape = |profiles: &[crate::pipeline::core::step::StepProfile]| {
             profiles.iter().map(|p| (p.name, p.sticky, p.output_queues.clone())).collect::<Vec<_>>()
         };
         assert_eq!(shape(&with), shape(&without));
+    }
+
+    /// With a consensus side output, the step names are the no-side chain's
+    /// with exactly `TeeConsensus → BgzfCompress → WriteBgzfFile` inserted
+    /// after the consensus step, before the `DecodeRecords` feeding filter,
+    /// for each of the three callers.
+    #[rstest::rstest]
+    #[case::simplex(Stage::Simplex, "SimplexConsensus")]
+    #[case::duplex(Stage::Duplex, "DuplexConsensus")]
+    #[case::codec(Stage::Codec, "CodecConsensus")]
+    fn consensus_tee_sits_between_the_caller_and_decode(
+        #[case] caller: Stage,
+        #[case] consensus_step: &str,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let stages = vec![Stage::Group, caller, Stage::Filter];
+        let without = step_names(
+            &crate::pipeline::chains::build_for(stage_chain_spec(
+                tmp.path(),
+                stages.clone(),
+                Vec::new(),
+                None,
+            ))
+            .expect("chain builds"),
+        );
+        let with = step_names(
+            &crate::pipeline::chains::build_for(stage_chain_spec(
+                tmp.path(),
+                stages,
+                vec![(SideBoundary::Consensus, tmp.path().join("consensus.bam"))],
+                None,
+            ))
+            .expect("chain builds"),
+        );
+        let at = without.iter().position(|n| *n == consensus_step).expect("consensus step") + 1;
+        assert_eq!(without[at], "DecodeRecords", "{without:?}");
+        let mut expected = without.clone();
+        expected.splice(at..at, ["TeeConsensus", "BgzfCompress", "WriteBgzfFile"]);
+        assert_eq!(with, expected);
+    }
+
+    /// A consensus stage with `--rejects` and a consensus side output wires
+    /// both: the rejects pair keeps its budgeted queue and sticky writer, the
+    /// tee's side pair is fixed-limit and non-sticky, and both files are
+    /// queued for creation.
+    #[test]
+    fn consensus_tee_and_rejects_coexist() {
+        use crate::pipeline::core::queues::QueueSpec;
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = stage_chain_spec(
+            tmp.path(),
+            vec![Stage::Group, Stage::Simplex, Stage::Filter],
+            vec![(SideBoundary::Consensus, tmp.path().join("consensus.bam"))],
+            Some(tmp.path().join("rejects.bam")),
+        );
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        chain.add_source().unwrap();
+        chain.add_stage(Stage::Group, StagePosition::Intermediate).unwrap();
+        chain.add_stage(Stage::Simplex, StagePosition::Intermediate).unwrap();
+        assert_eq!(chain.deferred_outputs.len(), 2, "rejects and side output are queued");
+        chain.add_stage(Stage::Filter, StagePosition::Terminal).unwrap();
+        chain.add_sink().unwrap();
+        let profiles = chain.build().expect("chain builds").pipeline.step_profiles();
+        let names: Vec<_> = profiles.iter().map(|p| p.name).collect();
+        let consensus = names.iter().position(|n| *n == "SimplexConsensus").unwrap();
+        // Rejects (branch 1 of the consensus step) are wired first, then the tee.
+        assert_eq!(
+            &names[consensus + 1..consensus + 6],
+            ["BgzfCompress", "WriteBgzfFile", "TeeConsensus", "BgzfCompress", "WriteBgzfFile"],
+            "{names:?}"
+        );
+        let (rejects_compress, rejects_write) =
+            (&profiles[consensus + 1], &profiles[consensus + 2]);
+        assert!(
+            matches!(rejects_compress.output_queues.as_slice(), [QueueSpec::ByteBounded { .. }]),
+            "{rejects_compress:?}"
+        );
+        assert!(rejects_write.sticky, "the rejects writer keeps the sticky slot");
+        let (side_compress, side_write) = (&profiles[consensus + 4], &profiles[consensus + 5]);
+        assert!(
+            matches!(side_compress.output_queues.as_slice(), [QueueSpec::FixedByteBounded { .. }]),
+            "{side_compress:?}"
+        );
+        assert!(!side_write.sticky, "the side writer must not take the sticky slot");
+    }
+
+    /// A terminal consensus stage never gets a tee, even when the spec
+    /// (bypassing the validator, which rejects it) carries a consensus side
+    /// output: the tail is returned unchanged and nothing is queued.
+    #[test]
+    fn consensus_tee_on_a_terminal_consensus_is_not_wired() {
+        use crate::pipeline::core::topology::{BranchIdx, StepIdx};
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = stage_chain_spec(
+            tmp.path(),
+            vec![Stage::Group, Stage::Simplex],
+            vec![(SideBoundary::Consensus, tmp.path().join("consensus.bam"))],
+            None,
+        );
+        let mut chain = chain_builder_for_stages(&spec);
+        let tail = (StepIdx(3), BranchIdx(0));
+        let out = chain.finish_consensus_tail(tail, StagePosition::Terminal).unwrap();
+        assert_eq!(out, tail);
+        assert!(chain.deferred_outputs.is_empty(), "no side writer is queued");
+        assert_eq!(chain.chain_tail_kind, ChainTailKind::SerializedBytes);
     }
 
     /// `realign_reference` shares a FASTA an earlier stage already loaded (a
@@ -9157,6 +9398,25 @@ mod tests {
         "MiAssignGroups",
         "TemplatesToMiGroups",
         "SimplexConsensus",
+        "BgzfCompress",
+        "WriteBgzfFile",
+    ];
+
+    /// The steps of the `group → simplex → filter` chain with no side output,
+    /// captured on the builder before the consensus tee existed.
+    const GROUP_SIMPLEX_FILTER_STEPS: &[&str] = &[
+        "ReadBgzfBlocks",
+        "BgzfDecompress",
+        "FindBamBoundaries",
+        "DecodeRecords",
+        "GroupByPosition",
+        "GroupProcess",
+        "MiAssignGroups",
+        "TemplatesToMiGroups",
+        "SimplexConsensus",
+        "DecodeRecords",
+        "AssembleTemplates",
+        "FilterProcess",
         "BgzfCompress",
         "WriteBgzfFile",
     ];
