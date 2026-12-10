@@ -374,6 +374,35 @@ mod with_cram {
         }
     }
 
+    /// A `.crai` has no 2^29 bp limit, so a CRAM output whose reference is
+    /// longer than a BAI can address is still indexed (the BAI refusal does
+    /// not apply to it).
+    #[test]
+    fn sort_indexes_cram_past_bai_reference_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let sam = dir.path().join("in.sam");
+        let output = dir.path().join("out.cram");
+        std::fs::write(
+            &sam,
+            format!(
+                "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr1\tLN:{}\n\
+                 r2\t0\tchr1\t200\t60\t8M\t*\t0\t0\tACGTACGT\tIIIIIIII\n\
+                 r1\t0\tchr1\t100\t60\t8M\t*\t0\t0\tACGTACGT\tIIIIIIII\n",
+                (1usize << 29) + 1
+            ),
+        )
+        .unwrap();
+
+        let result = fgumi_command()
+            .args(["sort", "-i", utf8_path(&sam), "-o", utf8_path(&output)])
+            .args(["--order", "coordinate", "--write-index"])
+            .output()
+            .expect("run fgumi");
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert!(!crai_offsets(&dir.path().join("out.cram.crai")).is_empty());
+        assert!(!dir.path().join("out.cram.bai").exists());
+    }
+
     #[test]
     fn sort_writes_cram_with_crai_and_reads_it_back() {
         let dir = tempfile::tempdir().unwrap();

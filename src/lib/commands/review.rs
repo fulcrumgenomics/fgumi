@@ -887,13 +887,7 @@ impl Review {
 
         // Both output BAMs require BAI sidecars. Reject a header that would make noodles
         // choose CSI here, before either staged BAM can replace an existing output.
-        if header.reference_sequences().values().any(|sequence| sequence.length().get() > (1 << 29))
-        {
-            anyhow::bail!(
-                "Cannot write a BAI for {}: a reference sequence is longer than 2^29 bp",
-                output.display()
-            );
-        }
+        fgumi_bam_io::ensure_bai_addressable(&header, output)?;
 
         // Stage beside the output so the final rename stays on one filesystem. The file
         // is created with the default `0o666 & !umask` mode, not `NamedTempFile`'s
@@ -3137,7 +3131,9 @@ chr1\t10\t.\tA\tT\t.\tPASS\t.\n",
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "Cannot write a BAI for {}: a reference sequence is longer than 2^29 bp",
+                    "Cannot write a BAI for {}: a reference sequence is longer than 2^29 bp; \
+                     it needs a CSI index, which fgumi does not write \
+                     (write the output without an index, then run `samtools index -c`)",
                     test_utils::suffixed(&review.output, &format!("{oversized_input}.bam"))
                         .display()
                 )

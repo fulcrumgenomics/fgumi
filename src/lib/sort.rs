@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use crate::commands::common::{CompressionOptions, MemoryLimit, ThreadingOptions};
 use crate::commands::sort::{SortOptions, SortOrderArg};
 use crate::pipeline::chains::staged_output::StagedSortOutput;
-use crate::pipeline::chains::{ChainSpec, SourceSpec, Stage, StageOptionsBag, build_for};
+use crate::pipeline::chains::{ChainSpec, SourceSpec, Stage, StageOptionsBag};
 
 pub use fgumi_sort::{KeyTypesSpec, SortStats};
 
@@ -85,7 +85,7 @@ pub fn sort_bam(config: &SortConfig) -> Result<SortStats> {
         verify_crc: true,
         command_line: "fgumi_lib::sort::sort_bam".to_string(),
     };
-    let built = build_for(spec)?;
+    let built = staged.build(spec)?;
     let slot = built.sort_stats_slot.clone();
     built.run()?;
     let stats = slot.and_then(|s| *s.lock()).unwrap_or_default();
