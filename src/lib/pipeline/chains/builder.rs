@@ -291,13 +291,10 @@ pub(crate) enum ChainTailKind {
     /// [`DecompressedBlock`]: crate::pipeline::steps::types::DecompressedBlock
     SerializedBytes,
 
-    /// The chain tail produces [`OutputBlock`]s: the terminal
-    /// `SortMerge<CompressibleBlockOutput>` of a standalone sort, whose range
-    /// merge may compress blocks itself. `add_sink` wires
-    /// `BgzfCompress<OutputBlock>`, which passes those through.
-    ///
-    /// [`OutputBlock`]: fgumi_pipeline_io::output_compress::OutputBlock
-    SortOutputBlocks,
+    /// The chain's output writer is already wired: a terminal sort wires its
+    /// own (`wire_sort_sink`), so `add_sink` adds no step and only creates
+    /// its file.
+    Written,
 
     /// The chain tail produces [`BamTemplateBatch`]. Set by `add_align`
     /// (Intermediate) and `add_correct` (Intermediate).
@@ -578,8 +575,9 @@ pub struct ChainBuilder<'a> {
     tuning: BamPipelineTuning,
 
     /// Output header (with `@PG` record injected). Populated by `new()`,
-    /// consumed by `add_sink()` (for the BAM writer header) and by
-    /// `add_source()` (SAM parse step uses it).
+    /// consumed by the main output's writer ([`Self::main_output_dest`], from
+    /// `add_sink` or a terminal sort's sink) and by `add_source()` (SAM parse
+    /// step uses it).
     header: Header,
 
     /// The raw source header exactly as read from the input, **before** this
@@ -734,9 +732,23 @@ pub struct ChainBuilder<'a> {
     /// The sort's phase caps, `[phase1, phase2]` (test support).
     #[cfg(test)]
     sort_caps: [Option<Arc<fgumi_pipeline_core::PhaseCap>>; 2],
+    /// Per sort sink, its output-depth gates (test support).
+    #[cfg(test)]
+    sort_sink_depths: Vec<SinkDepths>,
+    /// The output-depth gate the last output writer's first step was built
+    /// with, until its sort sink takes it (test support).
+    #[cfg(test)]
+    output_writer_depth: Option<Arc<fgumi_pipeline_io::output_compress::OutputDepth>>,
+    /// The owner of the sort whose spill writer (and sink writer, if any)
+    /// runs on the `sort-io` driver (`SortSettings::io_detached`), once one
+    /// is wired; there may be only one (checked in debug builds only, so
+    /// release builds carry no such field).
+    #[cfg(debug_assertions)]
+    sort_io_owner: Option<&'static str>,
 
-    /// `HeaderHandle` stashed by [`Self::add_align`] for consumption by
-    /// [`Self::add_sink`].
+    /// `HeaderHandle` stashed by [`Self::add_align`] for consumption by the
+    /// main output's writer ([`Self::main_output_dest`], from
+    /// [`Self::add_sink`] or a terminal sort's sink).
     ///
     /// The align backend resolves the final merged header (the subprocess
     /// backend at runtime, after the aligner emits its own `@PG`/`@RG`/`@CO`
@@ -745,9 +757,9 @@ pub struct ChainBuilder<'a> {
     /// [`WriteBgzfFile::new_with_handle`], which blocks until the handle
     /// is resolved before writing the BAM header bytes.
     ///
-    /// `add_align` sets this; `add_sink` checks it and dispatches to
-    /// `new_with_handle` when `Some`, falling back to the usual `new`
-    /// path when `None` (all other stages).
+    /// `add_align` sets this; `main_output_dest` takes it, and the writer
+    /// dispatches to `new_with_handle` when it is `Some`, falling back to the
+    /// usual `new` path when `None` (all other stages).
     ///
     /// [`WriteBgzfFile`]: crate::pipeline::steps::sink::write_bgzf::WriteBgzfFile
     /// [`WriteBgzfFile::new_with_handle`]: crate::pipeline::steps::sink::write_bgzf::WriteBgzfFile::new_with_handle
@@ -771,11 +783,17 @@ pub struct ChainBuilder<'a> {
     #[cfg(test)]
     sort_diagnostics_override: Option<SortDiagnostics>,
 
+    /// The BAM files of the output writers `wire_output_writer` wired, not
+    /// created yet: [`Self::add_sink`] creates them (`open_wired_outputs`),
+    /// after the chain build's post-stage termination check.
+    unopened_outputs: Vec<UnopenedOutput>,
+
     /// When an aligner `HeaderHandle` is pending, this accumulates the header
     /// changes made by later stages that *modify* the header (sort-order rewrite,
     /// clip) so they are re-applied to the aligner's runtime-resolved header at
     /// sink time — preserving the aligner `@PG`/`@RG`/`@CO` — instead of being
-    /// discarded. Forwarded to `WriteBgzfFile::new_with_handle` by `add_sink`.
+    /// discarded. Taken with the handle by `main_output_dest` and forwarded to
+    /// `WriteBgzfFile::new_with_handle` (or the CRAM writer's deferred header).
     pending_header_transform: Option<fgumi_pipeline_io::sink::write_bgzf::ResolvedHeaderTransform>,
 
     /// Set by [`Self::add_realign`]: a `Sort` after it is the `runall --realign`
@@ -813,38 +831,29 @@ pub struct ChainBuilder<'a> {
     ///   instead of `DecodeRecords`; SAM sort-first input is rejected).
     /// - `add_correct(Intermediate)` sets `BamTemplateBatch`.
     /// - `add_align(Intermediate)` sets `BamTemplateBatch`.
-    /// - `add_sort(Intermediate)` reads the kind to decide its preamble,
-    ///   then sets `DecodedRecordBatch` after `DecodeFromRecords`.
+    /// - `add_sort` reads the kind to decide its preamble, then sets
+    ///   `DecodedRecordBatch` after `DecodeFromRecords` (Intermediate) or
+    ///   `Written` after its own output writer (Terminal).
     /// - `add_group(Intermediate)` sets `BatchedProcessedPositionGroups`.
     /// - Consensus stages read the kind to decide their grouping preamble
     ///   (`GroupByMi` for `DecodedRecordBatch`, `TemplatesToMiGroups` for
     ///   `BatchedProcessedPositionGroups`).
     chain_tail_kind: ChainTailKind,
 
-    /// The output compression the terminal sort's merge was given (`add_sort`),
-    /// which `add_sink`'s `BgzfCompress<OutputBlock>` must match: the merge's
-    /// pre-compressed blocks pass through it unchanged.
+    /// Unused: a terminal sort hands its output compression to its own writer
+    /// (`wire_sort_sink`). `add_sink` checks it stays `None`.
     sort_output_compression: Option<fgumi_pipeline_io::sort::OutputCompression>,
 
-    /// Compression's queue depth on the terminal sort's output edge: the
-    /// merge counts its pushes (`add_sort`), `add_sink`'s
-    /// `BgzfCompress<OutputBlock>` its pops, and the range merge gates the
-    /// pool's merge-side claims on the difference.
+    /// Unused: a terminal sort hands its output-depth gate to its own writer
+    /// (`wire_sort_sink`). `add_sink` checks it stays `None`.
     sink_output_depth: Option<Arc<fgumi_pipeline_io::output_compress::OutputDepth>>,
 
-    /// Lever 2: run the terminal `WriteBgzfFile` on its own dedicated
-    /// `StepKind::Detached` thread instead of as a pool-scheduled
-    /// `Serial + Affinity::Writer` step. Set ONLY by `add_sort` on the
-    /// standalone-sort terminal (`spec.is_sort_terminal()`), so every other
-    /// chain (runall / group / consensus / zipper / correct / dedup / filter /
-    /// clip) keeps the pool-scheduled writer. `add_sink` reads this flag.
-    /// Default `false`.
+    /// Unused: the standalone sort places its own writer
+    /// (`SortSettings::io_detached`). `add_sink` checks it stays `false`.
     detached_writer: bool,
 
-    /// Phase-2 cap for the standalone sort's terminal `BgzfCompress`. Set by
-    /// `add_sort` beside `detached_writer`, consumed by `add_sink`; `None` on
-    /// every other chain this builder builds, so no other such chain's output
-    /// compressor is capped (`build_merge` caps `fgumi merge`'s itself).
+    /// Unused: the standalone sort caps its own output compressor
+    /// (`WriterPlacement::phase_cap`). `add_sink` checks it stays `None`.
     sink_phase_cap: Option<Arc<fgumi_pipeline_core::PhaseCap>>,
 
     /// The sort's per-phase counts and caps, resolved once by
@@ -916,11 +925,19 @@ struct ConsolidationTail {
 struct CreatedOutputs {
     paths: Vec<std::path::PathBuf>,
     keep: bool,
+    /// Called with each recorded path, so a test can act (say, request
+    /// termination) between one output's creation and the next.
+    #[cfg(test)]
+    on_record: Option<fn(&std::path::Path)>,
 }
 
 impl CreatedOutputs {
     /// Record that the build created `path`.
     fn record(&mut self, path: &std::path::Path) {
+        #[cfg(test)]
+        if let Some(on_record) = self.on_record {
+            on_record(path);
+        }
         if !fgumi_bam_io::is_stdout_path(path) {
             self.paths.push(path.to_path_buf());
         }
@@ -1057,9 +1074,16 @@ impl<'a> ChainBuilder<'a> {
             sort_stats_slot: None,
             #[cfg(test)]
             sort_caps: [None, None],
+            #[cfg(test)]
+            sort_sink_depths: Vec::new(),
+            #[cfg(test)]
+            output_writer_depth: None,
+            #[cfg(debug_assertions)]
+            sort_io_owner: None,
             pending_header_handle: None,
             zipper_pg_renames: Arc::default(),
             deferred_outputs: Vec::new(),
+            unopened_outputs: Vec::new(),
             #[cfg(test)]
             sort_diagnostics_override: None,
             pending_header_transform: None,
@@ -2880,44 +2904,43 @@ impl<'a> ChainBuilder<'a> {
     }
 
     /// Wire the CRAM sink (`CramPack → CramEncode → CramWrite`) after `tail`,
-    /// fed by `feed` and placed as `placement` says.
+    /// writing `dest`, fed by `feed` and placed as `placement` says. Returns
+    /// the writer's tail.
     #[cfg(feature = "cram")]
     fn add_cram_sink(
         &mut self,
         tail: (StepIdx, BranchIdx),
         feed: WriterFeed,
         placement: WriterPlacement,
-    ) {
+        dest: OutputDest,
+    ) -> (StepIdx, BranchIdx) {
         use fgumi_pipeline_io::output_compress::OutputBlock;
         use fgumi_pipeline_io::sink::write_cram::{
             CramEncode, CramHeader, CramPack, CramSetup, CramWrite, FinisherSlot,
         };
         use fgumi_pipeline_io::types::DecompressedBlock;
 
-        let output_path = self.spec.sink.output_path().clone();
+        let OutputDest { path: output_path, cram_name, index, header, compression_level } = dest;
         // The name the user asked for: `output_path` may be a staged temporary.
-        let shown_path =
-            self.spec.sink.cram_name().expect("add_cram_sink on a CRAM sink").to_path_buf();
+        let shown_path = cram_name.expect("add_cram_sink on a CRAM sink");
         // A deferred header can acquire mapped reads when its aligner runs.
-        let may_be_mapped =
-            self.pending_header_handle.is_some() || !self.header.reference_sequences().is_empty();
-        let policy = fgumi_bam_io::CramOutputPolicy::new(
-            &shown_path,
-            may_be_mapped,
-            self.tuning.compression_level,
-        );
-        let header = match self.pending_header_handle.take() {
-            Some(handle) => {
-                CramHeader::Deferred { handle, transform: self.pending_header_transform.take() }
-            }
-            None => CramHeader::Eager(Box::new(self.header.clone())),
+        let may_be_mapped = match &header {
+            OutputHeader::Pending { .. } => true,
+            OutputHeader::Eager(header) => !header.reference_sequences().is_empty(),
         };
-        let crai = self.spec.sink.index().map(|(_, sidecar)| sidecar);
+        let policy =
+            fgumi_bam_io::CramOutputPolicy::new(&shown_path, may_be_mapped, compression_level);
+        let header = match header {
+            OutputHeader::Pending { handle, transform } => {
+                CramHeader::Deferred { handle, transform }
+            }
+            OutputHeader::Eager(header) => CramHeader::Eager(header),
+        };
+        let crai = index.map(|(_, sidecar)| sidecar);
         #[cfg(test)]
         step_settings::record("CramPack", || {
             format!(
-                "level={} may_be_mapped={may_be_mapped} crai={} detached={}",
-                self.tuning.compression_level,
+                "level={compression_level} may_be_mapped={may_be_mapped} crai={} detached={}",
                 crai.is_some(),
                 placement.detached
             )
@@ -2937,10 +2960,14 @@ impl<'a> ChainBuilder<'a> {
 
         let tail = match feed {
             WriterFeed::SortBlocks { depth, .. } => {
-                // The terminal sort was built without merge-thread compression for
-                // a CRAM sink (see `add_sort`), so every block arrives raw.
+                // A sort's merge compresses no block for a CRAM output
+                // (`OutputDest::merge_compression`), so every block arrives raw.
                 let pack = CramPack::<OutputBlock>::new(setup, Arc::clone(&finisher), limit)
                     .with_output_depth(depth);
+                #[cfg(test)]
+                {
+                    self.output_writer_depth = pack.output_depth_for_test().cloned();
+                }
                 self.pipeline.append_step(pack, tail)
             }
             WriterFeed::Bytes => {
@@ -2960,19 +2987,24 @@ impl<'a> ChainBuilder<'a> {
         } else {
             write
         };
-        let tail = self.pipeline.append_step(write, tail);
-        self.current_tail = Some(tail);
+        self.pipeline.append_step(write, tail)
     }
 
     /// Add the output sink step(s) to the pipeline.
     ///
-    /// Appends `BgzfCompress` + `WriteBgzfFile` through
-    /// `wire_output_writer`, fed serialized bytes or, when the chain
-    /// ends in a terminal sort, that sort's output blocks with the compression
-    /// settings, output-depth gate, phase cap and writer placement `add_sort`
-    /// left on the builder. Reads `spec.sink` for the
-    /// output path and uses the output header from `self.header`. For
-    /// `SinkSpec::BamWithIndex`, also builds `BgzfCompress` with inline
+    /// Appends `BgzfCompress` + `WriteBgzfFile` (or the CRAM chain) through
+    /// `wire_output_writer`, fed serialized bytes (`WriterFeed::Bytes`), with
+    /// no phase cap and a pool-scheduled writer, writing the chain's main
+    /// output (`main_output_dest`: `spec.sink`'s path and the output
+    /// header from `self.header`, or the aligner's pending header). A chain
+    /// that ends in a terminal sort has its writer already (the sort sink,
+    /// `wire_sort_sink`), so `add_sink` adds no step after it
+    /// (`ChainTailKind::Written`). Either way it then creates the BAM file of
+    /// every writer wired (`open_wired_outputs`): a writer creates no file
+    /// when wired, so a terminal sort leaves an existing output alone until
+    /// the chain build's post-stage termination check has passed. FASTQ and
+    /// no-output sinks have their own
+    /// paths. For `SinkSpec::BamWithIndex`, also builds `BgzfCompress` with inline
     /// indexing enabled and attaches
     /// [`WriteBgzfFile::with_bai_index`](crate::pipeline::steps::sink::write_bgzf::WriteBgzfFile::with_bai_index)
     /// to the sink, so the `.bai` sidecar is produced as the BAM is written
@@ -3011,24 +3043,51 @@ impl<'a> ChainBuilder<'a> {
             return Ok(());
         }
 
+        // A terminal sort wired its own writer (`wire_sort_sink`): create
+        // its file now.
+        if self.chain_tail_kind == ChainTailKind::Written {
+            debug_assert!(
+                self.sort_output_compression.is_none()
+                    && self.sink_output_depth.is_none()
+                    && !self.detached_writer
+                    && self.sink_phase_cap.is_none(),
+                "a sort set builder-level sink state after wiring its own writer"
+            );
+            return self.open_wired_outputs();
+        }
+
         let tail = self.current_tail.expect("add_sink called before add_source");
-        // A terminal sort's merge hands the writer its output blocks with the
-        // compression settings and output-depth gate it was built with, and
-        // the standalone sort its phase-2 cap and detached choice; every other
-        // chain feeds the writer serialized bytes.
-        let feed = if self.chain_tail_kind == ChainTailKind::SortOutputBlocks {
-            WriterFeed::SortBlocks {
-                compression: self.sort_output_compression.take(),
-                depth: self.sink_output_depth.take(),
-            }
-        } else {
-            WriterFeed::Bytes
-        };
-        let placement = WriterPlacement {
-            phase_cap: self.sink_phase_cap.take(),
-            detached: self.detached_writer,
-        };
-        self.wire_output_writer(tail, feed, placement)
+        let dest = self.main_output_dest();
+        let placement = WriterPlacement { phase_cap: None, detached: false };
+        let tail = self.wire_output_writer(tail, WriterFeed::Bytes, placement, dest)?;
+        self.current_tail = Some(tail);
+        self.open_wired_outputs()
+    }
+
+    /// Create (truncate) the BAM file of every output writer wired so far
+    /// (`wire_output_writer`), in wiring order, writing each eager header (and
+    /// starting each inline `.bai` after it), and record each in
+    /// `created_outputs` as soon as it is created, so a later build failure
+    /// (its own header write included) removes it.
+    ///
+    /// # Errors
+    ///
+    /// A termination request pending before a file is created (that file and
+    /// every later one stay untouched), or the first file that cannot be
+    /// created or whose header cannot be written, prefixed with the
+    /// constructor that used to open it (`WriteBgzfFile::new`, or
+    /// `WriteBgzfFile::new_with_handle` for a runtime header).
+    fn open_wired_outputs(&mut self) -> Result<()> {
+        for UnopenedOutput { open, constructor } in std::mem::take(&mut self.unopened_outputs) {
+            // Each open creates (truncates) its file: stop at a termination
+            // request that arrived during an earlier one.
+            crate::termination::check()?;
+            // Record the file as soon as it exists, before its header is
+            // written, so a failed header write still removes it.
+            let created = &mut self.created_outputs;
+            open.open_then(|p| created.record(p)).map_err(|e| anyhow!("{constructor}: {e}"))?;
+        }
+        Ok(())
     }
 
     /// The diagnostic environment overrides a sort is wired with: the
@@ -3044,19 +3103,39 @@ impl<'a> ChainBuilder<'a> {
         SortDiagnostics::from_env()
     }
 
-    /// Wire the chain's output writer after `tail`: `BgzfCompress →
-    /// WriteBgzfFile` (with the inline BAI indexer for
-    /// `SinkSpec::BamWithIndex`), or the CRAM chain for a `.cram` output.
-    /// `feed` says what reaches it (serialized bytes, or a terminal sort's
-    /// output blocks with the compression settings its merge used), and
-    /// `placement` the compressor's phase cap and whether the writer runs on
-    /// the sort's I/O driver. Reads the destination and header from
-    /// `spec.sink` and the builder, as `add_sink` did.
+    /// The chain's main output: `spec.sink`'s path, CRAM name and index, the
+    /// run's compression level, and the aligner's pending header and header
+    /// transform (taken) or else the build-time header `self.header`.
+    fn main_output_dest(&mut self) -> OutputDest {
+        let header = match self.pending_header_handle.take() {
+            Some(handle) => {
+                OutputHeader::Pending { handle, transform: self.pending_header_transform.take() }
+            }
+            None => OutputHeader::Eager(Box::new(self.header.clone())),
+        };
+        OutputDest {
+            path: self.spec.sink.output_path().clone(),
+            cram_name: self.spec.sink.cram_name().map(std::path::Path::to_path_buf),
+            index: self.spec.sink.index(),
+            header,
+            compression_level: self.tuning.compression_level,
+        }
+    }
+
+    /// Wire an output writer after `tail` and return its tail: `BgzfCompress
+    /// → WriteBgzfFile` (with the inline BAI indexer when `dest` has a `.bai`
+    /// index), or the CRAM chain when `dest` is a CRAM output. `feed` says what
+    /// reaches it (serialized bytes, or a terminal sort's output blocks with
+    /// the compression settings its merge used), `placement` the compressor's
+    /// phase cap and whether the writer runs on the sort's I/O driver, and
+    /// `dest` the file, its index, its header and the compression level. Reads
+    /// nothing of `spec.sink` or the builder's header state.
     ///
     /// # Errors
     ///
-    /// As [`Self::add_sink`]; also when a sort's output blocks arrive at the
-    /// BAM writer without their compression settings.
+    /// As [`Self::add_sink`]; also when a sort's output blocks arrive with
+    /// compression settings other than `dest`'s
+    /// ([`OutputDest::merge_compression`]), or at the BAM writer without any.
     // The `step_settings` records (test builds only) take it past the limit.
     #[allow(clippy::too_many_lines)]
     fn wire_output_writer(
@@ -3064,19 +3143,35 @@ impl<'a> ChainBuilder<'a> {
         tail: (StepIdx, BranchIdx),
         feed: WriterFeed,
         placement: WriterPlacement,
-    ) -> Result<()> {
+        dest: OutputDest,
+    ) -> Result<(StepIdx, BranchIdx)> {
         use crate::pipeline::steps::bgzf::compress::BgzfCompress;
         use crate::pipeline::steps::sink::write_bgzf::WriteBgzfFile;
         use fgumi_pipeline_io::output_compress::OutputBlock;
+        use fgumi_pipeline_io::sink::write_bgzf::SinkHeader;
 
-        let output_path = self.spec.sink.output_path();
+        let output_path = dest.path.as_path();
+
+        // A sort's merge passes through the blocks it compressed itself: they
+        // must be compressed as this output's own compressor would (its level,
+        // with the `.bai` manifests when it is indexed), and not at all for
+        // CRAM, which packs raw records.
+        if let WriterFeed::SortBlocks { compression, .. } = &feed {
+            let wanted = dest.merge_compression();
+            ensure!(
+                *compression == wanted,
+                "a sort's merge compresses its output blocks with {compression:?}, but {} \
+                 needs {wanted:?}",
+                output_path.display()
+            );
+        }
 
         // `SinkSpec::BamWithIndex` selects the inline BAI indexer: `BgzfCompress`
         // emits a `BamIndexManifest` alongside each block it produces, and
         // `WriteBgzfFile::with_bai_index` joins those manifests against its own
         // cumulative compressed offset as it writes, building the `.bai`
         // in-band rather than re-reading the finished BAM afterward.
-        let index = self.spec.sink.index();
+        let index = dest.index.clone();
         let want_index = index.is_some();
         if let Some((kind, _)) = &index {
             let index_kind = kind.name();
@@ -3085,7 +3180,7 @@ impl<'a> ChainBuilder<'a> {
                 "--write-index cannot target stdout"
             );
             ensure!(
-                self.pending_header_handle.is_none(),
+                matches!(dest.header, OutputHeader::Eager(_)),
                 "inline {index_kind} indexing requires a resolved (non-deferred) header"
             );
             // The inline BAI indexer (`WriteBgzfFile::with_bai_index`) position-bins
@@ -3099,17 +3194,17 @@ impl<'a> ChainBuilder<'a> {
             // producer that advertises the wrong order despite passing spec
             // validation; it is not the release-mode enforcement point.
             debug_assert!(
-                self.header
-                    .header()
-                    .and_then(|hd| {
-                        hd.other_fields().get(
-                            &noodles::sam::header::record::value::map::header::tag::SORT_ORDER,
-                        )
-                    })
-                    .is_some_and(|so| {
-                        AsRef::<[u8]>::as_ref(so)
-                            == noodles::sam::header::record::value::map::header::sort_order::COORDINATE
-                    }),
+                matches!(&dest.header, OutputHeader::Eager(header) if header
+                .header()
+                .and_then(|hd| {
+                    hd.other_fields().get(
+                        &noodles::sam::header::record::value::map::header::tag::SORT_ORDER,
+                    )
+                })
+                .is_some_and(|so| {
+                    AsRef::<[u8]>::as_ref(so)
+                        == noodles::sam::header::record::value::map::header::sort_order::COORDINATE
+                })),
                 "inline {index_kind} indexing requires an @HD SO:coordinate header"
             );
         }
@@ -3120,32 +3215,27 @@ impl<'a> ChainBuilder<'a> {
         // A detached `placement` (the standalone sort's) runs `CramWrite` on
         // the sort's I/O thread, as it does `WriteBgzfFile`.
         #[cfg(feature = "cram")]
-        if self.spec.sink.is_cram() {
-            self.add_cram_sink(tail, feed, placement);
-            return Ok(());
+        if dest.cram_name.is_some() {
+            return Ok(self.add_cram_sink(tail, feed, placement, dest));
         }
         // Name the user's destination, not the staged temp the sort writes.
         #[cfg(not(feature = "cram"))]
-        ensure!(
-            !self.spec.sink.is_cram(),
-            "{}",
-            crate::pipeline::chains::validate::cram_requires_feature(
-                self.spec.sink.cram_name().unwrap_or(output_path)
-            )
-        );
+        if let Some(name) = &dest.cram_name {
+            bail!("{}", crate::pipeline::chains::validate::cram_requires_feature(name));
+        }
 
         // Standalone-sort terminal: the output compressor shares the merge
         // phase's cap. `placement.phase_cap` is `None` for every other chain.
         let cap = placement.phase_cap;
-        let (level, limit) = (self.tuning.compression_level, self.tuning.per_step_byte_limit);
+        let (level, limit) = (dest.compression_level, self.tuning.per_step_byte_limit);
         let tail = match feed {
             WriterFeed::SortBlocks { compression, depth } => {
                 // The terminal sort's merge may hand blocks it compressed itself:
-                // build this compressor from the settings `add_sort` gave the
+                // build this compressor from the settings the sort gave the
                 // merge, so the two match by construction, and pass those through.
                 let Some(settings) = compression else {
                     bail!(
-                        "a terminal sort's output reached add_sink without its compression settings"
+                        "a terminal sort's output reached its output writer without its compression settings"
                     );
                 };
                 #[cfg(test)]
@@ -3163,6 +3253,10 @@ impl<'a> ChainBuilder<'a> {
                     settings.index_bam,
                 )
                 .with_output_depth(depth);
+                #[cfg(test)]
+                {
+                    self.output_writer_depth = step.output_depth_for_test().cloned();
+                }
                 self.pipeline.append_step(step.with_phase_cap(cap), tail)
             }
             WriterFeed::Bytes => {
@@ -3180,33 +3274,31 @@ impl<'a> ChainBuilder<'a> {
         // lines that aren't known until it emits its SAM/BAM header). The
         // `HeaderHandle` stashed by `add_align` must be forwarded here so the
         // writer blocks until the handle is resolved before emitting any bytes.
-        let write_step = if let Some(handle) = self.pending_header_handle.take() {
-            WriteBgzfFile::new_with_handle(
-                output_path,
-                handle,
-                self.tuning.compression_level,
-                self.pending_header_transform.take(),
-            )
-            .map_err(|e| anyhow!("WriteBgzfFile::new_with_handle: {e}"))?
-        } else {
-            WriteBgzfFile::new(output_path, &self.header, self.tuning.compression_level)
-                .map_err(|e| anyhow!("WriteBgzfFile::new: {e}"))?
+        //
+        // The file is not created here: `add_sink` opens it
+        // (`open_wired_outputs`), after the chain build's last termination
+        // check, so a terminal sort that wires its writer mid-build leaves an
+        // existing output alone until then.
+        let (header, num_refs, constructor) = match dest.header {
+            OutputHeader::Pending { handle, transform } => {
+                (SinkHeader::Deferred { handle, transform }, 0, "WriteBgzfFile::new_with_handle")
+            }
+            OutputHeader::Eager(header) => {
+                let num_refs = header.reference_sequences().len();
+                (SinkHeader::Eager(header), num_refs, "WriteBgzfFile::new")
+            }
         };
-        self.created_outputs.record(output_path);
+        let (write_step, open) = WriteBgzfFile::deferred_from(dest.path.clone(), header, level);
+        self.unopened_outputs.push(UnopenedOutput { open, constructor });
         #[cfg(test)]
         step_settings::record("WriteBgzfFile", || {
-            format!(
-                "level={} bai={} detached={}",
-                self.tuning.compression_level,
-                index.is_some(),
-                placement.detached
-            )
+            format!("level={level} bai={} detached={}", index.is_some(), placement.detached)
         });
         // `want_index` is only ever true on the eager-header branch above (the
-        // `ensure!` on `pending_header_handle` guarantees it), so
-        // `with_bai_index`'s eager-header requirement always holds here.
+        // `ensure!` on an eager `dest.header` guarantees it), so
+        // `with_bai_index`'s eager-header requirement always holds here and
+        // `num_refs` is that header's.
         let write_step = if let Some((_, bai_path)) = index {
-            let num_refs = self.header.reference_sequences().len();
             // The derived `.bai` sidecar's collision with the BAM or a rejects
             // branch is rejected up front by `validate_cross_stage_constraints`
             // (before any sink opens and truncates a file), not here.
@@ -3225,10 +3317,7 @@ impl<'a> ChainBuilder<'a> {
         } else {
             write_step
         };
-        let tail = self.pipeline.append_step(write_step, tail);
-
-        self.current_tail = Some(tail);
-        Ok(())
+        Ok(self.pipeline.append_step(write_step, tail))
     }
 
     /// Route the FASTQ byte tail to a single (interleaved) raw writer.
@@ -4563,8 +4652,8 @@ impl<'a> ChainBuilder<'a> {
     /// Wire a sort stage: resolve its settings from the spec and the builder,
     /// build the sort core ([`Self::wire_sort_core`]) and one finisher — the
     /// sort stage ([`Self::wire_sort_stage`]) for an intermediate sort, the
-    /// output-block merge ([`Self::wire_sort_blocks`]) for a terminal one — and
-    /// fold what they return into the builder.
+    /// sort sink ([`Self::wire_sort_sink`], writing the chain's main output)
+    /// for a terminal one — and fold what they return into the builder.
     ///
     /// Resolves, in order: the sort options (one bag slot shared by every sort
     /// in the chain) and the coordinate order of the sort after `Realign`;
@@ -4574,14 +4663,14 @@ impl<'a> ChainBuilder<'a> {
     /// order, cell tag and `--max-temp-files`; the spill reads' read-stream
     /// policy. Folds in: the refill hint (under `"sort"`, or `"realign-sort"`
     /// after `Realign`), the drain-first flag, the standalone sort's stats slot,
-    /// spill accounting and summary hook, the test probes, the new tail, and the
-    /// sort-order header rewrite (applied after the finisher, so the sort's
-    /// keys see the header it read).
+    /// spill accounting and summary hook, the test probes, the new tail, and
+    /// (intermediate only) the sort-order header rewrite, applied after the
+    /// finisher so the sort's keys see the header it read; the sort sink
+    /// applies it itself, before its writer reads the header.
     ///
-    /// A terminal sort's tail is its merge's output blocks
-    /// ([`ChainTailKind::SortOutputBlocks`]); `add_sink` wires the compressor
-    /// and writer after it from the compression settings, output-depth gate,
-    /// phase-2 cap and detached choice this method leaves on the builder. For a
+    /// A terminal sort's tail is its own output writer
+    /// ([`ChainTailKind::Written`]), so `add_sink` adds no step (it only
+    /// creates the file). For a
     /// `SinkSpec::BamWithIndex` that writer carries the inline BAI indexer; no
     /// finalize hook is involved. `--sort::max-memory=auto` is only honoured
     /// for a sole-`[Sort]` chain (it owns the whole budget); a fused chain must
@@ -4628,10 +4717,9 @@ impl<'a> ChainBuilder<'a> {
         // its own dedicated thread (legacy "N + 2"). Gated to the standalone
         // sort terminal ONLY — any intermediate sort, or a sort inside a
         // fused runall chain, keeps the pool-scheduled writer so no streaming
-        // command's terminal is affected. `add_sink` reads this flag.
-        if is_standalone_sort && matches!(position, StagePosition::Terminal) {
-            self.detached_writer = true;
-        }
+        // command's terminal is affected. The same flag runs the phase-1
+        // `SpillWrite` on that driver (`SortSettings::io_detached`).
+        let io_detached = is_standalone_sort && matches!(position, StagePosition::Terminal);
         if matches!(sort.max_memory, MemoryLimit::Auto) && !is_standalone_sort {
             bail!(
                 "--sort::max-memory=auto is not supported in a fused multi-stage pipeline \
@@ -4703,11 +4791,6 @@ impl<'a> ChainBuilder<'a> {
         {
             self.sort_caps = [phase1_cap.clone(), phase2_cap.clone()];
         }
-        if self.detached_writer {
-            // Standalone-sort terminal only (the flag is set above under
-            // exactly that condition): the output compressor is phase-2 work.
-            self.sink_phase_cap.clone_from(&phase2_cap);
-        }
 
         // Honor the requested order (standalone sort can request any of the
         // four; runall always passes `TemplateCoordinate`). The cell tag is
@@ -4757,13 +4840,14 @@ impl<'a> ChainBuilder<'a> {
             budget: SortBudget { total: total_memory, merge: merge_memory },
             plan: plan.clone(),
             threads: num_threads,
-            io_detached: self.detached_writer,
+            io_detached,
             summary: is_standalone_sort,
             spill_reads: spill_policy,
             verify_crc: self.spec.verify_crc,
             byte_limit: self.tuning.per_step_byte_limit,
             diagnostics: self.sort_diagnostics(),
         };
+        self.note_io_detached(&settings);
         let input = SortInput {
             tail: self.current_tail.expect("streaming sort called before add_source"),
             kind: self.chain_tail_kind,
@@ -4792,20 +4876,19 @@ impl<'a> ChainBuilder<'a> {
         self.add_refill_hint(core.refill.clone(), settings.owner)?;
 
         if position == StagePosition::Terminal {
-            // A CRAM sink packs raw records itself: the merge must not
-            // BGZF-compress any block (as for intermediate sorts).
-            let compression =
-                self.spec.sink.merge_output_compression(self.tuning.compression_level);
             let (stats_slot, qn_keys) = (core.stats_slot.clone(), core.qn_keys.clone());
-            let blocks = Self::wire_sort_blocks(&self.pipeline, core, &settings, compression);
-            self.sort_output_compression = compression;
-            self.sink_output_depth = Some(blocks.depth);
+            // The sort sink: the merge and the chain's main output writer,
+            // whose header is rewritten to the sort order first; `add_sink`
+            // adds no step after it and creates its file.
+            let dest = self.main_sort_dest(sort_order)?;
+            let sink = self.wire_sort_sink(core, &settings, dest)?;
             #[cfg(test)]
-            self.merge_class_tables.push(blocks.merge_class_tables);
-            self.current_tail = Some(blocks.tail);
-            // tail is OutputBlock (serialized bytes, some compressed by the
-            // merge) directly from SortMerge → SortOutputBlocks.
-            self.chain_tail_kind = ChainTailKind::SortOutputBlocks;
+            {
+                self.merge_class_tables.push(sink.merge_class_tables);
+                self.sort_sink_depths.push(sink.depths);
+            }
+            self.current_tail = Some(sink.tail);
+            self.chain_tail_kind = ChainTailKind::Written;
 
             // Standalone sort: log the `=== Summary ===` block from the
             // SortMerge stats slot. Success-gated (`finalize_on_success`), NOT
@@ -4816,7 +4899,7 @@ impl<'a> ChainBuilder<'a> {
             // failed run.
             //
             // A `SinkSpec::BamWithIndex` request needs no finalize hook here:
-            // `add_sink` wires the inline BAI indexer directly onto the
+            // the sort sink wires the inline BAI indexer directly onto the
             // `WriteBgzfFile` sink (`with_bai_index`), so the `.bai` is
             // produced as part of the sink's own drained-finish, not by a
             // post-pipeline re-read step queued from this branch.
@@ -4861,22 +4944,45 @@ impl<'a> ChainBuilder<'a> {
             self.current_tail = Some(stage.tail);
             self.chain_tail_kind =
                 ChainTailKind::DecodedRecordBatch { closed_under_queryname: false };
-        }
 
-        // Update self.header to reflect the sort order so downstream
-        // add_group's sort-order header check passes. Applied as a
-        // header *transform* so that, when Align is upstream, the sort-order
-        // rewrite is re-applied to the aligner's runtime-resolved header at
-        // sink time (preserving its @PG/@RG/@CO) instead of dropping it.
-        self.apply_output_header_transform(move |header| {
-            Ok(fgumi_sort::create_output_header(sort_order, &header))
-        })?;
+            // Update self.header to reflect the sort order so downstream
+            // add_group's sort-order header check passes. Applied as a
+            // header *transform* so that, when Align is upstream, the sort-order
+            // rewrite is re-applied to the aligner's runtime-resolved header at
+            // sink time (preserving its @PG/@RG/@CO) instead of dropping it.
+            // (A terminal sort applies the same rewrite in `main_sort_dest`,
+            // before its writer reads the header.)
+            self.apply_output_header_transform(move |header| {
+                Ok(fgumi_sort::create_output_header(sort_order, &header))
+            })?;
+        }
 
         // Streaming sort does NOT register a SortFinalizeHook
         // (no output-path stats to log; the overall chain timing hook
         // registered by build() covers the full pipeline wall time).
 
         Ok(())
+    }
+
+    /// Claims the `sort-io` driver for `s` when it runs its spill writer
+    /// (and its sink writer, if any) there (`SortSettings::io_detached`).
+    /// Called before [`Self::wire_sort_core`] for every sort; at most one
+    /// sort per chain may claim it (checked in debug builds), since every
+    /// `io_detached` writer shares the one driver thread.
+    fn note_io_detached(&mut self, s: &SortSettings) {
+        #[cfg(debug_assertions)]
+        if s.io_detached {
+            assert!(
+                self.sort_io_owner.is_none(),
+                "{} and {} both run their writers on the sort-io driver \
+                 (SortSettings::io_detached)",
+                self.sort_io_owner.unwrap_or_default(),
+                s.owner
+            );
+            self.sort_io_owner = Some(s.owner);
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = (self, s);
     }
 
     /// The sort core: input flatteners → phase-1 front → spill → merge supply
@@ -5525,6 +5631,74 @@ impl<'a> ChainBuilder<'a> {
         }
     }
 
+    /// The main output of a chain that ends in a sort into `order`: the
+    /// sort-order rewrite of the builder's output header
+    /// ([`Self::apply_output_header_transform`]), then
+    /// [`Self::main_output_dest`], which reads the rewritten header.
+    ///
+    /// # Errors
+    ///
+    /// When `spec.sink` is not a BAM or CRAM output (the validator rejects
+    /// such a spec first), or the header rewrite fails.
+    fn main_sort_dest(&mut self, order: fgumi_sort::SortOrder) -> Result<OutputDest> {
+        ensure!(
+            matches!(
+                self.spec.sink,
+                SinkSpec::Bam(_)
+                    | SinkSpec::BamWithIndex(_)
+                    | SinkSpec::Cram { .. }
+                    | SinkSpec::CramWithIndex { .. }
+            ),
+            "a terminal sort writes BAM or CRAM, not {}",
+            self.spec.sink.name()
+        );
+        self.apply_output_header_transform(move |header| {
+            Ok(fgumi_sort::create_output_header(order, &header))
+        })?;
+        Ok(self.main_output_dest())
+    }
+
+    /// The sort sink: a terminal sort's merge ([`Self::wire_sort_blocks`])
+    /// and its own output writer, writing `dest`. In this order: the merge,
+    /// which may compress the blocks its output refuses with the settings
+    /// derived from `dest` ([`OutputDest::merge_compression`]: its level and
+    /// whether it is indexed, none for CRAM); then the writer
+    /// (`wire_output_writer`), fed the merge's output blocks with those
+    /// settings and its output-depth gate. When `s.io_detached` the writer
+    /// runs on the sort's I/O driver and its compressor shares the phase-2
+    /// cap; otherwise neither. No file is created here: [`Self::add_sink`]
+    /// creates it, after the chain build's post-stage termination check.
+    ///
+    /// `dest` is resolved by the caller before the sink is wired, header
+    /// included: the sink rewrites no header. The chain's main output is
+    /// [`Self::main_sort_dest`].
+    ///
+    /// # Errors
+    ///
+    /// As `wire_output_writer`.
+    fn wire_sort_sink(
+        &mut self,
+        core: SortCore,
+        s: &SortSettings,
+        dest: OutputDest,
+    ) -> Result<SortSinkWired> {
+        let compression = dest.merge_compression();
+        let blocks = Self::wire_sort_blocks(&self.pipeline, core, s, compression);
+        let feed = WriterFeed::SortBlocks { compression, depth: Some(blocks.depth) };
+        let placement = WriterPlacement {
+            phase_cap: if s.io_detached { s.plan.caps.phase2.clone() } else { None },
+            detached: s.io_detached,
+        };
+        let tail = self.wire_output_writer(blocks.tail, feed, placement, dest)?;
+        Ok(SortSinkWired {
+            tail,
+            #[cfg(test)]
+            merge_class_tables: blocks.merge_class_tables,
+            #[cfg(test)]
+            depths: (blocks.merge_depth, self.output_writer_depth.take()),
+        })
+    }
+
     /// The terminal merge: `SortMerge<CompressibleBlockOutput>` on `core`'s
     /// merge input, with its pooled-gather `MergeWork` on branch 1. Its range
     /// merge may compress the blocks its output refuses with `compression`
@@ -5597,6 +5771,8 @@ impl<'a> ChainBuilder<'a> {
         #[cfg(test)]
         let merge_class_tables =
             (Arc::clone(&qn_keys.table), merge.class_table_for_test().cloned());
+        #[cfg(test)]
+        let merge_depth = merge.output_depth_for_test().cloned();
         let merge_tail = pipeline.append_step(merge, merge_input);
         // Branch 1: the gather jobs, run on the pool under the phase-2
         // cap (like the output compressor). Appended before the writer's
@@ -5607,6 +5783,8 @@ impl<'a> ChainBuilder<'a> {
             depth,
             #[cfg(test)]
             merge_class_tables,
+            #[cfg(test)]
+            merge_depth,
         }
     }
 
@@ -8360,7 +8538,11 @@ struct SortSettings {
     /// at least three.
     threads: usize,
     /// Run the spill writer (and a sort sink's output writer) on the sort's
-    /// I/O driver (`sort-io`) instead of the pool.
+    /// I/O driver (`sort-io`) instead of the pool. At most one sort per chain
+    /// may set it (`note_io_detached` checks in debug builds): every
+    /// `io_detached` writer shares the one `sort-io` driver thread and its
+    /// compressor the chain's one phase-2 cap. Production sets it only for a
+    /// standalone sort's terminal sort.
     io_detached: bool,
     /// Keep the run's counts and spill accounting for the standalone sort's
     /// end-of-run summary.
@@ -8481,6 +8663,9 @@ struct SortBlocksWired {
     depth: Arc<fgumi_pipeline_io::output_compress::OutputDepth>,
     #[cfg(test)]
     merge_class_tables: MergeClassTables,
+    /// The output-depth gate the merge holds.
+    #[cfg(test)]
+    merge_depth: Option<Arc<fgumi_pipeline_io::output_compress::OutputDepth>>,
 }
 
 /// What feeds an output writer.
@@ -8495,6 +8680,73 @@ enum WriterFeed {
         depth: Option<Arc<fgumi_pipeline_io::output_compress::OutputDepth>>,
     },
 }
+
+/// The header an output writer starts from.
+enum OutputHeader {
+    /// Known at build time.
+    Eager(Box<Header>),
+    /// Resolved when the aligner emits its header, then rewritten by
+    /// `transform` (the header changes later stages made at build time).
+    Pending {
+        handle: crate::pipeline::core::header::HeaderHandle,
+        transform: Option<fgumi_pipeline_io::sink::write_bgzf::ResolvedHeaderTransform>,
+    },
+}
+
+/// Where an output writer writes.
+struct OutputDest {
+    /// The file the writer creates (may be a staged temporary).
+    path: std::path::PathBuf,
+    /// The name the user gave, when the output is CRAM.
+    cram_name: Option<std::path::PathBuf>,
+    /// The index to write beside it, as `SinkSpec::index` returns it.
+    index: Option<(crate::pipeline::chains::sink_spec::IndexKind, std::path::PathBuf)>,
+    /// The header the output starts from.
+    header: OutputHeader,
+    /// The output's compression level.
+    compression_level: u32,
+}
+
+impl OutputDest {
+    /// The BGZF settings a sort's merge may compress this output's blocks
+    /// with, which its `BgzfCompress<OutputBlock>` is built from: the
+    /// output's level, indexing when it has a `.bai`; `None` for a CRAM
+    /// output, which packs raw records itself.
+    fn merge_compression(&self) -> Option<fgumi_pipeline_io::sort::OutputCompression> {
+        self.cram_name.is_none().then(|| fgumi_pipeline_io::sort::OutputCompression {
+            level: self.compression_level,
+            index_bam: self.index.is_some(),
+        })
+    }
+}
+
+/// An output writer's BAM file, wired but not created yet.
+struct UnopenedOutput {
+    /// Creates the file and writes its header.
+    open: crate::pipeline::steps::sink::write_bgzf::DeferredOpen,
+    /// The constructor named in an error opening it (`WriteBgzfFile::new`
+    /// or `WriteBgzfFile::new_with_handle`).
+    constructor: &'static str,
+}
+
+/// What `ChainBuilder::wire_sort_sink` built.
+struct SortSinkWired {
+    /// The output writer's tail.
+    tail: (StepIdx, BranchIdx),
+    #[cfg(test)]
+    merge_class_tables: MergeClassTables,
+    /// The output-depth gates the merge and the output's first step hold.
+    #[cfg(test)]
+    depths: SinkDepths,
+}
+
+/// A sort sink's output-depth gates: the merge's (it counts pushes) and the
+/// output compressor's or `CramPack`'s (it counts pops).
+#[cfg(test)]
+type SinkDepths = (
+    Option<Arc<fgumi_pipeline_io::output_compress::OutputDepth>>,
+    Option<Arc<fgumi_pipeline_io::output_compress::OutputDepth>>,
+);
 
 /// Where an output writer's steps run.
 struct WriterPlacement {
@@ -8957,9 +9209,16 @@ mod tests {
             sort_stats_slot: None,
             #[cfg(test)]
             sort_caps: [None, None],
+            #[cfg(test)]
+            sort_sink_depths: Vec::new(),
+            #[cfg(test)]
+            output_writer_depth: None,
+            #[cfg(debug_assertions)]
+            sort_io_owner: None,
             pending_header_handle: None,
             zipper_pg_renames: Arc::default(),
             deferred_outputs: Vec::new(),
+            unopened_outputs: Vec::new(),
             #[cfg(test)]
             sort_diagnostics_override: None,
             pending_header_transform: None,
@@ -8978,6 +9237,59 @@ mod tests {
             fastq_encoding: None,
             consensus_metrics_captures: None,
             correct_umi_set: None,
+        }
+    }
+
+    /// When termination is requested for opening the wired output writers'
+    /// files: before the first open, from the first open's creation (between
+    /// the two opens), or never.
+    #[derive(Clone, Copy, Debug)]
+    enum CancelAt {
+        BeforeOpening,
+        AfterFirstCreated,
+        Never,
+    }
+
+    /// Opening the wired output writers' files stops at a termination request,
+    /// including one accepted during an earlier open, leaving every existing
+    /// file of a later output untouched; with none pending, every file is
+    /// created.
+    #[rstest::rstest]
+    #[case::before_opening(CancelAt::BeforeOpening, [false, false])]
+    #[case::between_opens(CancelAt::AfterFirstCreated, [true, false])]
+    #[case::not_cancelled(CancelAt::Never, [true, true])]
+    fn open_wired_outputs_stops_at_a_termination_request(
+        #[case] cancel_at: CancelAt,
+        #[case] truncated: [bool; 2],
+    ) {
+        use crate::pipeline::steps::sink::write_bgzf::WriteBgzfFile;
+        const OLD: &[u8] = b"an earlier run's output";
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [dir.path().join("first.bam"), dir.path().join("second.bam")];
+        let spec = empty_spec(vec![]);
+        let mut builder = chain_builder_for_stages(&spec);
+        let mut sinks = Vec::new();
+        for path in &paths {
+            std::fs::write(path, OLD).unwrap();
+            let (sink, open) = WriteBgzfFile::deferred(path.clone(), Header::default(), 1);
+            sinks.push(sink);
+            builder.unopened_outputs.push(UnopenedOutput { open, constructor: "test" });
+        }
+        match cancel_at {
+            CancelAt::BeforeOpening => crate::termination::set_test_request_on_this_thread(true),
+            CancelAt::AfterFirstCreated => {
+                builder.created_outputs.on_record =
+                    Some(|_| crate::termination::set_test_request_on_this_thread(true));
+            }
+            CancelAt::Never => {}
+        }
+        let result = builder.open_wired_outputs();
+        crate::termination::set_test_request_on_this_thread(false);
+        let cancelled = !matches!(cancel_at, CancelAt::Never);
+        assert_eq!(result.is_err(), cancelled, "{result:?}");
+        builder.created_outputs.keep();
+        for (path, truncated) in paths.iter().zip(truncated) {
+            assert_eq!(std::fs::read(path).unwrap() != OLD, truncated, "{}", path.display());
         }
     }
 
@@ -11293,6 +11605,174 @@ mod tests {
             let hits = snapshot.lines().filter(|l| l.starts_with(line)).count();
             assert_eq!(hits, 1, "{line} in:\n{snapshot}");
         }
+    }
+
+    /// A terminal sort's merge and its output's first step
+    /// (`BgzfCompress<OutputBlock>`, or `CramPack` for CRAM) hold one
+    /// output-depth gate: the merge counts its pushes and the step its pops in
+    /// it, and the range merge's claim gate reads it. The graph snapshots and
+    /// the output bytes cannot see this handoff.
+    #[rstest::rstest]
+    #[case::standalone_bam_coordinate(vec![Stage::Sort], false)]
+    #[case::templates_sort_terminal(vec![Stage::Correct, Stage::Sort], false)]
+    #[cfg_attr(feature = "cram", case::standalone_cram(vec![Stage::Sort], true))]
+    fn sort_sink_shares_its_output_depth_gate(#[case] stages: Vec<Stage>, #[case] cram: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = header_only_input(tmp.path(), false);
+        let mut spec = sort_chain_spec(tmp.path(), input, stages);
+        with_order(crate::commands::sort::SortOrderArg::Coordinate)(&mut spec);
+        spec.stage_opts.correct = Some(correct_opts());
+        if cram {
+            let path = tmp.path().join("out.cram");
+            spec.sink = SinkSpec::Cram { path: path.clone(), name: path };
+        }
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        chain.add_source().unwrap();
+        wire_spec_stages(&mut chain);
+        let [(merge, writer)] = chain.sort_sink_depths.as_slice() else {
+            panic!("one sort sink: {} found", chain.sort_sink_depths.len());
+        };
+        let merge = merge.as_ref().expect("the merge holds an output-depth gate");
+        let writer = writer.as_ref().expect("the output's first step holds one");
+        assert!(Arc::ptr_eq(merge, writer), "the merge and its output hold different gates");
+    }
+
+    /// A terminal sort writes BAM or CRAM: on a spec the validator would
+    /// reject, `add_sort` fails instead of panicking on a missing output path
+    /// or wiring a BAM writer at a FASTQ path.
+    #[rstest::rstest]
+    #[case::no_output(SinkSpec::None, "SinkSpec::None")]
+    #[case::fastq(SinkSpec::Fastq("out.fq".into()), "SinkSpec::Fastq")]
+    fn terminal_sort_rejects_a_non_alignment_sink(#[case] sink: SinkSpec, #[case] name: &str) {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = header_only_input(tmp.path(), false);
+        let mut spec = sort_chain_spec(tmp.path(), input, vec![Stage::Sort]);
+        spec.sink = sink;
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        chain.add_source().unwrap();
+        let err = chain.add_stage(Stage::Sort, StagePosition::Terminal).unwrap_err().to_string();
+        assert_eq!(err, format!("a terminal sort writes BAM or CRAM, not {name}"));
+    }
+
+    /// An output writer refuses a sort's blocks compressed with settings other
+    /// than its destination's: the merge would pass blocks at the wrong level,
+    /// or without the `.bai` manifests, straight to the file.
+    #[rstest::rstest]
+    #[case::level(Some((9, false)), 1, false, "out.bam")]
+    #[case::index(Some((1, false)), 1, true, "out.bam")]
+    #[case::uncompressed_for_bam(None, 1, false, "out.bam")]
+    #[case::compressed_for_cram(Some((1, false)), 1, false, "out.cram")]
+    fn output_writer_rejects_merge_compression_unlike_its_destination(
+        #[case] merge: Option<(u32, bool)>,
+        #[case] level: u32,
+        #[case] indexed: bool,
+        #[case] name: &str,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = header_only_input(tmp.path(), false);
+        let spec = sort_chain_spec(tmp.path(), input, vec![Stage::Sort]);
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        chain.add_source().unwrap();
+        let path = tmp.path().join(name);
+        let dest = OutputDest {
+            cram_name: path.extension().is_some_and(|e| e == "cram").then(|| path.clone()),
+            index: indexed.then(|| {
+                let kind = crate::pipeline::chains::sink_spec::IndexKind::Bai;
+                (kind, kind.sidecar(&path))
+            }),
+            path,
+            header: OutputHeader::Eager(Box::new(chain.header.clone())),
+            compression_level: level,
+        };
+        let compression = merge.map(|(level, index_bam)| {
+            fgumi_pipeline_io::sort::OutputCompression { level, index_bam }
+        });
+        let feed = WriterFeed::SortBlocks { compression, depth: None };
+        let placement = WriterPlacement { phase_cap: None, detached: false };
+        let tail = chain.current_tail.unwrap();
+        let err = chain.wire_output_writer(tail, feed, placement, dest).unwrap_err().to_string();
+        assert!(err.starts_with("a sort's merge compresses its output blocks with"), "{err}");
+    }
+
+    /// A terminal sort wires its output writer but leaves the file alone until
+    /// `add_sink`: `build_for` polls for termination between the terminal
+    /// stage and `add_sink`, so a build interrupted there must find an
+    /// existing output untouched. Created in `add_sink`, the BAM holds the
+    /// sorted records and its inline `.bai` (whose offsets start after the
+    /// eagerly written header) locates every one of them.
+    #[rstest::rstest]
+    #[case::bam(false)]
+    #[case::bam_with_index(true)]
+    fn terminal_sort_creates_its_output_only_in_add_sink(#[case] indexed: bool) {
+        use crate::commands::sort::SortOrderArg;
+        let tmp = tempfile::tempdir().unwrap();
+        let (header, records) = fgumi_pipeline_io::sort::testing::tie_heavy_records(300, 7);
+        let input = tmp.path().join("in.bam");
+        let mut writer = fgumi_bam_io::create_raw_bam_writer(&input, &header, 1, 1).unwrap();
+        for record in &records {
+            writer.write_raw_record(record.as_ref()).unwrap();
+        }
+        writer.finish().unwrap();
+        let mut spec = sort_chain_spec(tmp.path(), input, vec![Stage::Sort]);
+        spec.stage_opts.sort.as_mut().unwrap().order = SortOrderArg::Coordinate;
+        let out = tmp.path().join("out.bam");
+        if indexed {
+            spec.sink = SinkSpec::BamWithIndex(out.clone());
+        }
+        std::fs::write(&out, b"existing").unwrap();
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        chain.add_source().unwrap();
+        chain.add_stage(Stage::Sort, StagePosition::Terminal).unwrap();
+        assert_eq!(
+            std::fs::read(&out).unwrap(),
+            b"existing",
+            "the terminal sort must not create (truncate) its output before add_sink"
+        );
+        chain.add_sink().unwrap();
+        chain.build().unwrap().run().unwrap();
+
+        let want = fgumi_pipeline_io::sort::testing::reference_sort(
+            SortOrderArg::Coordinate.into(),
+            &header,
+            &records,
+            None,
+        );
+        let (mut reader, _) = fgumi_bam_io::create_raw_bam_reader(&out, 1).unwrap();
+        let mut record = fgumi_raw_bam::RawRecord::default();
+        let mut written = Vec::new();
+        while reader.read_record(&mut record).unwrap() != 0 {
+            written.push(AsRef::<[u8]>::as_ref(&record).to_vec());
+        }
+        assert_eq!(written, want);
+        let bai = fgumi_bam_io::bai_sidecar_path(&out);
+        if indexed {
+            assert_eq!(bai_located_records(&out, &bai), want, "the .bai locates every record");
+        } else {
+            assert!(!bai.exists(), "no index was requested");
+        }
+    }
+
+    /// The records of the coordinate-sorted BAM at `bam`, found through its
+    /// `.bai` at `bai`: each reference's records by a whole-reference query,
+    /// in header order, then the unplaced unmapped records.
+    fn bai_located_records(bam: &std::path::Path, bai: &std::path::Path) -> Vec<Vec<u8>> {
+        use fgumi_raw_bam::indexed_reader::IndexedRawBamReader;
+        let index = noodles::bam::bai::fs::read(bai).expect("the .bai parses");
+        let mut reader = IndexedRawBamReader::from_path(bam, index).unwrap();
+        let header = reader.read_header().unwrap();
+        let names: Vec<String> =
+            header.reference_sequences().keys().map(ToString::to_string).collect();
+        let mut out = Vec::new();
+        for name in names {
+            let region: noodles::core::Region = name.parse().unwrap();
+            for record in reader.query(&header, &region).unwrap() {
+                out.push(AsRef::<[u8]>::as_ref(&record.unwrap()).to_vec());
+            }
+        }
+        for record in reader.query_unmapped().unwrap() {
+            out.push(AsRef::<[u8]>::as_ref(&record.unwrap()).to_vec());
+        }
+        out
     }
 
     /// `add_sort` fans the planner out: read requests (branch 0) to

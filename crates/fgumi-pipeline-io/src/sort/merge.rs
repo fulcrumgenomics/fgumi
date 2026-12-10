@@ -1453,6 +1453,14 @@ impl<O: MergeOutput> SortMerge<O> {
         self.class_table.as_ref()
     }
 
+    /// The output-depth gate this merge counts its pushes in (test support:
+    /// wiring checks compare it by pointer with the consumer's).
+    #[cfg(any(test, feature = "test-utils"))]
+    #[must_use]
+    pub fn output_depth_for_test(&self) -> Option<&Arc<OutputDepth>> {
+        self.output_depth.as_ref()
+    }
+
     /// Merge queryname orders against the sort's class table, so spilled and
     /// residual keys compare through the same class windows phase 1 used.
     #[must_use]

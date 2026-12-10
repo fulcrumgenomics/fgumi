@@ -224,3 +224,30 @@ impl SinkSpec {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fgumi_pipeline_io::sort::OutputCompression;
+
+    /// A terminal sort's merge compresses a BAM output's blocks at the given
+    /// level, with the `.bai` manifests when the sink is indexed, and leaves a
+    /// CRAM output's blocks raw.
+    #[rstest::rstest]
+    #[case::bam(SinkSpec::Bam("out.bam".into()), Some(OutputCompression { level: 5, index_bam: false }))]
+    #[case::bam_with_index(
+        SinkSpec::BamWithIndex("out.bam".into()),
+        Some(OutputCompression { level: 5, index_bam: true })
+    )]
+    #[case::cram(SinkSpec::Cram { path: "out.cram".into(), name: "out.cram".into() }, None)]
+    #[case::cram_with_index(
+        SinkSpec::CramWithIndex { path: "out.cram".into(), name: "out.cram".into() },
+        None
+    )]
+    fn merge_output_compression_follows_the_sink(
+        #[case] sink: SinkSpec,
+        #[case] want: Option<OutputCompression>,
+    ) {
+        assert_eq!(sink.merge_output_compression(5), want);
+    }
+}

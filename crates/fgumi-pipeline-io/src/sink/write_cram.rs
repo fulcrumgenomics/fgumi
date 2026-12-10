@@ -215,6 +215,14 @@ impl<I: CompressInput> CramPack<I> {
         self
     }
 
+    /// The output-depth gate this step counts its pops in (test support:
+    /// wiring checks compare it by pointer with the producer's).
+    #[cfg(any(test, feature = "test-utils"))]
+    #[must_use]
+    pub fn output_depth_for_test(&self) -> Option<&Arc<OutputDepth>> {
+        self.depth.as_ref()
+    }
+
     /// Push the held job, then queued jobs, in order. `false`: the output
     /// refused one (held).
     fn flush(

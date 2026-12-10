@@ -117,6 +117,13 @@ impl<I: CompressInput> BgzfCompress<I> {
         self
     }
 
+    /// The output-depth gate this step counts its pops in (test support:
+    /// wiring checks compare it by pointer with the producer's).
+    #[cfg(test)]
+    pub(crate) fn output_depth_for_test(&self) -> Option<&Arc<OutputDepth>> {
+        self.depth.as_ref()
+    }
+
     /// One `try_run` with the phase cap moved out of `self` (see `try_run`).
     fn run_once(
         &mut self,
