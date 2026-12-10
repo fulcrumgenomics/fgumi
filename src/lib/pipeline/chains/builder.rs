@@ -9127,6 +9127,183 @@ mod tests {
         assert!(message.starts_with(&expected), "{message}");
     }
 
+    /// What the build leaves at an indexed deferred output's BAM path.
+    #[derive(Clone, Copy, Debug)]
+    enum SideBam {
+        /// The earlier run's file, untouched.
+        Sentinel,
+        /// Removed by the failed build's cleanup.
+        Absent,
+        /// The header only (the sink never ran).
+        HeaderOnly,
+        /// Still the FIFO the test made.
+        Fifo,
+    }
+
+    /// What the build leaves at that output's sidecar path.
+    #[derive(Clone, Copy, Debug)]
+    enum SideBai {
+        Sentinel,
+        Absent,
+    }
+
+    /// What happens to the build after it queues the indexed output.
+    #[derive(Clone, Copy, Debug)]
+    enum IndexedOutputCase {
+        TerminationPending,
+        OpenedThenBuildFails,
+        OpenedAndKept,
+        RefusedTarget,
+        SecondOutputFails,
+    }
+
+    /// How the build's open of its deferred outputs ends.
+    #[derive(Clone, Copy, Debug)]
+    enum OpenResult {
+        Ok,
+        Cancelled,
+        /// The whole error text, with `{path}` the indexed output's path.
+        Refused(&'static str),
+        /// An error whose text starts with the second output's description and path.
+        SecondFails,
+    }
+
+    /// Resets the thread's test termination request on drop, so a failing
+    /// assertion cannot leak it into another test on this thread.
+    struct ResetTestRequest;
+    impl Drop for ResetTestRequest {
+        fn drop(&mut self) {
+            crate::termination::set_test_request_on_this_thread(false);
+        }
+    }
+
+    /// An indexed deferred output (`deferred_from` + `with_bai_index_from_header`)
+    /// follows the build's creation rules: nothing is created or removed while a
+    /// termination request is pending; a failed build removes the BAM it created
+    /// and leaves no sidecar; a kept build keeps the BAM, with the old sidecar
+    /// gone; a refused target is left as it was and reported with its
+    /// description.
+    #[rstest::rstest]
+    #[case::termination_pending(
+        IndexedOutputCase::TerminationPending,
+        OpenResult::Cancelled,
+        SideBam::Sentinel,
+        SideBai::Sentinel
+    )]
+    #[case::opened_then_build_fails(
+        IndexedOutputCase::OpenedThenBuildFails,
+        OpenResult::Ok,
+        SideBam::Absent,
+        SideBai::Absent
+    )]
+    #[case::opened_and_kept(
+        IndexedOutputCase::OpenedAndKept,
+        OpenResult::Ok,
+        SideBam::HeaderOnly,
+        SideBai::Absent
+    )]
+    #[case::refused_target(
+        IndexedOutputCase::RefusedTarget,
+        OpenResult::Refused(
+            "creating grouped BAM (--group::output) {path}: an inline BAI index needs a regular \
+             file, but {path} is not one"
+        ),
+        SideBam::Fifo,
+        SideBai::Sentinel
+    )]
+    #[case::second_output_fails(
+        IndexedOutputCase::SecondOutputFails,
+        OpenResult::SecondFails,
+        SideBam::Absent,
+        SideBai::Absent
+    )]
+    fn indexed_deferred_output_follows_the_builds_creation_rules(
+        #[case] case: IndexedOutputCase,
+        #[case] result: OpenResult,
+        #[case] side_bam: SideBam,
+        #[case] side_bai: SideBai,
+    ) {
+        use fgumi_pipeline_io::sink::write_bgzf::{SinkHeader, WriteBgzfFile};
+        const BAM_SENTINEL: &[u8] = b"an earlier run's BAM";
+        const BAI_SENTINEL: &[u8] = b"an earlier run's index";
+        const DESCRIPTION: &str = "grouped BAM (--group::output)";
+        const SECOND: &str = "consensus BAM (--consensus::output)";
+
+        let dir = tempfile::tempdir().unwrap();
+        let bam = dir.path().join("side.bam");
+        let bai = dir.path().join("side.bam.bai");
+        std::fs::write(&bai, BAI_SENTINEL).unwrap();
+        if !matches!(case, IndexedOutputCase::RefusedTarget) {
+            std::fs::write(&bam, BAM_SENTINEL).unwrap();
+        }
+        let header = SinkHeader::Eager(Box::default());
+        let (sink, open) = WriteBgzfFile::deferred_from(bam.clone(), header, 1);
+        let sink = sink.with_bai_index_from_header(bai.clone()).expect("the request is accepted");
+        if matches!(case, IndexedOutputCase::RefusedTarget) {
+            // A FIFO is refused at the request; one that appears after it is
+            // refused by the build's open, which re-checks the target.
+            let status = std::process::Command::new("mkfifo").arg(&bam).status().unwrap();
+            assert!(status.success(), "mkfifo");
+        }
+        let mut deferred = vec![(DESCRIPTION.to_string(), open)];
+        let second = dir.path().join("missing").join("consensus.bam");
+        let _second_sink = matches!(case, IndexedOutputCase::SecondOutputFails).then(|| {
+            let (sink, open) = WriteBgzfFile::deferred(second.clone(), Header::default(), 1);
+            deferred.push((SECOND.to_string(), open));
+            sink
+        });
+
+        let mut created = CreatedOutputs::default();
+        let outcome = {
+            let _reset = ResetTestRequest;
+            if matches!(case, IndexedOutputCase::TerminationPending) {
+                crate::termination::set_test_request_on_this_thread(true);
+            }
+            ChainBuilder::open_deferred_outputs(&mut deferred, &mut created)
+        };
+        match (result, &outcome) {
+            (OpenResult::Ok, Ok(())) => {}
+            (OpenResult::Cancelled, Err(e)) => {
+                assert!(crate::termination::is_cancellation(e), "{case:?}: {e:?}");
+            }
+            (OpenResult::Refused(template), Err(e)) => {
+                let expected = template.replace("{path}", &bam.display().to_string());
+                assert_eq!(e.to_string(), expected, "{case:?}");
+            }
+            (OpenResult::SecondFails, Err(e)) => {
+                let prefix = format!("creating {SECOND} {}: ", second.display());
+                assert!(e.to_string().starts_with(&prefix), "{case:?}: {e}");
+            }
+            (expected, got) => panic!("{case:?}: expected {expected:?}, got {got:?}"),
+        }
+        if matches!(case, IndexedOutputCase::OpenedAndKept) {
+            created.keep();
+        }
+        drop(created);
+        drop(sink);
+
+        match side_bam {
+            SideBam::Sentinel => assert_eq!(std::fs::read(&bam).unwrap(), BAM_SENTINEL),
+            SideBam::Absent => assert!(!bam.exists(), "{case:?}: the BAM was removed"),
+            SideBam::HeaderOnly => {
+                let bytes = std::fs::read(&bam).unwrap();
+                let eof = fgumi_bgzf::BGZF_EOF;
+                assert!(!bytes.ends_with(&eof), "{case:?}: no EOF on an unrun sink");
+                let mut reader = noodles::bam::io::Reader::new(std::fs::File::open(&bam).unwrap());
+                assert_eq!(reader.read_header().unwrap(), Header::default(), "{case:?}");
+            }
+            SideBam::Fifo => {
+                use std::os::unix::fs::FileTypeExt as _;
+                let kind = std::fs::symlink_metadata(&bam).unwrap().file_type();
+                assert!(kind.is_fifo(), "{case:?}: still a FIFO");
+            }
+        }
+        match side_bai {
+            SideBai::Sentinel => assert_eq!(std::fs::read(&bai).unwrap(), BAI_SENTINEL),
+            SideBai::Absent => assert!(!bai.exists(), "{case:?}: no sidecar"),
+        }
+    }
+
     /// A rejects branch keeps today's queues and writer: its `BgzfCompress`
     /// output is budgeted (`ByteBounded`) and its `WriteBgzfFile` is sticky.
     #[test]
