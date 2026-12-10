@@ -93,6 +93,7 @@ mod test_sort_read_buffer;
 mod test_sort_stats_diagnostics;
 mod test_sort_thread_logging;
 mod test_sort_wake_liveness;
+mod test_sort_wiring_parity;
 mod test_sort_write_index;
 mod test_streaming_input;
 mod test_streaming_output;

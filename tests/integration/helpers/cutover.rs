@@ -104,3 +104,100 @@ pub fn decompressed_records_without_pg(path: &Path) -> Vec<u8> {
     out.extend_from_slice(&raw[text_end..]); // n_ref, reference list, and all records, untouched
     out
 }
+
+/// The binary under test: `FGUMI_CURRENT_BIN` when set (a release build to
+/// compare against [`baseline_bin`] in strict mode), else the one cargo built.
+#[must_use]
+pub fn current_bin() -> PathBuf {
+    std::env::var_os("FGUMI_CURRENT_BIN")
+        .map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_fgumi")), PathBuf::from)
+}
+
+/// The `VN` of every `@PG` line in a BAM's header, in header order (`""` for
+/// a line without one). This is the version a binary stamps into what it
+/// writes (`fgumi_lib::version::VERSION`, with the git hash when it has one),
+/// unlike `--version`, which prints only the package version.
+///
+/// # Panics
+///
+/// Panics if `path` is not a readable BAM.
+#[must_use]
+pub fn pg_versions(path: &Path) -> Vec<String> {
+    let mut reader = noodles::bam::io::reader::Builder
+        .build_from_path(path)
+        .unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
+    let header = reader.read_header().unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let mut writer = noodles::sam::io::Writer::new(Vec::new());
+    writer.write_header(&header).expect("render the header");
+    String::from_utf8_lossy(writer.get_ref())
+        .lines()
+        .filter(|line| line.starts_with("@PG"))
+        .map(|line| {
+            line.split('\t')
+                .find_map(|field| field.strip_prefix("VN:"))
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect()
+}
+
+/// Runs `bin` as `argv[0] = "fgumi"` with `dir` as its working directory, so
+/// two binaries given the same relative arguments stamp the same `@PG CL`.
+/// `RUST_LOG` and the pipeline-stats switch are left to `env`. Every
+/// `FGUMI_SORT_*` diagnostic knob of the calling environment is removed
+/// first, so an ambient one cannot move both runs into another regime; `env`
+/// sets the ones a run asks for.
+///
+/// # Panics
+///
+/// Panics if `bin` cannot be spawned.
+pub fn run_in(bin: &Path, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
+    use std::os::unix::process::CommandExt as _;
+    let mut command = std::process::Command::new(bin);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("FGUMI_SORT_") {
+            command.env_remove(key);
+        }
+    }
+    command
+        .arg0("fgumi")
+        .current_dir(dir)
+        .args(args)
+        .envs(env.iter().copied())
+        .output()
+        .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()))
+}
+
+/// The `step` column of the first end-of-run stats table in `stderr` (printed
+/// under `FGUMI_PIPELINE_STATS=1 RUST_LOG=info`), in order: the `N` rows
+/// after the `Pipeline stats (N steps):` line and the table header (the
+/// table may go on with `cap` rows and a `wake` section).
+///
+/// # Panics
+///
+/// Panics if `stderr` holds no such table, or the table does not list `N` steps.
+#[must_use]
+pub fn stats_step_names(stderr: &str) -> Vec<String> {
+    let body = |line: &str| line.split_once("] ").map_or(line, |(_, rest)| rest).to_string();
+    let mut lines = stderr.lines().map(body);
+    let n: usize = lines
+        .by_ref()
+        .find_map(|l| {
+            l.strip_prefix("Pipeline stats (")
+                .and_then(|rest| rest.strip_suffix(" steps):"))
+                .map(|n| n.parse().expect("a step count"))
+        })
+        .unwrap_or_else(|| panic!("no `Pipeline stats (N steps):` table in:\n{stderr}"));
+    let header = lines.next().expect("the stats table's header");
+    assert_eq!(header.split_whitespace().next(), Some("step"), "{header}");
+    let names: Vec<String> = lines
+        .take(n)
+        .map(|l| l.split_whitespace().next().expect("a step row").to_string())
+        .collect();
+    assert_eq!(names.len(), n, "stats table rows: {names:?}");
+    assert!(
+        names.iter().all(|name| name != "cap" && name != "wake"),
+        "stats table rows: {names:?}"
+    );
+    names
+}
