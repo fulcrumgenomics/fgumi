@@ -86,7 +86,7 @@ struct WriterState {
     /// attribute each joined block's constituent BGZF blocks to their
     /// physical (compressed) file offsets for inline BAI indexing.
     coffset: u64,
-    /// Present only when [`WriteBgzfFile::with_bai_index`] was called. `None`
+    /// Present only on a sink built by [`WriteBgzfFile::new_with_bai_index`]. `None`
     /// for every writer that doesn't build an inline index.
     bai: Option<BaiSink>,
 }
@@ -143,7 +143,7 @@ impl WriteBgzfFile {
     /// stream to the pipe rather than creating a regular file with that name
     /// (mirrors `WriteRawFile::new`, which
     /// opens the FASTQ sink through the same `open_output_sink`). `SinkSpec::BamWithIndex` still rejects
-    /// stdout upstream in `add_sink` (`with_bai_index` requires a seekable
+    /// stdout upstream in `add_sink` (`new_with_bai_index` requires a seekable
     /// sidecar path), so this only ever streams for the plain `SinkSpec::Bam`
     /// sink.
     ///
@@ -167,7 +167,7 @@ impl WriteBgzfFile {
     /// until the whole assembly has succeeded. Running the sink before its
     /// `DeferredOpen` is opened is an error, never a silent no-op; dropping an
     /// unopened `DeferredOpen` leaves nothing on disk. Inline BAI indexing
-    /// ([`Self::with_bai_index`]) is not supported on a deferred sink.
+    /// ([`Self::new_with_bai_index`]) is not supported on a deferred sink.
     #[must_use]
     pub fn deferred(path: PathBuf, header: Header, compression_level: u32) -> (Self, DeferredOpen) {
         let sink = Self::with_state(SinkState::Unopened);
@@ -187,6 +187,15 @@ impl WriteBgzfFile {
             // error, e.g. permission denied / ENOENT — survives, not just the
             // generic path-context line.
             .map_err(|e| io::Error::other(format!("open_output_writer: {e:#}")))?;
+        Self::start_eager(sink, header, compression_level)
+    }
+
+    /// Write the BGZF-compressed BAM header to the freshly opened `sink`.
+    fn start_eager(
+        sink: Box<dyn OutputSink>,
+        header: &Header,
+        compression_level: u32,
+    ) -> io::Result<WriterState> {
         let mut out = BufWriter::with_capacity(256 * 1024, sink);
 
         let mut header_bytes = Vec::new();
@@ -219,18 +228,37 @@ impl WriteBgzfFile {
         self
     }
 
-    /// Attach an inline BAI indexer: as each [`BgzfBlock`] carrying a manifest
-    /// (see [`crate::types::BamIndexManifest`]) is written, its records are
-    /// joined into a fresh [`BaiBuilder`] using this writer's own cumulative
-    /// compressed offset, and the resulting `.bai` is written to
-    /// `sidecar_path` once the BGZF stream is drained and finished.
+    /// [`Self::new`] with an inline BAI indexer: as each [`BgzfBlock`]
+    /// carrying a manifest (see [`crate::types::BamIndexManifest`]) is
+    /// written, its records are joined into a fresh [`BaiBuilder`] using this
+    /// writer's own cumulative compressed offset, and the resulting `.bai` is
+    /// written to `sidecar_path` once the BGZF stream is drained and finished.
     ///
-    /// Requires the eager-header constructor ([`Self::new`]) — a
-    /// deferred-header writer ([`Self::new_with_handle`]) has not yet written
-    /// its header (and so has no fixed `coffset` starting point) when this is
-    /// called, and joining a manifest against a `coffset` that later shifts
-    /// underneath it would produce a `.bai` with wrong virtual offsets.
-    /// Deferred-header inline indexing is unsupported for now.
+    /// Any file already at `sidecar_path` (an earlier run's index) is removed
+    /// before `path` is created or truncated, so a run that fails or is
+    /// interrupted leaves no index beside a BAM it does not describe. Only the
+    /// sidecar's name is unlinked: a sidecar that is a symlink or hard link to
+    /// another file leaves that file alone.
+    ///
+    /// A `path` that would write into `sidecar_path` (whose BAM the index would
+    /// then be renamed over) is refused. Before anything is removed, any hop of
+    /// `path`'s symlink chain that is `sidecar_path` (even a dangling link, or
+    /// one in the middle of the chain) is refused, as is a chain too long or
+    /// looping to resolve. That check compares paths, so it misses aliases the
+    /// filesystem makes (a case-insensitive volume) and a link changed after
+    /// it; the authoritative check follows creating `path`: a file at
+    /// `sidecar_path` that is the one just created (the same `(dev, ino)` on
+    /// Unix) is removed and the open refused.
+    ///
+    /// If creating `path` then fails (for example, it is not writable), the
+    /// earlier run's BAM is left without its index: never beside an index
+    /// that may not describe it.
+    ///
+    /// Only the eager-header constructor takes an index: a deferred-header
+    /// writer ([`Self::new_with_handle`]) has no fixed `coffset` starting point
+    /// until its header resolves, and joining a manifest against a `coffset`
+    /// that later shifts underneath it would produce a `.bai` with wrong
+    /// virtual offsets. Deferred-header inline indexing is unsupported for now.
     ///
     /// # Precondition: the record stream MUST already be coordinate-sorted
     ///
@@ -248,16 +276,66 @@ impl WriteBgzfFile {
     /// command layer rejects non-coordinate `--write-index` requests, and the
     /// chain builder (`fgumi_lib::pipeline::chains::builder`) only constructs
     /// a `BamWithIndex` sink spec for coordinate sorts. Any future caller of
-    /// `with_bai_index` must preserve (or re-verify) that guarantee before
+    /// `new_with_bai_index` must preserve (or re-verify) that guarantee before
     /// wiring a new record stream into this sink.
     ///
     /// [`AlignmentContext`]: fgumi_bam_io::AlignmentContext
+    ///
+    /// # Errors
+    ///
+    /// `path` is stdout (an index needs a file) or a CRAM name, `path` would
+    /// write into `sidecar_path` or its symlink chain cannot be resolved,
+    /// `sidecar_path` cannot be removed (the error names it), or as
+    /// [`Self::new`].
+    pub fn new_with_bai_index<P: AsRef<Path>>(
+        path: P,
+        header: &Header,
+        compression_level: u32,
+        sidecar_path: PathBuf,
+        num_refs: usize,
+    ) -> io::Result<Self> {
+        let path = path.as_ref();
+        if fgumi_bam_io::is_stdout_path(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("an inline BAI index needs a file output, not stdout ({})", path.display()),
+            ));
+        }
+        fgumi_bam_io::reject_cram_output(path).map_err(|e| io::Error::other(format!("{e:#}")))?;
+        remove_stale_sidecar(path, &sidecar_path)?;
+        let file = std::fs::File::create(path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("Failed to create output BAM: {}: {e}", path.display()),
+            )
+        })?;
+        refuse_if_created_at_sidecar(&file, path, &sidecar_path)?;
+        let sink: Box<dyn OutputSink> = Box::new(fgumi_bam_io::OutputFile::from(file));
+        let mut state = Self::start_eager(sink, header, compression_level)?;
+        state.bai =
+            Some(BaiSink { bai: BaiBuilder::new(), next_block_no: 0, num_refs, sidecar_path });
+        Ok(Self::with_state(SinkState::Open(state)))
+    }
+
+    /// Attach an inline BAI indexer to a sink built by [`Self::new`]: the
+    /// indexing of [`Self::new_with_bai_index`], whose docs (including the
+    /// coordinate-sorted precondition) apply here too.
+    ///
+    /// Unlike [`Self::new_with_bai_index`], this cannot remove a stale sidecar
+    /// before the BAM is truncated: it is attached after [`Self::new`] has
+    /// already created or truncated `path`, so an earlier run's index stays
+    /// beside it until this run's drained finish replaces it, and a run that
+    /// fails or is interrupted first leaves that index beside a BAM it does not
+    /// describe.
     ///
     /// # Panics
     ///
     /// Panics if `state.pending_header` is `Some` (i.e. this was built via
     /// [`Self::new_with_handle`]), or if the sink was built by
     /// [`Self::deferred`]: inline indexing is unsupported on a deferred sink.
+    #[deprecated(
+        note = "use new_with_bai_index, which also removes a stale sidecar before the BAM is created"
+    )]
     #[must_use]
     pub fn with_bai_index(self, sidecar_path: PathBuf, num_refs: usize) -> Self {
         {
@@ -331,8 +409,8 @@ impl WriteBgzfFile {
         hc.flush()?;
         // As in `new`: measure the header's compressed length via a `Vec`
         // first so `state.coffset` stays correct for a future fused
-        // deferred-header + inline-index path (today `with_bai_index` asserts
-        // against a pending header, so this is currently dead weight — but
+        // deferred-header + inline-index path (today only the eager
+        // `new_with_bai_index` indexes, so this is currently dead weight — but
         // cheap and correct to keep in sync).
         let mut header_blocks = Vec::new();
         hc.write_blocks_to(&mut header_blocks)?;
@@ -504,6 +582,139 @@ impl WriteBgzfFile {
             log::info!("Wrote BAM index: {}", sink.sidecar_path.display());
         }
         Ok(())
+    }
+}
+
+/// The most symlinks followed resolving an output, the usual kernel limit.
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Remove an earlier run's index at `sidecar` before `output` is written. A
+/// missing sidecar is fine. Only the name is unlinked, so a sidecar that is a
+/// link to another file (even to `output`) leaves that file alone. Refused
+/// before anything is removed, as its BAM would be written into the sidecar
+/// and the index then renamed over it: an `output` with any hop of its
+/// symlink chain at `sidecar` (dangling or not), one that resolves to an
+/// existing `sidecar` (see [`output_resolves_to_sidecar`]), and a chain that
+/// cannot be resolved (see [`symlink_chain_reaches`]).
+fn remove_stale_sidecar(output: &Path, sidecar: &Path) -> io::Result<()> {
+    if symlink_chain_reaches(output, sidecar)? || output_resolves_to_sidecar(output, sidecar) {
+        return Err(same_file_error(output, sidecar));
+    }
+    match std::fs::remove_file(sidecar) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io::Error::new(
+            e.kind(),
+            format!("failed to remove the stale index {}: {e}", sidecar.display()),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `output`, or any link its symlink chain passes through, is
+/// `target` (compared by [`resolve_parent`], so a link is not followed past
+/// the hop being compared; a relative link target is joined to its link's
+/// directory).
+///
+/// # Errors
+///
+/// The chain is longer than [`MAX_SYMLINK_HOPS`] links, or loops.
+fn symlink_chain_reaches(output: &Path, target: &Path) -> io::Result<bool> {
+    let target = resolve_parent(target);
+    let mut hop = output.to_path_buf();
+    for _ in 0..=MAX_SYMLINK_HOPS {
+        if resolve_parent(&hop) == target {
+            return Ok(true);
+        }
+        let Ok(link) = std::fs::read_link(&hop) else { return Ok(false) };
+        // `join` keeps an absolute target as is.
+        hop = hop.parent().map_or_else(|| link.clone(), |dir| dir.join(&link));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "too many levels of symbolic links resolving the output {} (more than {MAX_SYMLINK_HOPS})",
+            output.display()
+        ),
+    ))
+}
+
+/// Whether `output`, with its symlinks followed, is the existing regular file
+/// at `sidecar`, compared by canonical path. Catches the aliases the
+/// path-by-path [`symlink_chain_reaches`] cannot, such as `out.bam ->
+/// OUT.BAM.BAI` on a case-insensitive volume (`realpath` returns the stored
+/// case). Removing `sidecar` there would delete the earlier BAM itself.
+///
+/// A hard link is deliberately not matched: it shares the output's
+/// `(dev, ino)` but not its canonical path, and unlinking the sidecar's name
+/// leaves the output intact.
+fn output_resolves_to_sidecar(output: &Path, sidecar: &Path) -> bool {
+    let Ok(at_sidecar) = std::fs::symlink_metadata(sidecar) else { return false };
+    if at_sidecar.file_type().is_symlink() {
+        // Removing a symlink only unlinks its name.
+        return false;
+    }
+    matches!(
+        (std::fs::canonicalize(output), std::fs::canonicalize(sidecar)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+/// The authoritative check after `file` was created at `output`: a file at
+/// `sidecar` that is `file` itself (an alias the path check could not see,
+/// such as a case-insensitive name, or a link changed after it) is removed and
+/// the open refused, as the index would later be renamed over the BAM.
+fn refuse_if_created_at_sidecar(
+    file: &std::fs::File,
+    output: &Path,
+    sidecar: &Path,
+) -> io::Result<()> {
+    let Ok(at_sidecar) = std::fs::symlink_metadata(sidecar) else { return Ok(()) };
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        let created = file.metadata().map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("Failed to read the metadata of output BAM: {}: {e}", output.display()),
+            )
+        })?;
+        created.dev() == at_sidecar.dev() && created.ino() == at_sidecar.ino()
+    };
+    #[cfg(not(unix))]
+    let same = {
+        let _ = (file, at_sidecar);
+        matches!(
+            (std::fs::canonicalize(output), std::fs::canonicalize(sidecar)),
+            (Ok(a), Ok(b)) if a == b
+        )
+    };
+    if same {
+        let _ = std::fs::remove_file(sidecar);
+        return Err(same_file_error(output, sidecar));
+    }
+    Ok(())
+}
+
+/// The refusal for an output that would be written into its own index.
+fn same_file_error(output: &Path, sidecar: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "the index {} and output {} are the same file; choose a different path",
+            sidecar.display(),
+            output.display()
+        ),
+    )
+}
+
+/// `p` with its directory canonicalized and its final component kept as is,
+/// so a final symlink is not followed (and `p` itself need not exist).
+fn resolve_parent(p: &Path) -> PathBuf {
+    match (p.parent(), p.file_name()) {
+        (Some(dir), Some(name)) => {
+            let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+            dir.canonicalize().map_or_else(|_| p.to_path_buf(), |dir| dir.join(name))
+        }
+        _ => p.to_path_buf(),
     }
 }
 
@@ -998,8 +1209,8 @@ mod tests {
 
     /// L5 positive coverage for the inline-BAI join: drives a real 2-step
     /// `BlockSource → WriteBgzfFile` pipeline (mirroring
-    /// `try_run_drained_finish_writes_exactly_one_eof`) with `with_bai_index`
-    /// attached and two payload blocks carrying manifests. Block B's record
+    /// `try_run_drained_finish_writes_exactly_one_eof`) built by `new_with_bai_index`
+    /// and two payload blocks carrying manifests. Block B's record
     /// straddles a physical block boundary (`uoffset % B + len > B`) to
     /// exercise `compute_end_vpos`'s forward walk across noted blocks. The
     /// synthetic compressed bytes are not valid BGZF — validity of the BGZF
@@ -1059,9 +1270,9 @@ mod tests {
 
         let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
         let bai_path = fgumi_bam_io::bai_sidecar_path(&path);
-        let sink = WriteBgzfFile::new(&path, &empty_header(), 1)
-            .unwrap()
-            .with_bai_index(bai_path.clone(), 1);
+        let sink =
+            WriteBgzfFile::new_with_bai_index(&path, &empty_header(), 1, bai_path.clone(), 1)
+                .unwrap();
 
         let ctx0 = Some(AlignmentContext {
             ref_id: 0,
@@ -1206,9 +1417,9 @@ mod tests {
 
         let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
         let bai_path = fgumi_bam_io::bai_sidecar_path(&path);
-        let sink = WriteBgzfFile::new(&path, &empty_header(), 1)
-            .unwrap()
-            .with_bai_index(bai_path.clone(), 3);
+        let sink =
+            WriteBgzfFile::new_with_bai_index(&path, &empty_header(), 1, bai_path.clone(), 3)
+                .unwrap();
 
         let source = BlockSource { blocks: vec![], held: HeldSlot::new() };
 
@@ -1349,6 +1560,265 @@ mod tests {
         assert!(bytes.len() >= 28, "header bytes should be on disk");
         let tail = &bytes[bytes.len() - 28..];
         assert_ne!(tail, &BGZF_EOF, "aborted output must not end with a valid BGZF EOF marker");
+    }
+
+    /// Open an indexed sink on `out` (one reference) writing `bai`.
+    fn open_indexed(out: &Path, bai: &Path) -> io::Result<WriteBgzfFile> {
+        WriteBgzfFile::new_with_bai_index(out, &empty_header(), 1, bai.to_path_buf(), 1)
+    }
+
+    /// What sits at the sidecar path before an indexed sink is opened.
+    #[derive(Debug, Clone, Copy)]
+    enum Sidecar {
+        Absent,
+        File,
+        DanglingSymlink,
+        SymlinkToOtherFile,
+    }
+
+    /// Opening an indexed sink removes any sidecar left by an earlier run
+    /// (a symlink is removed, not followed), so a run that then fails or is
+    /// interrupted leaves no `.bai` beside its truncated BAM. Catches: the old
+    /// `.bai` surviving until the drained finish renamed the new one over it.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::absent(Sidecar::Absent)]
+    #[case::stale_file(Sidecar::File)]
+    #[case::dangling_symlink(Sidecar::DanglingSymlink)]
+    #[case::symlink_to_other_file(Sidecar::SymlinkToOtherFile)]
+    fn opening_an_indexed_sink_removes_a_stale_sidecar(#[case] sidecar: Sidecar) {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.bam");
+        let bai = fgumi_bam_io::bai_sidecar_path(&out);
+        let other = dir.path().join("other");
+        std::fs::write(&out, b"previous bam").unwrap();
+        match sidecar {
+            Sidecar::Absent => {}
+            Sidecar::File => std::fs::write(&bai, b"previous bai").unwrap(),
+            Sidecar::DanglingSymlink => std::os::unix::fs::symlink("missing", &bai).unwrap(),
+            Sidecar::SymlinkToOtherFile => {
+                std::fs::write(&other, b"other").unwrap();
+                std::os::unix::fs::symlink("other", &bai).unwrap();
+            }
+        }
+
+        let sink = open_indexed(&out, &bai).expect("indexed sink opens");
+        assert!(bai.symlink_metadata().is_err(), "the stale sidecar survived opening");
+        drop(sink); // the run is interrupted before its drained finish
+        assert!(bai.symlink_metadata().is_err(), "an interrupted run left a .bai");
+        if matches!(sidecar, Sidecar::SymlinkToOtherFile) {
+            assert_eq!(std::fs::read(&other).unwrap(), b"other", "the link's target was touched");
+        }
+    }
+
+    /// A sidecar that cannot be removed fails the open, naming the sidecar,
+    /// before the BAM is truncated.
+    #[rstest::rstest]
+    #[case::empty_directory(false)]
+    #[case::non_empty_directory(true)]
+    fn an_unremovable_sidecar_fails_the_open_naming_it(#[case] non_empty: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.bam");
+        let bai = fgumi_bam_io::bai_sidecar_path(&out);
+        std::fs::write(&out, b"previous bam").unwrap();
+        std::fs::create_dir(&bai).unwrap();
+        if non_empty {
+            std::fs::write(bai.join("file"), b"x").unwrap();
+        }
+
+        let err = open_indexed(&out, &bai).err().expect("an unremovable sidecar must fail");
+        assert!(err.to_string().contains(&bai.display().to_string()), "{err}");
+        assert!(bai.is_dir(), "the sidecar directory was removed");
+        assert_eq!(std::fs::read(&out).unwrap(), b"previous bam", "the BAM was truncated");
+    }
+
+    /// How the output aliases its sidecar (or cannot be resolved).
+    #[derive(Debug, Clone, Copy)]
+    enum Alias {
+        /// `out.bam -> out.bam.bai`, an existing file.
+        Direct,
+        /// `out.bam -> out.bam.bai`, which does not exist.
+        DirectDangling,
+        /// `out.bam -> out.bam.bai -> real.bam`.
+        MiddleOfChain,
+        /// `out.bam <-> out.bam.bai`.
+        Loop,
+        /// `out.bam -> a -> out.bam`, never reaching the sidecar.
+        LoopWithoutSidecar,
+        /// A dangling `out.bam -> OUT.BAM.BAI` on a case-insensitive volume.
+        CaseInsensitiveDangling,
+        /// `out.bam -> OUT.BAM.BAI`, an existing file, on a case-insensitive
+        /// volume.
+        CaseInsensitiveExisting,
+    }
+
+    /// Whether `dir`'s filesystem matches names case-insensitively.
+    fn is_case_insensitive(dir: &Path) -> bool {
+        std::fs::write(dir.join("probe"), b"").unwrap();
+        let insensitive = dir.join("PROBE").exists();
+        std::fs::remove_file(dir.join("probe")).unwrap();
+        insensitive
+    }
+
+    /// Every entry of `dir`: its name, link target and regular-file bytes.
+    fn dir_state(dir: &Path) -> Vec<(std::ffi::OsString, Option<PathBuf>, Option<Vec<u8>>)> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let path = e.unwrap().path();
+                let link = std::fs::read_link(&path).ok();
+                let bytes = link.is_none().then(|| std::fs::read(&path).ok()).flatten();
+                (path.file_name().unwrap().to_os_string(), link, bytes)
+            })
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    /// An output that would be written into its sidecar, at any hop of its
+    /// symlink chain or through an alias only the filesystem knows (dangling
+    /// or naming an existing file), is refused, and so is a chain that loops;
+    /// nothing is created, removed or changed in any case. The two
+    /// case-insensitive cases skip on a case-sensitive filesystem. Catches: a
+    /// dangling, mid-chain or looping link (or a case-insensitive name)
+    /// writing the BAM into the sidecar, the index then renamed over it, or an
+    /// existing aliased BAM deleted as a stale sidecar.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::output_symlinks_to_sidecar(Alias::Direct, io::ErrorKind::InvalidInput, "same file")]
+    #[case::output_dangling_symlink_to_sidecar(
+        Alias::DirectDangling,
+        io::ErrorKind::InvalidInput,
+        "same file"
+    )]
+    #[case::sidecar_in_the_middle_of_the_chain(
+        Alias::MiddleOfChain,
+        io::ErrorKind::InvalidInput,
+        "same file"
+    )]
+    #[case::output_and_sidecar_loop(Alias::Loop, io::ErrorKind::InvalidInput, "same file")]
+    #[case::loop_without_the_sidecar(
+        Alias::LoopWithoutSidecar,
+        io::ErrorKind::InvalidInput,
+        "symbolic links"
+    )]
+    #[case::case_insensitive_dangling_alias(
+        Alias::CaseInsensitiveDangling,
+        io::ErrorKind::InvalidInput,
+        "same file"
+    )]
+    #[case::case_insensitive_existing_alias(
+        Alias::CaseInsensitiveExisting,
+        io::ErrorKind::InvalidInput,
+        "same file"
+    )]
+    fn a_sidecar_that_is_the_output_is_refused(
+        #[case] alias: Alias,
+        #[case] kind: io::ErrorKind,
+        #[case] message: &str,
+    ) {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let out = d.join("out.bam");
+        let bai = fgumi_bam_io::bai_sidecar_path(&out);
+        match alias {
+            Alias::Direct => {
+                std::fs::write(&bai, b"previous").unwrap();
+                symlink("out.bam.bai", &out).unwrap();
+            }
+            Alias::DirectDangling => symlink("out.bam.bai", &out).unwrap(),
+            Alias::MiddleOfChain => {
+                std::fs::write(d.join("real.bam"), b"previous").unwrap();
+                symlink("out.bam.bai", &out).unwrap();
+                symlink("real.bam", &bai).unwrap();
+            }
+            Alias::Loop => {
+                symlink("out.bam.bai", &out).unwrap();
+                symlink("out.bam", &bai).unwrap();
+            }
+            Alias::LoopWithoutSidecar => {
+                symlink("a", &out).unwrap();
+                symlink("out.bam", d.join("a")).unwrap();
+            }
+            Alias::CaseInsensitiveDangling | Alias::CaseInsensitiveExisting => {
+                if !is_case_insensitive(d) {
+                    eprintln!("skipping: {} is case-sensitive", d.display());
+                    return;
+                }
+                if matches!(alias, Alias::CaseInsensitiveExisting) {
+                    std::fs::write(d.join("OUT.BAM.BAI"), b"previous").unwrap();
+                }
+                symlink("OUT.BAM.BAI", &out).unwrap();
+            }
+        }
+        let before = dir_state(d);
+
+        let err = open_indexed(&out, &bai).err().expect("an output aliasing its sidecar");
+        assert_eq!(err.kind(), kind, "{err}");
+        assert!(err.to_string().contains(message), "{err}");
+        assert_eq!(dir_state(d), before, "the refused open changed the directory");
+    }
+
+    /// A sidecar that only links to the output (a hard link, or a symlink to
+    /// it) is a distinct name: unlinking it leaves the output alone, so it is
+    /// removed and the sink opens.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::hard_link(true)]
+    #[case::sidecar_symlinks_to_output(false)]
+    fn a_sidecar_linking_to_the_output_is_removed(#[case] hard_link: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.bam");
+        let bai = fgumi_bam_io::bai_sidecar_path(&out);
+        std::fs::write(&out, b"previous bam").unwrap();
+        if hard_link {
+            std::fs::hard_link(&out, &bai).unwrap();
+        } else {
+            std::os::unix::fs::symlink(out.file_name().unwrap(), &bai).unwrap();
+        }
+
+        let sink = open_indexed(&out, &bai).expect("a distinct sidecar name is removed");
+        assert!(bai.symlink_metadata().is_err(), "the sidecar name survived");
+        drop(sink);
+        assert!(out.is_file(), "the output is gone");
+    }
+
+    /// An output that cannot be created after the stale sidecar is removed
+    /// fails the open, leaving the earlier BAM as it was and without its
+    /// index (never beside an index that may not describe it).
+    #[cfg(unix)]
+    #[test]
+    fn an_unwritable_output_fails_after_removing_the_sidecar() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.bam");
+        let bai = fgumi_bam_io::bai_sidecar_path(&out);
+        std::fs::write(&out, b"previous bam").unwrap();
+        std::fs::write(&bai, b"previous bai").unwrap();
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&out).is_ok() {
+            eprintln!("skipping: a read-only file is writable here (running as root)");
+            return;
+        }
+
+        assert!(open_indexed(&out, &bai).is_err(), "a read-only output must fail the open");
+        assert_eq!(std::fs::read(&out).unwrap(), b"previous bam", "the BAM changed");
+        assert!(bai.symlink_metadata().is_err(), "the stale sidecar survived");
+    }
+
+    /// An index for stdout is refused before any sidecar is removed.
+    #[rstest::rstest]
+    #[case::dash("-")]
+    #[case::dev_stdout("/dev/stdout")]
+    fn an_index_for_stdout_is_refused(#[case] stdout: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let bai = dir.path().join("out.bam.bai");
+        std::fs::write(&bai, b"previous bai").unwrap();
+        let err = open_indexed(Path::new(stdout), &bai).err().expect("an index for stdout");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("stdout"), "{err}");
+        assert_eq!(std::fs::read(&bai).unwrap(), b"previous bai", "the sidecar was removed");
     }
 
     #[test]
