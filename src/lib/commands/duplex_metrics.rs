@@ -92,7 +92,7 @@ The following output files are produced:
                                        `--duplex-umi-counts` option is used as it requires significantly more
                                        memory to track all pairs of UMIs seen when a large number of UMI
                                        sequences are present.
-6. **<output>.duplex_qc.pdf**: (optional) a series of plots generated from the preceding metrics files for
+6. **<output>.duplex_qc.pdf**: a series of plots generated from the preceding metrics files for
                                visualization. Use `--description` to customize plot titles.
 
 Within the metrics files the prefixes `CS`, `SS` and `DS` are used to mean:
