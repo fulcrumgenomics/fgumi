@@ -291,6 +291,10 @@ pub(crate) enum MetricsThresholds {
 /// `reorder.submit`, so `reorder.finish()` returns `None` for that path — the
 /// same hook handles both cases uniformly.
 pub(crate) struct ConsensusMetricsFinalizeHook {
+    /// The QC PDF to draw after the metrics files, or `None` for none. Only the standalone
+    /// `simplex-metrics` and `duplex-metrics` commands draw one; inline `--metrics` writes the
+    /// TSVs alone.
+    pub(crate) qc_pdf: Option<QcPdf>,
     pub(crate) accumulators: Arc<PerThreadAccumulator<ConsensusMetricsSlot>>,
     pub(crate) output_prefix: PathBuf,
     pub(crate) intervals: Vec<Interval>,
@@ -305,6 +309,7 @@ pub(crate) struct ConsensusMetricsFinalizeHook {
 impl FinalizeHook for ConsensusMetricsFinalizeHook {
     fn finalize(self: Box<Self>) -> anyhow::Result<()> {
         let ConsensusMetricsFinalizeHook {
+            qc_pdf,
             accumulators,
             output_prefix,
             intervals,
@@ -351,13 +356,25 @@ impl FinalizeHook for ConsensusMetricsFinalizeHook {
 
         match thresholds {
             MetricsThresholds::Simplex { min_reads } => {
-                write_simplex_metrics_files(&acc, &output_prefix, min_reads)
+                write_simplex_metrics_files(&acc, &output_prefix, min_reads, qc_pdf.as_ref())
             }
-            MetricsThresholds::Duplex { min_ab_reads, min_ba_reads } => {
-                write_duplex_metrics_files(&acc, &output_prefix, min_ab_reads, min_ba_reads)
-            }
+            MetricsThresholds::Duplex { min_ab_reads, min_ba_reads } => write_duplex_metrics_files(
+                &acc,
+                &output_prefix,
+                min_ab_reads,
+                min_ba_reads,
+                qc_pdf.as_ref(),
+            ),
         }
     }
+}
+
+/// A QC PDF for the standalone metrics commands to draw: where to write it, and the sample
+/// description its page titles name.
+#[derive(Clone, Debug)]
+pub(crate) struct QcPdf {
+    pub(crate) path: PathBuf,
+    pub(crate) description: String,
 }
 
 /// Non-capturing fallback constructor for `ConsensusMetricsFinalizeHook`'s
@@ -531,6 +548,7 @@ pub(crate) fn write_simplex_metrics_files(
     merged: &ConsensusMetricsAccumulator,
     output_prefix: &Path,
     min_reads: usize,
+    qc_pdf: Option<&QcPdf>,
 ) -> anyhow::Result<()> {
     let ConsensusMetricsAccumulator::Simplex { collectors, fraction_template_counts, .. } = merged
     else {
@@ -547,7 +565,24 @@ pub(crate) fn write_simplex_metrics_files(
             collector.to_yield_metric(fraction, read_pairs, min_reads)
         })
         .collect();
-    write_simplex_metrics(main_collector, &yield_metrics, &SimplexMetricsPaths::new(output_prefix)?)
+    write_simplex_metrics(
+        main_collector,
+        &yield_metrics,
+        &SimplexMetricsPaths::new(output_prefix)?,
+    )?;
+    if let Some(QcPdf { path, description }) = qc_pdf {
+        crate::commands::metrics_plots::log_qc_pdf_result(
+            crate::commands::metrics_plots::write_simplex_qc_pdf(
+                &main_collector.family_size_metrics(),
+                &yield_metrics,
+                &main_collector.umi_metrics(),
+                description,
+                path,
+            ),
+            path,
+        );
+    }
+    Ok(())
 }
 
 /// Writes the same file set the separate-pass `duplex-metrics` command writes,
@@ -560,6 +595,7 @@ pub(crate) fn write_duplex_metrics_files(
     output_prefix: &Path,
     min_ab_reads: usize,
     min_ba_reads: usize,
+    qc_pdf: Option<&QcPdf>,
 ) -> anyhow::Result<()> {
     let ConsensusMetricsAccumulator::Duplex {
         collectors,
@@ -584,7 +620,21 @@ pub(crate) fn write_duplex_metrics_files(
         &yield_metrics,
         *duplex_umi_counts,
         &DuplexMetricsPaths::new(output_prefix)?,
-    )
+    )?;
+    if let Some(QcPdf { path, description }) = qc_pdf {
+        crate::commands::metrics_plots::log_qc_pdf_result(
+            crate::commands::metrics_plots::write_duplex_qc_pdf(
+                &main_collector.family_size_metrics(),
+                &main_collector.duplex_family_size_metrics(),
+                &yield_metrics,
+                &main_collector.umi_metrics(),
+                description,
+                path,
+            ),
+            path,
+        );
+    }
+    Ok(())
 }
 
 /// Re-pairs one `MiGroup`'s flat record list into R1/R2 pairs by read name,
@@ -1264,6 +1314,7 @@ mod consensus_metrics_finalize_hook_tests {
         );
 
         let hook = ConsensusMetricsFinalizeHook {
+            qc_pdf: None,
             accumulators,
             output_prefix: output_prefix.clone(),
             intervals: Vec::new(),

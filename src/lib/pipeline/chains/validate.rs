@@ -2173,6 +2173,7 @@ mod tests {
             output: PathBuf::from("out"),
             min_reads: 1,
             intervals: None,
+            description: None,
         });
         spec.stage_opts.duplex_metrics = Some(DuplexMetricsOptions {
             output: PathBuf::from("out"),
@@ -2180,6 +2181,7 @@ mod tests {
             min_ba_reads: 1,
             duplex_umi_counts: false,
             intervals: None,
+            description: None,
         });
         let err = validate_cross_stage_constraints(&spec).unwrap_err();
         assert!(err.to_string().contains("both simplex_metrics and duplex_metrics"), "got: {err}");
@@ -2201,6 +2203,7 @@ mod tests {
             output: PathBuf::from("out"),
             min_reads: 1,
             intervals: None,
+            description: None,
         });
         spec.stage_opts.duplex_metrics = Some(DuplexMetricsOptions {
             output: PathBuf::from("out"),
@@ -2208,6 +2211,7 @@ mod tests {
             min_ba_reads: 1,
             duplex_umi_counts: false,
             intervals: None,
+            description: None,
         });
         validate_cross_stage_constraints(&spec)
             .expect("a non-metrics chain must not trip the metrics both-slots guard");

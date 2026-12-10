@@ -686,6 +686,15 @@ fn umi_page(umis: &[UmiMetric], sample: &str) -> Option<Page> {
     Some(Page::new(plots, &frame, x_axis, y_axis, Vec::new()))
 }
 
+/// Logs the outcome of writing a QC PDF to `path`. Plots are a convenience on top of the
+/// metrics files, so a failure to draw them is reported but does not fail the command.
+pub(crate) fn log_qc_pdf_result(result: Result<()>, path: &Path) {
+    match result {
+        Ok(()) => log::info!("Generated PDF plots: {}", path.display()),
+        Err(e) => log::warn!("Failed to generate PDF plots: {e:#}. Continuing without plots."),
+    }
+}
+
 /// Writes `pages` to `path` as one PDF, a US Letter landscape page each.
 ///
 /// # Errors
