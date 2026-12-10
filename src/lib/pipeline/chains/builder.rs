@@ -5550,7 +5550,7 @@ impl<'a> ChainBuilder<'a> {
     /// `BoundaryReorder::submit` machinery as the consensus metrics-on path —
     /// minus the consensus calling. No BAM is written (`SinkSpec::None`); the
     /// registered [`ConsensusMetricsFinalizeHook`] merges the per-thread slots
-    /// and writes the byte-identical TSVs after the pipeline drains.
+    /// and writes the byte-identical TSVs and QC PDF after the pipeline drains.
     ///
     /// Standalone-only and always terminal: `validate_stage_progression` rejects
     /// any multi-stage chain containing `Stage::Metrics`, so the tail here is
@@ -5589,8 +5589,7 @@ impl<'a> ChainBuilder<'a> {
             /// Strip the `/A` `/B` MI suffix so both duplex strands co-group.
             strip_strand: bool,
             banner: &'static str,
-            /// The QC PDF's file suffix and its titles' sample description.
-            qc_pdf_suffix: &'static str,
+            /// The QC PDF titles' sample description, when the user gave one.
             description: &'a Option<String>,
         }
 
@@ -5613,7 +5612,6 @@ impl<'a> ChainBuilder<'a> {
                 },
                 strip_strand: true,
                 banner: "DuplexMetrics",
-                qc_pdf_suffix: "duplex_qc.pdf",
                 description: &duplex.description,
             }
         } else if let Some(simplex) = self.spec.stage_opts.simplex_metrics.as_ref() {
@@ -5624,7 +5622,6 @@ impl<'a> ChainBuilder<'a> {
                 thresholds: MetricsThresholds::Simplex { min_reads: simplex.min_reads },
                 strip_strand: false,
                 banner: "SimplexMetrics",
-                qc_pdf_suffix: "simplex_qc.pdf",
                 description: &simplex.description,
             }
         } else {
@@ -5639,13 +5636,12 @@ impl<'a> ChainBuilder<'a> {
             thresholds,
             strip_strand,
             banner,
-            qc_pdf_suffix,
             description,
         } = params;
-        let qc_pdf = crate::inline_metrics_collector::QcPdf {
-            path: crate::commands::common::append_suffix(output, qc_pdf_suffix)?,
-            description: description.clone().unwrap_or_else(|| "Sample".to_string()),
-        };
+        let pdf_description = description
+            .as_deref()
+            .unwrap_or(crate::inline_metrics_collector::DEFAULT_PDF_DESCRIPTION)
+            .to_string();
 
         let input_path = self.resolve_log_input_path();
 
@@ -5715,12 +5711,12 @@ impl<'a> ChainBuilder<'a> {
         self.current_tail = Some(tail);
         self.chain_tail_kind = ChainTailKind::SerializedBytes;
 
-        // Write the TSVs only on a fully successful run (matches the consensus
-        // metrics path: a partial run must not publish metrics files). The hook
+        // Write the metrics files and QC PDF only on a fully successful run (matches
+        // the consensus metrics path: a partial run must not publish metrics files). The hook
         // merges the per-thread slots, closes the final open boundary group, and
         // writes the byte-identical simplex/duplex TSVs and QC PDF.
         self.finalize_on_success.push(Box::new(ConsensusMetricsFinalizeHook {
-            qc_pdf: Some(qc_pdf),
+            pdf_description: Some(pdf_description),
             accumulators: Arc::clone(&captures.accumulator),
             output_prefix: captures.output_prefix.clone(),
             intervals: captures.intervals.clone(),
@@ -5953,7 +5949,7 @@ impl<'a> ChainBuilder<'a> {
         if let Some(existing) = &t1_captures {
             self.finalize_on_success.push(Box::new(
                 crate::inline_metrics_collector::ConsensusMetricsFinalizeHook {
-                    qc_pdf: None,
+                    pdf_description: None,
                     accumulators: Arc::clone(&existing.accumulator),
                     output_prefix: existing.output_prefix.clone(),
                     intervals: existing.intervals.clone(),
@@ -5993,7 +5989,7 @@ impl<'a> ChainBuilder<'a> {
             )?);
             self.finalize_on_success.push(Box::new(
                 crate::inline_metrics_collector::ConsensusMetricsFinalizeHook {
-                    qc_pdf: None,
+                    pdf_description: None,
                     accumulators: Arc::clone(&captures.accumulator),
                     output_prefix: captures.output_prefix.clone(),
                     intervals: captures.intervals.clone(),
@@ -6329,7 +6325,7 @@ impl<'a> ChainBuilder<'a> {
         if let Some(existing) = &t1_captures {
             self.finalize_on_success.push(Box::new(
                 crate::inline_metrics_collector::ConsensusMetricsFinalizeHook {
-                    qc_pdf: None,
+                    pdf_description: None,
                     accumulators: Arc::clone(&existing.accumulator),
                     output_prefix: existing.output_prefix.clone(),
                     intervals: existing.intervals.clone(),
@@ -6367,7 +6363,7 @@ impl<'a> ChainBuilder<'a> {
             )?);
             self.finalize_on_success.push(Box::new(
                 crate::inline_metrics_collector::ConsensusMetricsFinalizeHook {
-                    qc_pdf: None,
+                    pdf_description: None,
                     accumulators: Arc::clone(&captures.accumulator),
                     output_prefix: captures.output_prefix.clone(),
                     intervals: captures.intervals.clone(),
@@ -6722,7 +6718,7 @@ impl<'a> ChainBuilder<'a> {
         if let Some(existing) = &t1_captures {
             self.finalize_on_success.push(Box::new(
                 crate::inline_metrics_collector::ConsensusMetricsFinalizeHook {
-                    qc_pdf: None,
+                    pdf_description: None,
                     accumulators: Arc::clone(&existing.accumulator),
                     output_prefix: existing.output_prefix.clone(),
                     intervals: existing.intervals.clone(),
@@ -6760,7 +6756,7 @@ impl<'a> ChainBuilder<'a> {
             )?);
             self.finalize_on_success.push(Box::new(
                 crate::inline_metrics_collector::ConsensusMetricsFinalizeHook {
-                    qc_pdf: None,
+                    pdf_description: None,
                     accumulators: Arc::clone(&captures.accumulator),
                     output_prefix: captures.output_prefix.clone(),
                     intervals: captures.intervals.clone(),
