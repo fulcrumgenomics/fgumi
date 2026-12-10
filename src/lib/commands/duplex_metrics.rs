@@ -9,7 +9,9 @@
 use crate::commands::common::{
     CompressionOptions, QueueMemoryOptions, SchedulerOptions, ThreadingOptions,
 };
-use crate::inline_metrics_collector::{DuplexMetricsPaths, write_duplex_metrics};
+use crate::inline_metrics_collector::{
+    DEFAULT_PDF_DESCRIPTION, DuplexMetricsPaths, write_duplex_metrics,
+};
 use crate::logging::OperationTimer;
 use crate::metrics::duplex::DuplexMetricsCollector;
 use crate::simple_umi_consensus::SimpleUmiConsensusCaller;
@@ -233,7 +235,6 @@ impl Command for DuplexMetrics {
         // Derive every output name up front, so a prefix that names no file fails here rather
         // than after the whole BAM has been read (on either path).
         let paths = DuplexMetricsPaths::new(&self.output)?;
-        let pdf_path = crate::commands::common::append_suffix(&self.output, "duplex_qc.pdf")?;
 
         // With `--threads`, run the parallel typed-step chain (parallel decode, MI grouping and
         // per-thread metric accumulation). Its finalize hook writes the same metrics files and QC
@@ -314,7 +315,13 @@ impl Command for DuplexMetrics {
         // Write the metrics with the same writer and file names the `--threads` chain path's
         // finalize hook uses, so both paths write identical files.
         info!("Writing metrics...");
-        write_duplex_metrics(&main_collector, &yield_metrics, self.duplex_umi_counts, &paths)?;
+        write_duplex_metrics(
+            &main_collector,
+            &yield_metrics,
+            self.duplex_umi_counts,
+            &paths,
+            Some(self.description.as_deref().unwrap_or(DEFAULT_PDF_DESCRIPTION)),
+        )?;
         info!("Wrote family size metrics to {}", paths.family_sizes.display());
         info!("Wrote duplex family size metrics to {}", paths.duplex_family_sizes.display());
         info!("Wrote UMI metrics to {}", paths.umi_counts.display());
@@ -322,21 +329,6 @@ impl Command for DuplexMetrics {
             info!("Wrote duplex UMI metrics to {}", paths.duplex_umi_counts.display());
         }
         info!("Wrote yield metrics to {}", paths.yield_metrics.display());
-
-        // The plots are a convenience on top of the metrics files already written, so a
-        // failure to draw them is reported but does not fail the command.
-        let description = self.description.as_deref().unwrap_or("Sample");
-        crate::commands::metrics_plots::log_qc_pdf_result(
-            crate::commands::metrics_plots::write_duplex_qc_pdf(
-                &main_collector.family_size_metrics(),
-                &main_collector.duplex_family_size_metrics(),
-                &yield_metrics,
-                &main_collector.umi_metrics(),
-                description,
-                &pdf_path,
-            ),
-            &pdf_path,
-        );
 
         info!("Done!");
         timer.log_completion(total_template_count as u64);
@@ -556,7 +548,10 @@ mod tests {
         let input = create_test_bam(records)?;
         let dir = TempDir::new()?;
 
-        let run = |threads: Option<usize>, prefix: &str| -> Result<std::path::PathBuf> {
+        let run = |threads: Option<usize>,
+                   description: Option<&str>,
+                   prefix: &str|
+         -> Result<std::path::PathBuf> {
             let out = dir.path().join(prefix);
             let cmd = DuplexMetrics {
                 input: input.path().to_path_buf(),
@@ -565,7 +560,7 @@ mod tests {
                 min_ba_reads: 1,
                 duplex_umi_counts: true,
                 intervals: None,
-                description: Some("sample 1".to_string()),
+                description: description.map(str::to_string),
                 threading: crate::commands::common::ThreadingOptions { threads },
                 scheduler_opts: crate::commands::common::SchedulerOptions::default(),
                 queue_memory: crate::commands::common::QueueMemoryOptions::default(),
@@ -574,21 +569,30 @@ mod tests {
             Ok(out)
         };
 
-        let serial = run(None, "serial")?;
-        let chain = run(Some(4), "chain")?;
+        // Both the given and the default description: each path must title the PDF the same.
+        for description in [Some("sample 1"), None] {
+            let serial = run(None, description, "serial")?;
+            let chain = run(Some(4), description, "chain")?;
 
-        for suffix in [
-            "family_sizes.txt",
-            "duplex_family_sizes.txt",
-            "umi_counts.txt",
-            "duplex_umi_counts.txt",
-            "duplex_yield_metrics.txt",
-            "duplex_qc.pdf",
-        ] {
-            let s = std::fs::read(format!("{}.{suffix}", serial.display()))?;
-            let c = std::fs::read(format!("{}.{suffix}", chain.display()))?;
-            assert_eq!(s, c, "{suffix} differs between the serial and --threads 4 chain paths");
+            for suffix in [
+                "family_sizes.txt",
+                "duplex_family_sizes.txt",
+                "umi_counts.txt",
+                "duplex_umi_counts.txt",
+                "duplex_yield_metrics.txt",
+                "duplex_qc.pdf",
+            ] {
+                let s = std::fs::read(format!("{}.{suffix}", serial.display()))?;
+                let c = std::fs::read(format!("{}.{suffix}", chain.display()))?;
+                assert_eq!(s, c, "{suffix} differs between the serial and --threads 4 chain paths");
+            }
         }
+        // The description reaches the titles: another one draws a different PDF from the
+        // default-titled one written last above.
+        let given = std::fs::read(dir.path().join("serial.duplex_qc.pdf"))?;
+        run(None, Some("another sample"), "serial")?;
+        let other = std::fs::read(dir.path().join("serial.duplex_qc.pdf"))?;
+        assert_ne!(given, other, "--description does not change the PDF");
         Ok(())
     }
 

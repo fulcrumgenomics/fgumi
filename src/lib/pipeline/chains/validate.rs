@@ -399,7 +399,7 @@ pub fn validate_stage_opts_present(spec: &ChainSpec) -> Result<()> {
 ///   format's counterpart would silently write a corrupt file.
 /// - **Rule 5b**: `SinkSpec::None` ⟺ terminal `Stage::Metrics`. `Stage::Metrics`
 ///   terminates the chain at its own `Outputs = ()` sink step and writes only
-///   TSVs (via a finalize hook), so `add_sink` must be a no-op; a file sink
+///   metrics files (TSVs and a QC PDF, via a finalize hook), so `add_sink` must be a no-op; a file sink
 ///   would append a `WriteBgzfFile` with no producer, and a `None` sink with any
 ///   BAM/FASTQ-emitting terminal would silently drop that stage's output.
 ///

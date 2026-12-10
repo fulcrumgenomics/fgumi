@@ -291,10 +291,10 @@ pub(crate) enum MetricsThresholds {
 /// `reorder.submit`, so `reorder.finish()` returns `None` for that path — the
 /// same hook handles both cases uniformly.
 pub(crate) struct ConsensusMetricsFinalizeHook {
-    /// The QC PDF to draw after the metrics files, or `None` for none. Only the standalone
-    /// `simplex-metrics` and `duplex-metrics` commands draw one; inline `--metrics` writes the
-    /// TSVs alone.
-    pub(crate) qc_pdf: Option<QcPdf>,
+    /// The sample description to title the QC PDF with, or `None` to write no PDF. Only the
+    /// standalone `simplex-metrics` and `duplex-metrics` commands draw one; inline `--metrics`
+    /// writes the TSVs alone.
+    pub(crate) pdf_description: Option<String>,
     pub(crate) accumulators: Arc<PerThreadAccumulator<ConsensusMetricsSlot>>,
     pub(crate) output_prefix: PathBuf,
     pub(crate) intervals: Vec<Interval>,
@@ -309,7 +309,7 @@ pub(crate) struct ConsensusMetricsFinalizeHook {
 impl FinalizeHook for ConsensusMetricsFinalizeHook {
     fn finalize(self: Box<Self>) -> anyhow::Result<()> {
         let ConsensusMetricsFinalizeHook {
-            qc_pdf,
+            pdf_description,
             accumulators,
             output_prefix,
             intervals,
@@ -355,27 +355,25 @@ impl FinalizeHook for ConsensusMetricsFinalizeHook {
         }
 
         match thresholds {
-            MetricsThresholds::Simplex { min_reads } => {
-                write_simplex_metrics_files(&acc, &output_prefix, min_reads, qc_pdf.as_ref())
-            }
+            MetricsThresholds::Simplex { min_reads } => write_simplex_metrics_files(
+                &acc,
+                &output_prefix,
+                min_reads,
+                pdf_description.as_deref(),
+            ),
             MetricsThresholds::Duplex { min_ab_reads, min_ba_reads } => write_duplex_metrics_files(
                 &acc,
                 &output_prefix,
                 min_ab_reads,
                 min_ba_reads,
-                qc_pdf.as_ref(),
+                pdf_description.as_deref(),
             ),
         }
     }
 }
 
-/// A QC PDF for the standalone metrics commands to draw: where to write it, and the sample
-/// description its page titles name.
-#[derive(Clone, Debug)]
-pub(crate) struct QcPdf {
-    pub(crate) path: PathBuf,
-    pub(crate) description: String,
-}
+/// The QC PDF titles' sample description when the user gives none.
+pub(crate) const DEFAULT_PDF_DESCRIPTION: &str = "Sample";
 
 /// Non-capturing fallback constructor for `ConsensusMetricsFinalizeHook`'s
 /// `Duplex` `into_slots_with` `init` argument — see the SAFETY-style comment
@@ -395,6 +393,8 @@ pub(crate) struct SimplexMetricsPaths {
     pub(crate) umi_counts: PathBuf,
     /// `<prefix>.simplex_yield_metrics.txt`
     pub(crate) yield_metrics: PathBuf,
+    /// `<prefix>.simplex_qc.pdf`, written only by `simplex-metrics`
+    pub(crate) qc_pdf: PathBuf,
 }
 
 impl SimplexMetricsPaths {
@@ -408,6 +408,7 @@ impl SimplexMetricsPaths {
             family_sizes: append_suffix(prefix, "family_sizes.txt")?,
             umi_counts: append_suffix(prefix, "umi_counts.txt")?,
             yield_metrics: append_suffix(prefix, "simplex_yield_metrics.txt")?,
+            qc_pdf: append_suffix(prefix, "simplex_qc.pdf")?,
         })
     }
 }
@@ -422,7 +423,8 @@ impl SimplexMetricsPaths {
 ///
 /// Returns an error if `output_prefix` does not name a file (see [`append_suffix`]).
 pub(crate) fn simplex_metrics_paths(output_prefix: &Path) -> Result<Vec<PathBuf>> {
-    let SimplexMetricsPaths { family_sizes, umi_counts, yield_metrics } =
+    // Inline `--metrics` writes no QC PDF, so the PDF is not among its outputs.
+    let SimplexMetricsPaths { family_sizes, umi_counts, yield_metrics, qc_pdf: _ } =
         SimplexMetricsPaths::new(output_prefix)?;
     Ok(vec![family_sizes, umi_counts, yield_metrics])
 }
@@ -441,6 +443,8 @@ pub(crate) struct DuplexMetricsPaths {
     pub(crate) duplex_umi_counts: PathBuf,
     /// `<prefix>.duplex_yield_metrics.txt`
     pub(crate) yield_metrics: PathBuf,
+    /// `<prefix>.duplex_qc.pdf`, written only by `duplex-metrics`
+    pub(crate) qc_pdf: PathBuf,
 }
 
 impl DuplexMetricsPaths {
@@ -456,6 +460,7 @@ impl DuplexMetricsPaths {
             umi_counts: append_suffix(prefix, "umi_counts.txt")?,
             duplex_umi_counts: append_suffix(prefix, "duplex_umi_counts.txt")?,
             yield_metrics: append_suffix(prefix, "duplex_yield_metrics.txt")?,
+            qc_pdf: append_suffix(prefix, "duplex_qc.pdf")?,
         })
     }
 }
@@ -477,13 +482,17 @@ pub(crate) fn duplex_metrics_paths(output_prefix: &Path) -> Result<Vec<PathBuf>>
         umi_counts,
         duplex_umi_counts,
         yield_metrics,
+        // Inline `--metrics` writes no QC PDF, so the PDF is not among its outputs.
+        qc_pdf: _,
     } = DuplexMetricsPaths::new(output_prefix)?;
     Ok(vec![family_sizes, duplex_family_sizes, umi_counts, duplex_umi_counts, yield_metrics])
 }
 
 /// Write the simplex metrics file set from the 100% fraction collector and the
-/// per-fraction yield curve. Shared by the separate-pass `simplex-metrics`
-/// command and the inline `--metrics` writer, so both write identical files.
+/// per-fraction yield curve, and the QC PDF titled with `pdf_description` when
+/// one is given. Shared by the separate-pass `simplex-metrics` command (both its
+/// serial and `--threads` paths) and the inline `--metrics` writer, so all write
+/// identical files.
 ///
 /// # Errors
 ///
@@ -492,22 +501,38 @@ pub(crate) fn write_simplex_metrics(
     main_collector: &SimplexMetricsCollector,
     yield_metrics: &[fgumi_metrics::simplex::SimplexYieldMetric],
     paths: &SimplexMetricsPaths,
+    #[cfg_attr(not(feature = "consensus"), allow(unused_variables))] pdf_description: Option<&str>,
 ) -> Result<()> {
+    let family_sizes = main_collector.family_size_metrics();
+    let umis = main_collector.umi_metrics();
     // `write_metrics_auto` (not a bare `DelimFile::write_tsv`) so an empty distribution still
     // produces a header-only, fgbio-readable file.
-    crate::metrics::writer::write_metrics_auto(
-        &paths.family_sizes,
-        &main_collector.family_size_metrics(),
-    )?;
-    crate::metrics::writer::write_metrics_auto(&paths.umi_counts, &main_collector.umi_metrics())?;
+    crate::metrics::writer::write_metrics_auto(&paths.family_sizes, &family_sizes)?;
+    crate::metrics::writer::write_metrics_auto(&paths.umi_counts, &umis)?;
     crate::metrics::writer::write_metrics_auto(&paths.yield_metrics, yield_metrics)?;
+    // Only the consensus build carries the plotting code; the TSVs are written either way.
+    #[cfg(feature = "consensus")]
+    if let Some(description) = pdf_description {
+        crate::commands::metrics_plots::log_qc_pdf_result(
+            crate::commands::metrics_plots::write_simplex_qc_pdf(
+                &family_sizes,
+                yield_metrics,
+                &umis,
+                description,
+                &paths.qc_pdf,
+            ),
+            &paths.qc_pdf,
+        );
+    }
     Ok(())
 }
 
 /// Write the duplex metrics file set from the 100% fraction collector and the
 /// per-fraction yield curve; `duplex_umi_counts.txt` only when
-/// `duplex_umi_counts` is set. Shared by the separate-pass `duplex-metrics`
-/// command and the inline `--metrics` writer, so both write identical files.
+/// `duplex_umi_counts` is set; and the QC PDF titled with `pdf_description` when
+/// one is given. Shared by the separate-pass `duplex-metrics` command (both its
+/// serial and `--threads` paths) and the inline `--metrics` writer, so all write
+/// identical files.
 ///
 /// # Errors
 ///
@@ -517,15 +542,12 @@ pub(crate) fn write_duplex_metrics(
     yield_metrics: &[fgumi_metrics::duplex::DuplexYieldMetric],
     duplex_umi_counts: bool,
     paths: &DuplexMetricsPaths,
+    #[cfg_attr(not(feature = "consensus"), allow(unused_variables))] pdf_description: Option<&str>,
 ) -> Result<()> {
-    crate::metrics::writer::write_metrics_auto(
-        &paths.family_sizes,
-        &main_collector.family_size_metrics(),
-    )?;
-    crate::metrics::writer::write_metrics_auto(
-        &paths.duplex_family_sizes,
-        &main_collector.duplex_family_size_metrics(),
-    )?;
+    let family_sizes = main_collector.family_size_metrics();
+    let duplex_family_sizes = main_collector.duplex_family_size_metrics();
+    crate::metrics::writer::write_metrics_auto(&paths.family_sizes, &family_sizes)?;
+    crate::metrics::writer::write_metrics_auto(&paths.duplex_family_sizes, &duplex_family_sizes)?;
     let umi_metrics = main_collector.umi_metrics();
     crate::metrics::writer::write_metrics_auto(&paths.umi_counts, &umi_metrics)?;
     if duplex_umi_counts {
@@ -535,6 +557,21 @@ pub(crate) fn write_duplex_metrics(
         )?;
     }
     crate::metrics::writer::write_metrics_auto(&paths.yield_metrics, yield_metrics)?;
+    // Only the consensus build carries the plotting code; the TSVs are written either way.
+    #[cfg(feature = "consensus")]
+    if let Some(description) = pdf_description {
+        crate::commands::metrics_plots::log_qc_pdf_result(
+            crate::commands::metrics_plots::write_duplex_qc_pdf(
+                &family_sizes,
+                &duplex_family_sizes,
+                yield_metrics,
+                &umi_metrics,
+                description,
+                &paths.qc_pdf,
+            ),
+            &paths.qc_pdf,
+        );
+    }
     Ok(())
 }
 
@@ -543,12 +580,14 @@ pub(crate) fn write_duplex_metrics(
 /// `<prefix>.umi_counts.txt`, `<prefix>.simplex_yield_metrics.txt`. The 100%
 /// fraction collector (the last slot) supplies the family-size and UMI
 /// metrics; the yield curve is built across all 20 fraction slots, each paired
-/// with its running per-fraction template count.
+/// with its running per-fraction template count. With a `pdf_description`
+/// (only the `simplex-metrics --threads` hook gives one) it also draws
+/// `<prefix>.simplex_qc.pdf`.
 pub(crate) fn write_simplex_metrics_files(
     merged: &ConsensusMetricsAccumulator,
     output_prefix: &Path,
     min_reads: usize,
-    qc_pdf: Option<&QcPdf>,
+    pdf_description: Option<&str>,
 ) -> anyhow::Result<()> {
     let ConsensusMetricsAccumulator::Simplex { collectors, fraction_template_counts, .. } = merged
     else {
@@ -569,33 +608,23 @@ pub(crate) fn write_simplex_metrics_files(
         main_collector,
         &yield_metrics,
         &SimplexMetricsPaths::new(output_prefix)?,
-    )?;
-    if let Some(QcPdf { path, description }) = qc_pdf {
-        crate::commands::metrics_plots::log_qc_pdf_result(
-            crate::commands::metrics_plots::write_simplex_qc_pdf(
-                &main_collector.family_size_metrics(),
-                &yield_metrics,
-                &main_collector.umi_metrics(),
-                description,
-                path,
-            ),
-            path,
-        );
-    }
-    Ok(())
+        pdf_description,
+    )
 }
 
 /// Writes the same file set the separate-pass `duplex-metrics` command writes,
 /// via the shared [`write_duplex_metrics`]: `<prefix>.family_sizes.txt`,
 /// `<prefix>.duplex_family_sizes.txt`, `<prefix>.umi_counts.txt`, optionally
 /// `<prefix>.duplex_umi_counts.txt` (only when `duplex_umi_counts` is on), and
-/// `<prefix>.duplex_yield_metrics.txt`.
+/// `<prefix>.duplex_yield_metrics.txt`. With a `pdf_description` (only the
+/// `duplex-metrics --threads` hook gives one) it also draws
+/// `<prefix>.duplex_qc.pdf`.
 pub(crate) fn write_duplex_metrics_files(
     merged: &ConsensusMetricsAccumulator,
     output_prefix: &Path,
     min_ab_reads: usize,
     min_ba_reads: usize,
-    qc_pdf: Option<&QcPdf>,
+    pdf_description: Option<&str>,
 ) -> anyhow::Result<()> {
     let ConsensusMetricsAccumulator::Duplex {
         collectors,
@@ -620,21 +649,8 @@ pub(crate) fn write_duplex_metrics_files(
         &yield_metrics,
         *duplex_umi_counts,
         &DuplexMetricsPaths::new(output_prefix)?,
-    )?;
-    if let Some(QcPdf { path, description }) = qc_pdf {
-        crate::commands::metrics_plots::log_qc_pdf_result(
-            crate::commands::metrics_plots::write_duplex_qc_pdf(
-                &main_collector.family_size_metrics(),
-                &main_collector.duplex_family_size_metrics(),
-                &yield_metrics,
-                &main_collector.umi_metrics(),
-                description,
-                path,
-            ),
-            path,
-        );
-    }
-    Ok(())
+        pdf_description,
+    )
 }
 
 /// Re-pairs one `MiGroup`'s flat record list into R1/R2 pairs by read name,
@@ -1314,7 +1330,7 @@ mod consensus_metrics_finalize_hook_tests {
         );
 
         let hook = ConsensusMetricsFinalizeHook {
-            qc_pdf: None,
+            pdf_description: None,
             accumulators,
             output_prefix: output_prefix.clone(),
             intervals: Vec::new(),

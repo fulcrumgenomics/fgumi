@@ -13,10 +13,12 @@
 //! Rendering is deterministic: kuva embeds its own fonts' metrics and writes no timestamps, so a
 //! rerun on the same input writes a byte-identical PDF.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
+use itertools::Itertools;
 use kuva::backend::pdf::{PageSize, PdfBackend};
 use kuva::plot::{
     ColorMap, Heatmap, LegendEntry, LegendPosition, LegendShape, LinePlot, ScatterPlot,
@@ -70,6 +72,12 @@ const DS_LABEL: &str = "DS Families";
 /// Most cells along either axis of the AB/BA heatmap. Larger families are left off the grid
 /// (and counted in the axis label) so a few huge families cannot shrink every cell to a sliver.
 const HEATMAP_MAX_CELLS_PER_AXIS: usize = 250;
+
+/// The most minor gridlines drawn on a `log2` family-size axis. Past this, lines would sit under
+/// a pixel apart at the large-size end, and every line is a drawn element: a family of millions
+/// of reads would otherwise take seconds and gigabytes to render, or exceed the renderer's
+/// element limit and lose the whole PDF.
+const MAX_MINOR_GRIDLINES: usize = 1000;
 
 /// How a series is drawn, which also sets the shape of its legend key: a line for lines, a
 /// filled box for areas, as ggplot2 draws `geom_line` and `geom_area` keys.
@@ -150,10 +158,7 @@ fn expanded_range(lo: f64, hi: f64) -> (f64, f64) {
 
 /// The smallest and largest of `values`, or `None` when there are none.
 fn data_range<I: IntoIterator<Item = f64>>(values: I) -> Option<(f64, f64)> {
-    values.into_iter().fold(None, |range, v| match range {
-        None => Some((v, v)),
-        Some((lo, hi)) => Some((lo.min(v), hi.max(v))),
-    })
+    values.into_iter().minmax().into_option()
 }
 
 /// The major breaks ggplot2 puts on a linear axis spanning `[dmin, dmax]`: R's
@@ -607,7 +612,7 @@ fn legend_entries(series: &[Series]) -> Vec<LegendEntry> {
 ///
 /// On a [`Scale::Log2`] x-axis the x values are drawn in `log2` (non-positive values are
 /// dropped) with minor gridlines at the R scripts' `minor_breaks = seq(0, max(family_size),
-/// by = 2)`. The y-axis spans the data, widened to take in y = 0 for areas (drawn from zero) and
+/// by = 2)`, thinned to at most about [`MAX_MINOR_GRIDLINES`] (see [`thin_breaks`]). The y-axis spans the data, widened to take in y = 0 for areas (drawn from zero) and
 /// `y_floor_to_ceiling` when given (as the R scripts' `ylim(0, 1)`, though the axis still grows
 /// to keep larger values on the page).
 fn series_page(
@@ -643,7 +648,8 @@ fn series_page(
 
     let x_minor = (x_scale == Scale::Log2).then(|| {
         let largest = 2f64.powf(x_data.1).round() as usize;
-        (2..=largest).step_by(2).map(|size| (size as f64).log2()).collect()
+        let min_gap = (x_data.1 - x_data.0).max(1.0) / MAX_MINOR_GRIDLINES as f64;
+        thin_breaks((2..=largest).step_by(2).map(|size| (size as f64).log2()), min_gap)
     });
     let x_axis = Axis::new(x_scale, x_data, x_minor);
     let y_axis = Axis::new(Scale::Linear, (y_lo, y_hi), None);
@@ -657,6 +663,18 @@ fn series_page(
         .map(|s| s.to_plot())
         .collect();
     Some(Page::new(plots, frame, x_axis, y_axis, entries))
+}
+
+/// The `breaks`, in increasing order, less any that fall within `min_gap` of the last one kept.
+/// The lowest break is always kept, so the sparse small sizes on a `log2` axis all survive.
+fn thin_breaks<I: IntoIterator<Item = f64>>(breaks: I, min_gap: f64) -> Vec<f64> {
+    let mut kept: Vec<f64> = Vec::new();
+    for b in breaks {
+        if kept.last().is_none_or(|&last| b - last >= min_gap) {
+            kept.push(b);
+        }
+    }
+    kept
 }
 
 /// A page of family-size series on a `log2` x-axis, as the R scripts' `trans="log2"` axes.
@@ -677,13 +695,19 @@ fn fraction_page(series: Vec<Series>, title: &str, y_label: &str) -> Option<Page
     series_page(series, &frame, Scale::Linear, Some((0.0, 1.0)))
 }
 
-/// The UMI representation page: one point per UMI without a no-call, raw observations against
+/// The UMI representation page: a point per UMI without a no-call, raw observations against
 /// the number of families that observed it.
 fn umi_page(umis: &[UmiMetric], sample: &str) -> Option<Page> {
+    // UMIs with the same counts draw the same opaque point, so each point is drawn once: a
+    // sample with millions of distinct UMIs would otherwise exceed the renderer's element limit
+    // and lose the whole PDF.
     let points: Vec<(f64, f64)> = umis
         .iter()
         .filter(|umi| !umi.umi.contains('N'))
-        .map(|umi| (umi.raw_observations as f64, umi.unique_observations as f64))
+        .map(|umi| (umi.raw_observations, umi.unique_observations))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|(raw, unique)| (raw as f64, unique as f64))
         .collect();
     let x_axis = Axis::new(Scale::Linear, data_range(points.iter().map(|p| p.0))?, None);
     let y_axis = Axis::new(Scale::Linear, data_range(points.iter().map(|p| p.1))?, None);
@@ -719,6 +743,17 @@ pub(crate) fn log_qc_pdf_result(result: Result<()>, path: &Path) {
     }
 }
 
+/// `description` made safe to print in a page title: kuva reads `$…$` as math and `\$` as an
+/// escape, so every `$` is escaped to print as typed, and control characters, which the
+/// renderer rejects, become spaces.
+fn title_text(description: &str) -> String {
+    description
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .replace('$', "\\$")
+}
+
 /// Writes `pages` to `path` as one PDF, a US Letter landscape page each.
 ///
 /// # Errors
@@ -737,7 +772,7 @@ fn write_pages(pages: Vec<Page>, path: &Path) -> Result<()> {
     std::fs::write(path, pdf).with_context(|| format!("failed to write {}", path.display()))
 }
 
-/// Writes the simplex QC plots for sample `sample` to `path`.
+/// Writes the simplex QC plots for the sample named by `description` to `path`.
 ///
 /// The pages follow the fgbio `CollectSimplexSeqMetrics` R script: family size distributions,
 /// their cumulative form, simplex yield, mean SS family size and singleton fraction by input read
@@ -747,13 +782,14 @@ fn write_pages(pages: Vec<Page>, path: &Path) -> Result<()> {
 /// # Errors
 ///
 /// Returns an error if there is nothing to plot, rendering fails, or the file cannot be written.
-pub fn write_simplex_qc_pdf(
+pub(crate) fn write_simplex_qc_pdf(
     family_sizes: &[SimplexFamilySizeMetric],
     yields: &[SimplexYieldMetric],
     umis: &[UmiMetric],
-    sample: &str,
+    description: &str,
     path: &Path,
 ) -> Result<()> {
+    let sample = &title_text(description);
     let by_size = |value: fn(&SimplexFamilySizeMetric) -> f64| -> Vec<(f64, f64)> {
         family_sizes.iter().map(|m| (m.family_size as f64, value(m))).collect()
     };
@@ -813,7 +849,7 @@ pub fn write_simplex_qc_pdf(
     write_pages(pages.into_iter().flatten().collect(), path)
 }
 
-/// Writes the duplex QC plots for sample `sample` to `path`.
+/// Writes the duplex QC plots for the sample named by `description` to `path`.
 ///
 /// The pages follow the fgbio `CollectDuplexSeqMetrics` R script: CS/SS/DS family size
 /// distributions and their cumulative form, the AB/BA duplex family size heatmap (all families,
@@ -824,14 +860,15 @@ pub fn write_simplex_qc_pdf(
 /// # Errors
 ///
 /// Returns an error if there is nothing to plot, rendering fails, or the file cannot be written.
-pub fn write_duplex_qc_pdf(
+pub(crate) fn write_duplex_qc_pdf(
     family_sizes: &[FamilySizeMetric],
     duplex_family_sizes: &[DuplexFamilySizeMetric],
     yields: &[DuplexYieldMetric],
     umis: &[UmiMetric],
-    sample: &str,
+    description: &str,
     path: &Path,
 ) -> Result<()> {
+    let sample = &title_text(description);
     let by_size = |value: fn(&FamilySizeMetric) -> f64| -> Vec<(f64, f64)> {
         family_sizes.iter().map(|m| (m.family_size as f64, value(m))).collect()
     };
@@ -970,16 +1007,20 @@ fn blend(low: &str, high: &str, t: f64) -> String {
 /// scaled by the larger of the two distances to the ends, so the far end reaches full colour
 /// and the near end stops short of it.
 fn rescale_mid(value: f64, (lo, hi): (f64, f64), mid: f64) -> f64 {
+    // As in `scales::rescale_mid`, a range of one value sits at the midpoint colour.
+    if is_zero_range(lo, hi) {
+        return 0.5;
+    }
     let reach = (lo - mid).abs().max((hi - mid).abs());
-    if reach == 0.0 { 0.5 } else { (value - mid) / reach / 2.0 + 0.5 }
+    (value - mid) / reach / 2.0 + 0.5
 }
 
 /// The AB/BA heatmap's colour scale, matching the R scripts' `scale_fill_gradient2(low=fgblue,
 /// mid="white", high=fggreen, space="Lab", trans="log2", midpoint=log10(max(count)))` over
 /// `log2` family counts spanning `[lo, hi]`.
 ///
-/// The heatmap holds `log8` counts, so that kuva's colourbar ticks fall on 1, 8, 64, 512, …, the
-/// breaks ggplot2 puts on a `log2` colourbar. kuva hands the map each cell's position in the
+/// The heatmap holds `log8` counts, so that kuva's colourbar ticks can fall on 1, 8, 64, 512, …,
+/// the breaks ggplot2 puts on a `log2` colourbar (see [`log8_count_format`]). kuva hands the map each cell's position in the
 /// heatmap's range, which is turned back into a `log2` count and placed on R's scale with
 /// [`rescale_mid`]; `mid` is in `log2` units, as R applies the midpoint on the transformed scale.
 /// Cells with no families arrive as NaN and are left unpainted, so the grey panel shows through,
@@ -998,9 +1039,28 @@ fn duplex_color_map((lo, hi): (f64, f64), mid: f64) -> ColorMap {
     }))
 }
 
-/// Formats a colourbar tick, a `log8` family count, as the count.
-fn format_log8_count(value: f64) -> String {
-    format_like_r(&[8f64.powf(value)]).remove(0)
+/// The colourbar's tick labels for a heatmap of `log8` family counts spanning `[lo, hi]`.
+///
+/// kuva picks the colourbar ticks itself, often at half or fifth steps of `log8`, which are no
+/// whole count (8^0.5 = 2.83). When the range takes in a whole power of 8, only those ticks are
+/// labelled (1, 8, 64, …, the breaks ggplot2 puts on a `log2` colourbar) and the others are left
+/// blank; a narrower range has no such tick, so each is labelled with its count to two
+/// significant digits.
+fn log8_count_format((lo, hi): (f64, f64)) -> impl Fn(f64) -> String + Send + Sync + 'static {
+    let has_power_of_eight = (lo - 1e-9).ceil() <= hi + 1e-9;
+    move |value: f64| {
+        if has_power_of_eight {
+            if (value - value.round()).abs() < 1e-9 {
+                format_like_r(&[8f64.powf(value.round())]).remove(0)
+            } else {
+                String::new()
+            }
+        } else {
+            let count = 8f64.powf(value);
+            let digits = (1 - count.log10().floor() as i32).max(0) as usize;
+            format!("{count:.digits$}")
+        }
+    }
 }
 
 /// The last size on one axis of the AB/BA heatmap, whose sizes run from `min_size` to
@@ -1009,20 +1069,12 @@ fn heatmap_axis_limit(min_size: usize, max_size: usize) -> usize {
     max_size.min(min_size + HEATMAP_MAX_CELLS_PER_AXIS - 1)
 }
 
-/// The smallest and largest of `sizes`, or `None` when there are none.
-fn size_range<I: IntoIterator<Item = usize>>(sizes: I) -> Option<(usize, usize)> {
-    sizes.into_iter().fold(None, |range, v| match range {
-        None => Some((v, v)),
-        Some((lo, hi)) => Some((lo.min(v), hi.max(v))),
-    })
-}
-
 /// The AB/BA duplex family size heatmap of `metrics`: one cell per (AB reads, BA reads), centred
 /// on its sizes and coloured by family count with [`duplex_color_map`], whose midpoint is `log10`
 /// of the largest count in `all_metrics` (every duplex family, as the R scripts use for both
-/// heatmaps). Families beyond
-/// the grid (see [`heatmap_axis_limit`]) are counted in the x-axis label. Returns `None` when
-/// `metrics` holds no families.
+/// heatmaps). Families beyond the grid (see [`heatmap_axis_limit`]) are counted in the x-axis
+/// label. Returns `None` when `metrics` holds no families, or (with a warning) when all of them
+/// lie beyond the grid.
 ///
 /// The axes span the sizes as R's do, padded as ggplot2 pads them (and at least enough to show
 /// the outer cells whole). The R scripts' `stat_summary_2d(binwidth = 1)` is not reproduced: its
@@ -1034,8 +1086,8 @@ fn duplex_family_size_page(
     title: &str,
 ) -> Option<Page> {
     let present: Vec<&DuplexFamilySizeMetric> = metrics.iter().filter(|m| m.count > 0).collect();
-    let (min_ab, max_ab) = size_range(present.iter().map(|m| m.ab_size))?;
-    let (min_ba, max_ba) = size_range(present.iter().map(|m| m.ba_size))?;
+    let (min_ab, max_ab) = present.iter().map(|m| m.ab_size).minmax().into_option()?;
+    let (min_ba, max_ba) = present.iter().map(|m| m.ba_size).minmax().into_option()?;
     let last_ab = heatmap_axis_limit(min_ab, max_ab);
     let last_ba = heatmap_axis_limit(min_ba, max_ba);
 
@@ -1050,7 +1102,14 @@ fn duplex_family_size_page(
             grid[m.ba_size - min_ba][m.ab_size - min_ab] = (m.count as f64).log2() / 3.0;
         }
     }
-    let (lo8, hi8) = data_range(grid.iter().flatten().copied().filter(|v| !v.is_nan()))?;
+    let Some((lo8, hi8)) = data_range(grid.iter().flatten().copied().filter(|v| !v.is_nan()))
+    else {
+        log::warn!(
+            "{title}: every one of {total} families has AB > {last_ab} or BA > {last_ba}, past \
+             the heatmap's {HEATMAP_MAX_CELLS_PER_AXIS} sizes per axis; leaving the page out"
+        );
+        return None;
+    };
     let largest_count = all_metrics.iter().map(|m| m.count).max().unwrap_or(1).max(1);
     let mid = (largest_count as f64).log10();
     let color_map = duplex_color_map((lo8 * 3.0, hi8 * 3.0), mid);
@@ -1068,19 +1127,26 @@ fn duplex_family_size_page(
             .with_x_range(x_axis.to_kuva(x_cells.0), x_axis.to_kuva(x_cells.1))
             .with_y_range(y_axis.to_kuva(y_cells.0), y_axis.to_kuva(y_cells.1)),
     )];
-    let x_label = if off_grid == 0 {
+    let x_label = heatmap_x_label(off_grid, total, last_ab, last_ba);
+    let frame = Frame { title, x_label: &x_label, y_label: "BA Reads" };
+    let mut page = Page::new(plots, &frame, x_axis, y_axis, Vec::new());
+    page.layout = page
+        .layout
+        .with_colorbar_tick_format(TickFormat::Custom(Arc::new(log8_count_format((lo8, hi8)))));
+    Some(page)
+}
+
+/// The AB/BA heatmap's x-axis label, noting the share of the `total` families that lie past the
+/// grid's last sizes, `last_ab` and `last_ba`, when `off_grid` of them do.
+fn heatmap_x_label(off_grid: usize, total: usize, last_ab: usize, last_ba: usize) -> String {
+    if off_grid == 0 {
         "AB Reads".to_string()
     } else {
         format!(
             "AB Reads   ({:.2}% of families, with AB > {last_ab} or BA > {last_ba}, not shown)",
             100.0 * off_grid as f64 / total as f64
         )
-    };
-    let frame = Frame { title, x_label: &x_label, y_label: "BA Reads" };
-    let mut page = Page::new(plots, &frame, x_axis, y_axis, Vec::new());
-    page.layout =
-        page.layout.with_colorbar_tick_format(TickFormat::Custom(Arc::new(format_log8_count)));
-    Some(page)
+    }
 }
 
 #[cfg(test)]
@@ -1420,6 +1486,8 @@ mod tests {
     // The near end stops short of zero: 0.5 - 3 / 9 / 2.
     #[case::near_end_stops_short(0.0, (0.0, 12.0), 3.0, 0.5 - 3.0 / 9.0 / 2.0)]
     #[case::no_spread(1.0, (1.0, 1.0), 1.0, 0.5)]
+    // scales::rescale_mid gives the midpoint for a range of one value, wherever `mid` is.
+    #[case::no_spread_off_mid(2.0, (2.0, 2.0), 1.0, 0.5)]
     fn rescale_mid_matches_scales(
         #[case] value: f64,
         #[case] range: (f64, f64),
@@ -1452,10 +1520,101 @@ mod tests {
     }
 
     #[rstest]
-    #[case::one(0.0, "1")]
-    #[case::eight(1.0, "8")]
-    #[case::four_thousand_ninety_six(4.0, "4096")]
-    fn colorbar_ticks_show_family_counts(#[case] log8_count: f64, #[case] expected: &str) {
-        assert_eq!(format_log8_count(log8_count), expected);
+    #[case::one((0.0, 4.0), 0.0, "1")]
+    #[case::eight((0.0, 4.0), 1.0, "8")]
+    #[case::four_thousand_ninety_six((0.0, 4.0), 4.0, "4096")]
+    #[case::half_step_is_blank((0.0, 4.0), 0.5, "")]
+    #[case::fifth_step_is_blank((0.0, 1.7), 0.2, "")]
+    #[case::narrow_range_labels_counts((0.2, 0.8), 0.5, "2.8")]
+    #[case::narrow_range_of_larger_counts((1.2, 1.8), 1.5, "23")]
+    fn colorbar_ticks_show_family_counts(
+        #[case] range: (f64, f64),
+        #[case] log8_count: f64,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(log8_count_format(range)(log8_count), expected);
+    }
+
+    #[rstest]
+    #[case::plain("sample 1", "sample 1")]
+    #[case::dollars_print_as_typed("run_$A$_x", "run_\\$A\\$_x")]
+    #[case::escaped_dollar_prints_as_typed("S1 \\$5", "S1 \\\\$5")]
+    #[case::control_characters_become_spaces("ctl\u{1}x\ty", "ctl x y")]
+    fn titles_print_the_description_as_typed(#[case] description: &str, #[case] expected: &str) {
+        assert_eq!(title_text(description), expected);
+    }
+
+    #[rstest]
+    #[case::dollars("run_$A$_x_$B$")]
+    #[case::control_character("ctl\u{1}x")]
+    fn any_description_renders(#[case] description: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.simplex_qc.pdf");
+        write_simplex_qc_pdf(&simplex_family_sizes(), &[], &[], description, &path).unwrap();
+    }
+
+    #[test]
+    fn minor_gridlines_are_capped_but_keep_the_small_sizes() {
+        let largest = 2_000_000_usize;
+        let span = (largest as f64).log2();
+        let kept = thin_breaks((2..=largest).step_by(2).map(|s| (s as f64).log2()), span / 1000.0);
+        assert!(kept.len() <= MAX_MINOR_GRIDLINES + 1, "{} minor gridlines", kept.len());
+        let small: Vec<f64> = [2.0, 4.0, 6.0, 8.0, 10.0].map(f64::log2).to_vec();
+        assert_eq!(kept[..5], small[..]);
+    }
+
+    #[test]
+    fn huge_families_and_millions_of_umis_still_render() {
+        let family_sizes: Vec<SimplexFamilySizeMetric> = [1, 2, 3, 2_100_000]
+            .into_iter()
+            .map(|size| SimplexFamilySizeMetric {
+                ss_count: 1,
+                ..SimplexFamilySizeMetric::new(size)
+            })
+            .collect();
+        let umis: Vec<UmiMetric> = (0..1_100_000_usize)
+            .map(|i| UmiMetric {
+                raw_observations: 1 + i % 7,
+                unique_observations: 1 + i % 3,
+                ..UmiMetric::new(format!("{i:012}"))
+            })
+            .collect();
+        let pdf = write_simplex(&family_sizes, &[], &umis).unwrap();
+        assert_eq!(page_count(&pdf), 4);
+    }
+
+    #[rstest]
+    // (1, 1) is on the grid and (400, 2) lies past its 250 AB sizes.
+    #[case::some_off_grid(vec![ab_ba(1, 1, 5), ab_ba(400, 2, 5)], true)]
+    // Each family lies past the grid on one axis.
+    #[case::all_off_grid(vec![ab_ba(1, 1000, 5), ab_ba(1000, 1, 5)], false)]
+    fn heatmap_with_families_past_the_grid(
+        #[case] metrics: Vec<DuplexFamilySizeMetric>,
+        #[case] drawn: bool,
+    ) {
+        assert_eq!(duplex_family_size_page(&metrics, &metrics, "t").is_some(), drawn);
+    }
+
+    #[rstest]
+    #[case::all_on_grid(0, 10, "AB Reads")]
+    #[case::half_off_grid(
+        5,
+        10,
+        "AB Reads   (50.00% of families, with AB > 250 or BA > 2, not shown)"
+    )]
+    fn heatmap_x_label_counts_families_past_the_grid(
+        #[case] off_grid: usize,
+        #[case] total: usize,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(heatmap_x_label(off_grid, total, 250, 2), expected);
+    }
+
+    #[test]
+    fn fraction_axis_grows_past_one() {
+        let page =
+            fraction_page(vec![line(vec![(1000.0, 4.0 / 3.0)], FG_BLUE, "r")], "t", "y").unwrap();
+        assert!(page.y_axis.range.0 <= 0.0, "{:?}", page.y_axis.range);
+        assert!(page.y_axis.range.1 >= 4.0 / 3.0, "{:?}", page.y_axis.range);
     }
 }
