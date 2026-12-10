@@ -2871,9 +2871,15 @@ impl<'a> ChainBuilder<'a> {
         Ok(())
     }
 
-    /// Wire the CRAM sink (`CramPack → CramEncode → CramWrite`) after `tail`.
+    /// Wire the CRAM sink (`CramPack → CramEncode → CramWrite`) after `tail`,
+    /// fed by `feed` and placed as `placement` says.
     #[cfg(feature = "cram")]
-    fn add_cram_sink(&mut self, tail: (StepIdx, BranchIdx)) {
+    fn add_cram_sink(
+        &mut self,
+        tail: (StepIdx, BranchIdx),
+        feed: WriterFeed,
+        placement: WriterPlacement,
+    ) {
         use fgumi_pipeline_io::output_compress::OutputBlock;
         use fgumi_pipeline_io::sink::write_cram::{
             CramEncode, CramHeader, CramPack, CramSetup, CramWrite, FinisherSlot,
@@ -2905,7 +2911,7 @@ impl<'a> ChainBuilder<'a> {
                 "level={} may_be_mapped={may_be_mapped} crai={} detached={}",
                 self.tuning.compression_level,
                 crai.is_some(),
-                self.detached_writer
+                placement.detached
             )
         });
         let setup = CramSetup {
@@ -2919,24 +2925,27 @@ impl<'a> ChainBuilder<'a> {
         };
         let finisher: FinisherSlot = Arc::default();
         let limit = self.tuning.per_step_byte_limit;
-        let cap = self.sink_phase_cap.take();
+        let cap = placement.phase_cap;
 
-        let tail = if self.chain_tail_kind == ChainTailKind::SortOutputBlocks {
-            // The terminal sort was built without merge-thread compression for
-            // a CRAM sink (see `add_sort`), so every block arrives raw.
-            let pack = CramPack::<OutputBlock>::new(setup, Arc::clone(&finisher), limit)
-                .with_output_depth(self.sink_output_depth.take());
-            self.pipeline.append_step(pack, tail)
-        } else {
-            let pack = CramPack::<DecompressedBlock>::new(setup, Arc::clone(&finisher), limit);
-            self.pipeline.append_step(pack, tail)
+        let tail = match feed {
+            WriterFeed::SortBlocks { depth, .. } => {
+                // The terminal sort was built without merge-thread compression for
+                // a CRAM sink (see `add_sort`), so every block arrives raw.
+                let pack = CramPack::<OutputBlock>::new(setup, Arc::clone(&finisher), limit)
+                    .with_output_depth(depth);
+                self.pipeline.append_step(pack, tail)
+            }
+            WriterFeed::Bytes => {
+                let pack = CramPack::<DecompressedBlock>::new(setup, Arc::clone(&finisher), limit);
+                self.pipeline.append_step(pack, tail)
+            }
         };
         let tail = self.pipeline.append_step(CramEncode::new(limit).with_phase_cap(cap), tail);
         // Not recorded in `created_outputs`: unlike the BAM sink, nothing is
         // created at build time (`CramPack` creates the file when it runs), so
         // a build failure must not remove a pre-existing file of that name.
         let write = CramWrite::new(finisher);
-        let write = if self.detached_writer {
+        let write = if placement.detached {
             use crate::pipeline::core::step::DetachedGroup;
             use crate::pipeline::steps::sort::SORT_IO_GROUP;
             write.with_detached(DetachedGroup::Shared(SORT_IO_GROUP))
@@ -2949,7 +2958,11 @@ impl<'a> ChainBuilder<'a> {
 
     /// Add the output sink step(s) to the pipeline.
     ///
-    /// Appends `BgzfCompress` + `WriteBgzfFile`. Reads `spec.sink` for the
+    /// Appends `BgzfCompress` + `WriteBgzfFile` through
+    /// `wire_output_writer`, fed serialized bytes or, when the chain
+    /// ends in a terminal sort, that sort's output blocks with the compression
+    /// settings, output-depth gate, phase cap and writer placement `add_sort`
+    /// left on the builder. Reads `spec.sink` for the
     /// output path and uses the output header from `self.header`. For
     /// `SinkSpec::BamWithIndex`, also builds `BgzfCompress` with inline
     /// indexing enabled and attaches
@@ -2967,13 +2980,7 @@ impl<'a> ChainBuilder<'a> {
     /// # Panics
     ///
     /// Panics if called before [`Self::add_source`].
-    // The `step_settings` records (test builds only) take it past the limit.
-    #[allow(clippy::too_many_lines)]
     pub fn add_sink(&mut self) -> Result<()> {
-        use crate::pipeline::steps::bgzf::compress::BgzfCompress;
-        use crate::pipeline::steps::sink::write_bgzf::WriteBgzfFile;
-        use fgumi_pipeline_io::output_compress::OutputBlock;
-
         // FASTQ sinks write raw bytes (no BAM header, no BGZF EOF) via a
         // dedicated writer, optionally through `BgzfCompress` for `.gz`/`.bgz`.
         if let SinkSpec::Fastq(path) = &self.spec.sink {
@@ -2997,6 +3004,50 @@ impl<'a> ChainBuilder<'a> {
         }
 
         let tail = self.current_tail.expect("add_sink called before add_source");
+        // A terminal sort's merge hands the writer its output blocks with the
+        // compression settings and output-depth gate it was built with, and
+        // the standalone sort its phase-2 cap and detached choice; every other
+        // chain feeds the writer serialized bytes.
+        let feed = if self.chain_tail_kind == ChainTailKind::SortOutputBlocks {
+            WriterFeed::SortBlocks {
+                compression: self.sort_output_compression.take(),
+                depth: self.sink_output_depth.take(),
+            }
+        } else {
+            WriterFeed::Bytes
+        };
+        let placement = WriterPlacement {
+            phase_cap: self.sink_phase_cap.take(),
+            detached: self.detached_writer,
+        };
+        self.wire_output_writer(tail, feed, placement)
+    }
+
+    /// Wire the chain's output writer after `tail`: `BgzfCompress →
+    /// WriteBgzfFile` (with the inline BAI indexer for
+    /// `SinkSpec::BamWithIndex`), or the CRAM chain for a `.cram` output.
+    /// `feed` says what reaches it (serialized bytes, or a terminal sort's
+    /// output blocks with the compression settings its merge used), and
+    /// `placement` the compressor's phase cap and whether the writer runs on
+    /// the sort's I/O driver. Reads the destination and header from
+    /// `spec.sink` and the builder, as `add_sink` did.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::add_sink`]; also when a sort's output blocks arrive at the
+    /// BAM writer without their compression settings.
+    // The `step_settings` records (test builds only) take it past the limit.
+    #[allow(clippy::too_many_lines)]
+    fn wire_output_writer(
+        &mut self,
+        tail: (StepIdx, BranchIdx),
+        feed: WriterFeed,
+        placement: WriterPlacement,
+    ) -> Result<()> {
+        use crate::pipeline::steps::bgzf::compress::BgzfCompress;
+        use crate::pipeline::steps::sink::write_bgzf::WriteBgzfFile;
+        use fgumi_pipeline_io::output_compress::OutputBlock;
+
         let output_path = self.spec.sink.output_path();
 
         // `SinkSpec::BamWithIndex` selects the inline BAI indexer: `BgzfCompress`
@@ -3045,11 +3096,11 @@ impl<'a> ChainBuilder<'a> {
         // A `.cram` output is written as CRAM (feature `cram`): packed,
         // container-compressed on the pool and written by htslib instead of
         // `BgzfCompress → WriteBgzfFile`. `CramWithIndex` writes a `.crai`.
-        // The standalone sort's `detached_writer` runs `CramWrite` on the sort's
-        // I/O thread, as it does `WriteBgzfFile`.
+        // A detached `placement` (the standalone sort's) runs `CramWrite` on
+        // the sort's I/O thread, as it does `WriteBgzfFile`.
         #[cfg(feature = "cram")]
         if self.spec.sink.is_cram() {
-            self.add_cram_sink(tail);
+            self.add_cram_sink(tail, feed, placement);
             return Ok(());
         }
         // Name the user's destination, not the staged temp the sort writes.
@@ -3063,36 +3114,44 @@ impl<'a> ChainBuilder<'a> {
         );
 
         // Standalone-sort terminal: the output compressor shares the merge
-        // phase's cap. `sink_phase_cap` is `None` for every other chain.
-        let cap = self.sink_phase_cap.take();
+        // phase's cap. `placement.phase_cap` is `None` for every other chain.
+        let cap = placement.phase_cap;
         let (level, limit) = (self.tuning.compression_level, self.tuning.per_step_byte_limit);
-        let tail = if self.chain_tail_kind == ChainTailKind::SortOutputBlocks {
-            // The terminal sort's merge may hand blocks it compressed itself:
-            // build this compressor from the settings `add_sort` gave the
-            // merge, so the two match by construction, and pass those through.
-            let Some(settings) = self.sort_output_compression.take() else {
-                bail!("a terminal sort's output reached add_sink without its compression settings");
-            };
-            #[cfg(test)]
-            step_settings::record("BgzfCompress<OutputBlock>", || {
-                format!(
-                    "level={} index={} capped={}",
+        let tail = match feed {
+            WriterFeed::SortBlocks { compression, depth } => {
+                // The terminal sort's merge may hand blocks it compressed itself:
+                // build this compressor from the settings `add_sort` gave the
+                // merge, so the two match by construction, and pass those through.
+                let Some(settings) = compression else {
+                    bail!(
+                        "a terminal sort's output reached add_sink without its compression settings"
+                    );
+                };
+                #[cfg(test)]
+                step_settings::record("BgzfCompress<OutputBlock>", || {
+                    format!(
+                        "level={} index={} capped={}",
+                        settings.level,
+                        settings.index_bam,
+                        cap.is_some()
+                    )
+                });
+                let step = BgzfCompress::<OutputBlock>::for_input(
                     settings.level,
+                    limit,
                     settings.index_bam,
-                    cap.is_some()
                 )
-            });
-            let step =
-                BgzfCompress::<OutputBlock>::for_input(settings.level, limit, settings.index_bam)
-                    .with_output_depth(self.sink_output_depth.take());
-            self.pipeline.append_step(step.with_phase_cap(cap), tail)
-        } else {
-            #[cfg(test)]
-            step_settings::record("BgzfCompress", || {
-                format!("level={level} index={want_index} capped={}", cap.is_some())
-            });
-            let step = BgzfCompress::new(level, limit, want_index);
-            self.pipeline.append_step(step.with_phase_cap(cap), tail)
+                .with_output_depth(depth);
+                self.pipeline.append_step(step.with_phase_cap(cap), tail)
+            }
+            WriterFeed::Bytes => {
+                #[cfg(test)]
+                step_settings::record("BgzfCompress", || {
+                    format!("level={level} index={want_index} capped={}", cap.is_some())
+                });
+                let step = BgzfCompress::new(level, limit, want_index);
+                self.pipeline.append_step(step.with_phase_cap(cap), tail)
+            }
         };
 
         // When Stage::Align is in the chain, the merged output header is
@@ -3119,7 +3178,7 @@ impl<'a> ChainBuilder<'a> {
                 "level={} bai={} detached={}",
                 self.tuning.compression_level,
                 index.is_some(),
-                self.detached_writer
+                placement.detached
             )
         });
         // `want_index` is only ever true on the eager-header branch above (the
@@ -3138,7 +3197,7 @@ impl<'a> ChainBuilder<'a> {
         // sort's I/O driver thread (legacy "N + 2"), sharing it with the phase-1
         // `SpillWrite`. Every other chain keeps the pool-scheduled Serial +
         // Affinity::Writer writer.
-        let write_step = if self.detached_writer {
+        let write_step = if placement.detached {
             use crate::pipeline::core::step::DetachedGroup;
             use crate::pipeline::steps::sort::SORT_IO_GROUP;
             write_step.with_detached(DetachedGroup::Shared(SORT_IO_GROUP))
@@ -4480,46 +4539,46 @@ impl<'a> ChainBuilder<'a> {
         Ok(())
     }
 
-    /// Sort-specific step sequence — a single streaming pipeline used for
-    /// every sort, whether standalone (`[Stage::Sort]`), intermediate, or
-    /// terminal-after-upstream-stages.
+    /// Wire a sort stage: resolve its settings from the spec and the builder,
+    /// build the sort core ([`Self::wire_sort_core`]) and one finisher — the
+    /// sort stage ([`Self::wire_sort_stage`]) for an intermediate sort, the
+    /// output-block merge ([`Self::wire_sort_blocks`]) for a terminal one — and
+    /// fold what they return into the builder.
     ///
-    /// `add_source` always runs before this method (even for a sole-`[Sort]`
-    /// chain), so `current_tail` is always `Some`. Sort emits the in-pipeline
-    /// step sequence:
+    /// Resolves, in order: the sort options (one bag slot shared by every sort
+    /// in the chain) and the coordinate order of the sort after `Realign`;
+    /// whether this is the standalone sort (a sole-`[Sort]` chain, whose
+    /// terminal writers run on the sort's I/O driver); the chain's
+    /// [`SortPlan`]; the memory budget, net of the source's read buffer; the
+    /// order, cell tag and `--max-temp-files`; the spill reads' read-stream
+    /// policy. Folds in: the refill hint (under `"sort"`, or `"realign-sort"`
+    /// after `Realign`), the drain-first flag, the standalone sort's stats slot,
+    /// spill accounting and summary hook, the test probes, the new tail, and the
+    /// sort-order header rewrite (applied after the finisher, so the sort's
+    /// keys see the header it read).
     ///
-    /// ```text
-    /// [BamTemplateBatch or RecordBatch at current_tail]
-    ///     ↓ (TemplatesToRecordBatch if BamTemplateBatch)
-    /// RecordBatch (SAM) │ BgzfBlockArena (BAM)
-    ///     ↓ arena sort ingest:
-    ///        SAM → SortBuffer (Serial)
-    ///        BAM → ReadBlocks → InflateToArena → Find*Boundaries →
-    ///              Extract*Keys (Parallel) → Sort*Run
-    ///     ↓ SpillGather (Serial) → SpillBlockCompress (Parallel) → SpillWrite (Serial)
-    /// SortPhase1Event
-    ///     ↓ SortSpillDecompress (Parallel)
-    /// SortPhase2Event
-    ///     ↓ [Terminal]     SortMerge<CompressibleBlockOutput> (Serial) → OutputBlock
-    ///     ↓ [Intermediate] SortMerge (Serial) → RecordBatch → DecodeFromRecords
-    /// ```
-    ///
-    /// For a `SinkSpec::BamWithIndex` (terminal sort only), `add_sink` attaches
-    /// the inline BAI indexer directly to the `WriteBgzfFile` sink — no
+    /// A terminal sort's tail is its merge's output blocks
+    /// ([`ChainTailKind::SortOutputBlocks`]); `add_sink` wires the compressor
+    /// and writer after it from the compression settings, output-depth gate,
+    /// phase-2 cap and detached choice this method leaves on the builder. For a
+    /// `SinkSpec::BamWithIndex` that writer carries the inline BAI indexer; no
     /// finalize hook is involved. `--sort::max-memory=auto` is only honoured
     /// for a sole-`[Sort]` chain (it owns the whole budget); a fused chain must
     /// pass a fixed value.
     ///
     /// The chain-level [`StageTimingFinalizeHook`] (registered by [`Self::build`])
-    /// covers the wall time; sort does not register a per-stage summary hook.
+    /// covers the wall time; sort does not register a per-stage timing hook.
     ///
     /// # Errors
     ///
-    /// Returns errors if sort options are missing from the spec bag, or if
-    /// `--sort::max-memory=auto` is requested in a fused multi-stage pipeline.
+    /// Returns errors if sort options are missing from the spec bag, if
+    /// `--sort::max-memory=auto` is requested in a fused multi-stage pipeline,
+    /// or if the budget, the core or the group-key configuration cannot be
+    /// built.
     #[allow(clippy::too_many_lines)]
     fn add_sort(&mut self, position: StagePosition) -> Result<()> {
         use crate::commands::common::{MemoryLimit, resolve_memory_budget};
+        use fgumi_sort::SortOrder;
 
         let mut sort = self
             .spec
@@ -4537,877 +4596,997 @@ impl<'a> ChainBuilder<'a> {
             sort.order = SORT_ORDER_AFTER_REALIGN;
         }
 
+        // `auto` is honorable only for a sole-`[Sort]` chain (standalone
+        // sort): it owns the whole budget. In a fused chain sort shares the
+        // budget with the other stages, so `auto` can't be split — require
+        // a fixed value there.
+        // Single-sourced from the spec classifier (sole-`[Sort]` layout).
+        let is_standalone_sort = self.spec.is_sort_terminal();
+
+        // Lever 2: on the standalone-sort terminal, run the output writer on
+        // its own dedicated thread (legacy "N + 2"). Gated to the standalone
+        // sort terminal ONLY — any intermediate sort, or a sort inside a
+        // fused runall chain, keeps the pool-scheduled writer so no streaming
+        // command's terminal is affected. `add_sink` reads this flag.
+        if is_standalone_sort && matches!(position, StagePosition::Terminal) {
+            self.detached_writer = true;
+        }
+        if matches!(sort.max_memory, MemoryLimit::Auto) && !is_standalone_sort {
+            bail!(
+                "--sort::max-memory=auto is not supported in a fused multi-stage pipeline \
+                 (sort is not standalone); pass a fixed value (e.g. --sort::max-memory 768M)"
+            );
+        }
+        let num_threads = self.spec.threading.num_threads();
+        // The per-phase contract (`PhaseThreads`), resolved once for the
+        // chain (`sort_plan`): the pool is the ceiling, each override is a
+        // cap within it, the budget follows the effective sort-phase count
+        // (never widened by the floor alone). Warnings are the command
+        // layer's job (`Sort::execute_sort`, runall's `Stage::Sort` arm);
+        // here we only report the split.
+        let plan = self.sort_plan().expect("add_sort runs only on a chain with a sort stage");
+        let SortPlan { pool, phases, ref caps } = plan;
+        // The plan predicts the pool from the spec; the pool this chain
+        // actually runs is `--threads` raised by the zipper / subprocess
+        // aligner floors. A floor-raising stage after this sort (the
+        // `Realign` after a `runall --realign` chain's raw-read sort) has
+        // not raised `override_pipeline_threads` yet, so here the plan is
+        // only at least the pool so far; `build` checks they agree once
+        // every stage is wired.
+        debug_assert!(
+            pool >= self.override_pipeline_threads.map_or(num_threads, |t| t.max(num_threads)),
+            "chain_worker_floor (used by runall's warning) is below the built pool"
+        );
+        if sort.sort_threads.is_some() || sort.merge_threads.is_some() || pool > num_threads {
+            log::debug!(
+                "streaming sort: per-phase thread split (phase1={}, phase2={}) within a \
+                 {pool}-worker pool (--threads {num_threads}); an explicit --sort-threads \
+                 caps inflate/spill-compress and the per-run sort, an explicit \
+                 --merge-threads caps decompress/output-compress and the in-memory \
+                 fast-path gather; memory budget x{}",
+                phases.phase1,
+                phases.phase2,
+                phases.memory_budget_threads()
+            );
+        }
+        // The source's read buffer (`sort --read-buffer`, already sized by the
+        // command to a fraction of this budget) comes out of the budget, so
+        // `--max-memory` stays the total.
+        let max_memory = resolve_memory_budget(
+            sort.max_memory,
+            sort.memory_reserve,
+            phases.memory_budget_threads(),
+            sort.memory_per_thread,
+        )?;
+        let total_memory = sort_budget_net_of_read_buffer(max_memory, self.read_buffer)?;
+        // The final merge starts after the input has been read to its end,
+        // and from then on the read buffer holds at most the chunk being
+        // served (it frees drained chunks once the stream ends), so the
+        // merge's read-ahead gets the budget back but for one chunk.
+        // Everything sized during phase 1 (the run buffer, consolidation)
+        // keeps the reduced budget: the buffer is live then.
+        let merge_memory = max_memory
+            .saturating_sub(self.read_buffer.min(fgumi_bam_io::read_buffer::MAX_CHUNK_SIZE));
+        // One shared cap per phase, and only for an explicit override: at
+        // most `phase1` workers inside ANY phase-1 step at once (likewise
+        // phase 2), and the phase's off-pool parallel work — the per-run
+        // sort — takes the whole cap while it runs (see `seal_under_cap`);
+        // the fast-path gather runs as `MergeWork` under the phase-2 cap
+        // like `BgzfCompress`. The phases can overlap —
+        // `SortSpillDecompress` pre-fills slots of spills already written
+        // while phase 1 is still ingesting — and that is fine: the caps are
+        // separate counters. An unset flag creates no cap at all: no step is
+        // capped, none reports a cap on the DAG or in the summary.
+        let SortCaps { phase1: phase1_cap, phase2: phase2_cap } = caps.clone();
+        #[cfg(test)]
         {
-            // ── Streaming sort (standalone, Intermediate, OR Terminal-after-upstream) ──
-            //
-            // Every sort — including a sole-`[Stage::Sort]` standalone sort —
-            // runs through the streaming source → arena sort ingest →
-            // SpillGather → SpillBlockCompress → SpillWrite → SortSpillDecompress →
-            // SortMerge → sink pipeline. `add_source` always runs first (even
-            // for `[Sort]`), so `current_tail` is always `Some` here.
-            //
-            // Chain topology (continuing from current_tail):
-            //
-            //   [BamTemplateBatch, DecodedRecordBatch, or RecordBatch at current_tail]
-            //       ↓ (TemplatesToRecordBatch if BamTemplateBatch;
-            //          DecodedRecordBatchToRecordBatch if DecodedRecordBatch — SAM source)
-            //   RecordBatch (SAM, or fused non-Align/Correct upstream) │ BgzfBlockArena (BAM)
-            //       ↓ arena sort ingest (SortBuffer, or ReadBlocks →
-            //         InflateToArena → the split front for BAM)
-            //       ↓
-            //   SpillGather (Serial) → SpillBlockCompress (Parallel) → SpillWrite
-            //       (Serial) → SortPhase1Event
-            //       ↓
-            //   SortSpillDecompress (Parallel)
-            //       ↓ SortPhase2Event
-            //   SortMerge<RecordBatchOutput> (Serial) → RecordBatch      [Intermediate]
-            //   SortMerge<CompressibleBlockOutput> (Serial) → OutputBlock [Terminal]
-            //       ↓
-            //   [Intermediate] DecodeFromRecords (Parallel) → DecodedRecordBatch
-            //   [Terminal]     (none — SortMerge<CompressibleBlockOutput> emits OutputBlock directly)
-            //
-            // For Intermediate: chain_tail_kind = DecodedRecordBatch;
-            // add_group / add_simplex / etc. can proceed normally.
-            //
-            // For Terminal: chain_tail_kind = SortOutputBlocks (`OutputBlock`s,
-            // raw or already compressed by the range merge's thread) — add_sink
-            // appends BgzfCompress<OutputBlock> → WriteBgzfFile.
-            //
-            // `Auto` memory is honored only for a sole-`[Sort]` chain (see
-            // `is_standalone_sort` below), where sort owns the whole budget. In a
-            // multi-stage pipeline the budget is shared across stages, so `Auto`
-            // cannot be resolved here and a fixed value is required.
-            use crate::pipeline::core::step::Affinity;
-            use crate::pipeline::steps::parse::decode::DecodeFromRecords;
-            use crate::pipeline::steps::sort::{
-                CompressibleBlockOutput, RecordBatchOutput, SortBuffer, SortMerge,
-                SortSpillDecompress, SpillBlockCompress, SpillGather, SpillReadPlanner,
-                SpillRunStats, SpillSupply, SpillWrite, SupplyDiagnostics,
-            };
-            use fgumi_sort::SortOrder;
-
-            // `auto` is honorable only for a sole-`[Sort]` chain (standalone
-            // sort): it owns the whole budget. In a fused chain sort shares the
-            // budget with the other stages, so `auto` can't be split — require
-            // a fixed value there.
-            // Single-sourced from the spec classifier (sole-`[Sort]` layout).
-            let is_standalone_sort = self.spec.is_sort_terminal();
-
-            // Lever 2: on the standalone-sort terminal, run the output writer on
-            // its own dedicated thread (legacy "N + 2"). Gated to the standalone
-            // sort terminal ONLY — any intermediate sort, or a sort inside a
-            // fused runall chain, keeps the pool-scheduled writer so no streaming
-            // command's terminal is affected. `add_sink` reads this flag.
-            if is_standalone_sort && matches!(position, StagePosition::Terminal) {
-                self.detached_writer = true;
-            }
-            if matches!(sort.max_memory, MemoryLimit::Auto) && !is_standalone_sort {
-                bail!(
-                    "--sort::max-memory=auto is not supported in a fused multi-stage pipeline \
-                     (sort is not standalone); pass a fixed value (e.g. --sort::max-memory 768M)"
-                );
-            }
-            let num_threads = self.spec.threading.num_threads();
-            // The per-phase contract (`PhaseThreads`), resolved once for the
-            // chain (`sort_plan`): the pool is the ceiling, each override is a
-            // cap within it, the budget follows the effective sort-phase count
-            // (never widened by the floor alone). Warnings are the command
-            // layer's job (`Sort::execute_sort`, runall's `Stage::Sort` arm);
-            // here we only report the split.
-            let SortPlan { pool, phases, caps } =
-                self.sort_plan().expect("add_sort runs only on a chain with a sort stage");
-            // The plan predicts the pool from the spec; the pool this chain
-            // actually runs is `--threads` raised by the zipper / subprocess
-            // aligner floors. A floor-raising stage after this sort (the
-            // `Realign` after a `runall --realign` chain's raw-read sort) has
-            // not raised `override_pipeline_threads` yet, so here the plan is
-            // only at least the pool so far; `build` checks they agree once
-            // every stage is wired.
-            debug_assert!(
-                pool >= self.override_pipeline_threads.map_or(num_threads, |t| t.max(num_threads)),
-                "chain_worker_floor (used by runall's warning) is below the built pool"
-            );
-            if sort.sort_threads.is_some() || sort.merge_threads.is_some() || pool > num_threads {
-                log::debug!(
-                    "streaming sort: per-phase thread split (phase1={}, phase2={}) within a \
-                     {pool}-worker pool (--threads {num_threads}); an explicit --sort-threads \
-                     caps inflate/spill-compress and the per-run sort, an explicit \
-                     --merge-threads caps decompress/output-compress and the in-memory \
-                     fast-path gather; memory budget x{}",
-                    phases.phase1,
-                    phases.phase2,
-                    phases.memory_budget_threads()
-                );
-            }
-            // The source's read buffer (`sort --read-buffer`, already sized by the
-            // command to a fraction of this budget) comes out of the budget, so
-            // `--max-memory` stays the total.
-            let max_memory = resolve_memory_budget(
-                sort.max_memory,
-                sort.memory_reserve,
-                phases.memory_budget_threads(),
-                sort.memory_per_thread,
-            )?;
-            let total_memory = sort_budget_net_of_read_buffer(max_memory, self.read_buffer)?;
-            // The final merge starts after the input has been read to its end,
-            // and from then on the read buffer holds at most the chunk being
-            // served (it frees drained chunks once the stream ends), so the
-            // merge's read-ahead gets the budget back but for one chunk.
-            // Everything sized during phase 1 (the run buffer, consolidation)
-            // keeps the reduced budget: the buffer is live then.
-            let merge_memory = max_memory
-                .saturating_sub(self.read_buffer.min(fgumi_bam_io::read_buffer::MAX_CHUNK_SIZE));
-            // One shared cap per phase, and only for an explicit override: at
-            // most `phase1` workers inside ANY phase-1 step at once (likewise
-            // phase 2), and the phase's off-pool parallel work — the per-run
-            // sort — takes the whole cap while it runs (see `seal_under_cap`);
-            // the fast-path gather runs as `MergeWork` under the phase-2 cap
-            // like `BgzfCompress`. The phases can overlap —
-            // `SortSpillDecompress` pre-fills slots of spills already written
-            // while phase 1 is still ingesting — and that is fine: the caps are
-            // separate counters. An unset flag creates no cap at all: no step is
-            // capped, none reports a cap on the DAG or in the summary.
-            let SortCaps { phase1: phase1_cap, phase2: phase2_cap } = caps;
-            #[cfg(test)]
-            {
-                self.sort_caps = [phase1_cap.clone(), phase2_cap.clone()];
-            }
-            if self.detached_writer {
-                // Standalone-sort terminal only (the flag is set above under
-                // exactly that condition): the output compressor is phase-2 work.
-                self.sink_phase_cap.clone_from(&phase2_cap);
-            }
-
-            // Honor the requested order (standalone sort can request any of the
-            // four; runall always passes `TemplateCoordinate`). The cell tag is
-            // only meaningful for cell-grouped orders — `parse_cell_tag` returns
-            // `Some(CB)` for template-coordinate and `None` otherwise — so it is
-            // applied conditionally rather than hardcoded.
-            let sort_order: SortOrder = sort.order.into();
-            let cell_tag = crate::commands::sort::parse_cell_tag(sort.order)?;
-            // What the record-input `SortBuffer` reads — exactly its inputs, so
-            // no knob can be set here and silently ignored (the chain once
-            // configured it through the whole retired standalone sorter, whose
-            // `max_temp_files` it never read back: #991). Everything else comes
-            // straight from `sort` / the locals above: the spill codec and
-            // compression, the Phase-2 thread count, `--max-temp-files`, and the
-            // output compression (from `spec.compression` via the sink).
-            // `--key-types` (template-coordinate only) provisions the arena
-            // accumulator's dropped-lane variant, which validates that dropped
-            // lanes are constant.
-            let buffer_config = fgumi_pipeline_io::sort::SortBufferConfig {
-                sort_order,
-                memory_limit: total_memory,
-                sort_threads: phases.phase1,
-                cell_tag,
-                key_types: sort.key_types.unwrap_or_default(),
-            };
-
-            // Resolve `--max-temp-files`: `Auto` resolves against the host
-            // `RLIMIT_NOFILE` (one snapshot), matching the standalone
-            // `Sort::resolved_max_temp_files`. The `SpillWrite` step enforces it
-            // (`with_consolidation` below) on every Phase-1 head.
-            let resolved_max_temp_files = match sort.max_temp_files {
-                crate::commands::common::MaxTempFiles::Auto => {
-                    fgumi_sort::temp_file_limit_from_nofile(fgumi_sort::soft_nofile())
-                }
-                crate::commands::common::MaxTempFiles::Fixed(n) => n,
-            };
-
-            // NOTE: the legacy `build_sort_step` clamped the sorter's *initial*
-            // in-memory capacity (768 MiB/thread) for standalone `--max-memory
-            // auto`, relying on the retired standalone sorter's lazy buffer growth.
-            // That knob does not carry over to the arena front used below
-            // (`ReadBlocks`): it sizes its arena segment to the FULL budget, and
-            // each run's cap leaves room in that budget for the run's sort refs
-            // (`run_cap_for`), so a run whose records and refs fit `--max-memory`
-            // sorts in memory with zero spills (see `ReadBlocks::new`). Capping the
-            // segment would cap the run and force premature spills — the exact
-            // wall-clock regression that doc warns against — so there is no
-            // separate initial-capacity clamp here.
-
-            let affinity = if num_threads >= 3 { Affinity::Worker(1) } else { Affinity::Reader };
-
-            // One merge-wide demand and supply ledger per sort, shared by the
-            // supply (`notify_delivered` after each delivery; the ledger's
-            // outstanding-read bound) and the merge (`await_slot` on a stall;
-            // the thread the delivery unparks). `SpillSupply` hands every
-            // participant the same pair.
-            let supply = SpillSupply::new();
-            let merge_demand = Arc::clone(&supply.demand);
-            // `--max-temp-files` consolidation runs through its own tail
-            // (planner branch 2 → `ConsolidateRuns` → a second
-            // `SpillBlockCompress` → `WriteConsolidatedRun`), present only when
-            // the resolved limit can trigger. The CLI limit is always at least 2,
-            // so every CLI sort has it; only `SortOptions` with a limit of 1 omit
-            // it. Consolidation reads, decompression and compression are phase-1
-            // work: the supply steps admit through a phased cap that the planner
-            // switches to the phase-2 cap at `AllAnnounced` (no job can be in
-            // flight then).
-            let consolidation = fgumi_pipeline_io::sort::consolidation_can_trigger(
-                resolved_max_temp_files,
-            )
-            .then(|| ConsolidationTail {
-                registry: fgumi_pipeline_io::sort::ConsolidationRegistry::new(),
-                demand: Arc::new(fgumi_sort::MergeDemand::new()),
-                all_announced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                phased: fgumi_pipeline_core::PhasedCap::new(phase1_cap.clone(), phase2_cap.clone()),
-            });
-            // The cap the three planner-fed supply steps admit through.
-            let supply_cap: Option<fgumi_pipeline_core::StepCap> = match &consolidation {
-                Some(tail) => tail.phased.clone().map(fgumi_pipeline_core::StepCap::Phased),
-                None => phase2_cap.clone().map(fgumi_pipeline_core::StepCap::Fixed),
-            };
-            // The merge supply: `SpillReadPlanner` (pool Serial) plans byte-range
-            // reads of the spill files from the merge's demand and a read-ahead
-            // budget derived from `--max-memory`; `PreadSpillSlices` performs
-            // them on the pool; `SortSpillDecompress` parses the slices into
-            // each slot's raw stash and decompresses its blocks. The spill reads
-            // adopt the input's read-stream policy (the native input path's
-            // ratchet); with no native input, an explicit `--read-streams N`
-            // still applies to the spills (always seekable) and `auto` is one
-            // stream.
-            let spill_policy =
-                self.read_streams_policy.clone().unwrap_or_else(|| match self.spec.read_streams {
-                    fgumi_bam_io::ReadStreams::Auto => {
-                        fgumi_bam_io::pread::ReadStreamsPolicy::fixed(1)
-                    }
-                    fgumi_bam_io::ReadStreams::Fixed(n) => {
-                        fgumi_bam_io::pread::ReadStreamsPolicy::fixed(n)
-                    }
-                });
-            #[cfg(test)]
-            {
-                self.spill_read_streams = Some(Arc::clone(&spill_policy));
-            }
-            // The runtime's `AllWorkers` rule: one `PreadSpillSlices` clone per
-            // pool worker. Pinned against the built pipeline's own placement
-            // plan by `spill_eligible_clones_match_the_planned_placement`.
-            let spill_eligible = fgumi_pipeline_core::runtime::parallel_hosts(
-                fgumi_pipeline_core::PoolPlacement::AllWorkers,
-                None,
-                pool,
-                None,
-            )
-            .clone_count()
-            .min(phases.phase2);
-            let spill_slices = fgumi_bam_io::pread::SliceBufferPool::new(2 * pool + 8);
-            let spill_hist = sort
-                .sort_stats
-                .then(|| Arc::new(fgumi_pipeline_io::pread::RequestSizeHist::default()));
-            let supply_diagnostics = spill_hist.as_ref().map(|hist| SupplyDiagnostics {
-                ledger: Arc::clone(&supply.ledger),
-                pool: Arc::clone(&spill_slices),
-                hist: Arc::clone(hist),
-                policy: Arc::clone(&spill_policy),
-            });
-            // Index each zstd coordinate / template-coordinate run's frames as
-            // it is written or consolidated (the merge partitions runs by them),
-            // at the stride the phase-1 front stamps on the run. The policy
-            // (which orders and codecs index, and the budget floor) is
-            // `fgumi-pipeline-io`'s; every indexing step follows its
-            // `can_range()`.
-            let range_eligibility = fgumi_pipeline_io::sort::RangeEligibility::for_sort(
-                sort_order,
-                sort.temp_codec,
-                phases.phase2,
-                // `MergeWork` runs one clone per pool worker
-                // (`AllWorkers`, pinned by `sort_chain_dag_has_merge_work`),
-                // and each clone keeps at most one range job in progress.
-                pool,
-                serial_merge_from_env(std::env::var("FGUMI_SORT_SERIAL_MERGE").ok().as_deref()),
-                merge_memory as u64,
-            );
-            // Who may claim range mode's jobs: the hidden A/B diagnostic,
-            // resolved here like `FGUMI_SORT_SERIAL_MERGE` above.
-            let claim_policy = fgumi_pipeline_io::sort::ClaimPolicy::from_env_value(
-                std::env::var("FGUMI_SORT_RANGE_CLAIM").ok().as_deref(),
-            );
-            #[cfg(test)]
-            step_settings::record("SpillReadPlanner", || {
-                format!(
-                    "total={total_memory} merge={merge_memory} phase2={} range={}",
-                    phases.phase2,
-                    range_eligibility.can_range()
-                )
-            });
-            let planner = SpillReadPlanner::new(
-                total_memory as u64,
-                phases.phase2,
-                spill_eligible,
-                self.tuning.per_step_byte_limit,
-                &supply,
-                Arc::clone(&spill_slices),
-            )
-            .with_read_streams(Arc::clone(&spill_policy))
-            .with_merge_memory(merge_memory as u64)
-            .with_sort_stats(sort.sort_stats)
-            .with_phase1_threads(phases.phase1)
-            .with_range_eligibility(range_eligibility);
-            let planner = match &consolidation {
-                Some(tail) => planner.with_consolidation(
-                    Arc::clone(&tail.demand),
-                    Arc::clone(&tail.all_announced),
-                    tail.phased.clone(),
-                ),
-                None => planner,
-            };
-            #[cfg(test)]
-            {
-                self.spill_inflight_slices = Some(planner.merge_max_inflight_slices());
-                self.spill_eligible_clones = Some(spill_eligible);
-            }
-            // Phase-2 cap (`--merge-threads`): bounds concurrent spill reads and
-            // decompression together with the terminal output compressor.
-            let mut pread = fgumi_pipeline_io::pread::PreadSlices::spill(
-                Arc::clone(&spill_slices),
-                self.tuning.per_step_byte_limit,
-            );
-            if let Some(cap) = &supply_cap {
-                pread = pread.with_step_cap(cap.clone());
-            }
-            if let Some(h) = &spill_hist {
-                pread = pread.with_hist(Arc::clone(h));
-            }
-            let mut decompress = SortSpillDecompress::new(self.tuning.per_step_byte_limit, &supply);
-            if let Some(cap) = &supply_cap {
-                decompress = decompress.with_step_cap(cap.clone());
-            }
-            if let Some(tail) = &consolidation {
-                decompress = decompress.with_consolidation_demand(
-                    Arc::clone(&tail.demand),
-                    Arc::clone(&tail.all_announced),
-                );
-            }
-            // Standalone sort gets an end-of-run summary (records processed /
-            // written / temporary chunks); the fused runall path does not (the
-            // chain-level timing hook covers it). The slot is filled by
-            // `SortMerge` on completion and read by `SortSummaryFinalizeHook`.
-            let sort_stats_slot = is_standalone_sort
-                .then(|| Arc::new(parking_lot::Mutex::new(None::<fgumi_sort::SortStats>)));
-            self.sort_stats_slot.clone_from(&sort_stats_slot);
-            // `SortMerge` is constructed inside the Terminal/Intermediate branch
-            // below, because its output-framing strategy differs by position:
-            //
-            // - Terminal: `SortMerge<CompressibleBlockOutput>` frames each merged record as
-            //   `[u32 LE block_size][body]` directly into a `DecompressedBlock`,
-            //   wired straight to `BgzfCompress` — the former
-            //   `SortMerge → SerializeRecordBatch → BgzfCompress` triple folded to
-            //   `SortMerge → BgzfCompress` (lever 1: one fewer pool step, one
-            //   fewer reorder stage, one fewer memcpy per record). The framing is
-            //   byte-for-byte identical to the removed `SerializeRecordBatch`.
-            // - Intermediate: `SortMerge<RecordBatchOutput>` (the default) emits
-            //   `RecordBatch` for the downstream `DecodeFromRecords`.
-
-            let tail = self.current_tail.expect("streaming sort called before add_source");
-
-            // If the upstream stage produced BamTemplateBatch (from Align or
-            // Correct), flatten it to RecordBatch before feeding the sort ingest.
-            // If it produced DecodedRecordBatch (a SAM source: `add_source`'s SAM
-            // arm always decodes through `ParseSamChunk`, sort-first or not),
-            // flatten that instead — `SortBuffer::Input = RecordBatch`, and a SAM
-            // source never reaches the BAM-only arena front (`BgzfBlockArena`),
-            // so this is the only path a SAM-sourced sort takes.
-            let tail = if self.chain_tail_kind == ChainTailKind::BamTemplateBatch {
-                use crate::pipeline::steps::templates_to_records::TemplatesToRecordBatch;
-                self.pipeline.append_step(
-                    TemplatesToRecordBatch::new(self.tuning.per_step_byte_limit)
-                        .with_phase_cap(phase1_cap.clone()),
-                    tail,
-                )
-            } else if matches!(self.chain_tail_kind, ChainTailKind::DecodedRecordBatch { .. }) {
-                use crate::pipeline::steps::decoded_to_records::DecodedRecordBatchToRecordBatch;
-                self.pipeline.append_step(
-                    DecodedRecordBatchToRecordBatch::new(self.tuning.per_step_byte_limit)
-                        .with_phase_cap(phase1_cap.clone()),
-                    tail,
-                )
-            } else {
-                // chain_tail_kind == RecordBatch (from ParseBamRecords in add_source);
-                // anything else would be a bug caught at runtime.
-                tail
-            };
-
-            // Phase-1 head — the block-parallel spill-write split for ALL sort
-            // orders: `SortBuffer` (Serial: ingest + par-sort + emit sorted
-            // chunks) → `SpillGather` (Serial: fan each chunk into raw blocks,
-            // mint a dense ordinal) → `SpillBlockCompress` (Parallel + ByItemOrdinal:
-            // compress blocks across the work-stealing pool) → `SpillWrite`
-            // (Serial + Writer: demux blocks to per-file spill files, emit
-            // `SortPhase1Event`). This mirrors the output BAM tail
-            // (Serialize → BgzfCompress → WriteBgzfFile) so a single spill's
-            // compression saturates cores instead of pinning one worker, while
-            // keeping `SortBuffer` Serial (no N² rayon oversubscription). The head
-            // emits `SortPhase1Event`, so `SortSpillDecompress`/`SortMerge` are
-            // identical downstream regardless of order.
-            //
-            // A queryname sort shares one class table and one set of key
-            // counters across its front and its summary.
-            let qn_keys = fgumi_sort::QnSortState::new(sort.sort_stats);
-            // A sort leaves mimalloc's purge delay alone, as v0.7.0 did: on a
-            // production-sized sort, align's retained 60 s delay cost 3–5 GiB of
-            // peak RSS for no speed gain. Report it, since an align stage in the same
-            // process may have raised it.
-            log::debug!("sort: mimalloc purge delay {} ms", fgumi_sort::mi_purge_delay_ms());
-            let phase1_tail = {
-                let (temp_dirs, alloc) = fgumi_sort::create_sort_temp_dirs(&sort.tmp_dirs)
-                    .map_err(|e| anyhow!("create spill temp dirs: {e}"))?;
-                let temp_codec = sort.temp_codec;
-                let temp_compression = sort.temp_compression;
-                let temp_dirs = Arc::new(temp_dirs);
-                let alloc = Arc::new(parking_lot::Mutex::new(alloc));
-                let byte_limit = self.tuning.per_step_byte_limit;
-                // Sort head: two cases depending on the source tail kind.
-                // BgzfBlockArena (BAM): use the parallel-inflate front
-                // (ReadBlocks → InflateToArena → the order's arena steps).
-                // Else (RecordBatch from SAM or upstream stage): use SortBuffer.
-                let head_tail = if self.chain_tail_kind == ChainTailKind::BgzfBlockArena {
-                    // BAM sort through the parallel-inflate arena front
-                    // (ReadBlocks → InflateToArena → …). Every order runs on the
-                    // split front (boundaries → key extraction → run sort).
-                    use fgumi_pipeline_io::sort::{
-                        ArenaKeyExtractor, CoordinateKeys, InflateToArena, QuerynameKeys,
-                        ReadBlocks, RunLedger, TemplateKeys,
-                    };
-                    use fgumi_sort::QuerynameComparator;
-                    let n_ref = u32::try_from(self.header.reference_sequences().len())
-                        .map_err(|_| anyhow!("reference sequence count overflows u32"))?;
-                    // `total_memory` is the full in-memory budget (--max-memory ×
-                    // the effective sort-phase thread count, less the source's read
-                    // buffer). ReadBlocks sizes its arena segment to hold one
-                    // full-budget run, so data that fits the budget sorts entirely
-                    // in memory with zero spills — matching legacy.
-                    //
-                    // That budget holds a run's records AND its sort refs: one
-                    // ledger per sort sizes each run's arena cap from the previous
-                    // run's exact totals (`run_cap_for`). The ref width is known up
-                    // front except for template order under `--key-types auto`,
-                    // whose boundary step publishes it once the first record
-                    // chooses the lanes.
-                    let template_seed = fgumi_sort::TemplateKeySeed::from_header(
-                        &self.header,
-                        cell_tag,
-                        sort.key_types.unwrap_or_default(),
-                    );
-                    let known_width = match sort_order {
-                        SortOrder::Coordinate => CoordinateKeys::known_ref_width(&n_ref),
-                        SortOrder::Queryname(_) => {
-                            QuerynameKeys::<fgumi_sort::QnLex>::known_ref_width(&qn_keys)
-                        }
-                        SortOrder::TemplateCoordinate => {
-                            TemplateKeys::known_ref_width(&template_seed)
-                        }
-                    };
-                    let ledger = RunLedger::new(known_width);
-                    // The final run spills (and the arena is freed) when the merge
-                    // will run in range mode.
-                    #[cfg(test)]
-                    step_settings::record("ReadBlocks", || format!("total={total_memory}"));
-                    let read_blocks =
-                        ReadBlocks::new(total_memory, byte_limit, Arc::clone(&ledger))
-                            .with_sort_stats(sort.sort_stats)
-                            .with_range_eligibility(range_eligibility);
-                    // The arena front is the only decode path standalone sort
-                    // takes, so the chain's CRC policy has to reach it here --
-                    // `BgzfDecompress` (which also honors `spec.verify_crc`) is
-                    // never on this path.
-                    let inflate = InflateToArena::new_with_crc(byte_limit, self.spec.verify_crc)
-                        .with_phase_cap(phase1_cap.clone());
-                    // Phase-1 count sizes the per-run radix / comparator rayon
-                    // pools (`bounded_sort_pool`, `qname-sort`,
-                    // `sort_coordinate_refs`).
-                    let sort_threads = phases.phase1;
-                    // Diagnostic knob for the reader-exclusion measurement: let key
-                    // extraction run on the reader worker too. Read once, here.
-                    let extract_placement = extract_placement_from_env(
-                        std::env::var("FGUMI_SORT_EXTRACT_ALL_WORKERS").ok().as_deref(),
-                    );
-                    let split_front = || SplitFront {
-                        sort_threads,
-                        byte_limit,
-                        sort_stats: sort.sort_stats,
-                        cap: phase1_cap.clone(),
-                        placement: extract_placement,
-                        ledger: Arc::clone(&ledger),
-                        memory_limit: total_memory,
-                    };
-                    let t = self.pipeline.append_step(read_blocks, tail);
-                    let t = self.pipeline.append_step(inflate, t);
-                    let out = match sort_order {
-                        SortOrder::TemplateCoordinate => {
-                            // Template-coordinate: the split front. The seed carries
-                            // the library / cell-barcode / `--key-types` machinery;
-                            // the sort's first record chooses the key lanes.
-                            append_split::<TemplateKeys>(
-                                &self.pipeline,
-                                t,
-                                template_seed,
-                                split_front(),
-                            )
-                        }
-                        SortOrder::Queryname(QuerynameComparator::Lexicographic) => {
-                            // Queryname: the read name IS the key, embedded in the
-                            // record; runs sort 40-byte arena refs. The key state
-                            // (class table, counters) is shared with the merge.
-                            append_split::<fgumi_pipeline_io::sort::QuerynameKeys<fgumi_sort::QnLex>>(
-                                &self.pipeline,
-                                t,
-                                qn_keys.clone(),
-                                split_front(),
-                            )
-                        }
-                        SortOrder::Queryname(QuerynameComparator::Natural) => {
-                            append_split::<
-                                fgumi_pipeline_io::sort::QuerynameKeys<fgumi_sort::QnNatural>,
-                            >(
-                                &self.pipeline, t, qn_keys.clone(), split_front()
-                            )
-                        }
-                        SortOrder::Coordinate => append_split::<
-                            fgumi_pipeline_io::sort::CoordinateKeys,
-                        >(
-                            &self.pipeline, t, n_ref, split_front()
-                        ),
-                    };
-                    // The serial `sort-coord` driver (boundary scan, run sort, range
-                    // planning) is the phase-1 bottleneck; dispatch downstream-first
-                    // so its outputs drain.
-                    self.use_drain_first_scheduler = true;
-                    out
-                } else {
-                    #[cfg(test)]
-                    step_settings::record("SortBuffer", || {
-                        format!(
-                            "memory_limit={} sort_threads={}",
-                            buffer_config.memory_limit, buffer_config.sort_threads
-                        )
-                    });
-                    let mut sort_buffer = SortBuffer::new(buffer_config, &self.header, byte_limit)
-                        .map_err(|e| anyhow!("SortBuffer::new: {e}"))?
-                        .with_affinity(affinity)
-                        .with_queryname_keys(qn_keys.clone());
-                    if let Some(header) = &self.pending_header_handle {
-                        sort_buffer =
-                            sort_buffer.with_runtime_header(header.clone(), buffer_config);
-                    }
-                    sort_buffer = sort_buffer
-                        .with_phase_cap(phase1_cap.clone())
-                        .with_range_eligibility(range_eligibility);
-                    self.pipeline.append_step(sort_buffer, tail)
-                };
-                // `SpillGather` runs on the off-pool coordination driver
-                // (`StepKind::Detached`, group `sort-coord`) alongside the sort
-                // head, so it never contends a pool worker — the driver frames the
-                // just-sorted chunk into blocks while the pool inflates/compresses.
-                let serialize = SpillGather::new(byte_limit);
-                // Compressed spill-block buffers circulate compress -> write ->
-                // compress instead of being allocated per block.
-                let spill_bufs = fgumi_pipeline_io::sort::SpillBufPool::new();
-                // Index the runs the range merge can read (see
-                // `range_eligibility`). Only a sort that can merge by range
-                // indexes its runs: a forced-serial or too-few-threads sort
-                // builds no frames and writes no index footers, so its runs
-                // match the unindexed configuration.
-                let indexable = range_eligibility.can_range();
-                #[cfg(test)]
-                step_settings::record("SpillBlockCompress", || {
-                    format!("codec={temp_codec:?} level={temp_compression} index={indexable}")
-                });
-                let compress = SpillBlockCompress::new(temp_codec, temp_compression, byte_limit)
-                    .with_step_cap(phase1_cap.clone().map(fgumi_pipeline_core::StepCap::from))
-                    .with_buf_pool(Arc::clone(&spill_bufs))
-                    .with_run_index(indexable);
-                #[cfg(test)]
-                {
-                    self.spill_run_index = Some(indexable);
-                }
-                // `--max-temp-files` bounds the live spill runs: `SpillWrite`
-                // consolidates runs (at the spill compression level) whenever the
-                // limit would be exceeded, so the merge never opens more files than
-                // the resolved limit allows.
-                let spill_stats = Arc::new(SpillRunStats::default());
-                if is_standalone_sort {
-                    self.sort_spill_stats = Some(Arc::clone(&spill_stats));
-                }
-                // The phase-1 front (`ReadBlocks` / `SortBuffer`) owns the index
-                // policy: the writer sparsifies or drops the runs' indexes as the
-                // stride the front stamps on each run's blocks says.
-                let write = SpillWrite::new(alloc, temp_codec, byte_limit, temp_dirs)
-                    .with_stats(spill_stats)
-                    .with_buf_pool(spill_bufs);
-                #[cfg(test)]
-                step_settings::record("SpillWrite", || {
-                    // The limit reaches the writer only with consolidation.
-                    let limit = match &consolidation {
-                        Some(_) => step_settings::max_temp_files(resolved_max_temp_files),
-                        None => "none".to_string(),
-                    };
-                    format!(
-                        "codec={temp_codec:?} max_temp_files={limit} detached={}",
-                        self.detached_writer
-                    )
-                });
-                let write = match &consolidation {
-                    Some(tail) => write
-                        .with_consolidation(resolved_max_temp_files, Arc::clone(&tail.registry)),
-                    None => write,
-                };
-                // Lever 2, Phase-1 analogue: on the standalone-sort terminal,
-                // detach the spill writer onto its own dedicated thread as well,
-                // so the single serial spill-write stream stops occupying a pool
-                // worker that could be running the compression-bound
-                // `SpillBlockCompress`. One persistent writer thread for the whole run
-                // (not one per spill chunk). Same gate as the terminal output
-                // writer set above; every other chain keeps the pool-scheduled
-                // `Serial + Affinity::Writer` spill writer.
-                let write = if self.detached_writer { write.with_detached() } else { write };
-                let tail = self.pipeline.append_step(serialize, head_tail);
-                let tail = self.pipeline.append_step(compress, tail);
-                self.pipeline.append_step(write, tail)
-            };
-            // Fan-out (as for a rejects branch): the planner's read requests
-            // (branch 0) feed `PreadSpillSlices → SortSpillDecompress`, a leaf;
-            // its phase events (branch 1) go straight to `SortMerge`.
-            let planner_tail = self.pipeline.append_step(planner, phase1_tail);
-            let pread_tail = self.pipeline.append_step(pread, planner_tail);
-            let decompress_tail = self.pipeline.append_step(decompress, pread_tail);
-            let merge_input = (planner_tail.0, BranchIdx(1));
-            // Branch 2: the consolidation tail, or a sink that refuses a job
-            // when the limit cannot trigger (`SpillWrite` then starts none).
-            let jobs = (planner_tail.0, BranchIdx(2));
-            match &consolidation {
-                Some(tail) => {
-                    use fgumi_pipeline_io::sort::{ConsolidateRuns, WriteConsolidatedRun};
-                    let byte_limit = self.tuning.per_step_byte_limit;
-                    // One buffer pool for the tail: raw blocks go
-                    // `ConsolidateRuns` → compressor → pool, compressed ones
-                    // compressor → writer → pool (the phase-1 spill path's
-                    // pattern), so neither is allocated per block.
-                    let tail_bufs = fgumi_pipeline_io::sort::SpillBufPool::new();
-                    let consolidate =
-                        ConsolidateRuns::new(fgumi_bgzf::BGZF_MAX_BLOCK_SIZE, byte_limit)
-                            .with_buf_pool(Arc::clone(&tail_bufs))
-                            .with_merge_demand(Arc::clone(&tail.demand))
-                            .with_supply_ledger(Arc::clone(&supply.ledger))
-                            .with_class_table(Arc::clone(&qn_keys.table));
-                    #[cfg(test)]
-                    {
-                        self.consolidation_class_table =
-                            consolidate.class_table_for_test().cloned();
-                    }
-                    let mut compress =
-                        SpillBlockCompress::new(sort.temp_codec, sort.temp_compression, byte_limit)
-                            .named("SpillBlockCompressConsolidation")
-                            .with_buf_pool(Arc::clone(&tail_bufs))
-                            // Index the merged runs too, so consolidation keeps
-                            // the range merge. The merged run's index replaces
-                            // its inputs' indexes, which the phase-1 front
-                            // already charged; the merge decision counts it in
-                            // its `index_bytes`.
-                            .with_run_index(range_eligibility.can_range());
-                    if let Some(p) = &tail.phased {
-                        compress = compress
-                            .with_step_cap(fgumi_pipeline_core::StepCap::Phased(Arc::clone(p)));
-                    }
-                    #[cfg(test)]
-                    step_settings::record("SpillBlockCompressConsolidation", || {
-                        format!(
-                            "codec={:?} level={} index={}",
-                            sort.temp_codec,
-                            sort.temp_compression,
-                            range_eligibility.can_range()
-                        )
-                    });
-                    #[cfg(test)]
-                    step_settings::record("WriteConsolidatedRun", || {
-                        format!("codec={:?}", sort.temp_codec)
-                    });
-                    let t = self.pipeline.append_step(consolidate, jobs);
-                    let t = self.pipeline.append_step(compress, t);
-                    self.pipeline.append_step(
-                        WriteConsolidatedRun::new(sort.temp_codec, Arc::clone(&tail.registry))
-                            .with_buf_pool(tail_bufs),
-                        t,
-                    );
-                }
-                None => {
-                    self.pipeline.append_step(fgumi_pipeline_io::sort::NoConsolidation, jobs);
-                }
-            }
-            // While the merge is starved, pool workers walk the spill supply
-            // (`SortSpillDecompress` and the steps before it) before the steps
-            // after it, such as the output compressor — the merge parks on a
-            // block only decompression can deliver. `cap_bytes = MAX`: this
-            // step's output edge carries only setup events in the merge phase,
-            // so its depth says nothing about demand. Applies under either base
-            // walk direction, so a `SortBuffer`-fed sort (chain order) flips too.
-            self.add_refill_hint(
-                RefillHint::new(merge_demand.starved_signal(), decompress_tail, u64::MAX, false),
-                if after_realign { "realign-sort" } else { "sort" },
-            )?;
-
-            if position == StagePosition::Terminal {
-                // Terminal sort: `SortMerge<CompressibleBlockOutput>` frames merged
-                // records directly into `OutputBlock::Raw` blocks (lever 1), wired
-                // straight to `BgzfCompress<OutputBlock> → WriteBgzfFile` in add_sink. No
-                // `SerializeRecordBatch` step (and so no extra reorder stage) —
-                // the framing is byte-for-byte identical to what that step
-                // produced, but emitted on the already-in-order `Detached` merge
-                // thread, dropping one pool step and one memcpy per record.
-                let merge_builder = SortMerge::<CompressibleBlockOutput>::new(
-                    sort_order,
-                    self.tuning.per_step_byte_limit,
-                )
-                .with_sort_stats(sort.sort_stats)
-                .with_claim_policy(claim_policy)
-                // The range merge's thread may compress the blocks its output
-                // refuses, with the settings `add_sink` builds the sink
-                // compressor from, for `BgzfCompress` to pass through.
-                .with_output_depth(Arc::clone(self.sink_output_depth.insert(Arc::default())));
-                // A CRAM sink packs raw records itself: the merge must not
-                // BGZF-compress any block (as for intermediate sorts).
-                self.sort_output_compression =
-                    self.spec.sink.merge_output_compression(self.tuning.compression_level);
-                #[cfg(test)]
-                step_settings::record("SortMerge<CompressibleBlockOutput>", || {
-                    format!("output_compression={:?}", self.sort_output_compression)
-                });
-                let merge_builder = match self.sort_output_compression {
-                    Some(settings) => merge_builder.with_output_compression(settings),
-                    None => merge_builder,
-                };
-                let (mut merge, merge_work) = merge_builder
-                    // Fan the in-memory fast-path gather across the phase-2
-                    // (merge) thread budget: the single already-sorted chunk
-                    // is gathered into output blocks by `MergeWork` on the
-                    // pool instead of on the lone detached thread, removing
-                    // the flat serial gather that otherwise floors the
-                    // in-memory sort's wall clock. The window is sized from
-                    // the effective phase-2 count (`--merge-threads` within
-                    // `--threads`).
-                    // `with_pooled_gather` creates the inbox and returns the
-                    // matching `MergeWork` step, wired on branch 1 below.
-                    .with_pooled_gather(phases.phase2, phase2_cap.clone());
-                if let Some(slot) = &sort_stats_slot {
-                    merge = merge.with_stats_slot(Arc::clone(slot));
-                }
-                if let Some(spill_stats) = &self.sort_spill_stats {
-                    merge = merge.with_spill_stats(Arc::clone(spill_stats));
-                }
-                merge = merge
-                    .with_spill_supply(&supply)
-                    .with_supply_diagnostics(supply_diagnostics)
-                    .with_class_table(Arc::clone(&qn_keys.table));
-                #[cfg(test)]
-                self.merge_class_tables
-                    .push((Arc::clone(&qn_keys.table), merge.class_table_for_test().cloned()));
-                let merge_tail = self.pipeline.append_step(merge, merge_input);
-                // Branch 1: the gather jobs, run on the pool under the phase-2
-                // cap (like the output compressor). Appended before the sink's
-                // steps, so the drain-first walk visits compression first.
-                self.pipeline.append_step(merge_work, (merge_tail.0, BranchIdx(1)));
-                self.current_tail = Some(merge_tail);
-                // tail is OutputBlock (serialized bytes, some compressed by the
-                // merge) directly from SortMerge → SortOutputBlocks.
-                self.chain_tail_kind = ChainTailKind::SortOutputBlocks;
-
-                // Standalone sort: log the `=== Summary ===` block from the
-                // SortMerge stats slot. Success-gated (`finalize_on_success`), NOT
-                // always-run: the always-run `finalize` hooks drain even on the
-                // error path, and the stats slot is unset (default zeros) whenever
-                // SortMerge never reached `Done`, so an always-run summary would
-                // report a bogus "Records processed: 0 ... completed" line on a
-                // failed run.
-                //
-                // A `SinkSpec::BamWithIndex` request needs no finalize hook here:
-                // `add_sink` wires the inline BAI indexer directly onto the
-                // `WriteBgzfFile` sink (`with_bai_index`), so the `.bai` is
-                // produced as part of the sink's own drained-finish, not by a
-                // post-pipeline re-read step queued from this branch.
-                if let Some(slot) = sort_stats_slot {
-                    self.finalize_on_success.push(Box::new(
-                        crate::pipeline::chains::commands::sort::SortSummaryFinalizeHook {
-                            stats_slot: slot,
-                            spill_stats: self.sort_spill_stats.clone(),
-                            timer: crate::logging::OperationTimer::new("Sorting BAM"),
-                            phase_caps: phase1_cap.iter().chain(&phase2_cap).cloned().collect(),
-                            input_fetch: self
-                                .input_slice_hist
-                                .clone()
-                                .zip(self.read_streams_policy.clone())
-                                .map(|(hist, policy)| {
-                                    crate::pipeline::chains::commands::sort::InputFetchReport {
-                                        hist,
-                                        policy,
-                                    }
-                                }),
-                            queryname_keys: matches!(sort_order, SortOrder::Queryname(_))
-                                .then(|| qn_keys.clone()),
-                            sort_stats: sort.sort_stats,
-                        },
-                    ));
-                }
-            } else {
-                // Intermediate: `SortMerge<RecordBatchOutput>` (the default)
-                // emits `RecordBatch`, decoded to `DecodedRecordBatch` for the
-                // downstream stages. Route through `bam_group_key_config` so a
-                // `[Sort, Group]` chain still caches the UMI (RX) value position
-                // during this decode — otherwise group would re-scan aux per
-                // template and lose the #334/#343 optimization on the sort→group
-                // path. The intermediate sort is never standalone, so the stats
-                // slot is `None`; no `with_stats_slot` call is needed. The
-                // merge-loop diagnostic still honors `--sort-stats` like the
-                // terminal branch, for a fused pipeline that ever exposes it.
-                let (mut merge, merge_work) = SortMerge::<RecordBatchOutput>::new(
-                    sort_order,
-                    self.tuning.per_step_byte_limit,
-                )
-                .with_sort_stats(sort.sort_stats)
-                .with_claim_policy(claim_policy)
-                // Same pooled fast-path gather as the terminal branch (see
-                // there): a large in-memory intermediate sort feeding
-                // group/consensus gathers its single sorted chunk on the pool
-                // rather than serially on the detached thread. Window sized
-                // from the effective phase-2 count (`--merge-threads` within
-                // `--threads`).
-                .with_pooled_gather(phases.phase2, phase2_cap.clone());
-                merge = merge
-                    .with_spill_supply(&supply)
-                    .with_supply_diagnostics(supply_diagnostics)
-                    .with_class_table(Arc::clone(&qn_keys.table));
-                #[cfg(test)]
-                self.merge_class_tables
-                    .push((Arc::clone(&qn_keys.table), merge.class_table_for_test().cloned()));
-                let merge_tail = self.pipeline.append_step(merge, merge_input);
-                // Branch 1: the gather jobs (see the terminal branch).
-                self.pipeline.append_step(merge_work, (merge_tail.0, BranchIdx(1)));
-                let group_key_config = self.bam_group_key_config()?;
-                let mut decode =
-                    DecodeFromRecords::new(group_key_config, self.tuning.per_step_byte_limit);
-                if let Some(header) = &self.pending_header_handle {
-                    decode = decode.with_runtime_header(header.clone());
-                }
-                let tail = self.pipeline.append_step(decode, merge_tail);
-                self.current_tail = Some(tail);
-                self.chain_tail_kind =
-                    ChainTailKind::DecodedRecordBatch { closed_under_queryname: false };
-            }
-
-            // Update self.header to reflect the sort order so downstream
-            // add_group's sort-order header check passes. Applied as a
-            // header *transform* so that, when Align is upstream, the sort-order
-            // rewrite is re-applied to the aligner's runtime-resolved header at
-            // sink time (preserving its @PG/@RG/@CO) instead of dropping it.
-            self.apply_output_header_transform(move |header| {
-                Ok(fgumi_sort::create_output_header(sort_order, &header))
-            })?;
-
-            // Streaming sort does NOT register a SortFinalizeHook
-            // (no output-path stats to log; the overall chain timing hook
-            // registered by build() covers the full pipeline wall time).
+            self.sort_caps = [phase1_cap.clone(), phase2_cap.clone()];
+        }
+        if self.detached_writer {
+            // Standalone-sort terminal only (the flag is set above under
+            // exactly that condition): the output compressor is phase-2 work.
+            self.sink_phase_cap.clone_from(&phase2_cap);
         }
 
+        // Honor the requested order (standalone sort can request any of the
+        // four; runall always passes `TemplateCoordinate`). The cell tag is
+        // only meaningful for cell-grouped orders — `parse_cell_tag` returns
+        // `Some(CB)` for template-coordinate and `None` otherwise — so it is
+        // applied conditionally rather than hardcoded.
+        let sort_order: SortOrder = sort.order.into();
+        let cell_tag = crate::commands::sort::parse_cell_tag(sort.order)?;
+
+        // Resolve `--max-temp-files`: `Auto` resolves against the host
+        // `RLIMIT_NOFILE` (one snapshot), matching the standalone
+        // `Sort::resolved_max_temp_files`. The `SpillWrite` step enforces it
+        // (`with_consolidation` in the core) on every Phase-1 head.
+        let resolved_max_temp_files = match sort.max_temp_files {
+            crate::commands::common::MaxTempFiles::Auto => {
+                fgumi_sort::temp_file_limit_from_nofile(fgumi_sort::soft_nofile())
+            }
+            crate::commands::common::MaxTempFiles::Fixed(n) => n,
+        };
+
+        // The spill reads adopt the input's read-stream policy (the native
+        // input path's ratchet); with no native input, an explicit
+        // `--read-streams N` still applies to the spills (always seekable)
+        // and `auto` is one stream.
+        let spill_policy =
+            self.read_streams_policy.clone().unwrap_or_else(|| match self.spec.read_streams {
+                fgumi_bam_io::ReadStreams::Auto => fgumi_bam_io::pread::ReadStreamsPolicy::fixed(1),
+                fgumi_bam_io::ReadStreams::Fixed(n) => {
+                    fgumi_bam_io::pread::ReadStreamsPolicy::fixed(n)
+                }
+            });
+        #[cfg(test)]
+        {
+            self.spill_read_streams = Some(Arc::clone(&spill_policy));
+        }
+
+        let settings = SortSettings {
+            owner: if after_realign { "realign-sort" } else { "sort" },
+            order: sort_order,
+            cell_tag,
+            key_types: sort.key_types.unwrap_or_default(),
+            temp_codec: sort.temp_codec,
+            temp_compression: sort.temp_compression,
+            max_temp_files: resolved_max_temp_files,
+            tmp_dirs: sort.tmp_dirs.clone(),
+            sort_stats: sort.sort_stats,
+            budget: SortBudget { total: total_memory, merge: merge_memory },
+            plan: plan.clone(),
+            threads: num_threads,
+            io_detached: self.detached_writer,
+            summary: is_standalone_sort,
+            spill_reads: spill_policy,
+            verify_crc: self.spec.verify_crc,
+            byte_limit: self.tuning.per_step_byte_limit,
+        };
+        let input = SortInput {
+            tail: self.current_tail.expect("streaming sort called before add_source"),
+            kind: self.chain_tail_kind,
+            header: &self.header,
+            runtime_header: self.pending_header_handle.clone(),
+        };
+        let core = Self::wire_sort_core(&self.pipeline, &input, &settings)?;
+
+        // Fold the core into the builder.
+        if core.drain_first {
+            self.use_drain_first_scheduler = true;
+        }
+        self.sort_stats_slot.clone_from(&core.stats_slot);
+        if let Some(spill_stats) = &core.spill_stats {
+            self.sort_spill_stats = Some(Arc::clone(spill_stats));
+        }
+        #[cfg(test)]
+        {
+            self.spill_inflight_slices = Some(core.probes.spill_inflight_slices);
+            self.spill_eligible_clones = Some(core.probes.spill_eligible_clones);
+            self.spill_run_index = Some(core.probes.spill_run_index);
+            if let Some(table) = core.probes.consolidation_class_table.clone() {
+                self.consolidation_class_table = table;
+            }
+        }
+        self.add_refill_hint(core.refill.clone(), settings.owner)?;
+
+        if position == StagePosition::Terminal {
+            // A CRAM sink packs raw records itself: the merge must not
+            // BGZF-compress any block (as for intermediate sorts).
+            let compression =
+                self.spec.sink.merge_output_compression(self.tuning.compression_level);
+            let (stats_slot, qn_keys) = (core.stats_slot.clone(), core.qn_keys.clone());
+            let blocks = Self::wire_sort_blocks(&self.pipeline, core, &settings, compression);
+            self.sort_output_compression = compression;
+            self.sink_output_depth = Some(blocks.depth);
+            #[cfg(test)]
+            self.merge_class_tables.push(blocks.merge_class_tables);
+            self.current_tail = Some(blocks.tail);
+            // tail is OutputBlock (serialized bytes, some compressed by the
+            // merge) directly from SortMerge → SortOutputBlocks.
+            self.chain_tail_kind = ChainTailKind::SortOutputBlocks;
+
+            // Standalone sort: log the `=== Summary ===` block from the
+            // SortMerge stats slot. Success-gated (`finalize_on_success`), NOT
+            // always-run: the always-run `finalize` hooks drain even on the
+            // error path, and the stats slot is unset (default zeros) whenever
+            // SortMerge never reached `Done`, so an always-run summary would
+            // report a bogus "Records processed: 0 ... completed" line on a
+            // failed run.
+            //
+            // A `SinkSpec::BamWithIndex` request needs no finalize hook here:
+            // `add_sink` wires the inline BAI indexer directly onto the
+            // `WriteBgzfFile` sink (`with_bai_index`), so the `.bai` is
+            // produced as part of the sink's own drained-finish, not by a
+            // post-pipeline re-read step queued from this branch.
+            if let Some(slot) = stats_slot {
+                self.finalize_on_success.push(Box::new(
+                    crate::pipeline::chains::commands::sort::SortSummaryFinalizeHook {
+                        stats_slot: slot,
+                        spill_stats: self.sort_spill_stats.clone(),
+                        timer: crate::logging::OperationTimer::new("Sorting BAM"),
+                        phase_caps: phase1_cap.iter().chain(&phase2_cap).cloned().collect(),
+                        input_fetch: self
+                            .input_slice_hist
+                            .clone()
+                            .zip(self.read_streams_policy.clone())
+                            .map(|(hist, policy)| {
+                                crate::pipeline::chains::commands::sort::InputFetchReport {
+                                    hist,
+                                    policy,
+                                }
+                            }),
+                        queryname_keys: matches!(sort_order, SortOrder::Queryname(_))
+                            .then(|| qn_keys.clone()),
+                        sort_stats: sort.sort_stats,
+                    },
+                ));
+            }
+        } else {
+            // Route the decode through `bam_group_key_config` so a
+            // `[Sort, Group]` chain still caches the UMI (RX) value position
+            // during it — otherwise group would re-scan aux per template and
+            // lose the #334/#343 optimization on the sort→group path.
+            let group_key_config = self.bam_group_key_config()?;
+            let stage = Self::wire_sort_stage(
+                &self.pipeline,
+                core,
+                &settings,
+                group_key_config,
+                self.pending_header_handle.clone(),
+            );
+            #[cfg(test)]
+            self.merge_class_tables.push(stage.merge_class_tables);
+            self.current_tail = Some(stage.tail);
+            self.chain_tail_kind =
+                ChainTailKind::DecodedRecordBatch { closed_under_queryname: false };
+        }
+
+        // Update self.header to reflect the sort order so downstream
+        // add_group's sort-order header check passes. Applied as a
+        // header *transform* so that, when Align is upstream, the sort-order
+        // rewrite is re-applied to the aligner's runtime-resolved header at
+        // sink time (preserving its @PG/@RG/@CO) instead of dropping it.
+        self.apply_output_header_transform(move |header| {
+            Ok(fgumi_sort::create_output_header(sort_order, &header))
+        })?;
+
+        // Streaming sort does NOT register a SortFinalizeHook
+        // (no output-path stats to log; the overall chain timing hook
+        // registered by build() covers the full pipeline wall time).
+
         Ok(())
+    }
+
+    /// The sort core: input flatteners → phase-1 front → spill → merge supply
+    /// → consolidation tail, appended to `pipeline` after `input.tail`. Reads
+    /// only its arguments (and the `FGUMI_SORT_SERIAL_MERGE`,
+    /// `FGUMI_SORT_RANGE_CLAIM` and `FGUMI_SORT_EXTRACT_ALL_WORKERS`
+    /// diagnostics), never the builder's state; returns what a finisher's merge
+    /// needs and what the caller folds into the builder (the refill hint, the
+    /// drain-first flag, the standalone sort's stats handles, test probes).
+    ///
+    /// Every sort — including a sole-`[Stage::Sort]` standalone sort — runs
+    /// through the streaming source → arena sort ingest → `SpillGather` →
+    /// `SpillBlockCompress` → `SpillWrite` → `SortSpillDecompress` →
+    /// `SortMerge` pipeline. `add_source` always runs first (even for `[Sort]`).
+    ///
+    /// ```text
+    /// [BamTemplateBatch, DecodedRecordBatch, or RecordBatch at input.tail]
+    ///     ↓ (TemplatesToRecordBatch if BamTemplateBatch;
+    ///        DecodedRecordBatchToRecordBatch if DecodedRecordBatch — SAM source)
+    /// RecordBatch (SAM, or fused non-Align/Correct upstream) │ BgzfBlockArena (BAM)
+    ///     ↓ arena sort ingest:
+    ///        RecordBatch → SortBuffer (Serial)
+    ///        BAM → ReadBlocks → InflateToArena → Find*Boundaries →
+    ///              Extract*Keys (Parallel) → Sort*Run
+    ///     ↓ SpillGather (Serial) → SpillBlockCompress (Parallel) → SpillWrite (Serial)
+    /// SortPhase1Event
+    ///     ↓ SpillReadPlanner: branch 0 → PreadSpillSlices → SortSpillDecompress
+    ///                         branch 1 → the merge (`SortCore::merge_input`)
+    ///                         branch 2 → ConsolidateRuns → … │ NoConsolidation
+    /// ```
+    ///
+    /// The finishers append the merge: `SortMerge<RecordBatchOutput>` →
+    /// `DecodeFromRecords` ([`Self::wire_sort_stage`]), or
+    /// `SortMerge<CompressibleBlockOutput>` emitting `OutputBlock`s
+    /// ([`Self::wire_sort_blocks`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the spill directories cannot be created, the
+    /// header's reference count overflows `u32`, or `SortBuffer` cannot be
+    /// built.
+    #[allow(clippy::too_many_lines)]
+    fn wire_sort_core(
+        pipeline: &PipelineBuilder,
+        input: &SortInput<'_>,
+        s: &SortSettings,
+    ) -> Result<SortCore> {
+        use crate::pipeline::core::step::Affinity;
+        use crate::pipeline::steps::sort::{
+            SortBuffer, SortSpillDecompress, SpillBlockCompress, SpillGather, SpillReadPlanner,
+            SpillRunStats, SpillSupply, SpillWrite, SupplyDiagnostics,
+        };
+        use fgumi_sort::SortOrder;
+
+        let SortPlan { pool, phases, caps } = s.plan.clone();
+        let SortCaps { phase1: phase1_cap, phase2: phase2_cap } = caps;
+        let SortBudget { total: total_memory, merge: merge_memory } = s.budget;
+        let sort_order = s.order;
+        let cell_tag = s.cell_tag;
+        let resolved_max_temp_files = s.max_temp_files;
+        // What the record-input `SortBuffer` reads — exactly its inputs, so
+        // no knob can be set here and silently ignored (the chain once
+        // configured it through the whole retired standalone sorter, whose
+        // `max_temp_files` it never read back: #991). Everything else comes
+        // straight from the settings: the spill codec and compression, the
+        // Phase-2 thread count, `--max-temp-files`, and the output
+        // compression (the finisher's). `--key-types` (template-coordinate
+        // only) provisions the arena accumulator's dropped-lane variant, which
+        // validates that dropped lanes are constant.
+        let buffer_config = fgumi_pipeline_io::sort::SortBufferConfig {
+            sort_order,
+            memory_limit: total_memory,
+            sort_threads: phases.phase1,
+            cell_tag,
+            key_types: s.key_types,
+        };
+
+        // NOTE: the legacy `build_sort_step` clamped the sorter's *initial*
+        // in-memory capacity (768 MiB/thread) for standalone `--max-memory
+        // auto`, relying on the retired standalone sorter's lazy buffer growth.
+        // That knob does not carry over to the arena front used below
+        // (`ReadBlocks`): it sizes its arena segment to the FULL budget, and
+        // each run's cap leaves room in that budget for the run's sort refs
+        // (`run_cap_for`), so a run whose records and refs fit `--max-memory`
+        // sorts in memory with zero spills (see `ReadBlocks::new`). Capping the
+        // segment would cap the run and force premature spills — the exact
+        // wall-clock regression that doc warns against — so there is no
+        // separate initial-capacity clamp here.
+
+        let affinity = if s.threads >= 3 { Affinity::Worker(1) } else { Affinity::Reader };
+
+        // One merge-wide demand and supply ledger per sort, shared by the
+        // supply (`notify_delivered` after each delivery; the ledger's
+        // outstanding-read bound) and the merge (`await_slot` on a stall;
+        // the thread the delivery unparks). `SpillSupply` hands every
+        // participant the same pair.
+        let supply = SpillSupply::new();
+        let merge_demand = Arc::clone(&supply.demand);
+        // `--max-temp-files` consolidation runs through its own tail
+        // (planner branch 2 → `ConsolidateRuns` → a second
+        // `SpillBlockCompress` → `WriteConsolidatedRun`), present only when
+        // the resolved limit can trigger. The CLI limit is always at least 2,
+        // so every CLI sort has it; only `SortOptions` with a limit of 1 omit
+        // it. Consolidation reads, decompression and compression are phase-1
+        // work: the supply steps admit through a phased cap that the planner
+        // switches to the phase-2 cap at `AllAnnounced` (no job can be in
+        // flight then).
+        let consolidation = fgumi_pipeline_io::sort::consolidation_can_trigger(
+            resolved_max_temp_files,
+        )
+        .then(|| ConsolidationTail {
+            registry: fgumi_pipeline_io::sort::ConsolidationRegistry::new(),
+            demand: Arc::new(fgumi_sort::MergeDemand::new()),
+            all_announced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            phased: fgumi_pipeline_core::PhasedCap::new(phase1_cap.clone(), phase2_cap.clone()),
+        });
+        // The cap the three planner-fed supply steps admit through.
+        let supply_cap: Option<fgumi_pipeline_core::StepCap> = match &consolidation {
+            Some(tail) => tail.phased.clone().map(fgumi_pipeline_core::StepCap::Phased),
+            None => phase2_cap.clone().map(fgumi_pipeline_core::StepCap::Fixed),
+        };
+        // The merge supply: `SpillReadPlanner` (pool Serial) plans byte-range
+        // reads of the spill files from the merge's demand and a read-ahead
+        // budget derived from `--max-memory`; `PreadSpillSlices` performs
+        // them on the pool; `SortSpillDecompress` parses the slices into
+        // each slot's raw stash and decompresses its blocks. The spill reads
+        // adopt the input's read-stream policy (the native input path's
+        // ratchet); with no native input, an explicit `--read-streams N`
+        // still applies to the spills (always seekable) and `auto` is one
+        // stream (resolved by the caller, `SortSettings::spill_reads`).
+        let spill_policy = Arc::clone(&s.spill_reads);
+        // The runtime's `AllWorkers` rule: one `PreadSpillSlices` clone per
+        // pool worker. Pinned against the built pipeline's own placement
+        // plan by `spill_eligible_clones_match_the_planned_placement`.
+        let spill_eligible = fgumi_pipeline_core::runtime::parallel_hosts(
+            fgumi_pipeline_core::PoolPlacement::AllWorkers,
+            None,
+            pool,
+            None,
+        )
+        .clone_count()
+        .min(phases.phase2);
+        let spill_slices = fgumi_bam_io::pread::SliceBufferPool::new(2 * pool + 8);
+        let spill_hist =
+            s.sort_stats.then(|| Arc::new(fgumi_pipeline_io::pread::RequestSizeHist::default()));
+        let supply_diagnostics = spill_hist.as_ref().map(|hist| SupplyDiagnostics {
+            ledger: Arc::clone(&supply.ledger),
+            pool: Arc::clone(&spill_slices),
+            hist: Arc::clone(hist),
+            policy: Arc::clone(&spill_policy),
+        });
+        // Index each zstd coordinate / template-coordinate run's frames as
+        // it is written or consolidated (the merge partitions runs by them),
+        // at the stride the phase-1 front stamps on the run. The policy
+        // (which orders and codecs index, and the budget floor) is
+        // `fgumi-pipeline-io`'s; every indexing step follows its
+        // `can_range()`.
+        let range_eligibility = fgumi_pipeline_io::sort::RangeEligibility::for_sort(
+            sort_order,
+            s.temp_codec,
+            phases.phase2,
+            // `MergeWork` runs one clone per pool worker
+            // (`AllWorkers`, pinned by `sort_chain_dag_has_merge_work`),
+            // and each clone keeps at most one range job in progress.
+            pool,
+            serial_merge_from_env(std::env::var("FGUMI_SORT_SERIAL_MERGE").ok().as_deref()),
+            merge_memory as u64,
+        );
+        // Who may claim range mode's jobs: the hidden A/B diagnostic,
+        // resolved here like `FGUMI_SORT_SERIAL_MERGE` above.
+        let claim_policy = fgumi_pipeline_io::sort::ClaimPolicy::from_env_value(
+            std::env::var("FGUMI_SORT_RANGE_CLAIM").ok().as_deref(),
+        );
+        #[cfg(test)]
+        step_settings::record("SpillReadPlanner", || {
+            format!(
+                "total={total_memory} merge={merge_memory} phase2={} range={}",
+                phases.phase2,
+                range_eligibility.can_range()
+            )
+        });
+        let planner = SpillReadPlanner::new(
+            total_memory as u64,
+            phases.phase2,
+            spill_eligible,
+            s.byte_limit,
+            &supply,
+            Arc::clone(&spill_slices),
+        )
+        .with_read_streams(Arc::clone(&spill_policy))
+        .with_merge_memory(merge_memory as u64)
+        .with_sort_stats(s.sort_stats)
+        .with_phase1_threads(phases.phase1)
+        .with_range_eligibility(range_eligibility);
+        let planner = match &consolidation {
+            Some(tail) => planner.with_consolidation(
+                Arc::clone(&tail.demand),
+                Arc::clone(&tail.all_announced),
+                tail.phased.clone(),
+            ),
+            None => planner,
+        };
+        #[cfg(test)]
+        let spill_inflight_slices = planner.merge_max_inflight_slices();
+        // Phase-2 cap (`--merge-threads`): bounds concurrent spill reads and
+        // decompression together with the terminal output compressor.
+        let mut pread =
+            fgumi_pipeline_io::pread::PreadSlices::spill(Arc::clone(&spill_slices), s.byte_limit);
+        if let Some(cap) = &supply_cap {
+            pread = pread.with_step_cap(cap.clone());
+        }
+        if let Some(h) = &spill_hist {
+            pread = pread.with_hist(Arc::clone(h));
+        }
+        let mut decompress = SortSpillDecompress::new(s.byte_limit, &supply);
+        if let Some(cap) = &supply_cap {
+            decompress = decompress.with_step_cap(cap.clone());
+        }
+        if let Some(tail) = &consolidation {
+            decompress = decompress.with_consolidation_demand(
+                Arc::clone(&tail.demand),
+                Arc::clone(&tail.all_announced),
+            );
+        }
+        // Standalone sort gets an end-of-run summary (records processed /
+        // written / temporary chunks); the fused runall path does not (the
+        // chain-level timing hook covers it). The slot is filled by
+        // `SortMerge` on completion and read by `SortSummaryFinalizeHook`.
+        let sort_stats_slot =
+            s.summary.then(|| Arc::new(parking_lot::Mutex::new(None::<fgumi_sort::SortStats>)));
+        // `SortMerge` is constructed by the finisher, not here, because its
+        // output-framing strategy differs by position:
+        //
+        // - Terminal (`wire_sort_blocks`): `SortMerge<CompressibleBlockOutput>` frames each merged record as
+        //   `[u32 LE block_size][body]` directly into a `DecompressedBlock`,
+        //   wired straight to `BgzfCompress` — the former
+        //   `SortMerge → SerializeRecordBatch → BgzfCompress` triple folded to
+        //   `SortMerge → BgzfCompress` (lever 1: one fewer pool step, one
+        //   fewer reorder stage, one fewer memcpy per record). The framing is
+        //   byte-for-byte identical to the removed `SerializeRecordBatch`.
+        // - Intermediate (`wire_sort_stage`): `SortMerge<RecordBatchOutput>` (the default) emits
+        //   `RecordBatch` for the downstream `DecodeFromRecords`.
+
+        let tail = input.tail;
+
+        // If the upstream stage produced BamTemplateBatch (from Align or
+        // Correct), flatten it to RecordBatch before feeding the sort ingest.
+        // If it produced DecodedRecordBatch (a SAM source: `add_source`'s SAM
+        // arm always decodes through `ParseSamChunk`, sort-first or not),
+        // flatten that instead — `SortBuffer::Input = RecordBatch`, and a SAM
+        // source never reaches the BAM-only arena front (`BgzfBlockArena`),
+        // so this is the only path a SAM-sourced sort takes.
+        let tail = if input.kind == ChainTailKind::BamTemplateBatch {
+            use crate::pipeline::steps::templates_to_records::TemplatesToRecordBatch;
+            pipeline.append_step(
+                TemplatesToRecordBatch::new(s.byte_limit).with_phase_cap(phase1_cap.clone()),
+                tail,
+            )
+        } else if matches!(input.kind, ChainTailKind::DecodedRecordBatch { .. }) {
+            use crate::pipeline::steps::decoded_to_records::DecodedRecordBatchToRecordBatch;
+            pipeline.append_step(
+                DecodedRecordBatchToRecordBatch::new(s.byte_limit)
+                    .with_phase_cap(phase1_cap.clone()),
+                tail,
+            )
+        } else {
+            // chain_tail_kind == RecordBatch (from ParseBamRecords in add_source);
+            // anything else would be a bug caught at runtime.
+            tail
+        };
+
+        // Phase-1 head — the block-parallel spill-write split for ALL sort
+        // orders: `SortBuffer` (Serial: ingest + par-sort + emit sorted
+        // chunks) → `SpillGather` (Serial: fan each chunk into raw blocks,
+        // mint a dense ordinal) → `SpillBlockCompress` (Parallel + ByItemOrdinal:
+        // compress blocks across the work-stealing pool) → `SpillWrite`
+        // (Serial + Writer: demux blocks to per-file spill files, emit
+        // `SortPhase1Event`). This mirrors the output BAM tail
+        // (Serialize → BgzfCompress → WriteBgzfFile) so a single spill's
+        // compression saturates cores instead of pinning one worker, while
+        // keeping `SortBuffer` Serial (no N² rayon oversubscription). The head
+        // emits `SortPhase1Event`, so `SortSpillDecompress`/`SortMerge` are
+        // identical downstream regardless of order.
+        //
+        // A queryname sort shares one class table and one set of key
+        // counters across its front and its summary.
+        let qn_keys = fgumi_sort::QnSortState::new(s.sort_stats);
+        // A sort leaves mimalloc's purge delay alone, as v0.7.0 did: on a
+        // production-sized sort, align's retained 60 s delay cost 3–5 GiB of
+        // peak RSS for no speed gain. Report it, since an align stage in the same
+        // process may have raised it.
+        log::debug!("sort: mimalloc purge delay {} ms", fgumi_sort::mi_purge_delay_ms());
+        // Set by the arena front (below); the standalone sort's spill
+        // accounting (`summary`).
+        let mut drain_first = false;
+        let mut summary_spill_stats = None;
+        let phase1_tail = {
+            let (temp_dirs, alloc) = fgumi_sort::create_sort_temp_dirs(&s.tmp_dirs)
+                .map_err(|e| anyhow!("create spill temp dirs: {e}"))?;
+            let temp_codec = s.temp_codec;
+            let temp_compression = s.temp_compression;
+            let temp_dirs = Arc::new(temp_dirs);
+            let alloc = Arc::new(parking_lot::Mutex::new(alloc));
+            let byte_limit = s.byte_limit;
+            // Sort head: two cases depending on the source tail kind.
+            // BgzfBlockArena (BAM): use the parallel-inflate front
+            // (ReadBlocks → InflateToArena → the order's arena steps).
+            // Else (RecordBatch from SAM or upstream stage): use SortBuffer.
+            let head_tail = if input.kind == ChainTailKind::BgzfBlockArena {
+                // BAM sort through the parallel-inflate arena front
+                // (ReadBlocks → InflateToArena → …). Every order runs on the
+                // split front (boundaries → key extraction → run sort).
+                use fgumi_pipeline_io::sort::{
+                    ArenaKeyExtractor, CoordinateKeys, InflateToArena, QuerynameKeys, ReadBlocks,
+                    RunLedger, TemplateKeys,
+                };
+                use fgumi_sort::QuerynameComparator;
+                let n_ref = u32::try_from(input.header.reference_sequences().len())
+                    .map_err(|_| anyhow!("reference sequence count overflows u32"))?;
+                // `total_memory` is the full in-memory budget (--max-memory ×
+                // the effective sort-phase thread count, less the source's read
+                // buffer). ReadBlocks sizes its arena segment to hold one
+                // full-budget run, so data that fits the budget sorts entirely
+                // in memory with zero spills — matching legacy.
+                //
+                // That budget holds a run's records AND its sort refs: one
+                // ledger per sort sizes each run's arena cap from the previous
+                // run's exact totals (`run_cap_for`). The ref width is known up
+                // front except for template order under `--key-types auto`,
+                // whose boundary step publishes it once the first record
+                // chooses the lanes.
+                let template_seed =
+                    fgumi_sort::TemplateKeySeed::from_header(input.header, cell_tag, s.key_types);
+                let known_width = match sort_order {
+                    SortOrder::Coordinate => CoordinateKeys::known_ref_width(&n_ref),
+                    SortOrder::Queryname(_) => {
+                        QuerynameKeys::<fgumi_sort::QnLex>::known_ref_width(&qn_keys)
+                    }
+                    SortOrder::TemplateCoordinate => TemplateKeys::known_ref_width(&template_seed),
+                };
+                let ledger = RunLedger::new(known_width);
+                // The final run spills (and the arena is freed) when the merge
+                // will run in range mode.
+                #[cfg(test)]
+                step_settings::record("ReadBlocks", || format!("total={total_memory}"));
+                let read_blocks = ReadBlocks::new(total_memory, byte_limit, Arc::clone(&ledger))
+                    .with_sort_stats(s.sort_stats)
+                    .with_range_eligibility(range_eligibility);
+                // The arena front is the only decode path standalone sort
+                // takes, so the chain's CRC policy has to reach it here --
+                // `BgzfDecompress` (which also honors `spec.verify_crc`) is
+                // never on this path.
+                let inflate = InflateToArena::new_with_crc(byte_limit, s.verify_crc)
+                    .with_phase_cap(phase1_cap.clone());
+                // Phase-1 count sizes the per-run radix / comparator rayon
+                // pools (`bounded_sort_pool`, `qname-sort`,
+                // `sort_coordinate_refs`).
+                let sort_threads = phases.phase1;
+                // Diagnostic knob for the reader-exclusion measurement: let key
+                // extraction run on the reader worker too. Read once, here.
+                let extract_placement = extract_placement_from_env(
+                    std::env::var("FGUMI_SORT_EXTRACT_ALL_WORKERS").ok().as_deref(),
+                );
+                let split_front = || SplitFront {
+                    sort_threads,
+                    byte_limit,
+                    sort_stats: s.sort_stats,
+                    cap: phase1_cap.clone(),
+                    placement: extract_placement,
+                    ledger: Arc::clone(&ledger),
+                    memory_limit: total_memory,
+                };
+                let t = pipeline.append_step(read_blocks, tail);
+                let t = pipeline.append_step(inflate, t);
+                let out = match sort_order {
+                    SortOrder::TemplateCoordinate => {
+                        // Template-coordinate: the split front. The seed carries
+                        // the library / cell-barcode / `--key-types` machinery;
+                        // the sort's first record chooses the key lanes.
+                        append_split::<TemplateKeys>(pipeline, t, template_seed, split_front())
+                    }
+                    SortOrder::Queryname(QuerynameComparator::Lexicographic) => {
+                        // Queryname: the read name IS the key, embedded in the
+                        // record; runs sort 40-byte arena refs. The key state
+                        // (class table, counters) is shared with the merge.
+                        append_split::<fgumi_pipeline_io::sort::QuerynameKeys<fgumi_sort::QnLex>>(
+                            pipeline,
+                            t,
+                            qn_keys.clone(),
+                            split_front(),
+                        )
+                    }
+                    SortOrder::Queryname(QuerynameComparator::Natural) => {
+                        append_split::<fgumi_pipeline_io::sort::QuerynameKeys<fgumi_sort::QnNatural>>(
+                            pipeline,
+                            t,
+                            qn_keys.clone(),
+                            split_front(),
+                        )
+                    }
+                    SortOrder::Coordinate => {
+                        append_split::<fgumi_pipeline_io::sort::CoordinateKeys>(
+                            pipeline,
+                            t,
+                            n_ref,
+                            split_front(),
+                        )
+                    }
+                };
+                // The serial `sort-coord` driver (boundary scan, run sort, range
+                // planning) is the phase-1 bottleneck; dispatch downstream-first
+                // so its outputs drain.
+                drain_first = true;
+                out
+            } else {
+                #[cfg(test)]
+                step_settings::record("SortBuffer", || {
+                    format!(
+                        "memory_limit={} sort_threads={}",
+                        buffer_config.memory_limit, buffer_config.sort_threads
+                    )
+                });
+                let mut sort_buffer = SortBuffer::new(buffer_config, input.header, byte_limit)
+                    .map_err(|e| anyhow!("SortBuffer::new: {e}"))?
+                    .with_affinity(affinity)
+                    .with_queryname_keys(qn_keys.clone());
+                if let Some(header) = &input.runtime_header {
+                    sort_buffer = sort_buffer.with_runtime_header(header.clone(), buffer_config);
+                }
+                sort_buffer = sort_buffer
+                    .with_phase_cap(phase1_cap.clone())
+                    .with_range_eligibility(range_eligibility);
+                pipeline.append_step(sort_buffer, tail)
+            };
+            // `SpillGather` runs on the off-pool coordination driver
+            // (`StepKind::Detached`, group `sort-coord`) alongside the sort
+            // head, so it never contends a pool worker — the driver frames the
+            // just-sorted chunk into blocks while the pool inflates/compresses.
+            let serialize = SpillGather::new(byte_limit);
+            // Compressed spill-block buffers circulate compress -> write ->
+            // compress instead of being allocated per block.
+            let spill_bufs = fgumi_pipeline_io::sort::SpillBufPool::new();
+            // Index the runs the range merge can read (see
+            // `range_eligibility`). Only a sort that can merge by range
+            // indexes its runs: a forced-serial or too-few-threads sort
+            // builds no frames and writes no index footers, so its runs
+            // match the unindexed configuration.
+            let indexable = range_eligibility.can_range();
+            #[cfg(test)]
+            step_settings::record("SpillBlockCompress", || {
+                format!("codec={temp_codec:?} level={temp_compression} index={indexable}")
+            });
+            let compress = SpillBlockCompress::new(temp_codec, temp_compression, byte_limit)
+                .with_step_cap(phase1_cap.clone().map(fgumi_pipeline_core::StepCap::from))
+                .with_buf_pool(Arc::clone(&spill_bufs))
+                .with_run_index(indexable);
+            // `--max-temp-files` bounds the live spill runs: `SpillWrite`
+            // consolidates runs (at the spill compression level) whenever the
+            // limit would be exceeded, so the merge never opens more files than
+            // the resolved limit allows.
+            let spill_stats = Arc::new(SpillRunStats::default());
+            if s.summary {
+                summary_spill_stats = Some(Arc::clone(&spill_stats));
+            }
+            // The phase-1 front (`ReadBlocks` / `SortBuffer`) owns the index
+            // policy: the writer sparsifies or drops the runs' indexes as the
+            // stride the front stamps on each run's blocks says.
+            let write = SpillWrite::new(alloc, temp_codec, byte_limit, temp_dirs)
+                .with_stats(spill_stats)
+                .with_buf_pool(spill_bufs);
+            #[cfg(test)]
+            step_settings::record("SpillWrite", || {
+                // The limit reaches the writer only with consolidation.
+                let limit = match &consolidation {
+                    Some(_) => step_settings::max_temp_files(resolved_max_temp_files),
+                    None => "none".to_string(),
+                };
+                format!("codec={temp_codec:?} max_temp_files={limit} detached={}", s.io_detached)
+            });
+            let write = match &consolidation {
+                Some(tail) => {
+                    write.with_consolidation(resolved_max_temp_files, Arc::clone(&tail.registry))
+                }
+                None => write,
+            };
+            // Lever 2, Phase-1 analogue: on the standalone-sort terminal,
+            // detach the spill writer onto its own dedicated thread as well,
+            // so the single serial spill-write stream stops occupying a pool
+            // worker that could be running the compression-bound
+            // `SpillBlockCompress`. One persistent writer thread for the whole run
+            // (not one per spill chunk). Same gate as the terminal output
+            // writer set above; every other chain keeps the pool-scheduled
+            // `Serial + Affinity::Writer` spill writer.
+            let write = if s.io_detached { write.with_detached() } else { write };
+            let tail = pipeline.append_step(serialize, head_tail);
+            let tail = pipeline.append_step(compress, tail);
+            pipeline.append_step(write, tail)
+        };
+        // Fan-out (as for a rejects branch): the planner's read requests
+        // (branch 0) feed `PreadSpillSlices → SortSpillDecompress`, a leaf;
+        // its phase events (branch 1) go straight to `SortMerge`.
+        let planner_tail = pipeline.append_step(planner, phase1_tail);
+        let pread_tail = pipeline.append_step(pread, planner_tail);
+        let decompress_tail = pipeline.append_step(decompress, pread_tail);
+        let merge_input = (planner_tail.0, BranchIdx(1));
+        // Branch 2: the consolidation tail, or a sink that refuses a job
+        // when the limit cannot trigger (`SpillWrite` then starts none).
+        let jobs = (planner_tail.0, BranchIdx(2));
+        #[cfg(test)]
+        let mut consolidation_class_table = None;
+        match &consolidation {
+            Some(tail) => {
+                use fgumi_pipeline_io::sort::{ConsolidateRuns, WriteConsolidatedRun};
+                let byte_limit = s.byte_limit;
+                // One buffer pool for the tail: raw blocks go
+                // `ConsolidateRuns` → compressor → pool, compressed ones
+                // compressor → writer → pool (the phase-1 spill path's
+                // pattern), so neither is allocated per block.
+                let tail_bufs = fgumi_pipeline_io::sort::SpillBufPool::new();
+                let consolidate = ConsolidateRuns::new(fgumi_bgzf::BGZF_MAX_BLOCK_SIZE, byte_limit)
+                    .with_buf_pool(Arc::clone(&tail_bufs))
+                    .with_merge_demand(Arc::clone(&tail.demand))
+                    .with_supply_ledger(Arc::clone(&supply.ledger))
+                    .with_class_table(Arc::clone(&qn_keys.table));
+                #[cfg(test)]
+                {
+                    consolidation_class_table = Some(consolidate.class_table_for_test().cloned());
+                }
+                let mut compress =
+                    SpillBlockCompress::new(s.temp_codec, s.temp_compression, byte_limit)
+                        .named("SpillBlockCompressConsolidation")
+                        .with_buf_pool(Arc::clone(&tail_bufs))
+                        // Index the merged runs too, so consolidation keeps
+                        // the range merge. The merged run's index replaces
+                        // its inputs' indexes, which the phase-1 front
+                        // already charged; the merge decision counts it in
+                        // its `index_bytes`.
+                        .with_run_index(range_eligibility.can_range());
+                if let Some(p) = &tail.phased {
+                    compress =
+                        compress.with_step_cap(fgumi_pipeline_core::StepCap::Phased(Arc::clone(p)));
+                }
+                #[cfg(test)]
+                step_settings::record("SpillBlockCompressConsolidation", || {
+                    format!(
+                        "codec={:?} level={} index={}",
+                        s.temp_codec,
+                        s.temp_compression,
+                        range_eligibility.can_range()
+                    )
+                });
+                #[cfg(test)]
+                step_settings::record("WriteConsolidatedRun", || {
+                    format!("codec={:?}", s.temp_codec)
+                });
+                let t = pipeline.append_step(consolidate, jobs);
+                let t = pipeline.append_step(compress, t);
+                pipeline.append_step(
+                    WriteConsolidatedRun::new(s.temp_codec, Arc::clone(&tail.registry))
+                        .with_buf_pool(tail_bufs),
+                    t,
+                );
+            }
+            None => {
+                pipeline.append_step(fgumi_pipeline_io::sort::NoConsolidation, jobs);
+            }
+        }
+        // While the merge is starved, pool workers walk the spill supply
+        // (`SortSpillDecompress` and the steps before it) before the steps
+        // after it, such as the output compressor — the merge parks on a
+        // block only decompression can deliver. `cap_bytes = MAX`: this
+        // step's output edge carries only setup events in the merge phase,
+        // so its depth says nothing about demand. Applies under either base
+        // walk direction, so a `SortBuffer`-fed sort (chain order) flips too.
+        // The caller registers it under the sort's owner.
+        let refill =
+            RefillHint::new(merge_demand.starved_signal(), decompress_tail, u64::MAX, false);
+
+        Ok(SortCore {
+            merge_input,
+            supply,
+            supply_diagnostics,
+            qn_keys,
+            claim_policy,
+            refill,
+            drain_first,
+            stats_slot: sort_stats_slot,
+            spill_stats: summary_spill_stats,
+            #[cfg(test)]
+            probes: SortProbes {
+                spill_inflight_slices,
+                spill_eligible_clones: spill_eligible,
+                spill_run_index: range_eligibility.can_range(),
+                consolidation_class_table,
+            },
+        })
+    }
+
+    /// The sort stage finisher: `SortMerge<RecordBatchOutput>` on `core`'s
+    /// merge input, with its pooled-gather `MergeWork` on branch 1, then
+    /// `DecodeFromRecords` (with `group_key_config`, and the aligner's
+    /// `runtime_header` when one is pending). Returns the decoded-batch tail.
+    /// Reads only its arguments.
+    ///
+    /// The merge-loop diagnostic honors `--sort-stats` as the terminal merge
+    /// does; an intermediate sort is never standalone, so it has no stats slot.
+    fn wire_sort_stage(
+        pipeline: &PipelineBuilder,
+        core: SortCore,
+        s: &SortSettings,
+        group_key_config: fgumi_bam_io::GroupKeyConfig,
+        runtime_header: Option<crate::pipeline::core::header::HeaderHandle>,
+    ) -> SortStageWired {
+        use crate::pipeline::steps::parse::decode::DecodeFromRecords;
+        use crate::pipeline::steps::sort::{RecordBatchOutput, SortMerge};
+
+        let SortCore { merge_input, supply, supply_diagnostics, qn_keys, claim_policy, .. } = core;
+        let (mut merge, merge_work) = SortMerge::<RecordBatchOutput>::new(s.order, s.byte_limit)
+            .with_sort_stats(s.sort_stats)
+            .with_claim_policy(claim_policy)
+            // Same pooled fast-path gather as the terminal merge (see
+            // `wire_sort_blocks`): a large in-memory intermediate sort feeding
+            // group/consensus gathers its single sorted chunk on the pool
+            // rather than serially on the detached thread. Window sized
+            // from the effective phase-2 count (`--merge-threads` within
+            // `--threads`).
+            .with_pooled_gather(s.plan.phases.phase2, s.plan.caps.phase2.clone());
+        merge = merge
+            .with_spill_supply(&supply)
+            .with_supply_diagnostics(supply_diagnostics)
+            .with_class_table(Arc::clone(&qn_keys.table));
+        #[cfg(test)]
+        let merge_class_tables =
+            (Arc::clone(&qn_keys.table), merge.class_table_for_test().cloned());
+        let merge_tail = pipeline.append_step(merge, merge_input);
+        // Branch 1: the gather jobs (see `wire_sort_blocks`).
+        pipeline.append_step(merge_work, (merge_tail.0, BranchIdx(1)));
+        let mut decode = DecodeFromRecords::new(group_key_config, s.byte_limit);
+        if let Some(header) = runtime_header {
+            decode = decode.with_runtime_header(header);
+        }
+        let tail = pipeline.append_step(decode, merge_tail);
+        SortStageWired {
+            tail,
+            #[cfg(test)]
+            merge_class_tables,
+        }
+    }
+
+    /// The terminal merge: `SortMerge<CompressibleBlockOutput>` on `core`'s
+    /// merge input, with its pooled-gather `MergeWork` on branch 1. Its range
+    /// merge may compress the blocks its output refuses with `compression`
+    /// (`None` for a CRAM output, which packs raw records itself), the
+    /// settings the output compressor must be built with to pass those
+    /// through. Returns the output-block tail and the output-depth gate the
+    /// compressor counts its pops on. Reads only its arguments.
+    ///
+    /// The merge frames merged records directly into `OutputBlock::Raw`
+    /// blocks (lever 1): no `SerializeRecordBatch` step (and so no extra
+    /// reorder stage) — the framing is byte-for-byte identical to what that
+    /// step produced, but emitted on the already-in-order `Detached` merge
+    /// thread, dropping one pool step and one memcpy per record.
+    fn wire_sort_blocks(
+        pipeline: &PipelineBuilder,
+        core: SortCore,
+        s: &SortSettings,
+        compression: Option<fgumi_pipeline_io::sort::OutputCompression>,
+    ) -> SortBlocksWired {
+        use crate::pipeline::steps::sort::{CompressibleBlockOutput, SortMerge};
+
+        let SortCore {
+            merge_input,
+            supply,
+            supply_diagnostics,
+            qn_keys,
+            claim_policy,
+            stats_slot,
+            spill_stats,
+            ..
+        } = core;
+        let depth = Arc::<fgumi_pipeline_io::output_compress::OutputDepth>::default();
+        let merge_builder = SortMerge::<CompressibleBlockOutput>::new(s.order, s.byte_limit)
+            .with_sort_stats(s.sort_stats)
+            .with_claim_policy(claim_policy)
+            // The range merge's thread may compress the blocks its output
+            // refuses, with the settings the output compressor is built
+            // from, for `BgzfCompress` to pass through.
+            .with_output_depth(Arc::clone(&depth));
+        #[cfg(test)]
+        step_settings::record("SortMerge<CompressibleBlockOutput>", || {
+            format!("output_compression={compression:?}")
+        });
+        let merge_builder = match compression {
+            Some(settings) => merge_builder.with_output_compression(settings),
+            None => merge_builder,
+        };
+        let (mut merge, merge_work) = merge_builder
+            // Fan the in-memory fast-path gather across the phase-2
+            // (merge) thread budget: the single already-sorted chunk
+            // is gathered into output blocks by `MergeWork` on the
+            // pool instead of on the lone detached thread, removing
+            // the flat serial gather that otherwise floors the
+            // in-memory sort's wall clock. The window is sized from
+            // the effective phase-2 count (`--merge-threads` within
+            // `--threads`).
+            // `with_pooled_gather` creates the inbox and returns the
+            // matching `MergeWork` step, wired on branch 1 below.
+            .with_pooled_gather(s.plan.phases.phase2, s.plan.caps.phase2.clone());
+        if let Some(slot) = &stats_slot {
+            merge = merge.with_stats_slot(Arc::clone(slot));
+        }
+        if let Some(spill_stats) = &spill_stats {
+            merge = merge.with_spill_stats(Arc::clone(spill_stats));
+        }
+        merge = merge
+            .with_spill_supply(&supply)
+            .with_supply_diagnostics(supply_diagnostics)
+            .with_class_table(Arc::clone(&qn_keys.table));
+        #[cfg(test)]
+        let merge_class_tables =
+            (Arc::clone(&qn_keys.table), merge.class_table_for_test().cloned());
+        let merge_tail = pipeline.append_step(merge, merge_input);
+        // Branch 1: the gather jobs, run on the pool under the phase-2
+        // cap (like the output compressor). Appended before the writer's
+        // steps, so the drain-first walk visits compression first.
+        pipeline.append_step(merge_work, (merge_tail.0, BranchIdx(1)));
+        SortBlocksWired {
+            tail: merge_tail,
+            depth,
+            #[cfg(test)]
+            merge_class_tables,
+        }
     }
 
     /// Group-specific step sequence:
@@ -8125,6 +8304,156 @@ struct SortPlan {
 struct SortCaps {
     phase1: Option<Arc<fgumi_pipeline_core::PhaseCap>>,
     phase2: Option<Arc<fgumi_pipeline_core::PhaseCap>>,
+}
+
+/// What a sort reads besides its input edge, resolved by its caller
+/// (`ChainBuilder::add_sort`) from the sort options, the spec and the builder.
+/// The sort's wiring reads these and nothing of the builder's state.
+#[allow(clippy::struct_excessive_bools)] // independent switches, not a state machine
+struct SortSettings {
+    /// Who owns the sort: its refill hint is registered under this label
+    /// (`"sort"`, or `"realign-sort"` for the sort after `Realign`).
+    owner: &'static str,
+    /// The order to sort into.
+    order: fgumi_sort::SortOrder,
+    /// The cell-barcode tag (template-coordinate order only).
+    cell_tag: Option<crate::sam::SamTag>,
+    /// `--key-types`, resolved to its default when unset.
+    key_types: fgumi_sort::KeyTypesSpec,
+    /// The spill codec.
+    temp_codec: fgumi_sort::SpillCodec,
+    /// The spill compression level.
+    temp_compression: u32,
+    /// `--max-temp-files`, resolved (`auto` against `RLIMIT_NOFILE`).
+    max_temp_files: usize,
+    /// Where spill runs are written.
+    tmp_dirs: Vec<std::path::PathBuf>,
+    /// `--sort-stats`.
+    sort_stats: bool,
+    /// The in-memory budget.
+    budget: SortBudget,
+    /// The chain's per-phase thread counts and caps (one per chain, shared by
+    /// every sort in it).
+    plan: SortPlan,
+    /// `--threads`: places `SortBuffer` off the reader worker when there are
+    /// at least three.
+    threads: usize,
+    /// Run the spill writer (and a sort sink's output writer) on the sort's
+    /// I/O driver (`sort-io`) instead of the pool.
+    io_detached: bool,
+    /// Keep the run's counts and spill accounting for the standalone sort's
+    /// end-of-run summary.
+    summary: bool,
+    /// The read-stream policy of the spill reads.
+    spill_reads: Arc<fgumi_bam_io::pread::ReadStreamsPolicy>,
+    /// Verify BGZF CRCs on the arena front's inflate.
+    verify_crc: bool,
+    /// Byte bound of each step's output queue.
+    byte_limit: u64,
+}
+
+/// A sort's memory budget: `total` bounds phase 1 (net of the source's read
+/// buffer), `merge` the final merge's read-ahead.
+#[derive(Clone, Copy)]
+struct SortBudget {
+    total: usize,
+    merge: usize,
+}
+
+/// The edge a sort reads, and the header its keys are built from.
+struct SortInput<'h> {
+    /// The producer step and branch the sort's first step reads.
+    tail: (StepIdx, BranchIdx),
+    /// What that edge carries.
+    kind: ChainTailKind,
+    /// The build-time header, before the sort-order rewrite.
+    header: &'h Header,
+    /// The aligner's runtime header, when one is pending.
+    runtime_header: Option<crate::pipeline::core::header::HeaderHandle>,
+}
+
+/// What `ChainBuilder::wire_sort_core` built: the merge's input and the
+/// shared state a finisher's merge is wired with, plus what the caller folds
+/// into the builder.
+struct SortCore {
+    /// The planner's phase-event branch, which the merge reads.
+    merge_input: (StepIdx, BranchIdx),
+    /// The merge supply's demand and ledger.
+    supply: crate::pipeline::steps::sort::SpillSupply,
+    /// The spill supply's `--sort-stats` diagnostics.
+    supply_diagnostics: Option<crate::pipeline::steps::sort::SupplyDiagnostics>,
+    /// The queryname class table and counters, shared by front and merge.
+    qn_keys: fgumi_sort::QnSortState,
+    /// Who may claim the range merge's jobs.
+    claim_policy: fgumi_pipeline_io::sort::ClaimPolicy,
+    /// The refill hint the sort's caller registers under its owner.
+    refill: RefillHint,
+    /// The arena front wants downstream-first dispatch.
+    drain_first: bool,
+    /// The standalone sort's stats slot (`summary` only).
+    stats_slot: Option<crate::pipeline::chains::finalize::SortStatsSlot>,
+    /// The standalone sort's spill accounting (`summary` only).
+    spill_stats: Option<Arc<crate::pipeline::steps::sort::SpillRunStats>>,
+    /// Values the builder's unit tests read.
+    #[cfg(test)]
+    probes: SortProbes,
+}
+
+/// The test probes a sort's wiring reports (see the builder's fields of the
+/// same names).
+#[cfg(test)]
+struct SortProbes {
+    spill_inflight_slices: u32,
+    spill_eligible_clones: usize,
+    spill_run_index: bool,
+    /// `Some` when the sort has a consolidation tail: that tail's class table
+    /// (itself optional), which the caller stores; `None` leaves the builder's
+    /// probe as it was.
+    #[allow(clippy::option_option)]
+    consolidation_class_table: Option<Option<Arc<fgumi_sort::QnClassTable>>>,
+}
+
+/// A merge's class-table probe: the sort's table and the one its merge holds.
+#[cfg(test)]
+type MergeClassTables = (Arc<fgumi_sort::QnClassTable>, Option<Arc<fgumi_sort::QnClassTable>>);
+
+/// What `ChainBuilder::wire_sort_stage` built.
+struct SortStageWired {
+    /// `DecodeFromRecords`' output: decoded record batches.
+    tail: (StepIdx, BranchIdx),
+    #[cfg(test)]
+    merge_class_tables: MergeClassTables,
+}
+
+/// What `ChainBuilder::wire_sort_blocks` built.
+struct SortBlocksWired {
+    /// The merge's output-block edge.
+    tail: (StepIdx, BranchIdx),
+    /// The output compressor's queue depth, counted by the merge's pushes.
+    depth: Arc<fgumi_pipeline_io::output_compress::OutputDepth>,
+    #[cfg(test)]
+    merge_class_tables: MergeClassTables,
+}
+
+/// What feeds an output writer.
+enum WriterFeed {
+    /// Serialized record bytes: every chain that does not end in a sort.
+    Bytes,
+    /// A terminal sort's `OutputBlock`s, some already compressed by its merge
+    /// with `compression` (`None` for a CRAM output); `depth` is the gate the
+    /// merge counts its pushes on.
+    SortBlocks {
+        compression: Option<fgumi_pipeline_io::sort::OutputCompression>,
+        depth: Option<Arc<fgumi_pipeline_io::output_compress::OutputDepth>>,
+    },
+}
+
+/// Where an output writer's steps run.
+struct WriterPlacement {
+    /// The output compressor's phase cap (the standalone sort's phase-2 cap).
+    phase_cap: Option<Arc<fgumi_pipeline_core::PhaseCap>>,
+    /// Run the writer on the sort's I/O driver (`sort-io`) instead of the pool.
+    detached: bool,
 }
 
 /// Pool-worker floor `add_zipper` applies: the per-template merge fan-out
