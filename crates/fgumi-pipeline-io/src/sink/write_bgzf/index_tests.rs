@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,7 +31,7 @@ use noodles::sam::Header;
 use noodles::sam::alignment::RecordBuf;
 use rstest::rstest;
 
-use super::WriteBgzfFile;
+use super::{HeaderHandle, ResolvedHeaderTransform, SinkHeader, WriteBgzfFile};
 use crate::output_compress::OutputCompressor;
 use crate::sort::testing::{chance, fixture_rng};
 use crate::types::{BgzfBlock, DecompressedBlock};
@@ -65,6 +65,11 @@ fn header_text(refs: usize, sorted: bool) -> String {
         writeln!(text, "@SQ\tSN:chr{i}\tLN:{REF_LEN}").expect("write to a String");
     }
     text
+}
+
+/// [`header_with_refs`] without `@HD SO`.
+pub(super) fn unsorted_header_with_refs(refs: usize) -> Header {
+    header_text(refs, false).parse().expect("valid SAM header")
 }
 
 /// A header with `refs` `@SQ` lines and `SO:coordinate`. `refs = 3`
@@ -235,6 +240,12 @@ impl BlockSource {
             fail_after: None,
             pushed: 0,
         }
+    }
+
+    /// Set `flag` once the first block was pushed.
+    pub(super) fn signalling(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.pushed_one = Some(flag);
+        self
     }
 
     fn note_push(&mut self) {
@@ -609,4 +620,386 @@ fn eager_inline_index_matches_independent_indexers(
     } else {
         assert_eq!(header_blocks, 1, "{test}: the header fits one BGZF block");
     }
+}
+
+/// How the sink under test is built, and when its index is requested.
+#[derive(Clone, Copy, Debug)]
+enum Build {
+    /// `new`, then the request.
+    EagerNew,
+    /// `deferred_from` with an eager header, the request, then `open()`.
+    DeferredRequestedBeforeOpen,
+    /// `deferred_from` with an eager header, `open()`, then the request.
+    DeferredRequestedAfterOpen,
+    /// `deferred` (the rejects constructor), the request, then `open()`.
+    DeferredViaDeferred,
+    /// `new_with_handle` and the request; the handle resolves before the run.
+    PendingResolvedBeforeRun,
+    /// As above; the handle resolves once the source pushed its first block.
+    PendingResolvedAfterBlocksQueued,
+    /// `deferred_from` with a runtime header, the request, then `open()`; the
+    /// handle resolves before the run.
+    DeferredPendingResolvedBeforeRun,
+    /// As above; the handle resolves once the source pushed its first block.
+    DeferredPendingResolvedAfterBlocksQueued,
+    /// As above, with a transform that sets `SO:coordinate` and appends an
+    /// `@CO` to a resolved header that has neither.
+    DeferredPendingWithTransform,
+    /// `deferred_from` with a runtime header, `open()`, then the request; the
+    /// handle resolves before the run.
+    DeferredPendingRequestedAfterOpen,
+}
+
+/// When a sink's pending header is resolved.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resolve {
+    /// The header is eager: nothing to resolve.
+    Never,
+    /// Before the pipeline runs.
+    BeforeRun,
+    /// Once the source pushed its first block.
+    AfterBlocksQueued,
+}
+
+/// The comment [`transform`] appends.
+const TRANSFORM_COMMENT: &str = "added by the transform";
+
+/// A transform that sets `SO:coordinate` and appends [`TRANSFORM_COMMENT`].
+fn transform() -> ResolvedHeaderTransform {
+    use noodles::sam::header::record::value::map::header::tag::SORT_ORDER;
+    Arc::new(|mut header: Header| {
+        let hd = header.header_mut().get_or_insert_with(Default::default);
+        hd.other_fields_mut().insert(SORT_ORDER, "coordinate".into());
+        header.comments_mut().push(TRANSFORM_COMMENT.into());
+        Ok(header)
+    })
+}
+
+/// A sink under test: the sink, its handle and the header to resolve it with
+/// (for a runtime header), and when to resolve it.
+struct Built {
+    sink: WriteBgzfFile,
+    handle: Option<(HeaderHandle, Header)>,
+    resolve: Resolve,
+}
+
+impl Build {
+    /// The header the sink under test writes, given the fixture's `refs`.
+    fn final_header(self, refs: usize) -> Header {
+        let mut header = header_with_refs(refs);
+        if matches!(self, Self::DeferredPendingWithTransform) {
+            header.comments_mut().push(TRANSFORM_COMMENT.into());
+        }
+        header
+    }
+
+    /// The sink under test, writing `path`, whose written header is
+    /// [`Self::final_header`].
+    fn sink(self, path: &Path, refs: usize, level: u32) -> Built {
+        let sidecar = fgumi_bam_io::bai_sidecar_path(path);
+        let header = header_with_refs(refs);
+        let eager = || SinkHeader::Eager(Box::new(header.clone()));
+        let request =
+            |sink: WriteBgzfFile| sink.with_bai_index_from_header(sidecar.clone()).unwrap();
+        let handle = HeaderHandle::new();
+        let pending = |transform: Option<ResolvedHeaderTransform>| SinkHeader::Deferred {
+            handle: handle.clone(),
+            transform,
+        };
+        let (sink, resolve) = match self {
+            Self::EagerNew => {
+                (request(WriteBgzfFile::new(path, &header, level).unwrap()), Resolve::Never)
+            }
+            Self::DeferredRequestedBeforeOpen => {
+                let (sink, open) = WriteBgzfFile::deferred_from(path.to_path_buf(), eager(), level);
+                let sink = request(sink);
+                open.open().unwrap();
+                (sink, Resolve::Never)
+            }
+            Self::DeferredRequestedAfterOpen => {
+                let (sink, open) = WriteBgzfFile::deferred_from(path.to_path_buf(), eager(), level);
+                open.open().unwrap();
+                (request(sink), Resolve::Never)
+            }
+            Self::DeferredViaDeferred => {
+                let (sink, open) =
+                    WriteBgzfFile::deferred(path.to_path_buf(), header.clone(), level);
+                let sink = request(sink);
+                open.open().unwrap();
+                (sink, Resolve::Never)
+            }
+            Self::PendingResolvedBeforeRun | Self::PendingResolvedAfterBlocksQueued => {
+                let sink =
+                    WriteBgzfFile::new_with_handle(path, handle.clone(), level, None).unwrap();
+                let resolve = if matches!(self, Self::PendingResolvedBeforeRun) {
+                    Resolve::BeforeRun
+                } else {
+                    Resolve::AfterBlocksQueued
+                };
+                (request(sink), resolve)
+            }
+            Self::DeferredPendingResolvedBeforeRun
+            | Self::DeferredPendingResolvedAfterBlocksQueued
+            | Self::DeferredPendingWithTransform => {
+                let with = matches!(self, Self::DeferredPendingWithTransform).then(transform);
+                let (sink, open) =
+                    WriteBgzfFile::deferred_from(path.to_path_buf(), pending(with), level);
+                let sink = request(sink);
+                open.open().unwrap();
+                let resolve = if matches!(self, Self::DeferredPendingResolvedBeforeRun) {
+                    Resolve::BeforeRun
+                } else {
+                    Resolve::AfterBlocksQueued
+                };
+                (sink, resolve)
+            }
+            Self::DeferredPendingRequestedAfterOpen => {
+                let (sink, open) =
+                    WriteBgzfFile::deferred_from(path.to_path_buf(), pending(None), level);
+                open.open().unwrap();
+                (request(sink), Resolve::BeforeRun)
+            }
+        };
+        let resolved = if matches!(self, Self::DeferredPendingWithTransform) {
+            unsorted_header_with_refs(refs)
+        } else {
+            header
+        };
+        let handle = (resolve != Resolve::Never).then_some((handle, resolved));
+        Built { sink, handle, resolve }
+    }
+}
+
+/// Runs `built` on `blocks` to completion, resolving its handle when it
+/// says. For [`Resolve::AfterBlocksQueued`], waits (at most 10 s) until the
+/// source pushed its first block, asserts the BAM at `bam` is still empty,
+/// then resolves the handle while the pipeline runs.
+fn run_built(built: Built, blocks: Vec<BgzfBlock>, threads: usize, bam: &Path) -> io::Result<()> {
+    let Built { sink, handle, resolve } = built;
+    match resolve {
+        Resolve::Never => run_sink(sink, blocks, threads),
+        Resolve::BeforeRun => {
+            let (handle, header) = handle.expect("a pending header");
+            handle.set(header).unwrap();
+            run_sink(sink, blocks, threads)
+        }
+        Resolve::AfterBlocksQueued => {
+            let (handle, header) = handle.expect("a pending header");
+            let pushed = Arc::new(AtomicBool::new(false));
+            let source = BlockSource::new(blocks).signalling(Arc::clone(&pushed));
+            let run = std::thread::spawn(move || run_source(sink, source, threads));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !pushed.load(Ordering::Acquire) {
+                assert!(std::time::Instant::now() < deadline, "the source pushed no block in 10 s");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(
+                std::fs::metadata(bam).unwrap().len(),
+                0,
+                "nothing written before the header"
+            );
+            handle.set(header).unwrap();
+            run.join().expect("the pipeline thread")
+        }
+    }
+}
+
+/// Runs the oracle sink (`new` + `with_bai_index(sidecar, refs)`) on `blocks`
+/// behind `header`, in `dir`, and returns its BAM and `.bai` paths.
+fn run_oracle(
+    dir: &Path,
+    header: &Header,
+    blocks: Vec<BgzfBlock>,
+    level: u32,
+    threads: usize,
+) -> (PathBuf, PathBuf) {
+    let bam = dir.join("out.bam");
+    let bai = fgumi_bam_io::bai_sidecar_path(&bam);
+    let refs = header.reference_sequences().len();
+    let sink = WriteBgzfFile::new(&bam, header, level).unwrap().with_bai_index(bai.clone(), refs);
+    run_sink(sink, blocks, threads).unwrap();
+    (bam, bai)
+}
+
+/// The index a sink built any way writes is the eager sink's (on the header
+/// the sink wrote): the same BAM bytes, the same `.bai` bytes, and region
+/// queries through it agree with a scan.
+#[rstest]
+#[case::eager_new(Build::EagerNew)]
+#[case::deferred_requested_before_open(Build::DeferredRequestedBeforeOpen)]
+#[case::deferred_requested_after_open(Build::DeferredRequestedAfterOpen)]
+#[case::deferred_via_deferred(Build::DeferredViaDeferred)]
+#[case::pending_resolved_before_run(Build::PendingResolvedBeforeRun)]
+#[case::pending_resolved_after_blocks_queued(Build::PendingResolvedAfterBlocksQueued)]
+#[case::deferred_pending_resolved_before_run(Build::DeferredPendingResolvedBeforeRun)]
+#[case::deferred_pending_resolved_after_blocks_queued(
+    Build::DeferredPendingResolvedAfterBlocksQueued
+)]
+#[case::deferred_pending_with_transform(Build::DeferredPendingWithTransform)]
+#[case::deferred_pending_requested_after_open(Build::DeferredPendingRequestedAfterOpen)]
+fn inline_index_is_the_eager_sinks_index(
+    #[case] build: Build,
+    #[values(3, 4_000)] refs: usize,
+    #[values(0, 1, 6)] level: u32,
+    #[values(1, 2)] threads: usize,
+) {
+    let header = build.final_header(refs);
+    let blocks = sorted_blocks(&header);
+    let (oracle_dir, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (oracle_bam, oracle_bai) =
+        run_oracle(oracle_dir.path(), &header, indexed_blocks(&blocks, level), level, threads);
+
+    let bam = dir.path().join("out.bam");
+    let bai = fgumi_bam_io::bai_sidecar_path(&bam);
+    let built = build.sink(&bam, refs, level);
+    run_built(built, indexed_blocks(&blocks, level), threads, &bam).unwrap();
+
+    let test = format!("{build:?} refs={refs} level={level} threads={threads}");
+    assert!(
+        std::fs::read(&bam).unwrap() == std::fs::read(&oracle_bam).unwrap(),
+        "{test}: BAM bytes"
+    );
+    assert!(
+        std::fs::read(&bai).unwrap() == std::fs::read(&oracle_bai).unwrap(),
+        "{test}: .bai bytes"
+    );
+    assert_same_results(&query_results(&bam, &bai), &scan_results(&bam), &test);
+}
+
+/// A request on a pending header counts the references of the header the
+/// sink resolves (the request itself takes no count), including none.
+#[rstest]
+#[case::none(0)]
+#[case::one(1)]
+#[case::several(5)]
+fn pending_index_counts_the_resolved_headers_references(#[case] resolved: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let bam = dir.path().join("out.bam");
+    let bai = fgumi_bam_io::bai_sidecar_path(&bam);
+    let handle = HeaderHandle::new();
+    let header = SinkHeader::Deferred { handle: handle.clone(), transform: None };
+    let (sink, open) = WriteBgzfFile::deferred_from(bam.clone(), header, 1);
+    let sink = sink.with_bai_index_from_header(bai.clone()).unwrap();
+    open.open().unwrap();
+    handle.set(header_with_refs(resolved)).unwrap();
+    run_sink(sink, vec![], 2).unwrap();
+    let index = noodles::bam::bai::fs::read(&bai).unwrap();
+    assert_eq!(index.reference_sequences().len(), resolved);
+}
+
+/// How a sink already carries an index when `with_bai_index` is called on it.
+#[derive(Clone, Copy, Debug)]
+enum AlreadyIndexed {
+    /// `new`, then `with_bai_index_from_header`.
+    FromHeaderOnAnOpenSink,
+    /// `deferred_from`, then `with_bai_index_from_header`; not opened.
+    FromHeaderOnAnUnopenedSink,
+    /// `new`, then `with_bai_index`.
+    WithBaiIndex,
+}
+
+/// `with_bai_index` on a sink that already carries an index (from either
+/// method) panics, naming the output, rather than replacing the first
+/// request's sidecar and reference count.
+#[rstest]
+#[case::from_header_on_an_open_sink(AlreadyIndexed::FromHeaderOnAnOpenSink)]
+#[case::from_header_on_an_unopened_sink(AlreadyIndexed::FromHeaderOnAnUnopenedSink)]
+#[case::with_bai_index(AlreadyIndexed::WithBaiIndex)]
+fn with_bai_index_panics_on_an_indexed_sink(#[case] case: AlreadyIndexed) {
+    let dir = tempfile::tempdir().unwrap();
+    let bam = dir.path().join("out.bam");
+    let bai = fgumi_bam_io::bai_sidecar_path(&bam);
+    let header = header_with_refs(3);
+    let (sink, open) = match case {
+        AlreadyIndexed::FromHeaderOnAnOpenSink => (
+            WriteBgzfFile::new(&bam, &header, 1)
+                .unwrap()
+                .with_bai_index_from_header(bai.clone())
+                .unwrap(),
+            None,
+        ),
+        AlreadyIndexed::FromHeaderOnAnUnopenedSink => {
+            let eager = SinkHeader::Eager(Box::new(header.clone()));
+            let (sink, open) = WriteBgzfFile::deferred_from(bam.clone(), eager, 1);
+            (sink.with_bai_index_from_header(bai.clone()).unwrap(), Some(open))
+        }
+        AlreadyIndexed::WithBaiIndex => {
+            (WriteBgzfFile::new(&bam, &header, 1).unwrap().with_bai_index(bai.clone(), 3), None)
+        }
+    };
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(sink.with_bai_index(bai.clone(), 3));
+    }))
+    .expect_err("a second index request panics");
+    let expected =
+        format!("with_bai_index: an inline BAI index was already requested for {}", bam.display());
+    assert_eq!(fgumi_bam_io::panic_message(&*payload, "<not a string>"), expected, "{case:?}");
+    drop(open);
+}
+
+/// A pending-header sink with no block writes one EOF and an empty index
+/// with an entry per resolved reference, byte-equal to the eager oracle's.
+#[rstest]
+fn pending_empty_stream_writes_an_empty_index(#[values(3, 4_000)] refs: usize) {
+    let header = header_with_refs(refs);
+    let oracle_dir = tempfile::tempdir().unwrap();
+    let (oracle_bam, oracle_bai) = run_oracle(oracle_dir.path(), &header, vec![], 1, 2);
+
+    let dir = tempfile::tempdir().unwrap();
+    let bam = dir.path().join("out.bam");
+    let bai = fgumi_bam_io::bai_sidecar_path(&bam);
+    let handle = HeaderHandle::new();
+    let sink = WriteBgzfFile::new_with_handle(&bam, handle.clone(), 1, None)
+        .unwrap()
+        .with_bai_index_from_header(bai.clone())
+        .unwrap();
+    handle.set(header).unwrap();
+    run_sink(sink, vec![], 2).unwrap();
+
+    let bytes = std::fs::read(&bam).unwrap();
+    assert_eq!(&bytes[bytes.len() - BGZF_EOF.len()..], &BGZF_EOF);
+    assert!(bytes == std::fs::read(&oracle_bam).unwrap(), "BAM bytes");
+    assert!(std::fs::read(&bai).unwrap() == std::fs::read(&oracle_bai).unwrap(), ".bai bytes");
+    let index = noodles::bam::bai::fs::read(&bai).unwrap();
+    assert_eq!(index.reference_sequences().len(), refs);
+    assert!(index.reference_sequences().iter().all(|r| r.bins().is_empty()));
+}
+
+/// Negative control for the byte comparison above: the same blocks behind
+/// headers of different lengths give different `.bai` bytes, so equal bytes
+/// mean the offsets were joined against the header actually written.
+#[test]
+fn a_different_header_length_moves_the_index() {
+    let blocks = sorted_blocks(&header_with_refs(3));
+    let bai = |refs: usize| {
+        let dir = tempfile::tempdir().unwrap();
+        let bam = dir.path().join("out.bam");
+        let bai = fgumi_bam_io::bai_sidecar_path(&bam);
+        let sink = WriteBgzfFile::new(&bam, &header_with_refs(refs), 1)
+            .unwrap()
+            .with_bai_index(bai.clone(), 3);
+        run_sink(sink, indexed_blocks(&blocks, 1), 2).unwrap();
+        std::fs::read(&bai).unwrap()
+    };
+    assert_ne!(bai(3), bai(4), "the index must move with the header's length");
+}
+
+/// Requesting an index on an unopened deferred sink touches nothing: neither
+/// the BAM nor the sidecar exists until the sink is opened, the request is
+/// visible on its `DeferredOpen`, and dropping both halves leaves nothing.
+#[test]
+fn deferred_index_request_touches_nothing_until_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let bam = dir.path().join("side.bam");
+    let sidecar = fgumi_bam_io::bai_sidecar_path(&bam);
+    let header = SinkHeader::Eager(Box::new(header_with_refs(3)));
+    let (sink, open) = WriteBgzfFile::deferred_from(bam.clone(), header, 1);
+    assert_eq!(open.index_path(), None);
+    let sink = sink.with_bai_index_from_header(sidecar.clone()).unwrap();
+    assert_eq!(open.index_path(), Some(sidecar.clone()));
+    assert!(!bam.exists() && !sidecar.exists(), "an unopened request creates nothing");
+    drop(open);
+    drop(sink);
+    assert!(!bam.exists() && !sidecar.exists(), "dropping both halves leaves nothing");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
