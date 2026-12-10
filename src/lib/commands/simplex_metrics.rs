@@ -10,7 +10,9 @@
 use crate::commands::common::{
     CompressionOptions, QueueMemoryOptions, SchedulerOptions, ThreadingOptions,
 };
-use crate::inline_metrics_collector::{SimplexMetricsPaths, write_simplex_metrics};
+use crate::inline_metrics_collector::{
+    DEFAULT_PDF_DESCRIPTION, SimplexMetricsPaths, write_simplex_metrics,
+};
 use crate::logging::OperationTimer;
 use crate::metrics::simplex::SimplexMetricsCollector;
 use crate::simple_umi_consensus::SimpleUmiConsensusCaller;
@@ -197,7 +199,10 @@ impl Command for SimplexMetrics {
         // Derive every output name up front, so a prefix that names no file fails here rather
         // than after the whole BAM has been read (on either path).
         let paths = SimplexMetricsPaths::new(&self.output)?;
-        let pdf_path = crate::commands::common::append_suffix(&self.output, "simplex_qc.pdf")?;
+        // Both paths read the input BAM and the intervals before writing any output, so an
+        // output that names either would overwrite it on success; and two outputs that name
+        // one file (a link at one's name) would leave only the later write.
+        paths.reject_aliases(Some(&self.input), self.intervals.as_deref())?;
 
         // With `--threads`, run the parallel typed-step chain (parallel decode, MI grouping and
         // per-thread metric accumulation). Its finalize hook writes the same metrics files and QC
@@ -265,24 +270,15 @@ impl Command for SimplexMetrics {
         // Write the metrics with the same writer and file names the `--threads` chain path's
         // finalize hook uses, so both paths write identical files.
         info!("Writing metrics...");
-        write_simplex_metrics(&main_collector, &yield_metrics, &paths)?;
+        write_simplex_metrics(
+            &main_collector,
+            &yield_metrics,
+            &paths,
+            Some(self.description.as_deref().unwrap_or(DEFAULT_PDF_DESCRIPTION)),
+        )?;
         info!("Wrote family size metrics to {}", paths.family_sizes.display());
         info!("Wrote UMI metrics to {}", paths.umi_counts.display());
         info!("Wrote yield metrics to {}", paths.yield_metrics.display());
-
-        // The plots are a convenience on top of the metrics files already written, so a
-        // failure to draw them is reported but does not fail the command.
-        let description = self.description.as_deref().unwrap_or("Sample");
-        crate::commands::metrics_plots::log_qc_pdf_result(
-            crate::commands::metrics_plots::write_simplex_qc_pdf(
-                &main_collector.family_size_metrics(),
-                &yield_metrics,
-                &main_collector.umi_metrics(),
-                description,
-                &pdf_path,
-            ),
-            &pdf_path,
-        );
 
         info!("Done!");
         timer.log_completion(total_template_count as u64);
@@ -296,6 +292,8 @@ mod tests {
     use crate::commands::shared_metrics::{
         consensus_guard_record, ensure_not_consensus_record, is_consensus_guard_record,
     };
+    #[cfg(unix)]
+    use crate::inline_metrics_collector::{ALIAS_SENTINEL, OutputAlias, plant_output_alias};
     use crate::metrics::shared::UmiMetric;
     use crate::metrics::simplex::{
         SimplexFamilySizeMetric, SimplexMetricsCollector, SimplexYieldMetric,
@@ -506,14 +504,17 @@ mod tests {
         let input = create_test_bam(records)?;
         let dir = TempDir::new()?;
 
-        let run = |threads: Option<usize>, prefix: &str| -> Result<std::path::PathBuf> {
+        let run = |threads: Option<usize>,
+                   description: Option<&str>,
+                   prefix: &str|
+         -> Result<std::path::PathBuf> {
             let out = dir.path().join(prefix);
             let cmd = SimplexMetrics {
                 input: input.path().to_path_buf(),
                 output: out.clone(),
                 min_reads: 1,
                 intervals: None,
-                description: Some("sample 1".to_string()),
+                description: description.map(str::to_string),
                 threading: crate::commands::common::ThreadingOptions { threads },
                 scheduler_opts: crate::commands::common::SchedulerOptions::default(),
                 queue_memory: crate::commands::common::QueueMemoryOptions::default(),
@@ -522,16 +523,28 @@ mod tests {
             Ok(out)
         };
 
-        let serial = run(None, "serial")?;
-        let chain = run(Some(4), "chain")?;
+        // Both the given and the default description: each path must title the PDF the same.
+        for description in [Some("sample 1"), None] {
+            let serial = run(None, description, "serial")?;
+            let chain = run(Some(4), description, "chain")?;
 
-        for suffix in
-            ["family_sizes.txt", "umi_counts.txt", "simplex_yield_metrics.txt", "simplex_qc.pdf"]
-        {
-            let s = std::fs::read(format!("{}.{suffix}", serial.display()))?;
-            let c = std::fs::read(format!("{}.{suffix}", chain.display()))?;
-            assert_eq!(s, c, "{suffix} differs between the serial and --threads 4 chain paths");
+            for suffix in [
+                "family_sizes.txt",
+                "umi_counts.txt",
+                "simplex_yield_metrics.txt",
+                "simplex_qc.pdf",
+            ] {
+                let s = std::fs::read(format!("{}.{suffix}", serial.display()))?;
+                let c = std::fs::read(format!("{}.{suffix}", chain.display()))?;
+                assert_eq!(s, c, "{suffix} differs between the serial and --threads 4 chain paths");
+            }
         }
+        // The description reaches the titles: another one draws a different PDF from the
+        // default-titled one written last above.
+        let given = std::fs::read(dir.path().join("serial.simplex_qc.pdf"))?;
+        run(None, Some("another sample"), "serial")?;
+        let other = std::fs::read(dir.path().join("serial.simplex_qc.pdf"))?;
+        assert_ne!(given, other, "--description does not change the PDF");
         Ok(())
     }
 
@@ -575,6 +588,144 @@ mod tests {
                 "out.umi_counts.txt".to_string(),
             ]
         );
+        Ok(())
+    }
+
+    /// An output that is the input BAM (a hard link at its name) is rejected before anything is
+    /// read or written, on both the serial and the `--threads` chain path: the QC PDF and the
+    /// TSVs are written after the input is read, so a run would overwrite the BAM.
+    #[rstest]
+    fn an_output_naming_the_input_bam_is_rejected(
+        #[values(None, Some(2))] threads: Option<usize>,
+        #[values("simplex_qc.pdf", "family_sizes.txt")] suffix: &str,
+    ) -> Result<()> {
+        let (r1, r2) = build_test_pair("q1", 0, 100, 200, "ACGT", "1/A");
+        let input = create_test_bam(vec![r1, r2])?;
+        let before = std::fs::read(input.path())?;
+        let dir = TempDir::new()?;
+        let prefix = dir.path().join("out");
+        std::fs::hard_link(input.path(), dir.path().join(format!("out.{suffix}")))?;
+
+        let cmd = SimplexMetrics {
+            input: input.path().to_path_buf(),
+            output: prefix,
+            min_reads: 1,
+            intervals: None,
+            description: None,
+            threading: crate::commands::common::ThreadingOptions { threads },
+            scheduler_opts: crate::commands::common::SchedulerOptions::default(),
+            queue_memory: crate::commands::common::QueueMemoryOptions::default(),
+        };
+        let err = cmd.execute("test").expect_err("an output is the input BAM");
+        assert!(err.to_string().contains("--input"), "{err:#}");
+        assert_eq!(std::fs::read(input.path())?, before, "the input BAM changed");
+        Ok(())
+    }
+
+    /// An output that names the `--intervals` file is rejected before anything is read or
+    /// written, on both the serial and the `--threads` chain path: the intervals are read first,
+    /// so a successful run would overwrite them. The QC PDF and a TSV are both checked.
+    #[rstest]
+    fn an_output_naming_the_intervals_file_is_rejected(
+        #[values(None, Some(2))] threads: Option<usize>,
+        #[values("simplex_qc.pdf", "family_sizes.txt")] suffix: &str,
+    ) -> Result<()> {
+        let (r1, r2) = build_test_pair("q1", 0, 100, 200, "ACGT", "1/A");
+        let input = create_test_bam(vec![r1, r2])?;
+        let dir = TempDir::new()?;
+        let prefix = dir.path().join("out");
+        let intervals = dir.path().join(format!("out.{suffix}"));
+        std::fs::write(&intervals, "chr1\t0\t1200\n")?;
+
+        let cmd = SimplexMetrics {
+            input: input.path().to_path_buf(),
+            output: prefix,
+            min_reads: 1,
+            intervals: Some(intervals.clone()),
+            description: None,
+            threading: crate::commands::common::ThreadingOptions { threads },
+            scheduler_opts: crate::commands::common::SchedulerOptions::default(),
+            queue_memory: crate::commands::common::QueueMemoryOptions::default(),
+        };
+        let err = cmd.execute("test").expect_err("an output names the intervals file");
+        assert!(err.to_string().contains("--intervals"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&intervals)?, "chr1\t0\t1200\n", "input untouched");
+        Ok(())
+    }
+
+    /// Two outputs that name one file (a symlink, dangling or not, a hard link, or a symlink
+    /// to a case-folded name on a case-insensitive filesystem) are rejected before anything is
+    /// written, on both the serial and the `--threads` chain path: otherwise the later write
+    /// replaces the earlier one and the run still succeeds. Outputs linked to the null device
+    /// are accepted.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::pdf_symlink_to_tsv("simplex_qc.pdf", "family_sizes.txt", OutputAlias::Symlink)]
+    #[case::pdf_dangling_symlink_to_tsv(
+        "simplex_qc.pdf",
+        "family_sizes.txt",
+        OutputAlias::DanglingSymlink
+    )]
+    #[case::tsv_symlink_to_pdf("umi_counts.txt", "simplex_qc.pdf", OutputAlias::Symlink)]
+    #[case::tsv_hard_link_to_tsv("umi_counts.txt", "family_sizes.txt", OutputAlias::HardLink)]
+    #[case::tsv_dangling_symlink_to_tsv(
+        "simplex_yield_metrics.txt",
+        "umi_counts.txt",
+        OutputAlias::DanglingSymlink
+    )]
+    #[case::pdf_case_folded_symlink_to_tsv(
+        "simplex_qc.pdf",
+        "family_sizes.txt",
+        OutputAlias::CaseFoldedSymlink
+    )]
+    #[case::pdf_dangling_case_folded_symlink_to_tsv(
+        "simplex_qc.pdf",
+        "family_sizes.txt",
+        OutputAlias::DanglingCaseFoldedSymlink
+    )]
+    #[case::both_linked_to_the_null_device(
+        "simplex_qc.pdf",
+        "family_sizes.txt",
+        OutputAlias::NullDevice
+    )]
+    fn outputs_naming_one_file_are_rejected(
+        #[case] link: &str,
+        #[case] target: &str,
+        #[case] alias: OutputAlias,
+        #[values(None, Some(2))] threads: Option<usize>,
+    ) -> Result<()> {
+        let (r1, r2) = build_test_pair("q1", 0, 100, 200, "ACGT", "1/A");
+        let input = create_test_bam(vec![r1, r2])?;
+        let dir = TempDir::new()?;
+        let (target_path, one_file) = plant_output_alias(dir.path(), link, target, alias)?;
+
+        let cmd = SimplexMetrics {
+            input: input.path().to_path_buf(),
+            output: dir.path().join("out"),
+            min_reads: 1,
+            intervals: None,
+            description: None,
+            threading: crate::commands::common::ThreadingOptions { threads },
+            scheduler_opts: crate::commands::common::SchedulerOptions::default(),
+            queue_memory: crate::commands::common::QueueMemoryOptions::default(),
+        };
+        let result = cmd.execute("test");
+        if !one_file {
+            // A case-folded name is another file on a case-sensitive filesystem, and the null
+            // device discards every write.
+            return result;
+        }
+        let err = result.expect_err("two outputs name one file").to_string();
+        assert!(
+            err.contains(&format!("out.{link}")) && err.contains(&format!("out.{target}")),
+            "{err}"
+        );
+        match alias {
+            OutputAlias::DanglingSymlink | OutputAlias::DanglingCaseFoldedSymlink => {
+                assert!(!target_path.exists(), "a file was written");
+            }
+            _ => assert_eq!(std::fs::read(&target_path)?, ALIAS_SENTINEL, "a file was written"),
+        }
         Ok(())
     }
 

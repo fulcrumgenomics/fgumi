@@ -73,7 +73,7 @@ pub mod group;
 pub(crate) mod group_census;
 pub mod merge;
 #[cfg(feature = "consensus")]
-pub mod metrics_plots;
+pub(crate) mod metrics_plots;
 pub mod realign;
 pub mod retag;
 pub mod review;
