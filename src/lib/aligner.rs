@@ -2440,6 +2440,12 @@ fn check_shell_safe_path(path: &Path, flag_label: &str) -> Result<()> {
     Ok(())
 }
 
+/// Single-quote `word` for `/bin/bash -c`, so a path or value is passed as one
+/// argument whatever characters it holds.
+fn shell_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
 /// Reject a path containing a control character (tab, newline, ...): the
 /// in-process backend writes the reference path into the `@PG CL:` header
 /// line, where a tab would start a new field and a newline a new record.
@@ -2472,6 +2478,15 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::plain("abc", "'abc'")]
+    #[case::space("my dir", "'my dir'")]
+    #[case::quote("it's", r"'it'\''s'")]
+    #[case::meta("$(rm -rf x);", "'$(rm -rf x);'")]
+    fn shell_quote_makes_one_word(#[case] word: &str, #[case] expected: &str) {
+        assert_eq!(shell_quote(word), expected);
+    }
 
     /// A user-set purge delay (either name, any case) wins: the delay is not
     /// set.
