@@ -41,6 +41,8 @@ pub struct SimplexMetricsOptions {
     pub min_reads: usize,
     /// Optional intervals file (BED or Picard interval-list) restricting analysis.
     pub intervals: Option<PathBuf>,
+    /// Sample description for the QC PDF's page titles (`Sample` when unset).
+    pub description: Option<String>,
 }
 
 /// Collects comprehensive QC metrics for simplex sequencing experiments.
@@ -74,8 +76,6 @@ The following output files are produced:
 3. **<output>.umi_counts.txt**: metrics on the frequency of observations of UMIs within reads and tag families
 4. **<output>.simplex_qc.pdf**: (optional) a series of plots generated from the preceding metrics files for
                                visualization. Use `--description` to customize plot titles.
-                               NOTE: the PDF (and `--description`) are not produced on the parallel
-                               `--threads` path, which writes only the metrics TSVs; omit `--threads` for the PDF.
 
 Within the metrics files the prefixes `CS` and `SS` are used to mean:
 
@@ -136,6 +136,7 @@ impl SimplexMetrics {
             output: self.output.clone(),
             min_reads: self.min_reads,
             intervals: self.intervals.clone(),
+            description: self.description.clone(),
         }
     }
 
@@ -198,28 +199,10 @@ impl Command for SimplexMetrics {
         let paths = SimplexMetricsPaths::new(&self.output)?;
         let pdf_path = crate::commands::common::append_suffix(&self.output, "simplex_qc.pdf")?;
 
-        // With `--threads`, run the parallel typed-step chain (parallel decode +
-        // MI-grouping + per-thread metric accumulation). It writes the SAME TSV
-        // files (family_sizes/umi_counts/simplex_yield_metrics) byte-identically
-        // via the chain's finalize hook. The PDF plots are not drawn there yet, so
-        // the chain path emits the three metrics TSVs only (no PDF); the default
-        // (serial) path below writes the PDF.
+        // With `--threads`, run the parallel typed-step chain (parallel decode, MI grouping and
+        // per-thread metric accumulation). Its finalize hook writes the same metrics files and QC
+        // PDF as the serial path below, byte for byte.
         if self.threading.threads.is_some() {
-            // The parallel path writes the metrics TSVs only — it does not run the
-            // PDF plot step. Surface that (and the resulting `--description`
-            // no-op) so the flags read as inert rather than silently dropped,
-            // mirroring the `warn_unwired_pipeline_flags` diagnostics.
-            log::warn!(
-                "--threads runs metrics on the parallel pipeline, which writes the metrics \
-                 TSVs only and does not generate the *.simplex_qc.pdf plot; run without \
-                 --threads to produce the PDF"
-            );
-            if self.description.is_some() {
-                log::warn!(
-                    "--description customizes the PDF plot title only, so it is ignored on \
-                     the --threads path (no PDF is generated)"
-                );
-            }
             return self.execute_chain(command_line);
         }
 
@@ -290,16 +273,16 @@ impl Command for SimplexMetrics {
         // The plots are a convenience on top of the metrics files already written, so a
         // failure to draw them is reported but does not fail the command.
         let description = self.description.as_deref().unwrap_or("Sample");
-        match crate::commands::metrics_plots::write_simplex_qc_pdf(
-            &main_collector.family_size_metrics(),
-            &yield_metrics,
-            &main_collector.umi_metrics(),
-            description,
+        crate::commands::metrics_plots::log_qc_pdf_result(
+            crate::commands::metrics_plots::write_simplex_qc_pdf(
+                &main_collector.family_size_metrics(),
+                &yield_metrics,
+                &main_collector.umi_metrics(),
+                description,
+                &pdf_path,
+            ),
             &pdf_path,
-        ) {
-            Ok(()) => info!("Generated PDF plots: {}", pdf_path.display()),
-            Err(e) => log::warn!("Failed to generate PDF plots: {e:#}. Continuing without plots."),
-        }
+        );
 
         info!("Done!");
         timer.log_completion(total_template_count as u64);
@@ -489,7 +472,7 @@ mod tests {
     }
 
     /// The typed-step chain path (`--threads N`) must produce byte-identical
-    /// metrics TSVs to the original single-pass serial path (`--threads` absent).
+    /// metrics TSVs and QC PDF to the original single-pass serial path (`--threads` absent).
     ///
     /// Builds a BAM spanning many coordinate groups (distinct positions) with a
     /// few MI families each, so a 4-worker run shards groups across workers and
@@ -530,7 +513,7 @@ mod tests {
                 output: out.clone(),
                 min_reads: 1,
                 intervals: None,
-                description: None,
+                description: Some("sample 1".to_string()),
                 threading: crate::commands::common::ThreadingOptions { threads },
                 scheduler_opts: crate::commands::common::SchedulerOptions::default(),
                 queue_memory: crate::commands::common::QueueMemoryOptions::default(),
@@ -542,7 +525,9 @@ mod tests {
         let serial = run(None, "serial")?;
         let chain = run(Some(4), "chain")?;
 
-        for suffix in ["family_sizes.txt", "umi_counts.txt", "simplex_yield_metrics.txt"] {
+        for suffix in
+            ["family_sizes.txt", "umi_counts.txt", "simplex_yield_metrics.txt", "simplex_qc.pdf"]
+        {
             let s = std::fs::read(format!("{}.{suffix}", serial.display()))?;
             let c = std::fs::read(format!("{}.{suffix}", chain.display()))?;
             assert_eq!(s, c, "{suffix} differs between the serial and --threads 4 chain paths");
@@ -577,18 +562,15 @@ mod tests {
         };
         cmd.execute("test")?;
 
-        // The serial path also writes `out.simplex_qc.pdf`; the `--threads` path does not.
         let mut produced: Vec<String> = std::fs::read_dir(dir.path())?
             .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
-            .collect::<std::io::Result<Vec<_>>>()?
-            .into_iter()
-            .filter(|name| std::path::Path::new(name).extension().is_none_or(|ext| ext != "pdf"))
-            .collect();
+            .collect::<std::io::Result<Vec<_>>>()?;
         produced.sort();
         assert_eq!(
             produced,
             vec![
                 "out.family_sizes.txt".to_string(),
+                "out.simplex_qc.pdf".to_string(),
                 "out.simplex_yield_metrics.txt".to_string(),
                 "out.umi_counts.txt".to_string(),
             ]
