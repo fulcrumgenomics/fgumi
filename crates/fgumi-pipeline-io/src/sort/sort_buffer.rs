@@ -592,6 +592,9 @@ pub struct SortBuffer {
     failed: Option<String>,
     held: HeldSlot<Unpushed<SortChunkEvent>>,
     output_byte_limit: u64,
+    /// Whether the output queue is fixed-limit
+    /// ([`Self::with_fixed_output_limit`]). Default `false`.
+    fixed_output_limit: bool,
     affinity: Affinity,
     /// Read+ingest progress, logged every 1M records (mirrors the legacy
     /// "Read records" tracker) so the ingest rate over time is visible under
@@ -634,6 +637,7 @@ impl SortBuffer {
             failed: None,
             held: HeldSlot::new(),
             output_byte_limit,
+            fixed_output_limit: false,
             affinity: Affinity::None,
             ingest_progress: ProgressTracker::new("Sort ingest records").with_interval(1_000_000),
             cap: None,
@@ -752,6 +756,15 @@ impl SortBuffer {
     #[must_use]
     pub fn with_affinity(mut self, affinity: Affinity) -> Self {
         self.affinity = affinity;
+        self
+    }
+
+    /// Whether the output queue is [`QueueSpec::FixedByteBounded`]: outside
+    /// the run's queue budget and never rebalanced. Default `false`
+    /// (budgeted); `true` only on a side sort (a stage tee's sorted output).
+    #[must_use]
+    pub fn with_fixed_output_limit(mut self, fixed: bool) -> Self {
+        self.fixed_output_limit = fixed;
         self
     }
 
@@ -934,7 +947,10 @@ impl Step for SortBuffer {
             name: "SortBuffer",
             kind: StepKind::Serial,
             sticky: false,
-            output_queues: vec![QueueSpec::ByteBounded { limit_bytes: self.output_byte_limit }],
+            output_queues: vec![QueueSpec::byte_bounded(
+                self.output_byte_limit,
+                self.fixed_output_limit,
+            )],
             branch_ordering: vec![BranchOrdering::None],
         }
     }
@@ -1308,6 +1324,33 @@ mod tests {
                 assert!(err.to_string().contains(expected), "unexpected error: {err}");
             }
         }
+    }
+
+    /// `with_fixed_output_limit` moves the output queue out of the queue
+    /// budget; the default keeps today's budgeted queue, and nothing else in
+    /// the profile moves.
+    #[rstest]
+    #[case::budgeted(false, QueueSpec::ByteBounded { limit_bytes: 4096 })]
+    #[case::fixed(true, QueueSpec::FixedByteBounded { limit_bytes: 4096 })]
+    fn with_fixed_output_limit_sets_the_output_queues(
+        #[case] fixed: bool,
+        #[case] expected: QueueSpec,
+    ) {
+        let config = SortBufferConfig {
+            sort_order: SortOrder::Coordinate,
+            memory_limit: 1 << 20,
+            sort_threads: 1,
+            cell_tag: None,
+            key_types: KeyTypesSpec::Auto,
+        };
+        let build = || SortBuffer::new(config, &Header::default(), 4096).expect("SortBuffer");
+        let step = build().with_fixed_output_limit(fixed);
+        let (profile, default) = (step.profile(), build().profile());
+        assert_eq!(profile.output_queues, vec![expected]);
+        assert_eq!(
+            (profile.name, profile.kind, profile.sticky, profile.branch_ordering),
+            (default.name, default.kind, default.sticky, default.branch_ordering)
+        );
     }
 
     // ── Final run disposition ───────────────────────────────────────────────
