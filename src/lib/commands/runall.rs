@@ -1359,12 +1359,14 @@ pub struct RunAll {
     /// carry the `rw` tag, matching `--stop-after group
     /// --group::realign-window`. A name ending in `.cram` writes CRAM (with
     /// the `cram` feature); unlike a BAM name, which is created with the other
-    /// outputs before the run starts, a CRAM file is created when its writer
-    /// first runs. If the run fails before group finishes, the file lacks its
+    /// outputs before the run starts, a CRAM file is created when the first
+    /// records reach its writer (or, with none, when group finishes). If the
+    /// run fails before group finishes, the file lacks its
     /// end-of-file marker. Writing it slows the run: the grouped BAM is the
     /// largest BAM in the run, and it is serialized and compressed on the
     /// same worker pool. Requires a chain with a group stage that is not the
-    /// last stage.
+    /// last stage. With `--group::output-order coordinate` the same records
+    /// are written sorted by coordinate instead (see that flag).
     #[arg(
         long = "group::output",
         value_name = "PATH",
@@ -1437,7 +1439,8 @@ pub struct RunAll {
     /// the `cram` feature); the reads are unmapped, so it needs no reference.
     /// A BAM name is created
     /// with the other outputs before the run starts; a CRAM file is created
-    /// when its writer first runs. If the run fails before consensus
+    /// when the first records reach its writer (or, with none, when consensus
+    /// finishes). If the run fails before consensus
     /// finishes, the file lacks its end-of-file marker. It is compressed on
     /// the same worker pool, and the copy adds one queue to the main path's
     /// share of the queue-memory budget.
