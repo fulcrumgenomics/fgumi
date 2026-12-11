@@ -43,7 +43,7 @@ fgumi-umi = { version = "0.9.0", path = "crates/fgumi-umi" }
 # boundaries (e.g. noodles' `Header`/`RecordBuf`) do not unify and fail to compile.
 ahash = "0.8"
 anyhow = "1.0.102"
-approx = "0.5.1"
+approx = "0.7.0"
 bgzf = "0.5.0"
 bstr = "1.12.1"
 bytemuck = { version = "1.14", features = ["derive"] }
@@ -63,22 +63,22 @@ itertools = "0.15.0"
 libdeflater = "1.22"
 libmimalloc-sys = { version = "0.1.44", features = ["extended"] }
 log = "0.4"
-mach2 = "0.7"
+mach2 = "0.8"
 memchr = "2"
 mimalloc = { version = "0.1.52", default-features = false }
 # Built on every Unix target: `fgumi-bam-io` needs `unistd::close`, the only safe
 # checked close (std's `File` drop discards the error), to surface errors the OS
 # reports only when an output file is closed. Other members still scope it to
 # Linux for Linux-only APIs (`posix_fadvise`, ...).
-nix = { version = "0.31", default-features = false, features = ["fs"] }
+nix = { version = "0.32", default-features = false, features = ["fs"] }
 # The noodles crates are bumped together: `noodles`, `noodles-bgzf` and `noodles-csi` must
 # resolve to the same sub-crate versions or their types (e.g. `bgzf::VirtualPosition`,
 # `csi::binning_index::Indexer`) do not unify. When bumping, check that
 # `bgzf::io::MultithreadedReader::with_worker_count` still sizes its own worker pool (it does in
 # noodles-bgzf 0.52), or `--threads` would stop bounding BGZF decompression in `fgumi extract`.
-noodles = "0.119.0"
-noodles-bgzf = { version = "0.52.0", features = ["libdeflate"] }
-noodles-csi = "0.62.0"
+noodles = "0.121.0"
+noodles-bgzf = { version = "0.54.0", features = ["libdeflate"] }
+noodles-csi = "0.64.0"
 num-format = "0.4"
 parking_lot = "0.13"
 proptest = "1.10"
@@ -99,7 +99,7 @@ rayon = "1.10"
 # Termination-signal handling (`src/lib/termination.rs`): its iterator and
 # conditional-default handler keep fgumi free of its own `unsafe`.
 signal-hook = "0.4"
-rstest = "0.28"
+rstest = "0.29"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.157"
 syn = { version = "3", features = ["full"] }
