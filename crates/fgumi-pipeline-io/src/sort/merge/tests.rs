@@ -707,6 +707,20 @@ fn with_fixed_output_limit_sets_the_output_queues(
     );
 }
 
+/// A merge's start notice is given once, when it is first asked for (the
+/// merge logs it as it leaves setup); a merge without one gives none.
+#[rstest::rstest]
+#[case::with_notice(Some("Writing the coordinate-sorted grouped BAM g.bam: merging now"))]
+#[case::without_notice(None)]
+fn the_start_notice_is_given_once(#[case] notice: Option<&str>) {
+    let mut merge = SortMerge::<RecordBatchOutput>::new(SortOrder::Coordinate, 4096);
+    if let Some(notice) = notice {
+        merge = merge.with_start_notice(notice.to_string());
+    }
+    assert_eq!(merge.take_start_notice().as_deref(), notice);
+    assert_eq!(merge.take_start_notice(), None);
+}
+
 // ── Range mode ──────────────────────────────────────────────────────────────
 
 use crate::sort::merge_job::{MERGE_SLICE, MergeTicket};

@@ -279,8 +279,19 @@ fn spill_supply(
     tuning: SupplyTuning,
 ) -> (SpillReadPlanner, crate::pread::PreadSlices, SortSpillDecompress, Arc<fgumi_sort::MergeDemand>)
 {
+    let (planner, pread, decompress, supply) =
+        spill_supply_parts(output_byte_limit, threads, tuning);
+    (planner, pread, decompress, supply.demand)
+}
+
+/// [`spill_supply`], returning the whole [`SpillSupply`] for a merge that
+/// joins it (`SortMerge::with_spill_supply`, as `add_sort` wires it).
+fn spill_supply_parts(
+    output_byte_limit: u64,
+    threads: usize,
+    tuning: SupplyTuning,
+) -> (SpillReadPlanner, crate::pread::PreadSlices, SortSpillDecompress, SpillSupply) {
     let supply = SpillSupply::new();
-    let demand = Arc::clone(&supply.demand);
     let slices = fgumi_bam_io::pread::SliceBufferPool::new(2 * threads + 8);
     let mut planner = SpillReadPlanner::new(
         768 << 20,
@@ -299,7 +310,7 @@ fn spill_supply(
     }
     let pread = crate::pread::PreadSlices::spill(slices, output_byte_limit);
     let decompress = SortSpillDecompress::new(output_byte_limit, &supply);
-    (planner, pread, decompress, demand)
+    (planner, pread, decompress, supply)
 }
 
 /// Optional phase caps for the pool steps of a test chain: phase 1 on
@@ -319,6 +330,15 @@ struct ChainCaps {
     /// The memory hand-off gate the merge publishes to, as a chain's
     /// upstream sort (`None`: ungated).
     gate_main: Option<crate::sort::GateMain>,
+    /// Let the merge run by key range under this eligibility, as `add_sort`
+    /// wires it: the planner decides, the spill compressor indexes the runs,
+    /// and the merge joins the supply and gathers on a pooled `MergeWork`
+    /// (`None`: the serial merge these chains use otherwise). The front
+    /// takes the same eligibility from the caller.
+    range: Option<crate::sort::RangeEligibility>,
+    /// Declare every output queue of the spill and merge steps fixed-limit,
+    /// as a side sort does.
+    fixed_queues: bool,
 }
 
 /// What a test chain's taps and sinks collect while it runs; read back by
@@ -399,36 +419,56 @@ fn sort_stage<'b, O: MergeOutput>(
         held: HeldSlot::new(),
         output_byte_limit,
     };
-    let (planner, pread, decompress, demand) = spill_supply(output_byte_limit, threads, supply);
+    let (mut planner, pread, decompress, spill) =
+        spill_supply_parts(output_byte_limit, threads, supply);
+    let fixed = caps.fixed_queues;
+    let mut compress = SpillBlockCompress::new(codec, compression, output_byte_limit)
+        .with_step_cap(caps.phase1.clone().map(fgumi_pipeline_core::StepCap::from))
+        .with_fixed_output_limit(fixed);
+    if let Some(elig) = caps.range {
+        planner = planner.with_range_eligibility(elig);
+        compress = compress.with_run_index(elig.can_range());
+    }
     let fan = front
         .chain(tap)
-        .chain(SpillGather::new(output_byte_limit))
-        .chain(
-            SpillBlockCompress::new(codec, compression, output_byte_limit)
-                .with_step_cap(caps.phase1.clone().map(fgumi_pipeline_core::StepCap::from)),
-        )
+        .chain(SpillGather::new(output_byte_limit).with_fixed_output_limit(fixed))
+        .chain(compress)
         .chain(
             SpillWrite::new(Arc::new(Mutex::new(alloc)), codec, output_byte_limit, temp_dirs)
-                .with_stats(Arc::clone(&spill_stats)),
+                .with_stats(Arc::clone(&spill_stats))
+                .with_fixed_output_limit(fixed),
         )
-        .chain(planner)
+        .chain(planner.with_fixed_output_limit(fixed))
         .into_multi();
     fan.b2.chain(crate::sort::NoConsolidation).into_sink_marker();
     fan.b0
-        .chain(pread.with_step_cap(caps.phase2.clone().map(fgumi_pipeline_core::StepCap::from)))
+        .chain(
+            pread
+                .with_step_cap(caps.phase2.clone().map(fgumi_pipeline_core::StepCap::from))
+                .with_fixed_output_limit(fixed),
+        )
         .chain(
             decompress.with_step_cap(caps.phase2.clone().map(fgumi_pipeline_core::StepCap::from)),
         )
         .into_sink_marker();
-    let out = crate::sort::merge_job::serial_merge_output(
-        fan.b1.chain(gate_merge(
-            SortMerge::<O>::with_target_batch_count(sort_order, output_byte_limit, 256)
-                .with_stats_slot(Arc::clone(&merge_stats))
-                .with_merge_demand(demand)
-                .with_class_table(Arc::clone(class_table)),
-            caps,
-        )),
-    );
+    let merge = SortMerge::<O>::with_target_batch_count(sort_order, output_byte_limit, 256)
+        .with_stats_slot(Arc::clone(&merge_stats))
+        .with_class_table(Arc::clone(class_table))
+        .with_fixed_output_limit(fixed);
+    let out = if caps.range.is_some() {
+        // As `add_sort` wires a merge that may run by range: joined to the
+        // supply (whose mode the planner publishes), gathering on a pooled
+        // `MergeWork`.
+        let (merge, work) =
+            gate_merge(merge.with_spill_supply(&spill), caps).with_pooled_gather(threads, None);
+        let fan = fan.b1.chain(merge).into_multi();
+        fan.b1.chain(work).into_sink_marker();
+        fan.b0
+    } else {
+        crate::sort::merge_job::serial_merge_output(
+            fan.b1.chain(gate_merge(merge.with_merge_demand(spill.demand), caps)),
+        )
+    };
     Ok(SortStage { out, boundaries, spill_stats, merge_stats })
 }
 
