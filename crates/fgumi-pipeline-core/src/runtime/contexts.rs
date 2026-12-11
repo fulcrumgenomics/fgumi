@@ -112,8 +112,8 @@ pub struct ChainContexts {
     /// reverse wakes).
     pub bounded_queues: Vec<RegisteredQueue>,
     /// Registry of every edge that can refuse a push but has no byte budget:
-    /// count-bounded transports (direct or ordered) and the unbounded
-    /// transports behind a reorder stage. Populated from each `Branch`'s
+    /// direct count-bounded transports. Ordered compatibility-publication holders
+    /// live in `OrderedAdmission` instead. Populated from each `Branch`'s
     /// `holder_only_handle`, beside `bounded_queues`. Its only reader is the
     /// wake plan, which reverse-wakes these edges' holders and never gates them
     /// (there is no push counter). Crate-internal, like the wake plan.
@@ -134,6 +134,19 @@ pub struct ChainContexts {
     /// step sharing its owner's inbox report the same `Arc`). Summed by the
     /// deadlock monitor beside the edge bytes. Empty for most chains.
     pub side_channels: Vec<std::sync::Arc<dyn crate::SideChannel>>,
+    /// Every ordered edge's admission gate, with its producer and a name for
+    /// the end-of-run report. `Pipeline::run` binds each to the run's wake
+    /// plan and sets its item floor; the budget pass sets the byte-bounded
+    /// ones' ceilings through `bounded_queues`. Empty on the fused path (no
+    /// reorder stages).
+    pub(crate) ordered_gates: Vec<RegisteredGate>,
+}
+
+/// One ordered edge's admission gate (see [`crate::ordered_admission`]).
+pub(crate) struct RegisteredGate {
+    /// `producer -> consumer`, for the end-of-run report.
+    pub(crate) name: String,
+    pub(crate) gate: std::sync::Arc<crate::ordered_admission::OrderedAdmission>,
 }
 
 /// One instrumented edge: its shared [`EdgeMetrics`](crate::runtime::metrics::EdgeMetrics)
@@ -275,17 +288,14 @@ pub fn build_chain_contexts_fused(
 }
 
 /// Build the producer→consumer edge map (keyed by `(producer_step, branch)`)
-/// used to label registered edges with their consumer. Empty when
-/// instrumentation is off (no edges are registered, so the map is unused).
+/// used to label registered edges and byte-bounded queues with their consumer.
+/// Built once per run, whatever the instrumentation level, because the queues
+/// use it to name themselves in diagnostics.
 fn build_consumer_map(
     steps: &[Box<dyn ErasedStep>],
     graph: &ChainGraph,
-    level: crate::builder::InstrumentationLevel,
 ) -> std::collections::HashMap<(usize, usize), usize> {
     let mut m = std::collections::HashMap::new();
-    if !level.is_on() {
-        return m;
-    }
     for (consumer_idx, step) in steps.iter().enumerate() {
         if step.is_source() {
             continue;
@@ -373,6 +383,53 @@ fn build_one_input_handle(
     }
 }
 
+/// Give unary producers their ordered-output gates on input handles. Sources
+/// and multi-input producers use publication retries instead; register every
+/// gate for wake binding, sizing, and reporting. Runs before Pass 2, like the other registries, because
+/// `take_typed_input` replaces each `BranchEntry`.
+fn install_admission_gates(
+    steps: &[Box<dyn ErasedStep>],
+    output_sets: &[OutputQueueSet],
+    consumer_of: &std::collections::HashMap<(usize, usize), usize>,
+) -> Vec<RegisteredGate> {
+    let gates_of: Vec<Box<[std::sync::Arc<crate::ordered_admission::OrderedAdmission>]>> =
+        output_sets
+            .iter()
+            .zip(steps)
+            .map(|(set, step)| {
+                let gates: Vec<_> =
+                    set.branches.iter().filter_map(|e| e.admission.clone()).collect();
+                if step.is_source() || step.input_arity() != 1 {
+                    // Generic sources have no declared new-work boundary; independent
+                    // merge inputs cannot establish which one produces the next head.
+                    for gate in &gates {
+                        gate.use_publication_backpressure();
+                    }
+                    Box::default()
+                } else {
+                    gates.into_boxed_slice()
+                }
+            })
+            .collect();
+    let mut ordered_gates: Vec<RegisteredGate> = Vec::new();
+    for (step_idx_usize, set) in output_sets.iter().enumerate() {
+        for (branch_idx_usize, entry) in set.branches.iter().enumerate() {
+            let consumer = consumer_of.get(&(step_idx_usize, branch_idx_usize)).copied();
+            if let Some(c) = consumer {
+                let _ = entry.consumer_gates.set(gates_of[c].clone());
+            }
+            if let Some(gate) = entry.admission.as_ref() {
+                let consumer_name = consumer.map_or("(none)", |c| steps[c].name());
+                ordered_gates.push(RegisteredGate {
+                    name: format!("{} -> {consumer_name}", steps[step_idx_usize].name()),
+                    gate: std::sync::Arc::clone(gate),
+                });
+            }
+        }
+    }
+    ordered_gates
+}
+
 fn build_chain_contexts_inner(
     steps: &[Box<dyn ErasedStep>],
     graph: &ChainGraph,
@@ -400,8 +457,8 @@ fn build_chain_contexts_inner(
     }
 
     // Producer→consumer map for edge registration (inverse of `find_producer`,
-    // which Pass 2 uses consumer→producer). Empty when instrumentation is off.
-    let consumer_of = build_consumer_map(steps, graph, level);
+    // which Pass 2 uses consumer→producer).
+    let consumer_of = build_consumer_map(steps, graph);
 
     // Pass 1.5: collect byte-bounded and holder-only queue handles into their
     // registries. Must run before Pass 2 because `take_typed_input` (called
@@ -411,10 +468,17 @@ fn build_chain_contexts_inner(
     let mut bounded_queues: Vec<RegisteredQueue> = Vec::new();
     let mut holder_only_queues: Vec<RegisteredHolderOnlyQueue> = Vec::new();
     let mut edges: Vec<RegisteredEdge> = Vec::new();
+
+    let ordered_gates = install_admission_gates(steps, &output_sets, &consumer_of);
+
     for (step_idx_usize, set) in output_sets.iter().enumerate() {
         for (branch_idx_usize, entry) in set.branches.iter().enumerate() {
             if let Some(handles) = entry.bounded_queue_handle.as_ref() {
                 let profile = steps[step_idx_usize].profile();
+                let consumer_name = consumer_of
+                    .get(&(step_idx_usize, branch_idx_usize))
+                    .map_or("(none)", |c| steps[*c].profile().name);
+                handles.transport.set_edge_name(format!("{} -> {consumer_name}", profile.name));
                 bounded_queues.push(RegisteredQueue {
                     producer_step_name: profile.name,
                     producer_step: StepIdx(step_idx_usize),
@@ -494,6 +558,7 @@ fn build_chain_contexts_inner(
         edges,
         step_counters,
         side_channels,
+        ordered_gates,
     }
 }
 

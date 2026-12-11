@@ -649,6 +649,7 @@ mod tests {
             edges: vec![],
             step_counters: (0..3).map(|_| crate::runtime::StepCounters::disabled()).collect(),
             side_channels: vec![],
+            ordered_gates: Vec::new(),
         });
         (det, contexts, Arc::new(producer_outputs_any), det_output_consumer)
     }

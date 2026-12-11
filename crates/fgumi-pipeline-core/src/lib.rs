@@ -27,6 +27,7 @@ pub mod header;
 pub mod held;
 pub mod item;
 pub mod liveness;
+pub mod ordered_admission;
 pub mod outputs;
 mod padded;
 pub mod queues;
@@ -40,6 +41,8 @@ pub mod step;
 pub mod testing;
 pub mod topology;
 
+#[cfg(all(test, not(loom)))]
+mod ordered_admission_regressions;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]

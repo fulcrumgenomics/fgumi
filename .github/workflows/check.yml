@@ -424,9 +424,9 @@ jobs:
 
   # `merge_slots.rs` and `merge_demand.rs` (fgumi-sort) and `admission.rs`
   # (fgumi-pipeline-core) swap their sync primitives for loom's under
-  # `--cfg loom`, and `tests/loom_merge_slots.rs`, `tests/loom_admission.rs` and
-  # `tests/loom_wake.rs` are `#![cfg(loom)]`. None is built by any other job, so
-  # without this one a broken model — or a `cfg(loom)` build that stopped
+  # `--cfg loom`, and `tests/loom_merge_slots.rs`, `tests/loom_admission.rs`,
+  # `tests/loom_wake.rs` and `tests/loom_gate.rs` are `#![cfg(loom)]`. None is built
+  # by any other job, so without this one a broken model — or a `cfg(loom)` build that stopped
   # compiling — is invisible: the test target compiles to an empty binary under
   # a normal build and reports success. That silence is the whole reason this job
   # exists.
@@ -468,8 +468,8 @@ jobs:
         run: cargo nextest run --profile loom -p fgumi-pipeline-core --test loom_admission --release
         env:
           RUSTFLAGS: --cfg loom
-      - name: Loom model check (pipeline-core wake protocols)
-        run: cargo nextest run --profile loom -p fgumi-pipeline-core --test loom_wake --release
+      - name: Loom model check (pipeline-core wake and admission gate protocols)
+        run: cargo nextest run --profile loom -p fgumi-pipeline-core --test loom_wake --test loom_gate --release
         env:
           RUSTFLAGS: --cfg loom
 

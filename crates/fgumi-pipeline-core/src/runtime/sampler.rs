@@ -11,7 +11,7 @@
 //! Reads are cheap but not free. A direct byte-bounded edge costs one `Relaxed`
 //! load per tick. An **ordered** edge additionally reads its `ReorderStage`
 //! overflow stash, and `ReorderCapHandle::current_buffer_bytes` takes the stage's
-//! `state` mutex — the same one every must-accept push and every
+//! `state` mutex — the same one every stash insert and every
 //! `try_pop_in_order` holds. So an ordered edge does briefly touch a worker-hot
 //! lock once per tick (at the default interval, negligible against per-item
 //! traffic, but not zero).

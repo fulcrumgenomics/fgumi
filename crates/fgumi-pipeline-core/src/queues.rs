@@ -77,8 +77,8 @@ pub trait ItemQueue<T: Send + 'static>: Send + Sync {
     /// One push attempt with `try_push`'s success bookkeeping (push counter,
     /// hold-clock end, push metric) and none of its refusal bookkeeping: no
     /// holder record, no hold stamp, no reject count. The layer above decides
-    /// whether a refusal is final (the reorder stage's must-accept arm turns it
-    /// into a stash insert, which is an accepted push).
+    /// what a refusal means: an input-gated reorder stage stashes it, whereas
+    /// a publication-compatible stage may return it and record its own holder.
     ///
     /// # Errors
     ///
@@ -86,12 +86,11 @@ pub trait ItemQueue<T: Send + 'static>: Send + Sync {
     #[doc(hidden)]
     fn try_push_unlatched(&self, item: T, _: Sealed) -> Result<(), T>;
 
-    /// After a `try_push_unlatched` refusal the caller would hold. On a tracked
-    /// edge: record the calling thread, fence, and return whether the transport
-    /// now has room or `also()` holds, in which case the caller retries. On an
-    /// untracked edge: `false` at once, nothing recorded. `also` is the layer's
-    /// own release condition, which the transport cannot see (the reorder
-    /// stage's `next_serial` no longer buffered).
+    /// After a refusal the caller would hold (the transport's own `try_push`).
+    /// On a tracked edge: record the calling thread, fence, and return whether
+    /// the transport now has room or `also()` holds, in which case the caller
+    /// retries. On an untracked edge: `false` at once, nothing recorded. `also`
+    /// is an extra release condition the transport cannot see.
     #[doc(hidden)]
     fn latch_holder_and_recheck(&self, also: &dyn Fn() -> bool, _: Sealed) -> bool;
 
@@ -110,14 +109,6 @@ pub trait ItemQueue<T: Send + 'static>: Send + Sync {
     /// producer still wakes its consumer. A transport with neither does nothing.
     #[doc(hidden)]
     fn note_stash_accepted(&self, _: Sealed);
-
-    /// Record the calling thread as holding an item that a cap layered above
-    /// this transport refused (the reorder stash cap). On a tracked edge the
-    /// holder is recorded with no fence (the layer's lock orders it against the
-    /// consumer's in-order pop, which takes the same lock first) and the thread
-    /// is marked as holding; with a hold clock the hold is timed.
-    #[doc(hidden)]
-    fn note_rejected_holder(&self, _: Sealed);
 }
 
 /// The token that seals the transport-protocol methods of [`ItemQueue`] and
@@ -355,15 +346,6 @@ impl<T: Send + 'static> ItemQueue<T> for CountBoundedQueue<T> {
     /// No hold clock on a count-bounded edge: nothing to end.
     fn note_stash_accepted(&self, _: Sealed) {}
 
-    fn note_rejected_holder(&self, _: Sealed) {
-        if let Some(h) = self.holders.get() {
-            h.record_current();
-            note_held();
-            #[cfg(test)]
-            crate::runtime::wake_slot::note_stash_held();
-        }
-    }
-
     fn try_pop(&self) -> Option<T> {
         let item = self.inner.pop()?;
         Some(item)
@@ -386,11 +368,15 @@ impl<T: Send + 'static> ItemQueue<T> for CountBoundedQueue<T> {
 // ByteBoundedQueue
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Backing slot capacity for `ByteBoundedQueue`. Since the queue's real
-/// gate is the byte budget, this just needs to be large enough that the
-/// count never matters for any sane workload. 1024 slots is well past
-/// the working set of any single pipeline edge — even for the smallest
-/// items the byte cap (default 4 MiB) imposes a tighter bound.
+/// Backing slot capacity for `ByteBoundedQueue`: a second bound beside the
+/// byte limit. For most edges the byte limit (4 MiB per step by default; the
+/// run's queue budget can only lower it, see `apply_initial_queue_budget`)
+/// binds first. An edge of very small items (a few KiB, such as compressed
+/// BGZF blocks of highly compressible input) can fill all 1024 slots under its
+/// byte limit; it then holds 1024 items, which is far more than any consumer
+/// needs in flight, so the count bound is harmless there. Do not raise it to
+/// "let the byte limit decide": with a large byte limit the slot count is the
+/// only thing bounding an edge's memory.
 ///
 /// Sized in pages of `crossbeam_queue::ArrayQueue` storage (one
 /// pre-allocated slot array, no per-push allocation). Mirrors the
@@ -399,7 +385,7 @@ impl<T: Send + 'static> ItemQueue<T> for CountBoundedQueue<T> {
 /// reason: `SegQueue` allocates segments on demand under load, and
 /// the resulting allocator churn shows up as `mi_*` overhead in
 /// profiles (≈260 samples vs legacy on CODEC 8M).
-const BYTE_BOUNDED_QUEUE_SLOT_CAPACITY: usize = 1024;
+pub(crate) const BYTE_BOUNDED_QUEUE_SLOT_CAPACITY: usize = 1024;
 
 /// Memory-bounded transport. Backed by
 /// `crossbeam_queue::ArrayQueue<(T, u64)>` plus an atomic byte counter.
@@ -443,13 +429,16 @@ pub struct ByteBoundedQueue<T: Send + HeapSize + 'static> {
     /// best-effort backpressure heuristic, not a correctness gate).
     limit_bytes: AtomicU64,
     drained: AtomicBool,
-    /// Per-instance one-shot guard so the "slot cap hit before byte budget"
-    /// warning (see `try_push`) is emitted at most once *per queue*, not once
-    /// per process. A process-global flag would silence the warning for every
-    /// later queue (e.g. a second `runall` stage, or many pipelines in one
+    /// Per-instance one-shot guard so the "slot cap hit before byte limit"
+    /// debug message (see `try_push`) is emitted at most once *per queue*, not
+    /// once per process. A process-global flag would silence it for every later
+    /// queue (e.g. a second `runall` stage, or many pipelines in one
     /// long-lived host / test harness) after the first occurrence. The hot-path
     /// cost is a single relaxed swap after the first hit.
     slot_cap_warned: AtomicBool,
+    /// The edge's name for diagnostics (`"Producer -> Consumer"`), set once by
+    /// `Pipeline::run` when it registers the queue; unset in standalone use.
+    edge_name: OnceLock<String>,
     /// `Some` only on an instrumented edge; producer-push (items + bytes) and
     /// rejections are recorded here. Consumer-pop is recorded at the
     /// `BranchInputHandle` (see `handles.rs`).
@@ -507,6 +496,7 @@ impl<T: Send + HeapSize + 'static> ByteBoundedQueue<T> {
             limit_bytes: AtomicU64::new(limit_bytes),
             drained: AtomicBool::new(false),
             slot_cap_warned: AtomicBool::new(false),
+            edge_name: OnceLock::new(),
             metrics,
             tracking: OnceLock::new(),
             pushed_total: AtomicU64::new(0),
@@ -549,9 +539,9 @@ impl<T: Send + HeapSize + 'static> ByteBoundedQueue<T> {
             // backpressure.
             self.current_bytes.fetch_add(size, Ordering::Relaxed);
             // ArrayQueue::push returns Err((item, size)) on full; roll back the
-            // reservation and return the item to the caller for retry. (In
-            // practice the slot cap should never be hit before the byte budget
-            // triggers a reject above, but defend against it anyway.)
+            // reservation and return the item to the caller for retry. An edge
+            // of very small items reaches the slot cap before its byte limit
+            // (see `BYTE_BOUNDED_QUEUE_SLOT_CAPACITY`).
             match self.inner.push((item, size)) {
                 Ok(()) => {
                     if let Some(t) = self.tracking.get() {
@@ -579,20 +569,22 @@ impl<T: Send + HeapSize + 'static> ByteBoundedQueue<T> {
         if latch { self.push_refused(refused) } else { Err(refused) }
     }
 
-    /// The fixed 1024-slot backing was hit before the byte budget. This
-    /// degrades byte-backpressure into a hard count cap for small items
-    /// (`heap_size` ≲ limit/1024) — correctness is preserved (the producer
-    /// retries) but throughput silently suffers. Surface it once so it is
-    /// observable rather than a silent foot-gun; near-zero cost after the first
-    /// hit. Cold and out of line, so the logging code stays off the push path.
+    /// The fixed 1024-slot backing was hit before the byte limit: the edge's
+    /// items average under `limit / 1024` bytes, so the count bounds it. That
+    /// is expected for an edge of small items (it still holds 1024 of them), so
+    /// this is logged once per queue at debug level, naming the edge and its
+    /// occupancy, for diagnosing queue sizing. Cold and out of line, so the
+    /// logging code stays off the push path.
     #[cold]
     #[inline(never)]
     fn warn_slot_cap_once(&self) {
         if !self.slot_cap_warned.swap(true, Ordering::Relaxed) {
-            log::warn!(
-                "ByteBoundedQueue hit its {BYTE_BOUNDED_QUEUE_SLOT_CAPACITY}-slot count cap \
-                 before the byte budget; small items are degrading byte-backpressure into a \
-                 count cap (throughput, not correctness, is affected)."
+            log::debug!(
+                "queue {}: {BYTE_BOUNDED_QUEUE_SLOT_CAPACITY}-slot cap reached before its byte \
+                 limit ({} bytes held of {}); the slot count bounds this edge",
+                self.edge_name.get().map_or("(unnamed)", String::as_str),
+                self.current_bytes.load(Ordering::Relaxed),
+                self.limit_bytes.load(Ordering::Relaxed),
             );
         }
     }
@@ -665,8 +657,7 @@ impl<T: Send + HeapSize + 'static> ByteBoundedQueue<T> {
 }
 
 /// An edge whose holders the wake plan may track but that has no push counter
-/// and no byte budget: a [`CountBoundedQueue`], or the [`UnboundedQueue`]
-/// behind a `ReorderStage` (whose stash cap can refuse). With no push counter
+/// and no byte budget: a direct [`CountBoundedQueue`]. With no push counter
 /// such an edge cannot be push-gated, by type: a gate built on a counter that
 /// does not count would drop every forward wake. Crate-internal: only
 /// `Pipeline::run` and the wake plan use it.
@@ -689,7 +680,7 @@ pub(crate) trait HolderOnlyHandle: Send + Sync {
 pub(crate) enum HolderQueue {
     /// A byte-bounded edge (which may also be push-gated).
     Bytes(Arc<dyn BoundedQueueHandle>),
-    /// A count-bounded edge, or the unbounded transport behind a reorder stage.
+    /// A direct count-bounded edge.
     HolderOnly(Arc<dyn HolderOnlyHandle>),
 }
 
@@ -738,6 +729,9 @@ pub trait BoundedQueueHandle: Send + Sync {
     /// Update the byte-budget cap. Concurrent producers see the
     /// new value on their next push.
     fn set_limit_bytes(&self, new_limit: u64);
+    /// Name the edge for diagnostics (once; a second call is ignored). The
+    /// default ignores it.
+    fn set_edge_name(&self, _name: String) {}
     /// Install this edge's tracking (once; a second call is ignored).
     #[doc(hidden)]
     fn enable_tracking(&self, t: EdgeTracking, _: Sealed);
@@ -773,6 +767,9 @@ impl<T: Send + HeapSize + 'static> BoundedQueueHandle for ByteBoundedQueue<T> {
     }
     fn set_limit_bytes(&self, new_limit: u64) {
         self.set_limit_bytes(new_limit);
+    }
+    fn set_edge_name(&self, name: String) {
+        let _ = self.edge_name.set(name);
     }
     fn enable_tracking(&self, t: EdgeTracking, _: Sealed) {
         let _ = self.tracking.set(t);
@@ -861,25 +858,6 @@ impl<T: Send + HeapSize + 'static> ItemQueue<T> for ByteBoundedQueue<T> {
             }
         }
     }
-
-    /// No fence and no re-check, unlike the transport's own reject path: the
-    /// reorder cap runs under `ReorderStage`'s state lock, and the consumer's
-    /// in-order pop takes the same lock before its holder take, so lock order
-    /// already decides whether the take sees this latch or the producer's
-    /// retry sees the room.
-    fn note_rejected_holder(&self, _: Sealed) {
-        if let Some(t) = self.tracking.get() {
-            if let Some(h) = &t.holders {
-                h.record_current();
-                note_held();
-                #[cfg(test)]
-                crate::runtime::wake_slot::note_stash_held();
-            }
-            if let Some(c) = &t.clock {
-                c.on_reject();
-            }
-        }
-    }
 }
 
 impl<T: Send + 'static> HolderOnlyHandle for CountBoundedQueue<T> {
@@ -900,12 +878,9 @@ impl<T: Send + 'static> HolderOnlyHandle for CountBoundedQueue<T> {
 
 /// Unbounded transport. `try_push` always succeeds. Backed by `SegQueue<T>`.
 ///
-/// Tracking: the transport itself never refuses, but an ordered branch puts a
-/// `ReorderStage` with a stash cap over it, and that cap does refuse. On such a
-/// branch `Pipeline::run` installs a holder set when the wake plan
-/// reverse-wakes the edge, and the cap's refusal records the holder through
-/// [`ItemQueue::note_rejected_holder`]. A direct unbounded edge is never
-/// tracked.
+/// Never tracked by the transport: its own pushes cannot refuse. An ordered
+/// layer may still refuse compatibility publication and tracks those holders
+/// separately through `OrderedAdmission`.
 pub struct UnboundedQueue<T: Send + 'static> {
     inner: SegQueue<T>,
     drained: AtomicBool,
@@ -913,10 +888,6 @@ pub struct UnboundedQueue<T: Send + 'static> {
     /// here (unbounded → never rejects, no byte tracking). Consumer-pop is at the
     /// `BranchInputHandle`.
     metrics: Option<Arc<EdgeMetrics>>,
-    /// The threads the reorder stash cap above this transport refused; used
-    /// only by `note_rejected_holder`. Empty unless the wake plan tracks the
-    /// branch.
-    holders: OnceLock<HolderSet>,
 }
 
 impl<T: Send + 'static> UnboundedQueue<T> {
@@ -937,12 +908,7 @@ impl<T: Send + 'static> UnboundedQueue<T> {
     /// when `Some`.
     #[must_use]
     pub fn maybe_instrumented(metrics: Option<Arc<EdgeMetrics>>) -> Self {
-        Self {
-            inner: SegQueue::new(),
-            drained: AtomicBool::new(false),
-            metrics,
-            holders: OnceLock::new(),
-        }
+        Self { inner: SegQueue::new(), drained: AtomicBool::new(false), metrics }
     }
 }
 
@@ -993,29 +959,6 @@ impl<T: Send + 'static> ItemQueue<T> for UnboundedQueue<T> {
 
     /// No hold clock on an unbounded edge: nothing to end.
     fn note_stash_accepted(&self, _: Sealed) {}
-
-    /// The reorder stash cap above this transport refused: record the holder
-    /// under the stage's lock and mark the thread, as on the bounded transports.
-    fn note_rejected_holder(&self, _: Sealed) {
-        if let Some(h) = self.holders.get() {
-            h.record_current();
-            note_held();
-            #[cfg(test)]
-            crate::runtime::wake_slot::note_stash_held();
-        }
-    }
-}
-
-impl<T: Send + 'static> HolderOnlyHandle for UnboundedQueue<T> {
-    fn enable_holder_tracking(&self, n_slots: usize) {
-        let _ = self.holders.set(HolderSet::new(n_slots));
-    }
-    fn take_holders(&self, f: &mut dyn FnMut(usize)) -> usize {
-        self.holders.get().map_or(0, |h| h.take(f))
-    }
-    fn is_tracked(&self) -> bool {
-        self.holders.get().is_some()
-    }
 }
 
 /// Test-only interleaving hook: lets a test run code on the producer thread
@@ -1028,10 +971,7 @@ pub(crate) mod test_hooks {
     }
     /// Run `f` once, on this thread, between a refusal and its holder latch. It
     /// runs inside `HolderSet::latch_slot`, so it fires for every transport and
-    /// for the reorder stage's fast-path latch. It may run under a
-    /// `ReorderStage` lock (the stale-cache arm calls the latching `try_push`
-    /// there, and that mutex is not reentrant): a hook must not touch that
-    /// stage there.
+    /// for an ordered edge's admission gate.
     pub(crate) fn before_latch(f: impl FnOnce() + 'static) {
         BEFORE_LATCH.with(|h| *h.borrow_mut() = Some(Box::new(f)));
     }

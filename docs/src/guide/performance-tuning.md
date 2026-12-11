@@ -133,25 +133,41 @@ With `--max-memory auto`, the total budget is instead `host RAM − reserve`
 
 ### What the Budget Bounds
 
-`--max-memory` is a **total**: the BAM pipeline stops admitting input once the
-bytes queued between its stages reach it, so a slow or contended output device
-backs pressure up to the reader instead of filling every queue.
+`--max-memory` is a **ceiling** on the bytes queued between pipeline stages,
+not a target. Each queue has its own declared byte limit: 4 MiB by default,
+including grouping, consensus, BGZF decompression and output compression;
+this transport default does not scale with thread count. At startup, each
+budgeted queue gets `min(declared limit, share)`, where the share is
+`max(total budget / budgeted queue count, 1 MiB)`. Fixed-limit queues keep
+their declared limits and are excluded from the split. The 1 MiB share floor
+never grows a queue declared below 1 MiB, but can make the combined limits
+exceed a very small budget. Each queue is capped independently: declared
+limits of 4 and 64 MiB with a 100 MiB total budget become 4 and 50 MiB,
+even though the budget exceeds their sum. Raising `--max-memory` above the
+default rarely changes memory use, while a small value still shrinks the
+queues. A runtime rebalancer may move limit from an idle queue to a full one,
+but it never grows the total.
 
-It is not a per-stage allowance. The reorder-buffered stages back off at
-512 MiB and the processed queue at 256 MiB, and those marks do not rise with
-the budget. A budget below one of them pulls it down; a budget above it leaves
-it where it is. Raising `--max-memory` therefore raises how much the pipeline
-may hold in total, not how much any one stage may hold, and the startup line
-reports both numbers:
+For an ordered queue fed by a unary step (most of the BAM pipeline), a finished
+item is never refused. Instead, the step stops taking new input while the queue
+is over its bound. The producer may take new input past the byte limit while fewer than
+4 items per worker thread are queued in total, subject to a byte ceiling of
+min(share, 256 MiB), whatever the item count. This lets large position groups
+keep workers busy. The share is `--max-memory` divided by the number of budgeted
+queues, floored at 1 MiB. Fixed-limit queues instead use their declared byte
+limit as the admission ceiling. An independent queued-item ceiling of
+max(1024, 4 × worker threads) prevents zero-heap payloads from accumulating
+unbounded reorder entries. Sources and multi-input merges retain bounded,
+head-aware publication retries, without gating their input pops.
+
+It is not a hard RSS cap. Outside it sit work already in progress (each
+thread's current item, and what it adds to its output queue when done), a
+single position group larger than a queue's bound (admitted whole), and
+per-thread working memory. The startup line reports the resolved budget:
 
 ```
-Queue memory budget: 6.0 GiB total (768.0 MiB/thread × 8 threads); per-stage high-water marks 512.0 MiB (reorder-buffered stages), 256.0 MiB (processed queue)
+Queue memory budget: 6.0 GiB total (768.0 MiB/thread × 8 threads) (a ceiling: each inter-stage queue keeps its own limit, or an even share of the budget if smaller)
 ```
-
-Note also that `fgumi extract`'s FASTQ pipeline shares this option and logs the
-same line, but does not yet enforce the total — there only the per-stage marks
-bind. That gap is tracked in
-[fgumi#766](https://github.com/fulcrumgenomics/fgumi/issues/766).
 
 ## Compression Options
 

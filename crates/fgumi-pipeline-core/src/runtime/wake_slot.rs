@@ -158,27 +158,27 @@ pub(crate) fn take_rejected() -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// Test-only: the reorder stash cap refused this thread's push and latched
-    /// it as a holder (`ItemQueue::note_rejected_holder`). Lets a test count the
-    /// parks of exactly the holders that latch made, apart from every other
-    /// holder and timer park.
-    static STASH_HELD: Cell<bool> = const { Cell::new(false) };
+    /// Test-only: an ordered edge's admission gate turned this thread's pop
+    /// away and recorded it (`OrderedAdmission`). Lets a test count the parks
+    /// of exactly the threads a gate turned away, apart from every other holder
+    /// and timer park.
+    static GATE_HELD: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Test-only: mark the calling thread as latched by the reorder stash cap.
+/// Test-only: mark the calling thread as turned away by an admission gate.
 #[cfg(test)]
 #[inline]
-pub(crate) fn note_stash_held() {
-    STASH_HELD.with(|r| r.set(true));
+pub(crate) fn note_gate_held() {
+    GATE_HELD.with(|r| r.set(true));
 }
 
-/// Test-only: whether the reorder stash cap latched this thread since the
+/// Test-only: whether an admission gate turned this thread away since the
 /// last call (the worker loop clears it at each pass and reads it at a timer
 /// park).
 #[cfg(test)]
 #[inline]
-pub(crate) fn take_stash_held() -> bool {
-    STASH_HELD.with(|r| r.replace(false))
+pub(crate) fn take_gate_held() -> bool {
+    GATE_HELD.with(|r| r.replace(false))
 }
 
 /// Non-consuming peek at the flag [`take_rejected`] takes, for tests (same
@@ -340,11 +340,14 @@ pub(crate) fn take_resume_step() -> Option<StepIdx> {
 /// The threads waiting on one resource, as one bit per wake slot (plus one
 /// shared, anonymous bit for threads without a slot). Two users:
 ///
-/// - an edge's holders: set by a refused producer ([`Self::latch_and_recheck`],
-///   or [`Self::record_current`] under the caller's lock); cleared by
+/// - an edge's holders: set by a refused producer
+///   ([`Self::latch_and_recheck`]); cleared by
 ///   [`Self::take`] (the consumer's `WakePlan::on_progress`, the rebalancer's
 ///   `WakePlan::wake_holders`), which unparks what it clears, so a producer
 ///   whose retry succeeds leaves at most one spurious wake behind;
+/// - an ordered edge's admission gate (`OrderedAdmission`): set by a pop the
+///   gate turned away (`latch_slot_reporting`), claimed by the release of the
+///   in-order pop that clears the bound;
 /// - a phase cap's refused workers (`PhaseCap`): set by a refusal's or a
 ///   full-cap skip's latch; cleared by `take_up_to` (a release, or a
 ///   forwarded wake, claims one per freed permit and wakes it), by
@@ -387,13 +390,8 @@ impl HolderSet {
         self.words[bit / 64].0.fetch_or(mask, Ordering::Relaxed) & mask == 0
     }
 
-    /// Record the calling thread with no fence, and without marking the thread.
-    /// For a refusal decided under the caller's own lock
-    /// (`ItemQueue::note_rejected_holder`, the reorder stash cap): that lock,
-    /// not a fence, orders this store before the consumer's take, because the
-    /// in-order pop takes the same lock first. The caller calls [`note_held`]
-    /// itself.
-    #[inline]
+    /// Record the calling thread with no fence and without marking it (tests).
+    #[cfg(test)]
     pub(crate) fn record_current(&self) {
         self.record_slot(current_slot());
     }
@@ -466,8 +464,8 @@ impl HolderSet {
         }
     }
 
-    /// Whether `slot`'s bit (or the anonymous one it maps to) is set (tests).
-    #[cfg(test)]
+    /// Whether `slot`'s bit (or the anonymous one it maps to) is set: tests,
+    /// and the ordered-edge admission audit (`ordered_admission`).
     pub(crate) fn is_set(&self, slot: Option<usize>) -> bool {
         let bit = self.bit_of(slot);
         self.words[bit / 64].0.load(Ordering::Relaxed) & (1u64 << (bit % 64)) != 0
