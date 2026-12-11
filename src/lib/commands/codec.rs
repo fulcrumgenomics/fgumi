@@ -1243,7 +1243,10 @@ mod tests {
         header.read_groups_mut().insert(bstr::BString::from("A"), rg);
 
         // Consensus callers require template-coordinate-sorted input (CONS-01).
-        let header = fgumi_sam::header_as_template_coordinate(&header);
+        let header = fgumi_sam::header_as_template_coordinate(
+            &header,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         let mut writer = noodles::bam::io::writer::Builder.build_from_path(path)?;
         writer.write_header(&header)?;

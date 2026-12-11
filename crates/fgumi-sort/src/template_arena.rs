@@ -397,9 +397,14 @@ impl TemplateArenaAccumulator {
     /// and the `--key-types` spec, deriving the library lookup and CB hasher
     /// exactly as [`TemplateKeySeed::from_header`](crate::TemplateKeySeed::from_header).
     #[must_use]
-    pub fn from_header(header: &Header, cell_tag: Option<SamTag>, key_types: KeyTypesSpec) -> Self {
+    pub fn from_header(
+        header: &Header,
+        cell_tag: Option<SamTag>,
+        key_types: KeyTypesSpec,
+        clipping_policy: fgumi_raw_bam::ClippingPolicy,
+    ) -> Self {
         Self {
-            seed: TemplateKeySeed::from_header(header, cell_tag, key_types),
+            seed: TemplateKeySeed::from_header(header, cell_tag, key_types, clipping_policy),
             state: None,
             sort_pool: BoundedSortPool::new("tmpl-sort"),
         }
@@ -591,6 +596,7 @@ mod tests {
             &Header::default(),
             Some(SamTag::CB),
             KeyTypesSpec::None,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
         );
         acc.push(&first, 4, u32::try_from(first.len()).unwrap()).unwrap();
         let err = acc.push(&bad, 200, u32::try_from(bad.len()).unwrap()).unwrap_err();
@@ -607,8 +613,12 @@ mod tests {
     fn accumulator_rejects_a_body_shorter_than_a_bam_record() {
         use fgumi_raw_bam::testutil::make_bam_bytes;
         let short = vec![0u8; 12];
-        let mut acc =
-            TemplateArenaAccumulator::from_header(&Header::default(), None, KeyTypesSpec::Full);
+        let mut acc = TemplateArenaAccumulator::from_header(
+            &Header::default(),
+            None,
+            KeyTypesSpec::Full,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
         let err = acc.push(&short, 4, 12).unwrap_err();
         assert!(format!("{err:#}").contains("shorter than a BAM record"), "{err:#}");
         assert_eq!(acc.pending_len(), 0, "a rejected first record provisions nothing");
@@ -718,7 +728,12 @@ mod tests {
         // Owned oracle.
         let mut owned = TemplateChunkSorter::new(
             256 * 1024 * 1024,
-            TemplateKeySeed::from_header(&Header::default(), Some(SamTag::CB), key_types),
+            TemplateKeySeed::from_header(
+                &Header::default(),
+                Some(SamTag::CB),
+                key_types,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            ),
             2,
         )
         .expect("build owned template sorter");
@@ -745,16 +760,25 @@ mod tests {
         assert_eq!(reordered > 0, !cbs.is_empty() || !mis.is_empty(), "{reordered} groups");
 
         // Per-record accumulator.
-        let mut acc =
-            TemplateArenaAccumulator::from_header(&Header::default(), cell_tag, key_types);
+        let mut acc = TemplateArenaAccumulator::from_header(
+            &Header::default(),
+            cell_tag,
+            key_types,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
         for (r, &(off, len)) in records.iter().zip(&bodies) {
             acc.push(r, off, len).unwrap();
         }
         let a = acc.seal(Arc::clone(&arena), 2);
 
         // Batched path.
-        let ctx = TemplateKeySeed::from_header(&Header::default(), cell_tag, key_types)
-            .provision(&records[0]);
+        let ctx = TemplateKeySeed::from_header(
+            &Header::default(),
+            cell_tag,
+            key_types,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .provision(&records[0]);
         assert_eq!(ctx.variant, want, "the case selects the lane width it names");
         let mut refs = TemplateArenaRefs::for_variant(ctx.variant);
         let mut idx = 0u64;

@@ -249,12 +249,11 @@ pub(crate) fn build_process_step(
     effective_edits: u32,
     index_threshold: fgumi_umi::IndexThreshold,
     raw_tag: SamTag,
-    min_umi_length: Option<usize>,
-    no_umi: bool,
     passthrough: DedupPassthrough,
     accumulators: Arc<PerThreadAccumulator<CollectedDedupMetrics>>,
     // The run's one `--threads`-sized pool, shared by every batch's assigner.
     assigner_pool: fgumi_umi::AssignerPool,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 ) -> ProcessOrdered<
     BatchedRawPositionGroups,
     BatchedProcessedDedupGroups,
@@ -281,9 +280,8 @@ pub(crate) fn build_process_step(
                     &filter_config,
                     assigner.as_ref(),
                     raw_tag,
-                    min_umi_length,
-                    no_umi,
                     passthrough,
+                    clipping_policy,
                 )?;
                 accumulators.with_slot(|acc| {
                     // A position group is always single-library, so its counts

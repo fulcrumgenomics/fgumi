@@ -71,6 +71,10 @@ pub struct AlignOptions {
 /// slot yet; it is added incrementally in T2.19–T2.22.
 #[derive(Default)]
 pub struct StageOptionsBag {
+    /// Molecular clipping policy requested for stages without their own flag
+    /// (runall's `--include-hard-clips` for consensus inline metrics). `None`
+    /// inherits the input's declaration.
+    pub molecular_clipping_policy: Option<fgumi_raw_bam::ClippingPolicy>,
     pub copy_umi: Option<CopyUmiOptions>,
     pub correct: Option<CorrectOptions>,
     /// Zipper stage options. Also read by `Stage::Align`, whose fused

@@ -16,8 +16,9 @@ fgumi's output is validated against
 vendor-provided data, and we now recommend fgumi over fgbio for UMI
 processing. The two intentionally differ in a handful of places — most visibly
 `MI` tag values, and `dedup --no-umi`, which drops fgbio's strand-of-origin
-split to match Picard `MarkDuplicates`. The divergences we know of are
-catalogued in the
+split. Molecular endpoints ignore hard clips by default; `--include-hard-clips`
+selects the hard-inclusive Picard/dupblaster endpoint convention without promising
+identical duplicate decisions. The divergences we know of are catalogued in the
 [migration guide](https://github.com/fulcrumgenomics/fgumi/blob/main/docs/src/guide/migration-from-fgbio.md).
 
 As with any change to a production pipeline, validate against your own data

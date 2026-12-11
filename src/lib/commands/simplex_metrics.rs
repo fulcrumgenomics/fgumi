@@ -36,6 +36,8 @@ use super::shared_metrics::{
 /// here.
 #[derive(Debug, Clone)]
 pub struct SimplexMetricsOptions {
+    /// Whether template coordinates include hard clips.
+    pub include_hard_clips: bool,
     /// Output prefix for the metrics TSV files.
     pub output: PathBuf,
     /// Minimum reads per SS family to count as a consensus family in yield metrics.
@@ -89,6 +91,11 @@ Within the metrics files the prefixes `CS` and `SS` are used to mean:
 "#
 )]
 pub struct SimplexMetrics {
+    /// Include hard clips in template-coordinate endpoints (default: soft clips only).
+    /// Use the same setting when producing `tc` tags, sorting, grouping and collecting metrics.
+    #[arg(long = "include-hard-clips", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub include_hard_clips: bool,
+
     /// Input BAM file (UMI-grouped, from `group`).
     #[arg(short = 'i', long = "input")]
     pub input: PathBuf,
@@ -138,6 +145,7 @@ impl SimplexMetrics {
     #[must_use]
     pub fn to_simplex_metrics_options(&self) -> SimplexMetricsOptions {
         SimplexMetricsOptions {
+            include_hard_clips: self.include_hard_clips,
             output: self.output.clone(),
             min_reads: self.min_reads,
             intervals: self.intervals.clone(),
@@ -267,6 +275,7 @@ impl Command for SimplexMetrics {
                 // wrong-segment-count guard (cf. DXM-03 for duplex).
                 Ok(())
             },
+            crate::commands::common::molecular_clipping_policy(self.include_hard_clips),
         )?;
 
         info!("Processed {total_template_count} templates");
@@ -496,6 +505,7 @@ mod tests {
         let input = create_test_bam(vec![r1, r2])?;
         let output_dir = TempDir::new()?;
         let cmd = SimplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output_dir.path().join("output"),
             min_reads: 0,
@@ -548,6 +558,7 @@ mod tests {
         let run = |threads: Option<usize>, prefix: &str| -> Result<std::path::PathBuf> {
             let out = dir.path().join(prefix);
             let cmd = SimplexMetrics {
+                include_hard_clips: false,
                 input: input.path().to_path_buf(),
                 output: out.clone(),
                 min_reads: 1,
@@ -588,6 +599,7 @@ mod tests {
         prefix.push("/");
 
         let cmd = SimplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: std::path::PathBuf::from(prefix),
             min_reads: 1,
@@ -646,6 +658,7 @@ mod tests {
         let run = |threads: Option<usize>, prefix: &str| -> Result<std::path::PathBuf> {
             let out = dir.path().join(prefix);
             let cmd = SimplexMetrics {
+                include_hard_clips: false,
                 input: input.path().to_path_buf(),
                 output: out.clone(),
                 min_reads: 1,
@@ -693,6 +706,7 @@ mod tests {
         let output_dir = TempDir::new().expect("tempdir");
         let output = output_dir.path().join("output");
         let cmd = SimplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output,
             min_reads: 1,
@@ -736,6 +750,7 @@ mod tests {
         let input = create_test_bam(records).expect("write test bam");
         let output_dir = TempDir::new().expect("tempdir");
         let cmd = SimplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output_dir.path().join("output"),
             min_reads: 1,
@@ -825,6 +840,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = SimplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_reads: 1,
@@ -896,6 +912,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = SimplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_reads: 1,
@@ -947,6 +964,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = SimplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_reads: 1,
@@ -974,6 +992,7 @@ mod tests {
     #[test]
     fn test_default_simplex_metrics_parameters() {
         let cmd = SimplexMetrics {
+            include_hard_clips: false,
             input: PathBuf::from("test.bam"),
             output: PathBuf::from("output"),
             min_reads: 1,
@@ -1073,6 +1092,7 @@ mod tests {
         let input = create_test_bam(vec![r1, r2])?;
         let output_dir = TempDir::new()?;
         let cmd = SimplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output_dir.path().join("output"),
             min_reads: 1,

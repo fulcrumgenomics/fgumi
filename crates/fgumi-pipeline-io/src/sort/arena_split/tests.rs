@@ -72,7 +72,12 @@ fn block(
 }
 
 fn seed() -> TemplateKeySeed {
-    TemplateKeySeed::from_header(&Header::default(), None, KeyTypesSpec::Auto)
+    TemplateKeySeed::from_header(
+        &Header::default(),
+        None,
+        KeyTypesSpec::Auto,
+        fgumi_raw_bam::ClippingPolicy::SoftOnly,
+    )
 }
 
 /// Ordinals are dense from 0 across runs, every run ends in exactly one batch
@@ -138,28 +143,28 @@ fn published_kind<X: ArenaKeyExtractor>(
 #[case::coordinate(published_kind(FindCoordinateBoundaries::new(1, 1 << 20)), fgumi_sort::SpillKeyKind::Coordinate)]
 #[case::template_k24(
     published_kind(FindTemplateBoundaries::new(
-        TemplateKeySeed::from_header(&Header::default(), None, KeyTypesSpec::None),
+        TemplateKeySeed::from_header(&Header::default(), None, KeyTypesSpec::None, fgumi_raw_bam::ClippingPolicy::SoftOnly),
         1 << 20,
     )),
     fgumi_sort::SpillKeyKind::TemplateK24
 )]
 #[case::template_cb32(
     published_kind(FindTemplateBoundaries::new(
-        TemplateKeySeed::from_header(&Header::default(), None, KeyTypesSpec::Explicit { cb: true, tertiary: false }),
+        TemplateKeySeed::from_header(&Header::default(), None, KeyTypesSpec::Explicit { cb: true, tertiary: false }, fgumi_raw_bam::ClippingPolicy::SoftOnly),
         1 << 20,
     )),
     fgumi_sort::SpillKeyKind::TemplateCb32
 )]
 #[case::template_tert32(
     published_kind(FindTemplateBoundaries::new(
-        TemplateKeySeed::from_header(&Header::default(), None, KeyTypesSpec::Explicit { cb: false, tertiary: true }),
+        TemplateKeySeed::from_header(&Header::default(), None, KeyTypesSpec::Explicit { cb: false, tertiary: true }, fgumi_raw_bam::ClippingPolicy::SoftOnly),
         1 << 20,
     )),
     fgumi_sort::SpillKeyKind::TemplateTert32
 )]
 #[case::template_k40(
     published_kind(FindTemplateBoundaries::new(
-        TemplateKeySeed::from_header(&Header::default(), None, KeyTypesSpec::Full),
+        TemplateKeySeed::from_header(&Header::default(), None, KeyTypesSpec::Full, fgumi_raw_bam::ClippingPolicy::SoftOnly),
         1 << 20,
     )),
     fgumi_sort::SpillKeyKind::TemplateK40

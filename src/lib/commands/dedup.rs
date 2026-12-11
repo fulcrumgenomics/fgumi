@@ -776,6 +776,7 @@ fn assign_umi_groups_for_indices(
     raw_tag: SamTag,
     min_umi_length: Option<usize>,
     no_umi: bool,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 ) -> Result<u64> {
     if indices.is_empty() {
         return Ok(0);
@@ -810,7 +811,7 @@ fn assign_umi_groups_for_indices(
             let umi_str = std::str::from_utf8(umi_bytes)
                 .map_err(|e| anyhow::anyhow!("Invalid UTF-8: {e}"))?;
             let is_r1_earlier = if let (Some(r1), Some(r2)) = (template.r1(), template.r2()) {
-                is_r1_genomically_earlier_raw(r1, r2)
+                is_r1_genomically_earlier_raw(r1, r2, clipping_policy)
             } else {
                 true
             };
@@ -872,6 +873,7 @@ fn assign_umi_groups(
     raw_tag: SamTag,
     min_umi_length: Option<usize>,
     no_umi: bool,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 ) -> Result<u64> {
     let mut too_long_to_correct = 0;
     if splits_by_strand_of_origin(assigner, no_umi) {
@@ -897,6 +899,7 @@ fn assign_umi_groups(
                 raw_tag,
                 min_umi_length,
                 no_umi,
+                clipping_policy,
             )?;
         }
     } else {
@@ -908,6 +911,7 @@ fn assign_umi_groups(
             raw_tag,
             min_umi_length,
             no_umi,
+            clipping_policy,
         )?;
     }
 
@@ -1054,10 +1058,11 @@ pub(crate) fn process_position_group(
     filter_config: &TemplateFilterConfig,
     assigner: &dyn UmiAssigner,
     raw_tag: SamTag,
-    min_umi_length: Option<usize>,
-    no_umi: bool,
     passthrough: DedupPassthrough,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 ) -> io::Result<ProcessedDedupGroup> {
+    let min_umi_length = filter_config.min_umi_length;
+    let no_umi = filter_config.no_umi;
     let mut dedup_counts = DedupCounts::default();
     let input_record_count = group.records.len() as u64;
     // One position group is always a single library (library partitions the
@@ -1125,7 +1130,14 @@ pub(crate) fn process_position_group(
     // and R1/R2 orientation for `get_pair_orientation`) and writes
     // `Template::mi`; it never calls `records_mut()` or touches the BAM bytes.
     let mut templates: Vec<Template> = filtered_templates;
-    match assign_umi_groups(&mut templates, assigner, raw_tag, min_umi_length, no_umi) {
+    match assign_umi_groups(
+        &mut templates,
+        assigner,
+        raw_tag,
+        min_umi_length,
+        no_umi,
+        clipping_policy,
+    ) {
         Ok(count) => dedup_counts.too_long_to_correct = count,
         // Same wording as `group`'s chain step, with the full cause chain.
         Err(e) => return Err(crate::umi::assign_umi_groups_error(&e)),
@@ -1268,6 +1280,11 @@ pub(crate) fn process_position_group(
 // obscure, not clarify, the flat argument surface clap expects.
 #[allow(clippy::struct_excessive_bools)]
 pub struct DedupOptions {
+    /// Include hard clips in template-coordinate endpoints (default: soft clips only).
+    /// Use the same setting when producing `tc` tags, sorting, grouping and collecting metrics.
+    #[arg(long = "include-hard-clips", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub include_hard_clips: bool,
+
     /// Path to write deduplication metrics
     #[arg(short = 'm', long = "metrics")]
     pub metrics: Option<PathBuf>,
@@ -1385,8 +1402,9 @@ pub struct DedupOptions {
     /// Skip UMI-based grouping; group by template coordinate. Forces identity strategy
     /// and ignores any existing UMI tags. Templates are NOT split by strand of origin in
     /// this mode, so F1R2 and F2R1 at the same coordinates are one molecule, matching
-    /// Picard `MarkDuplicates`. Library and cell barcode still partition the grouping key
-    /// (see "Grouping key" in `fgumi dedup --help`).
+    /// Picard `MarkDuplicates`' orientation handling. Coordinates remain soft-only unless
+    /// --include-hard-clips is set; this mode does not promise full Picard parity.
+    /// Library and cell barcode still partition the grouping key (see `fgumi dedup --help`).
     #[arg(long = "no-umi", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub no_umi: bool,
 }
@@ -1526,7 +1544,7 @@ Pass-through templates are written as read except that any input duplicate flag 
 cleared and any MI tag removed: they are never marked, never MI-tagged, kept under
 --remove-duplicates, and counted as unique in the metrics.
 
-# Complete record set (Picard MarkDuplicates drop-in)
+# Retaining the complete record set
 
 Pipelines that use `fgumi dedup` in place of Picard `MarkDuplicates` usually expect every
 input record in the output. Pass -n/--include-non-pf-reads, --include-unmapped and
@@ -1573,8 +1591,13 @@ not — see below.
 
 # Grouping key (strand of origin)
 
-With UMIs, templates are grouped by template coordinate — the unclipped 5' position of
-both ends — *and* by strand of origin, i.e. which mate defines the forward end. Two
+Template coordinates include soft clips and exclude hard clips by default, including under
+--no-umi. Pass --include-hard-clips to include both, and use the same setting for zipper
+(tc tags), sort, merge and molecular metrics. This opts into Picard's endpoint convention,
+not full Picard compatibility.
+
+With UMIs, templates are grouped by template coordinate — the selected unclipped 5'
+position of both ends — *and* by strand of origin, i.e. which mate defines the forward end. Two
 templates at the same coordinates whose read 1 is on opposite strands (F1R2 vs F2R1) are
 kept as separate molecules. This matches `fgbio GroupReadsByUmi`, whose model exists to
 tell the two strands of a duplex molecule apart for consensus calling, and it applies to
@@ -1582,7 +1605,8 @@ every strategy except `paired`, which re-introduces the same separation through 
 `/A` and `/B` molecule-id suffixes instead.
 
 **--no-umi groups orientation-agnostically**, collapsing F1R2 and F2R1 at the same
-coordinates into one molecule, exactly as Picard `MarkDuplicates` does. That is deliberate.
+coordinates into one molecule. This matches Picard `MarkDuplicates` orientation handling,
+not its default hard-inclusive endpoint convention. That is deliberate.
 Standard library prep ligates the same asymmetric Y-adapter to both ends of a
 double-stranded fragment, so read 1 — always primed from the P5 end — starts at the left
 breakpoint on one strand and the right breakpoint on the other. A *single* input fragment
@@ -2688,9 +2712,8 @@ mod tests {
             &filter_config,
             &IdentityUmiAssigner::new(),
             SamTag::RX,
-            None,
-            false,
             DedupPassthrough { include_unmapped: false, include_invalid_umis },
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
         )
         .expect("process_position_group should succeed");
 
@@ -3321,8 +3344,15 @@ mod tests {
             template_with_strand_of_origin(b"bottom", true, umi),
         ];
         let assigner = IdentityUmiAssigner::new();
-        assign_umi_groups(&mut templates, &assigner, SamTag::RX, None, no_umi)
-            .expect("grouping should succeed");
+        assign_umi_groups(
+            &mut templates,
+            &assigner,
+            SamTag::RX,
+            None,
+            no_umi,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("grouping should succeed");
         // Exactly two templates, so distinctness is a single comparison of their ids.
         if templates[0].mi == templates[1].mi { 1 } else { 2 }
     }
@@ -3363,8 +3393,15 @@ mod tests {
             template_with_strand_of_origin(b"a02", false, b"ACGTACGA"),
         ];
         let assigner = Strategy::Identity.new_assigner_full(0, 100);
-        assign_umi_groups(&mut templates, assigner.as_ref(), SamTag::RX, Some(6), false)
-            .expect("UMIs at least 6 bases long must group");
+        assign_umi_groups(
+            &mut templates,
+            assigner.as_ref(),
+            SamTag::RX,
+            Some(6),
+            false,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("UMIs at least 6 bases long must group");
         assert_ne!(templates[0].mi.to_vec_index(), templates[1].mi.to_vec_index());
     }
 
@@ -3387,8 +3424,15 @@ mod tests {
             template_with_strand_of_origin(b"a02", false, umi_b),
         ];
         let assigner = strategy.new_assigner_full(1, 100);
-        assign_umi_groups(&mut templates, assigner.as_ref(), SamTag::RX, Some(8), false)
-            .expect("dashed UMIs must truncate to a common base length");
+        assign_umi_groups(
+            &mut templates,
+            assigner.as_ref(),
+            SamTag::RX,
+            Some(8),
+            false,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("dashed UMIs must truncate to a common base length");
         assert_eq!(templates[0].mi, templates[1].mi, "same bases must be one molecule");
     }
 
@@ -3412,8 +3456,15 @@ mod tests {
             .map(|(i, umi)| template_with_strand_of_origin(format!("a{i}").as_bytes(), false, umi))
             .collect();
         let assigner = strategy.new_assigner_full(edits, 100);
-        assign_umi_groups(&mut templates, assigner.as_ref(), SamTag::RX, Some(4), false)
-            .expect("UMIs at least 4 bases long must group");
+        assign_umi_groups(
+            &mut templates,
+            assigner.as_ref(),
+            SamTag::RX,
+            Some(4),
+            false,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("UMIs at least 4 bases long must group");
         let distinct: std::collections::HashSet<_> = templates.iter().map(|t| t.mi).collect();
         assert_eq!(distinct.len(), 3, "each UMI must be its own molecule");
     }
@@ -3441,8 +3492,15 @@ mod tests {
             template_with_strand_of_origin(b"a02", false, umi_b),
         ];
         let assigner = strategy.new_assigner_full(1, 100);
-        let err = assign_umi_groups(&mut templates, assigner.as_ref(), SamTag::RX, None, false)
-            .expect_err("mixed UMI lengths must be an error");
+        let err = assign_umi_groups(
+            &mut templates,
+            assigner.as_ref(),
+            SamTag::RX,
+            None,
+            false,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect_err("mixed UMI lengths must be an error");
         assert_eq!(err.to_string(), expected);
     }
 
@@ -3458,8 +3516,15 @@ mod tests {
             template_with_strand_of_origin(b"a03", false, b"ACGTACGT-C"),
         ];
         let assigner = strategy.new_assigner_full(1, 100);
-        assign_umi_groups(&mut templates, assigner.as_ref(), SamTag::RX, None, false)
-            .expect("equal base counts must group");
+        assign_umi_groups(
+            &mut templates,
+            assigner.as_ref(),
+            SamTag::RX,
+            None,
+            false,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("equal base counts must group");
         assert_eq!(templates[0].mi, templates[2].mi, "one edit within a layout");
         assert_ne!(templates[0].mi, templates[1].mi, "different layouts stay apart");
     }
@@ -3470,8 +3535,15 @@ mod tests {
     /// flagged `0x400`.
     fn mark_and_count_duplicates(mut templates: Vec<Template>, no_umi: bool) -> usize {
         let assigner = IdentityUmiAssigner::new();
-        assign_umi_groups(&mut templates, &assigner, SamTag::RX, None, no_umi)
-            .expect("grouping should succeed");
+        assign_umi_groups(
+            &mut templates,
+            &assigner,
+            SamTag::RX,
+            None,
+            no_umi,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("grouping should succeed");
 
         let mut by_family: AHashMap<Option<usize>, Vec<&mut Template>> = AHashMap::new();
         for template in &mut templates {
@@ -3537,7 +3609,7 @@ mod tests {
                 .flags(flags::PAIRED | flags::LAST_SEGMENT);
             b.build()
         };
-        assert!(is_r1_genomically_earlier_raw(&r1, &r2));
+        assert!(is_r1_genomically_earlier_raw(&r1, &r2, fgumi_raw_bam::ClippingPolicy::SoftOnly));
     }
 
     #[test]
@@ -3565,7 +3637,7 @@ mod tests {
                 .flags(flags::PAIRED | flags::LAST_SEGMENT);
             b.build()
         };
-        assert!(!is_r1_genomically_earlier_raw(&r1, &r2));
+        assert!(!is_r1_genomically_earlier_raw(&r1, &r2, fgumi_raw_bam::ClippingPolicy::SoftOnly));
     }
 
     #[test]
@@ -3591,13 +3663,21 @@ mod tests {
         // Forward-strand R1 at the tie => R1 is earlier.
         let r1_fwd = build_mate(true, false);
         let r2_fwd = build_mate(false, false);
-        assert!(is_r1_genomically_earlier_raw(&r1_fwd, &r2_fwd));
+        assert!(is_r1_genomically_earlier_raw(
+            &r1_fwd,
+            &r2_fwd,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly
+        ));
 
         // Reverse-strand R1 at the same tie => R1 is NOT earlier. This is the
         // half the old `r1_pos <= r2_pos` tie-break got wrong.
         let r1_rev = build_mate(true, true);
         let r2_rev = build_mate(false, false);
-        assert!(!is_r1_genomically_earlier_raw(&r1_rev, &r2_rev));
+        assert!(!is_r1_genomically_earlier_raw(
+            &r1_rev,
+            &r2_rev,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly
+        ));
     }
 
     // ========================================================================
@@ -4662,9 +4742,8 @@ mod tests {
             &filter_config,
             &assigner,
             SamTag::RX,
-            None,
-            false,
             DedupPassthrough::default(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
         )
         .expect("process_position_group should succeed on this well-formed fixture");
 

@@ -796,6 +796,7 @@ fn fused_sort_then_group_chain_exercises_intermediate_add_sort_branch() {
     let logs = capture_logs();
 
     let sort_options = SortOptions {
+        include_hard_clips: false,
         order: SortOrderArg::TemplateCoordinate,
         key_types: None,
         max_memory: MemoryLimit::Fixed(64 * 1024 * 1024),

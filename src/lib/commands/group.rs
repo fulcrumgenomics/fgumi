@@ -10,6 +10,7 @@ use crate::commands::group_census::AssignCensus;
 use crate::metrics::TemplateFilterCounts;
 use crate::metrics::group::UmiGroupingMetrics;
 use crate::template::Template;
+use crate::template_filter::TemplateFilterConfig;
 use crate::umi::assign_umis_with_census;
 use crate::umi::census::AssignCall;
 use ahash::AHashMap;
@@ -128,7 +129,14 @@ pub(crate) fn assign_umi_groups_impl(
     min_umi_length: Option<usize>,
     no_umi: bool,
     mut census: Option<&mut Vec<AssignCall>>,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 ) -> Result<u64> {
+    let umi_config = TemplateFilterConfig {
+        umi_tag: raw_tag,
+        min_umi_length,
+        no_umi,
+        ..TemplateFilterConfig::default()
+    };
     let mut too_long_to_correct = 0;
     // All templates are in raw-byte mode (Template always uses RawRecord)
 
@@ -159,10 +167,9 @@ pub(crate) fn assign_umi_groups_impl(
                 templates,
                 indices,
                 assigner,
-                raw_tag,
-                min_umi_length,
-                no_umi,
+                &umi_config,
                 census.as_deref_mut(),
+                clipping_policy,
             )?;
         }
     } else {
@@ -172,10 +179,9 @@ pub(crate) fn assign_umi_groups_impl(
             templates,
             &all_indices,
             assigner,
-            raw_tag,
-            min_umi_length,
-            no_umi,
+            &umi_config,
             census,
+            clipping_policy,
         )?;
     }
 
@@ -191,11 +197,13 @@ fn assign_umi_groups_for_indices_impl(
     templates: &mut [Template],
     indices: &[usize],
     assigner: &dyn UmiAssigner,
-    raw_tag: [u8; 2],
-    min_umi_length: Option<usize>,
-    no_umi: bool,
+    umi_config: &TemplateFilterConfig,
     census: Option<&mut Vec<AssignCall>>,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 ) -> Result<u64> {
+    let raw_tag = umi_config.umi_tag;
+    let min_umi_length = umi_config.min_umi_length;
+    let no_umi = umi_config.no_umi;
     if indices.is_empty() {
         return Ok(0);
     }
@@ -233,7 +241,7 @@ fn assign_umi_groups_for_indices_impl(
                 .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in UMI: {e}"))?;
 
             let is_r1_earlier = if let (Some(r1), Some(r2)) = (template.r1(), template.r2()) {
-                is_r1_genomically_earlier_raw(r1, r2)
+                is_r1_genomically_earlier_raw(r1, r2, clipping_policy)
             } else {
                 true
             };
@@ -390,6 +398,11 @@ of a --threads 1 run, which can differ from what an earlier release produced.
 )]
 #[allow(clippy::struct_excessive_bools)] // CLI flags: each bool is a distinct user-facing option
 pub struct GroupReadsByUmi {
+    /// Include hard clips in template-coordinate endpoints (default: soft clips only).
+    /// Use the same setting for `tc` tags, sorting, grouping and molecular metrics.
+    #[arg(long = "include-hard-clips", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub include_hard_clips: bool,
+
     /// Input and output BAM files
     #[command(flatten)]
     pub io: BamIoOptions,
@@ -574,6 +587,11 @@ pub struct GroupReadsByUmi {
 #[derive(Debug, Clone, clap::Args)]
 #[allow(clippy::struct_excessive_bools)] // mirrors the CLI flags 1:1; each bool is a distinct option
 pub struct GroupOptions {
+    /// Include hard clips in template-coordinate endpoints (default: soft clips only).
+    /// Use the same setting when producing `tc` tags, sorting, grouping and collecting metrics.
+    #[arg(long = "include-hard-clips", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub include_hard_clips: bool,
+
     /// Minimum mapping quality for mapped reads, with the default applied.
     #[arg(short = 'm', long = "min-map-q", default_value_t = 1)]
     pub min_map_q: u8,
@@ -647,6 +665,7 @@ impl Default for GroupOptions {
     /// for the placeholder; callers that care set it explicitly.
     fn default() -> Self {
         Self {
+            include_hard_clips: false,
             min_map_q: 1,
             include_non_pf_reads: false,
             allow_unmapped: false,
@@ -746,6 +765,7 @@ impl GroupReadsByUmi {
     pub fn to_group_options(&self) -> GroupOptions {
         let (effective_strategy, effective_edits) = self.resolve_strategy_and_edits();
         GroupOptions {
+            include_hard_clips: self.include_hard_clips,
             min_map_q: self.min_map_q,
             include_non_pf_reads: self.include_non_pf_reads,
             allow_unmapped: self.allow_unmapped,
@@ -1599,6 +1619,7 @@ mod tests {
     /// Tests override specific fields as needed via struct update syntax.
     fn test_group_cmd(strategy: Strategy, edits: u32) -> GroupReadsByUmi {
         GroupReadsByUmi {
+            include_hard_clips: false,
             io: BamIoOptions {
                 input: std::path::PathBuf::from("/dev/null"),
                 output: std::path::PathBuf::from("/dev/null"),

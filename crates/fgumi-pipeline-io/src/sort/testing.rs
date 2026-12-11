@@ -78,9 +78,15 @@ pub fn order_keys<R: AsRef<[u8]>>(
                 SortOrder::Queryname(QuerynameComparator::Natural) => {
                     OrderKey::QuerynameNatural(fgumi_sort::RawQuerynameKey::extract(r, &ctx))
                 }
-                SortOrder::TemplateCoordinate => OrderKey::Template(
-                    fgumi_sort::extract_template_key_inline(r, &lib, cell_tag, &hasher),
-                ),
+                SortOrder::TemplateCoordinate => {
+                    OrderKey::Template(fgumi_sort::extract_template_key_inline(
+                        r,
+                        &lib,
+                        cell_tag,
+                        &hasher,
+                        fgumi_raw_bam::ClippingPolicy::SoftOnly,
+                    ))
+                }
             }
         })
         .collect()

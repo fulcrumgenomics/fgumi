@@ -76,10 +76,11 @@ pub(crate) fn build_zipper_merge_config(
     let ZipperMergeCaptures { zipper_opts, pg_renames, tuning, missing_count, records_emitted } =
         caps;
 
-    let ZipperMergeRules { tag_info, skip_tc_tags, keep_aligner_qc_fail } =
+    let ZipperMergeRules { tag_info, skip_tc_tags, keep_aligner_qc_fail, clipping_policy } =
         zipper_opts.merge_rules()?;
 
     let cfg = merge_step::ZipperMergeConfig {
+        clipping_policy,
         tag_info,
         skip_tc_tags,
         keep_aligner_qc_fail,

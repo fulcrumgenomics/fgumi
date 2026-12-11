@@ -209,6 +209,16 @@ pub fn is_sorted(header: &Header, sort_order: &[u8]) -> bool {
 /// ```
 #[must_use]
 pub fn is_template_coordinate_sorted(header: &Header) -> bool {
+    template_coordinate_clipping_policy(header).is_some()
+}
+
+/// The endpoint convention declared by a template-coordinate header.
+/// Standard samtools/fgbio markers mean soft clips only; fgumi's `:hard-clips`
+/// suffix explicitly opts into including hard clips.
+#[must_use]
+pub fn template_coordinate_clipping_policy(
+    header: &Header,
+) -> Option<fgumi_raw_bam::ClippingPolicy> {
     if let Some(hdr_map) = header.header() {
         let other_fields = hdr_map.other_fields();
 
@@ -220,27 +230,55 @@ pub fn is_template_coordinate_sorted(header: &Header) -> bool {
         let is_query_grouped =
             other_fields.get(b"GO").is_some_and(|go| <_ as AsRef<[u8]>>::as_ref(go) == b"query");
 
-        // Check SS tag - must be present and equal to "template-coordinate" (or
-        // "<so>:template-coordinate", per the SAM spec, e.g. "unsorted:template-coordinate").
-        //
-        // The SAM spec defines SS as the single colon-delimited pair `<SO>:<sub>` (§1.3),
-        // so we split on the FIRST colon and exact-match the suffix. This matches fgbio's
-        // `SamOrder.apply` (`s.substring(s.indexOf(':') + 1)`), so values written by fgbio
-        // and accepted by it are accepted here. Plain `template-coordinate` (no prefix) is
-        // also accepted because some writers emit the bare sub-sort.
-        let ss_matches = other_fields.get(b"SS").is_some_and(|ss| {
-            let ss_bytes = <_ as AsRef<[u8]>>::as_ref(ss);
-            if let Some(colon_pos) = ss_bytes.iter().position(|&b| b == b':') {
-                &ss_bytes[colon_pos + 1..] == b"template-coordinate"
-            } else {
-                ss_bytes == b"template-coordinate"
-            }
-        });
-
-        is_unsorted && is_query_grouped && ss_matches
+        if !is_unsorted || !is_query_grouped {
+            return None;
+        }
+        let ss = other_fields.get(b"SS")?;
+        let ss: &[u8] = ss.as_ref();
+        let suffix = ss.strip_prefix(b"unsorted:").unwrap_or(ss);
+        match suffix {
+            b"template-coordinate" => Some(fgumi_raw_bam::ClippingPolicy::SoftOnly),
+            b"template-coordinate:hard-clips" => Some(fgumi_raw_bam::ClippingPolicy::SoftAndHard),
+            _ => None,
+        }
     } else {
-        false
+        None
     }
+}
+
+/// The clipping convention used to stamp secondary/supplementary `tc` tags.
+/// This local `@HD tc` field is independent of sort order and survives re-sorting.
+#[must_use]
+pub fn template_coordinate_tag_clipping_policy(
+    header: &Header,
+) -> Option<fgumi_raw_bam::ClippingPolicy> {
+    let value: &[u8] = header.header()?.other_fields().get(&*SamTag::TC)?.as_ref();
+    match value {
+        b"soft-only" => Some(fgumi_raw_bam::ClippingPolicy::SoftOnly),
+        b"soft-and-hard" => Some(fgumi_raw_bam::ClippingPolicy::SoftAndHard),
+        _ => None,
+    }
+}
+
+/// Stamp the convention used when deriving secondary/supplementary `tc` tags.
+/// All existing header content, including sort order, is preserved.
+///
+/// # Panics
+///
+/// Panics if the constant local `tc` tag is invalid, which cannot occur.
+#[must_use]
+pub fn header_with_template_coordinate_tag_policy(
+    header: &Header,
+    policy: fgumi_raw_bam::ClippingPolicy,
+) -> Header {
+    let mut map = header.header().cloned().unwrap_or_default();
+    let value = match policy {
+        fgumi_raw_bam::ClippingPolicy::SoftOnly => "soft-only",
+        fgumi_raw_bam::ClippingPolicy::SoftAndHard => "soft-and-hard",
+    };
+    map.other_fields_mut()
+        .insert((*SamTag::TC).try_into().expect("valid local header tag"), value.into());
+    rebuild_header_with_hd(header, map)
 }
 
 /// Checks if a header advertises `SO:unsorted` and `GO:query` (query-grouped but
@@ -442,12 +480,20 @@ pub fn header_as_queryname(header: &Header) -> Header {
 
 /// Returns a copy of `header` advertising template-coordinate sort order.
 ///
-/// Sets `SO:unsorted`, `GO:query`, and `SS:template-coordinate` — the order
-/// `is_template_coordinate_sorted` accepts and that `fgumi group`/`sort` emit.
+/// Sets `SO:unsorted`, `GO:query`, and `SS:template-coordinate` (soft-only) or the explicit
+/// `SS:unsorted:template-coordinate:hard-clips` variant. Both are accepted by
+/// `is_template_coordinate_sorted`; consumers must also check the selected policy.
 /// Primarily useful for constructing consensus-calling inputs (real or test).
 #[must_use]
-pub fn header_as_template_coordinate(header: &Header) -> Header {
-    stamp_hd_sort_order(header, UNSORTED, Some(b"query"), Some(b"template-coordinate"))
+pub fn header_as_template_coordinate(
+    header: &Header,
+    policy: fgumi_raw_bam::ClippingPolicy,
+) -> Header {
+    let ss: &[u8] = match policy {
+        fgumi_raw_bam::ClippingPolicy::SoftOnly => b"template-coordinate",
+        fgumi_raw_bam::ClippingPolicy::SoftAndHard => b"unsorted:template-coordinate:hard-clips",
+    };
+    stamp_hd_sort_order(header, UNSORTED, Some(b"query"), Some(ss))
 }
 
 /// Returns a copy of `header` advertising query grouping (`SO:unsorted`, `GO:query`).
@@ -1046,6 +1092,41 @@ mod tests {
         assert!(!is_template_coordinate_sorted(&header));
     }
 
+    #[rstest::rstest]
+    #[case::bare_soft("template-coordinate", Some(fgumi_raw_bam::ClippingPolicy::SoftOnly))]
+    #[case::standard_soft(
+        "unsorted:template-coordinate",
+        Some(fgumi_raw_bam::ClippingPolicy::SoftOnly)
+    )]
+    #[case::hard(
+        "unsorted:template-coordinate:hard-clips",
+        Some(fgumi_raw_bam::ClippingPolicy::SoftAndHard)
+    )]
+    #[case::unknown("unsorted:template-coordinate:unknown", None)]
+    fn template_coordinate_header_declares_policy(
+        #[case] ss: &str,
+        #[case] expected: Option<fgumi_raw_bam::ClippingPolicy>,
+    ) {
+        let header = create_template_coord_header("unsorted", Some("query"), Some(ss));
+        assert_eq!(template_coordinate_clipping_policy(&header), expected);
+    }
+
+    #[rstest::rstest]
+    fn tc_stamp_policy_survives_sort_header_changes(
+        #[values(
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            fgumi_raw_bam::ClippingPolicy::SoftAndHard
+        )]
+        policy: fgumi_raw_bam::ClippingPolicy,
+    ) {
+        let header = header_with_template_coordinate_tag_policy(&Header::default(), policy);
+        let header = header_as_template_coordinate(&header, policy);
+        assert_eq!(template_coordinate_clipping_policy(&header), Some(policy));
+        let header = header_as_queryname(&header);
+        assert_eq!(template_coordinate_tag_clipping_policy(&header), Some(policy));
+        assert_eq!(template_coordinate_clipping_policy(&header), None);
+    }
+
     #[test]
     fn test_is_template_coordinate_sorted_valid_with_ss() {
         // SO:unsorted + GO:query + SS:template-coordinate
@@ -1205,7 +1286,8 @@ mod tests {
     #[test]
     fn test_header_as_template_coordinate_is_recognized() {
         let header = create_template_coord_header("coordinate", None, None);
-        let stamped = header_as_template_coordinate(&header);
+        let stamped =
+            header_as_template_coordinate(&header, fgumi_raw_bam::ClippingPolicy::SoftOnly);
         assert!(is_template_coordinate_sorted(&stamped));
         assert!(!is_template_coordinate_sorted(&header));
     }
@@ -1217,7 +1299,8 @@ mod tests {
                           @RG\tID:rg1\tSM:sample1\n\
                           @PG\tID:prog1\tPN:tool\n";
         let header: Header = header_str.parse().expect("parse header");
-        let stamped = header_as_template_coordinate(&header);
+        let stamped =
+            header_as_template_coordinate(&header, fgumi_raw_bam::ClippingPolicy::SoftOnly);
         assert!(is_template_coordinate_sorted(&stamped));
         assert!(stamped.reference_sequences().contains_key(b"chr1".as_slice()));
         assert!(stamped.read_groups().contains_key(b"rg1".as_slice()));

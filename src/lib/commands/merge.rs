@@ -77,6 +77,11 @@ EXAMPLES:
 "#
 )]
 pub struct Merge {
+    /// Include hard clips in template-coordinate endpoints (default: soft clips only).
+    /// Use the same setting when producing `tc` tags, sorting, grouping and collecting metrics.
+    #[arg(long = "include-hard-clips", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub include_hard_clips: bool,
+
     /// Output BAM or CRAM file (CRAM requires a build with `--features cram`).
     #[arg(short = 'o', long = "output")]
     pub output: PathBuf,
@@ -126,6 +131,11 @@ pub struct Merge {
 impl Command for Merge {
     fn execute(&self, command_line: &str) -> Result<()> {
         fgumi_bam_io::validate_alignment_output(&self.output)?;
+        if self.include_hard_clips && self.order != SortOrderArg::TemplateCoordinate {
+            bail!("--include-hard-clips requires --order template-coordinate");
+        }
+        let clipping_policy =
+            crate::commands::common::molecular_clipping_policy(self.include_hard_clips);
 
         let mut input_paths: Vec<PathBuf> = self.inputs.clone();
 
@@ -258,6 +268,12 @@ impl Command for Merge {
             headers.push(header);
         }
 
+        if self.order == SortOrderArg::TemplateCoordinate {
+            for header in &headers {
+                crate::commands::common::require_matching_clipping_policy(header, clipping_policy)?;
+            }
+        }
+
         // Merge the headers (also validates each input's declared sort order
         // against --order; MERGE3-01 fast check).
         let MergedHeader { header, input_renames } =
@@ -285,10 +301,11 @@ impl Command for Merge {
                 &header,
                 cell_tag,
                 fgumi_sort::KeyTypesSpec::Full,
+                clipping_policy,
             )
             .merge_context()
         });
-        let output_header = fgumi_sort::create_output_header(order, &header);
+        let output_header = fgumi_sort::create_output_header(order, &header, clipping_policy);
 
         // Stage the output; it replaces the destination only once the merge
         // has succeeded, so a failed merge leaves no partial output. The
@@ -712,6 +729,16 @@ fn merge_headers_from(
     }
 
     let first_header = &headers[0];
+    let tc_policy = crate::commands::common::validated_tc_tag_policy(first_header)?;
+    for (path, header) in input_paths.iter().zip(&headers).skip(1) {
+        let policy = crate::commands::common::validated_tc_tag_policy(header)?;
+        if policy != tc_policy {
+            bail!(
+                "Incompatible tc tag provenance in {}: all merge inputs must have the same recognized @HD tc policy, or all omit it. Rerun fgumi zipper consistently; a known declaration cannot certify unversioned tags.",
+                path.display()
+            );
+        }
+    }
 
     if headers.len() == 1 {
         return Ok(MergedHeader {
@@ -1453,6 +1480,7 @@ mod tests {
         let bam = write_bam_with_read_groups(dir.path(), "input", &["RG1"]);
 
         let merge = Merge {
+            include_hard_clips: false,
             deadlock: crate::commands::common::DeadlockTimeoutOptions {
                 deadlock_timeout: crate::commands::common::DEFAULT_DEADLOCK_TIMEOUT_SECS,
             },
@@ -1478,6 +1506,7 @@ mod tests {
         let output = dir.path().join("merged.bam");
 
         let merge = Merge {
+            include_hard_clips: false,
             deadlock: crate::commands::common::DeadlockTimeoutOptions {
                 deadlock_timeout: crate::commands::common::DEFAULT_DEADLOCK_TIMEOUT_SECS,
             },

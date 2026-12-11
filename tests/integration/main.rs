@@ -12,6 +12,7 @@ mod test_bgzf_eof;
 mod test_chain_bam_with_index;
 mod test_clip_command;
 mod test_clip_cutover_parity;
+mod test_clipping_policy_contract;
 #[cfg(feature = "consensus")]
 mod test_codec_command;
 #[cfg(feature = "consensus")]
@@ -60,6 +61,7 @@ mod test_input_source_matrix;
 mod test_merge_command;
 mod test_merge_ported;
 mod test_metric_contract;
+mod test_molecular_coordinates;
 mod test_realign_command;
 mod test_retag_command;
 mod test_retag_cutover_parity;

@@ -412,7 +412,8 @@ pub fn unsoftclipped_end(record: &RecordBuf) -> Option<usize> {
 /// For forward strand reads, returns the unclipped start position.
 /// For reverse strand reads, returns the unclipped end position (the 5' end).
 ///
-/// This matches fgbio's `positionOf` behavior in `GroupReadsByUmi`.
+/// Includes both soft and hard clips. Molecular grouping instead uses
+/// soft-unclipped positions, which ignore hard clips.
 ///
 /// Returns `None` for unmapped reads.
 // RecordBuf kept: delegates to unclipped_start/unclipped_end which use noodles typed API; raw equivalent is unclipped_5prime_from_raw_bam in fgumi-raw-bam.

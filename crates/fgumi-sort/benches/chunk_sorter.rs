@@ -59,6 +59,7 @@ fn bench_materialize(c: &mut Criterion) {
                         &Header::default(),
                         None,
                         fgumi_sort::KeyTypesSpec::Auto,
+                        fgumi_raw_bam::ClippingPolicy::SoftOnly,
                     ),
                     4,
                 )

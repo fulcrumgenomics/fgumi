@@ -240,6 +240,11 @@ The `rw` tag is removed. Output is in input order (unsorted); pipe it to
 "#
 )]
 pub struct Realign {
+    /// Include hard clips in template-coordinate endpoints (default: soft clips only).
+    /// Use the same setting when producing `tc` tags, sorting, grouping and collecting metrics.
+    #[arg(long = "include-hard-clips", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub include_hard_clips: bool,
+
     /// Input/output BAM paths and reader options.
     #[command(flatten)]
     pub io: BamIoOptions,
@@ -320,6 +325,8 @@ pub struct Realign {
 /// Options for [`Stage::Realign`](crate::pipeline::chains::Stage::Realign): the
 /// aligner (resolved as the align stage resolves it) plus bwa's `-h`.
 pub struct RealignOptions {
+    /// Whether template coordinates include hard clips.
+    pub include_hard_clips: bool,
     /// The aligner, reference and binary override.
     pub align: AlignOptions,
     /// bwa's `-h`, applied only to the realign stage's aligner, and only when the
@@ -348,6 +355,7 @@ impl Realign {
         let mut aligner = self.aligner_opts.clone().validate()?;
         aligner.methylation_mode = resolve_methylation_mode(self.methylation_mode);
         Ok(RealignOptions {
+            include_hard_clips: self.include_hard_clips,
             align: AlignOptions {
                 aligner,
                 reference: self.reference.clone(),

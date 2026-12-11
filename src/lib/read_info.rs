@@ -6,7 +6,7 @@
 //! - Ordering reads for duplicate marking
 //! - Organizing reads for UMI-based consensus calling
 //!
-//! `ReadInfo` captures the unclipped 5' positions of paired-end reads (or single-end reads),
+//! `ReadInfo` captures the selected unclipped 5' positions of paired-end reads (or single-end reads),
 //! along with library and cell barcode information for proper grouping.
 
 use anyhow::Result;
@@ -39,15 +39,16 @@ pub use fgumi_bam_io::{LibraryIndex, LibraryLookup, build_library_lookup, unknow
 ///
 /// This structure stores genomic position information for one or two reads (paired-end),
 /// along with library and optional cell barcode information. The R1/R2 positions are
-/// stored in their original order without normalization, matching fgbio's behavior.
+/// normalized into genomic order, matching fgbio's behavior. Molecular positions
+/// include soft-clipped bases and, under the explicit hard-clip policy, hard-clipped bases.
 ///
 /// # Fields
 ///
 /// * `ref_index1` - Reference sequence index for R1 (first read of pair)
-/// * `start1` - Unclipped 5' start position for R1
+/// * `start1` - Policy-selected unclipped 5' (soft-only by default) start position for R1
 /// * `strand1` - Strand for R1 (0=forward, 1=reverse)
 /// * `ref_index2` - Reference sequence index for R2 (or `UNKNOWN_REF` if unpaired)
-/// * `start2` - Unclipped 5' start position for R2
+/// * `start2` - Policy-selected unclipped 5' (soft-only by default) start position for R2
 /// * `strand2` - Strand for R2
 /// * `library` - Library identifier from RG tag
 /// * `cell_barcode` - Optional cell barcode for single-cell applications
@@ -67,13 +68,13 @@ pub use fgumi_bam_io::{LibraryIndex, LibraryLookup, build_library_lookup, unknow
 pub struct ReadInfo {
     /// Reference sequence index for first read
     pub ref_index1: i32,
-    /// Unclipped 5' position for first read
+    /// Policy-selected unclipped 5' (soft-only by default) position for first read
     pub start1: i32,
     /// Strand for first read (0=forward, 1=reverse)
     pub strand1: u8,
     /// Reference sequence index for second read
     pub ref_index2: i32,
-    /// Unclipped 5' position for second read
+    /// Policy-selected unclipped 5' (soft-only by default) position for second read
     pub start2: i32,
     /// Strand for second read (0=forward, 1=reverse)
     pub strand2: u8,
@@ -98,10 +99,10 @@ impl ReadInfo {
     /// # Arguments
     ///
     /// * `ref_index1` - Reference index for first read
-    /// * `start1` - Start position for first read
+    /// * `start1` - Policy-selected unclipped position for first read (soft-only by default)
     /// * `strand1` - Strand for first read (0=forward, 1=reverse)
     /// * `ref_index2` - Reference index for second read
-    /// * `start2` - Start position for second read
+    /// * `start2` - Policy-selected unclipped position for second read (soft-only by default)
     /// * `strand2` - Strand for second read
     /// * `library` - Library identifier
     /// * `cell_barcode` - Optional cell barcode
@@ -149,7 +150,7 @@ impl ReadInfo {
     /// # Arguments
     ///
     /// * `ref_index` - Reference sequence index
-    /// * `start` - Unclipped 5' start position
+    /// * `start` - Policy-selected unclipped 5' (soft-only by default) start position
     /// * `strand` - Strand (0=forward, 1=reverse)
     /// * `library` - Library identifier
     /// * `cell_barcode` - Optional cell barcode
@@ -225,8 +226,8 @@ impl ReadInfo {
     /// Builds a `ReadInfo` from a template.
     ///
     /// Extracts position information from the template's reads, including unclipped
-    /// 5' positions, library information from the header's @RG line (via library lookup),
-    /// and optional cell barcode.
+    /// 5' positions under the selected policy (soft-only by default), library information from the header's @RG line
+    /// (via library lookup), and optional cell barcode.
     ///
     /// # Arguments
     ///
@@ -247,6 +248,7 @@ impl ReadInfo {
         template: &Template,
         cell_tag: Tag,
         library_lookup: &LibraryLookup,
+        policy: fgumi_raw_bam::ClippingPolicy,
     ) -> Result<Self> {
         use fgumi_raw_bam;
         use fgumi_raw_bam::{RawRecord, RawRecordView, TagValue};
@@ -281,7 +283,7 @@ impl ReadInfo {
                 None
             };
 
-        // For paired-end, extract both positions using UNCLIPPED positions.
+        // For paired-end, extract both positions under the selected clipping policy.
         // Unmapped reads must use UNKNOWN sentinels rather than position 0 so
         // they sort after mapped reads (matching fgbio's case-class ordering).
         let is_unmapped =
@@ -289,7 +291,7 @@ impl ReadInfo {
         let raw_info = |r: &RawRecord| -> Result<(i32, i32, u8)> {
             Ok((
                 fgumi_raw_bam::ref_id(r.as_ref()),
-                get_unclipped_position_raw(r)?,
+                get_unclipped_position_raw(r, policy)?,
                 u8::from((RawRecordView::new(r).flags() & fgumi_raw_bam::flags::REVERSE) != 0),
             ))
         };
@@ -355,26 +357,10 @@ impl Ord for ReadInfo {
     }
 }
 
-/// Gets the unclipped 5' position of a read.
+/// Returns the selected unclipped 5' molecular position (1-based) from raw BAM bytes.
 ///
-/// For reads with clipped bases (soft or hard), this function calculates the position that would
-/// correspond to the 5' end of the read if it were fully aligned (including clipped bases).
-///
-/// - **Forward strand**: Returns alignment start minus leading clips (soft + hard)
-/// - **Reverse strand**: Returns alignment end plus trailing clips (soft + hard)
-///
-/// This matches htsjdk's `getUnclippedStart` and `getUnclippedEnd` which consider BOTH
-/// soft clips and hard clips.
-///
-/// # Arguments
-///
-/// * `record` - The SAM/BAM record
-///
-/// # Returns
-///
-/// The unclipped 5' position (0 for unmapped reads)
-///
-/// Returns the unclipped 5' position (1-based) from raw BAM bytes.
+/// The default soft-only policy matches fgbio's molecular grouping coordinates. Coordinates remain
+/// signed and are not clamped at the reference boundary.
 ///
 /// Returns 0 for unmapped reads. Returns an error if the record is mapped but
 /// has no CIGAR (returns `i32::MAX` from the raw helper, which we treat as an error).
@@ -382,8 +368,11 @@ impl Ord for ReadInfo {
 /// # Errors
 ///
 /// Returns an error if the record is mapped but missing required alignment information
-fn get_unclipped_position_raw(record: &fgumi_raw_bam::RawRecord) -> Result<i32> {
-    let pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(record.as_ref());
+fn get_unclipped_position_raw(
+    record: &fgumi_raw_bam::RawRecord,
+    policy: fgumi_raw_bam::ClippingPolicy,
+) -> Result<i32> {
+    let pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(record.as_ref(), policy);
     if pos == i32::MAX {
         let read_name = String::from_utf8_lossy(fgumi_raw_bam::read_name(record.as_ref()));
         Err(anyhow::anyhow!("Mapped read '{read_name}' missing alignment start position"))
@@ -556,8 +545,13 @@ mod tests {
         }
         let template = Template::from_records(vec![b.build()]).expect("template builds");
 
-        let info = ReadInfo::from(&template, Tag::CELL_BARCODE_ID, &lookup)
-            .expect("ReadInfo::from succeeds for a mapped single-end template");
+        let info = ReadInfo::from(
+            &template,
+            Tag::CELL_BARCODE_ID,
+            &lookup,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("ReadInfo::from succeeds for a mapped single-end template");
 
         assert_eq!(info.library.as_ref(), expected_library);
         if expected_library == "unknown" {
@@ -618,7 +612,7 @@ mod tests {
         assert_eq!(info1.strand2, 1);
     }
 
-    mod get_unclipped_position_tests {
+    mod get_unsoftclipped_position_tests {
         use super::*;
         use fgumi_raw_bam::{RawRecord, SamBuilder as RawSamBuilder, flags as raw_flags};
 
@@ -687,12 +681,39 @@ mod tests {
             b.build()
         }
 
+        #[rstest]
+        #[case::forward_hard_only(false, "10H50M", "50M", 100)]
+        #[case::forward_hard_and_soft(false, "10H5S50M", "5S50M", 95)]
+        #[case::reverse_hard_only(true, "50M10H", "50M", 149)]
+        #[case::reverse_hard_and_soft(true, "50M5S10H", "50M5S", 154)]
+        fn molecular_hard_clips_do_not_change_read_info(
+            #[case] reverse: bool,
+            #[case] cigar: &str,
+            #[case] without_hard_clips: &str,
+            #[case] expected: i32,
+        ) {
+            let info_for = |cigar| {
+                let template = Template::from_records(vec![build_record(100, cigar, reverse)])
+                    .expect("template builds");
+                ReadInfo::from(
+                    &template,
+                    Tag::CELL_BARCODE_ID,
+                    &LibraryLookup::default(),
+                    fgumi_raw_bam::ClippingPolicy::SoftOnly,
+                )
+                .expect("mapped read has molecular coordinates")
+            };
+            let info = info_for(cigar);
+            assert_eq!(info.start1, expected);
+            assert_eq!(info, info_for(without_hard_clips));
+        }
+
         #[test]
         fn test_forward_strand_soft_clip_only() {
             // Forward strand with 5S at start: alignment_start=100, CIGAR=5S50M
             // unclipped_start = 100 - 5 = 95
             let record = build_record(100, "5S50M", false);
-            let pos = get_unclipped_position_raw(&record)
+            let pos = get_unclipped_position_raw(&record, fgumi_raw_bam::ClippingPolicy::SoftOnly)
                 .expect("get_unclipped_position_raw should succeed");
             assert_eq!(pos, 95);
         }
@@ -700,21 +721,21 @@ mod tests {
         #[test]
         fn test_forward_strand_hard_clip_only() {
             // Forward strand with 10H at start: alignment_start=100, CIGAR=10H50M
-            // unclipped_start = 100 - 10 = 90
+            // Molecular start ignores 10H: 100
             let record = build_record(100, "10H50M", false);
-            let pos = get_unclipped_position_raw(&record)
+            let pos = get_unclipped_position_raw(&record, fgumi_raw_bam::ClippingPolicy::SoftOnly)
                 .expect("get_unclipped_position_raw should succeed");
-            assert_eq!(pos, 90);
+            assert_eq!(pos, 100);
         }
 
         #[test]
         fn test_forward_strand_hard_and_soft_clip() {
             // Forward strand with 10H5S at start: alignment_start=100, CIGAR=10H5S50M
-            // unclipped_start = 100 - 10 - 5 = 85
+            // Molecular start ignores 10H but includes 5S: 100 - 5 = 95
             let record = build_record(100, "10H5S50M", false);
-            let pos = get_unclipped_position_raw(&record)
+            let pos = get_unclipped_position_raw(&record, fgumi_raw_bam::ClippingPolicy::SoftOnly)
                 .expect("get_unclipped_position_raw should succeed");
-            assert_eq!(pos, 85);
+            assert_eq!(pos, 95);
         }
 
         #[test]
@@ -723,7 +744,7 @@ mod tests {
             // alignment_end = 100 + 50 - 1 = 149
             // unclipped_end = 149 + 5 = 154
             let record = build_record(100, "50M5S", true);
-            let pos = get_unclipped_position_raw(&record)
+            let pos = get_unclipped_position_raw(&record, fgumi_raw_bam::ClippingPolicy::SoftOnly)
                 .expect("get_unclipped_position_raw should succeed");
             assert_eq!(pos, 154);
         }
@@ -732,22 +753,22 @@ mod tests {
         fn test_reverse_strand_hard_clip_only() {
             // Reverse strand with 10H at end: alignment_start=100, CIGAR=50M10H
             // alignment_end = 100 + 50 - 1 = 149
-            // unclipped_end = 149 + 10 = 159
+            // Molecular end ignores 10H: 149
             let record = build_record(100, "50M10H", true);
-            let pos = get_unclipped_position_raw(&record)
+            let pos = get_unclipped_position_raw(&record, fgumi_raw_bam::ClippingPolicy::SoftOnly)
                 .expect("get_unclipped_position_raw should succeed");
-            assert_eq!(pos, 159);
+            assert_eq!(pos, 149);
         }
 
         #[test]
         fn test_reverse_strand_hard_and_soft_clip() {
             // Reverse strand with 5S10H at end: alignment_start=100, CIGAR=50M5S10H
             // alignment_end = 100 + 50 - 1 = 149
-            // unclipped_end = 149 + 5 + 10 = 164
+            // Molecular end ignores 10H but includes 5S: 149 + 5 = 154
             let record = build_record(100, "50M5S10H", true);
-            let pos = get_unclipped_position_raw(&record)
+            let pos = get_unclipped_position_raw(&record, fgumi_raw_bam::ClippingPolicy::SoftOnly)
                 .expect("get_unclipped_position_raw should succeed");
-            assert_eq!(pos, 164);
+            assert_eq!(pos, 154);
         }
 
         #[test]
@@ -756,16 +777,22 @@ mod tests {
             // Forward: unclipped_start = 100
             let forward_record = build_record(100, "50M", false);
             assert_eq!(
-                get_unclipped_position_raw(&forward_record)
-                    .expect("get_unclipped_position_raw should succeed"),
+                get_unclipped_position_raw(
+                    &forward_record,
+                    fgumi_raw_bam::ClippingPolicy::SoftOnly
+                )
+                .expect("get_unclipped_position_raw should succeed"),
                 100
             );
 
             // Reverse: unclipped_end = 100 + 50 - 1 = 149
             let reverse_record = build_record(100, "50M", true);
             assert_eq!(
-                get_unclipped_position_raw(&reverse_record)
-                    .expect("get_unclipped_position_raw should succeed"),
+                get_unclipped_position_raw(
+                    &reverse_record,
+                    fgumi_raw_bam::ClippingPolicy::SoftOnly
+                )
+                .expect("get_unclipped_position_raw should succeed"),
                 149
             );
         }
@@ -776,7 +803,7 @@ mod tests {
             b.sequence(b"ACGT").qualities(&[30; 4]).flags(raw_flags::UNMAPPED);
             let record = b.build();
             assert_eq!(
-                get_unclipped_position_raw(&record)
+                get_unclipped_position_raw(&record, fgumi_raw_bam::ClippingPolicy::SoftOnly)
                     .expect("get_unclipped_position_raw should succeed"),
                 0
             );
@@ -786,25 +813,31 @@ mod tests {
         fn test_complex_cigar_with_insertions_deletions() {
             // Complex CIGAR: 5H3S10M2I5M3D10M4S6H
             // Forward strand: alignment_start=100
-            // Leading clips = 5H + 3S = 8
-            // unclipped_start = 100 - 8 = 92
+            // Only leading soft clips count: 3S
+            // Molecular start = 100 - 3 = 97
             let forward_record = build_record(100, "5H3S10M2I5M3D10M4S6H", false);
             assert_eq!(
-                get_unclipped_position_raw(&forward_record)
-                    .expect("get_unclipped_position_raw should succeed"),
-                92
+                get_unclipped_position_raw(
+                    &forward_record,
+                    fgumi_raw_bam::ClippingPolicy::SoftOnly
+                )
+                .expect("get_unclipped_position_raw should succeed"),
+                97
             );
 
             // Reverse strand: same CIGAR
             // alignment_span = 10 + 5 + 3 + 10 = 28 (M + D consume reference)
             // alignment_end = 100 + 28 - 1 = 127
-            // Trailing clips = 4S + 6H = 10
-            // unclipped_end = 127 + 10 = 137
+            // Only trailing soft clips count: 4S
+            // Molecular end = 127 + 4 = 131
             let reverse_record = build_record(100, "5H3S10M2I5M3D10M4S6H", true);
             assert_eq!(
-                get_unclipped_position_raw(&reverse_record)
-                    .expect("get_unclipped_position_raw should succeed"),
-                137
+                get_unclipped_position_raw(
+                    &reverse_record,
+                    fgumi_raw_bam::ClippingPolicy::SoftOnly
+                )
+                .expect("get_unclipped_position_raw should succeed"),
+                131
             );
         }
     }
