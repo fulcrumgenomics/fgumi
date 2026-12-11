@@ -413,6 +413,10 @@ struct BoundaryOutput {
     derived: bool,
     /// What the header must say about this boundary.
     note: Option<String>,
+    /// A coordinate-sorted side output (`--group::output-order coordinate`):
+    /// the stage writes the derived `path`, and a `fgumi sort` block after the
+    /// stage's turns it into this side output.
+    then_sort: Option<crate::pipeline::chains::SideOutput>,
 }
 
 /// The stem of the intermediate file names, from `--output`.
@@ -471,7 +475,10 @@ fn stage_name(stage: Stage) -> &'static str {
 /// stage writes a derived intermediate instead, with a note). A side output
 /// that exists and is not a regular file (a FIFO, a device) is rejected: the
 /// fused run streams on past it, but the next command would have to read it
-/// back. A CRAM side output gets a note: reading it back is lossy.
+/// back. A CRAM side output gets a note: reading it back is lossy. A
+/// coordinate-sorted side output is a derived intermediate, which the next
+/// command reads and a `fgumi sort` block sorts into the side output, so
+/// none of those rules apply to it.
 ///
 /// # Errors
 ///
@@ -484,11 +491,15 @@ fn boundary_output(run: &RunAll, plan: &RunPlan, index: usize) -> Result<Boundar
         compression_level: None,
         derived: true,
         note: None,
+        then_sort: None,
     };
     let Some(side) = plan.spec.side_outputs.iter().find(|side| side.boundary.is_output_of(stage))
     else {
         return Ok(derived);
     };
+    if side.order == crate::pipeline::chains::SideOrder::Coordinate {
+        return Ok(BoundaryOutput { then_sort: Some(side.clone()), ..derived });
+    }
     if side.path == Path::new("/dev/null") || crate::commands::common::is_null_device(&side.path) {
         let note = format!(
             "{} is the null device: the {} command writes {} instead, for the next command \
@@ -526,6 +537,7 @@ fn boundary_output(run: &RunAll, plan: &RunPlan, index: usize) -> Result<Boundar
         compression_level: own_level,
         derived: false,
         note,
+        then_sort: None,
     })
 }
 
@@ -864,21 +876,7 @@ fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
                     own_level,
                     |cx, b| {
                         b.set_str("order", order);
-                        // A fused sort cannot size itself (`auto`): runall uses
-                        // the standalone default instead.
-                        let typed_auto =
-                            cx.typed.stage_value("sort::max-memory").is_some_and(|v| {
-                                crate::commands::common::parse_memory(&v.to_string_lossy())
-                                    .is_ok_and(|m| m == crate::commands::common::MemoryLimit::Auto)
-                            });
-                        let fused_value =
-                            cx.plan.spec.stage_opts.sort.as_ref().map(|s| s.max_memory);
-                        if typed_auto
-                            && fused_value
-                                .is_some_and(|m| m != crate::commands::common::MemoryLimit::Auto)
-                        {
-                            b.set_str("max-memory", crate::commands::sort::DEFAULT_SORT_MAX_MEMORY);
-                        }
+                        set_fused_sort_memory(cx, b);
                         Ok(())
                     },
                 )
@@ -1005,6 +1003,9 @@ fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
         stage_labels.push(stage_label(stage, &block));
         blocks.push(block);
         if let Some(boundary) = boundary {
+            if let Some(side) = &boundary.then_sort {
+                blocks.push(side_sort_block(&mut cx, &boundary.path, side));
+            }
             if boundary.derived {
                 intermediates.push((boundary.path.clone(), stage_name(stage)));
             }
@@ -1016,6 +1017,50 @@ fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
     let mut notes = header_notes(&cx, &blocks)?;
     notes.extend(boundary_notes);
     Ok(Explanation { stages: stage_labels, intermediates, notes, blocks })
+}
+
+/// A fused sort cannot size itself (`auto`): runall uses the standalone
+/// default instead, so a sort block given `--sort::max-memory auto` says so.
+fn set_fused_sort_memory(cx: &Context<'_>, b: &mut CommandBuilder) {
+    let typed_auto = cx.typed.stage_value("sort::max-memory").is_some_and(|v| {
+        crate::commands::common::parse_memory(&v.to_string_lossy())
+            .is_ok_and(|m| m == crate::commands::common::MemoryLimit::Auto)
+    });
+    let fused_value = cx.plan.spec.stage_opts.sort.as_ref().map(|s| s.max_memory);
+    if typed_auto && fused_value.is_some_and(|m| m != crate::commands::common::MemoryLimit::Auto) {
+        b.set_str("max-memory", crate::commands::sort::DEFAULT_SORT_MAX_MEMORY);
+    }
+}
+
+/// The block that sorts the stage's derived file `input` into the
+/// coordinate-sorted side output `side`: `fgumi sort --order coordinate`,
+/// with `--write-index` when asked, the side output's own compression level
+/// when it has one, and the run's `--sort::*` flags a standalone sort takes
+/// (never `--sort::order`: the order is the side output's).
+fn side_sort_block(
+    cx: &mut Context<'_>,
+    input: &Path,
+    side: &crate::pipeline::chains::SideOutput,
+) -> Block {
+    let mut b = CommandBuilder::new(Tool::Sort);
+    b.set_path("input", input);
+    b.set_path("output", &side.path);
+    b.set_str("order", "coordinate");
+    if side.write_index {
+        b.set("write-index", &[]);
+    }
+    set_fused_sort_memory(cx, &mut b);
+    cx.add_stage_flags(&mut b);
+    let own_level = match side.boundary {
+        SideBoundary::Group => cx.run.group_compression_level,
+        SideBoundary::Consensus => cx.run.consensus_compression_level,
+    };
+    cx.add_top_level(&mut b, own_level);
+    Block {
+        title: format!("sort ({}, coordinate)", side.flag),
+        notes: Vec::new(),
+        pipeline: vec![b.finish()],
+    }
 }
 
 /// The stage's name on the header's `# Stages:` line.
@@ -2041,6 +2086,12 @@ mod tests {
     #[case::tiered_duplex_and_filter(vec!["--start-from", "group", "--stop-after", "filter", "--consensus", "duplex", "-i", "in.bam", "-o", "out.bam", "--group::strategy", "paired", "--duplex::min-reads", "3,1,1", "--filter::min-reads", "3,1,1", "--filter::max-read-error-rate", "0.025,0.1,0.1", "--filter::max-base-error-rate", "0.1,0.2", "--filter::min-methylation-depth", "3,2,1", "--methylation-mode", "taps", "--ref", "ref.fa"], &["group", "consensus (duplex)", "filter"])]
     #[case::delimited_zipper_tags(vec!["--start-from", "zipper", "--stop-after", "zipper", "-i", "in.bam", "--unmapped", "u.bam", "--ref", "ref.fa", "-o", "out.bam", "--zipper::tags-to-remove", "AS,XS", "--zipper::tags-to-reverse", "a1,b1", "--zipper::tags-to-revcomp", "c1,d1"], &["zipper"])]
     #[case::hyphen_values(vec!["--start-from", "group", "--stop-after", "consensus", "--consensus", "simplex", "-i=-in.bam", "-o=-out.bam", "--group::strategy", "adjacency", "--simplex::min-reads", "1", "--read-name-prefix=-pfx", "--read-group-id=-rg"], &["group", "consensus (simplex)"])]
+    #[case::coordinate_side_output(chain(&[SORT_TO_SIMPLEX, COORDINATE_GROUP_OUTPUT]), &["sort", "group", "sort (--group::output, coordinate)", "consensus (simplex)"])]
+    #[case::coordinate_side_output_indexed(chain(&[SORT_TO_SIMPLEX, COORDINATE_GROUP_OUTPUT, &["--group::write-index"]]), &["sort", "group", "sort (--group::output, coordinate)", "consensus (simplex)"])]
+    #[case::coordinate_side_output_with_level(chain(&[SORT_TO_SIMPLEX, COORDINATE_GROUP_OUTPUT, &["--group::compression-level", "0", "--compression-level", "3"]]), &["sort", "group", "sort (--group::output, coordinate)", "consensus (simplex)"])]
+    #[case::coordinate_side_output_from_group(chain(&[SIMPLEX_FROM_GROUP, &["--stop-after", "consensus"], COORDINATE_GROUP_OUTPUT, &["--group::write-index"]]), &["group", "sort (--group::output, coordinate)", "consensus (simplex)"])]
+    #[case::coordinate_side_output_null_device(chain(&[SORT_TO_SIMPLEX, &["--group::output", "/dev/null", "--group::output-order", "coordinate"]]), &["sort", "group", "sort (--group::output, coordinate)", "consensus (simplex)"])]
+    #[case::coordinate_side_output_with_sort_flags(chain(&[SORT_TO_SIMPLEX, COORDINATE_GROUP_OUTPUT, SORT_FLAGS]), &["sort", "group", "sort (--group::output, coordinate)", "consensus (simplex)"])]
     #[case::top_level_everywhere(chain(&[EXTRACT, ALIGN, &["-o", "out.bam", "--stop-after", "dedup", "--threads", "3", "--compression-level", "2", "--max-memory", "1G", "--memory-per-thread", "false", "--deadlock-timeout", "30", "--async-reader"]]), &["extract", "align (fgumi fastq | aligner | fgumi zipper)", "sort", "dedup"])]
     fn explained_commands_parse_with_their_own_parser(
         #[case] args: Vec<&str>,
@@ -2066,6 +2117,41 @@ mod tests {
     }
 
     type Blocks = Vec<(&'static str, Vec<Vec<&'static str>>)>;
+
+    const SORT_TO_SIMPLEX: &[&str] = &[
+        "--start-from",
+        "sort",
+        "--stop-after",
+        "consensus",
+        "--consensus",
+        "simplex",
+        "-i",
+        "in.bam",
+        "-o",
+        "out.bam",
+        "--group::strategy",
+        "adjacency",
+        "--simplex::min-reads",
+        "1",
+    ];
+    const COORDINATE_GROUP_OUTPUT: &[&str] =
+        &["--group::output", "g.bam", "--group::output-order", "coordinate"];
+    /// The `--sort::*` flags a standalone sort takes, and `--sort::order`,
+    /// which it does not get.
+    const SORT_FLAGS: &[&str] = &[
+        "--sort::tmp-dir",
+        "tmp",
+        "--sort::max-memory",
+        "100M",
+        "--sort::temp-compression",
+        "3",
+        "--sort::max-temp-files",
+        "50",
+        "--sort::sort-threads",
+        "2",
+        "--sort::order",
+        "queryname",
+    ];
 
     #[rstest]
     #[case::side_outputs_become_the_intermediates(
@@ -2319,6 +2405,95 @@ mod tests {
         vec![
             ("group", vec![vec!["group", "--input", "in.bam", "--output", "out.group.bam",
                 "--strategy", "adjacency"]]),
+            ("consensus (simplex)", vec![vec!["simplex", "--input", "out.group.bam",
+                "--output", "out.bam", "--min-reads", "1"]]),
+        ]
+    )]
+    // A coordinate-sorted side output: group writes the derived intermediate,
+    // which the next stage reads and a sort block sorts into the side output.
+    #[case::coordinate(
+        chain(&[SORT_TO_SIMPLEX, COORDINATE_GROUP_OUTPUT]),
+        vec![
+            ("sort", vec![vec!["sort", "--input", "in.bam", "--output", "out.sort.bam",
+                "--order", "template-coordinate"]]),
+            ("group", vec![vec!["group", "--input", "out.sort.bam", "--output",
+                "out.group.bam", "--strategy", "adjacency"]]),
+            ("sort (--group::output, coordinate)", vec![vec!["sort", "--input",
+                "out.group.bam", "--output", "g.bam", "--order", "coordinate"]]),
+            ("consensus (simplex)", vec![vec!["simplex", "--input", "out.group.bam",
+                "--output", "out.bam", "--min-reads", "1"]]),
+        ]
+    )]
+    #[case::coordinate_indexed(
+        chain(&[SORT_TO_SIMPLEX, COORDINATE_GROUP_OUTPUT, &["--group::write-index"]]),
+        vec![
+            ("sort", vec![vec!["sort", "--input", "in.bam", "--output", "out.sort.bam",
+                "--order", "template-coordinate"]]),
+            ("group", vec![vec!["group", "--input", "out.sort.bam", "--output",
+                "out.group.bam", "--strategy", "adjacency"]]),
+            ("sort (--group::output, coordinate)", vec![vec!["sort", "--input",
+                "out.group.bam", "--output", "g.bam", "--order", "coordinate",
+                "--write-index"]]),
+            ("consensus (simplex)", vec![vec!["simplex", "--input", "out.group.bam",
+                "--output", "out.bam", "--min-reads", "1"]]),
+        ]
+    )]
+    // The side output's level is on its sort; group writes at the run's.
+    #[case::coordinate_with_level(
+        chain(&[SORT_TO_SIMPLEX, COORDINATE_GROUP_OUTPUT, &["--group::compression-level", "0",
+            "--compression-level", "3"]]),
+        vec![
+            ("sort", vec![vec!["sort", "--input", "in.bam", "--output", "out.sort.bam",
+                "--order", "template-coordinate", "--compression-level", "3"]]),
+            ("group", vec![vec!["group", "--input", "out.sort.bam", "--output",
+                "out.group.bam", "--strategy", "adjacency", "--compression-level", "3"]]),
+            ("sort (--group::output, coordinate)", vec![vec!["sort", "--input",
+                "out.group.bam", "--output", "g.bam", "--order", "coordinate",
+                "--compression-level", "0"]]),
+            ("consensus (simplex)", vec![vec!["simplex", "--input", "out.group.bam",
+                "--output", "out.bam", "--min-reads", "1", "--compression-level", "3"]]),
+        ]
+    )]
+    #[case::coordinate_from_group_start(
+        chain(&[SIMPLEX_FROM_GROUP, &["--stop-after", "consensus"], COORDINATE_GROUP_OUTPUT]),
+        vec![
+            ("group", vec![vec!["group", "--input", "in.bam", "--output", "out.group.bam",
+                "--strategy", "adjacency"]]),
+            ("sort (--group::output, coordinate)", vec![vec!["sort", "--input",
+                "out.group.bam", "--output", "g.bam", "--order", "coordinate"]]),
+            ("consensus (simplex)", vec![vec!["simplex", "--input", "out.group.bam",
+                "--output", "out.bam", "--min-reads", "1"]]),
+        ]
+    )]
+    // The sort writes the null device: nothing reads it back.
+    #[case::coordinate_null_device(
+        chain(&[SORT_TO_SIMPLEX, &["--group::output", "/dev/null", "--group::output-order",
+            "coordinate"]]),
+        vec![
+            ("sort", vec![vec!["sort", "--input", "in.bam", "--output", "out.sort.bam",
+                "--order", "template-coordinate"]]),
+            ("group", vec![vec!["group", "--input", "out.sort.bam", "--output",
+                "out.group.bam", "--strategy", "adjacency"]]),
+            ("sort (--group::output, coordinate)", vec![vec!["sort", "--input",
+                "out.group.bam", "--output", "/dev/null", "--order", "coordinate"]]),
+            ("consensus (simplex)", vec![vec!["simplex", "--input", "out.group.bam",
+                "--output", "out.bam", "--min-reads", "1"]]),
+        ]
+    )]
+    // Both sorts take the run's `--sort::*` flags; neither takes
+    // `--sort::order`.
+    #[case::coordinate_with_sort_flags(
+        chain(&[SORT_TO_SIMPLEX, COORDINATE_GROUP_OUTPUT, SORT_FLAGS]),
+        vec![
+            ("sort", vec![vec!["sort", "--input", "in.bam", "--output", "out.sort.bam",
+                "--order", "template-coordinate", "--max-memory", "100M", "--tmp-dir", "tmp",
+                "--sort-threads", "2", "--temp-compression", "3", "--max-temp-files", "50"]]),
+            ("group", vec![vec!["group", "--input", "out.sort.bam", "--output",
+                "out.group.bam", "--strategy", "adjacency"]]),
+            ("sort (--group::output, coordinate)", vec![vec!["sort", "--input",
+                "out.group.bam", "--output", "g.bam", "--order", "coordinate", "--max-memory",
+                "100M", "--tmp-dir", "tmp", "--sort-threads", "2", "--temp-compression", "3",
+                "--max-temp-files", "50"]]),
             ("consensus (simplex)", vec![vec!["simplex", "--input", "out.group.bam",
                 "--output", "out.bam", "--min-reads", "1"]]),
         ]
@@ -2646,6 +2821,60 @@ mod tests {
         );
     }
 
+    /// A coordinate-sorted CRAM side output is not read back (the next
+    /// command reads the derived intermediate), so there is no round-trip
+    /// note.
+    #[cfg(feature = "cram")]
+    #[test]
+    fn coordinate_cram_side_output_is_not_read_back() {
+        let explanation = explained(&chain(&[
+            SIMPLEX_FROM_GROUP,
+            &["--stop-after", "consensus", "--group::output", "g.cram"],
+            &["--group::output-order", "coordinate"],
+        ]));
+        let blocks = words(&explanation);
+        assert_eq!(blocks[1].1[0][..5], ["sort", "--input", "out.group.bam", "--output", "g.cram"]);
+        assert_eq!(blocks[2].1[0][2], "out.group.bam");
+        assert!(
+            explanation.notes.iter().all(|n| !n.contains("CRAM round trip")),
+            "{:?}",
+            explanation.notes
+        );
+    }
+
+    /// A coordinate-sorted side output's derived file is an intermediate
+    /// the fused run does not write, from group.
+    #[test]
+    fn coordinate_side_output_names_the_derived_intermediate() {
+        let explanation = explained(&chain(&[SORT_TO_SIMPLEX, COORDINATE_GROUP_OUTPUT]));
+        assert_eq!(
+            explanation.intermediates,
+            vec![
+                (PathBuf::from("out.sort.bam"), "sort"),
+                (PathBuf::from("out.group.bam"), "group"),
+            ]
+        );
+    }
+
+    /// A side output that exists and is not a regular file (here a
+    /// directory) cannot be read back by the next command; a coordinate one
+    /// is not read back, so explain accepts it (the run's own checks still
+    /// apply).
+    #[test]
+    fn non_regular_coordinate_side_output_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let explanation = explained_in(
+            dir.path(),
+            &chain(&[
+                SIMPLEX_FROM_GROUP,
+                &["--stop-after", "consensus", "--group::output", "{dir}"],
+                &["--group::output-order", "coordinate"],
+            ]),
+        )
+        .expect("a coordinate side output is not read back");
+        assert_eq!(words(&explanation)[1].1[0][4], dir.path().display().to_string());
+    }
+
     /// A side output that exists and is not a regular file (here a
     /// directory) cannot be read back by the next command.
     #[test]
@@ -2834,6 +3063,40 @@ fgumi fastq \\
     --unmapped in.bam \\
     --reference {dir}/ref.fa \\
     --output out.bam
+"
+    )]
+    // A coordinate-sorted, indexed side output: its own sort block.
+    #[case::coordinate_side_output(
+        vec!["--start-from", "group", "--stop-after", "consensus", "--consensus", "simplex",
+            "-i", "in.bam", "-o", "out.bam", "--group::strategy", "adjacency",
+            "--simplex::min-reads", "1", "--group::output", "g.bam", "--group::output-order",
+            "coordinate", "--group::write-index"],
+        "\
+#!/usr/bin/env bash
+# fgumi runall --explain: the standalone commands equivalent to this run.
+# Stages: group -> consensus (simplex)
+# Intermediate files the fused run does not write: out.group.bam
+# Headers differ from the fused run only in @PG: each command adds its own record.
+set -euo pipefail
+
+# group
+fgumi group \\
+  --input in.bam \\
+  --output out.group.bam \\
+  --strategy adjacency
+
+# sort (--group::output, coordinate)
+fgumi sort \\
+  --input out.group.bam \\
+  --output g.bam \\
+  --order coordinate \\
+  --write-index
+
+# consensus (simplex)
+fgumi simplex \\
+  --input out.group.bam \\
+  --output out.bam \\
+  --min-reads 1
 "
     )]
     // A single value starting with `-` (typed in `=` form) is printed in
