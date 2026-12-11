@@ -585,7 +585,7 @@ fn chain_soft_nofile() -> Option<u64> {
     fgumi_sort::soft_nofile()
 }
 
-/// Descriptors a chain with a coordinate-sorted side output keeps back from
+/// Descriptors a chain with overlapping sorts keeps back from
 /// its sorts' temp files: the chain's input, main output and its index, the
 /// side output and its index, rejects files, metrics and stats files, the
 /// aligner's pipes and the spill writers' and readers' transient files, with
@@ -599,7 +599,7 @@ pub(crate) const CHAIN_FD_RESERVE: u64 = 64;
 /// sort's limit, the soft open-file limit they were shared from, and the
 /// reserve; with a soft limit under 1024, a hint to raise it.
 fn shared_temp_file_line(
-    roles: SideSortRoles,
+    roles: SortRoles,
     main: Option<usize>,
     each: usize,
     soft: Option<u64>,
@@ -608,7 +608,9 @@ fn shared_temp_file_line(
     if let Some(main) = main {
         sorts.push(format!("sort {main}"));
     }
-    sorts.push(format!("group-output-sort {each}"));
+    if roles.side {
+        sorts.push(format!("group-output-sort {each}"));
+    }
     if roles.trailing {
         sorts.push(format!("realign-sort {each}"));
     }
@@ -843,8 +845,8 @@ pub struct ChainBuilder<'a> {
     /// release builds carry no such field).
     #[cfg(debug_assertions)]
     sort_io_owner: Option<&'static str>,
-    /// The memory hand-off gate and descriptor split between the sorts of a
-    /// chain with a coordinate-sorted side output (see [`SideSortState`]).
+    /// The coordinate side sort's memory hand-off gate, and the descriptor
+    /// split for any overlapping sorts (see [`SideSortState`]).
     side_sort: SideSortState,
 
     /// `HeaderHandle` stashed by [`Self::add_align`] for consumption by the
@@ -5025,8 +5027,9 @@ impl<'a> ChainBuilder<'a> {
         let cell_tag = crate::commands::sort::parse_cell_tag(sort.order)?;
 
         // Resolve `--max-temp-files` (`sort_temp_file_limit`: shared with a
-        // side sort, else `resolved_max_temp_files`). The `SpillWrite` step
-        // enforces it (`with_consolidation` in the core) on every Phase-1 head.
+        // side sort or trailing realign sort, else `resolved_max_temp_files`).
+        // `SpillWrite` enforces it (`with_consolidation` in the core) on every
+        // Phase-1 head.
         let resolved_max_temp_files =
             self.sort_temp_file_limit(sort.max_temp_files, after_realign)?;
 
@@ -5241,7 +5244,7 @@ impl<'a> ChainBuilder<'a> {
     /// spec alone: whether a sort runs before `group` (the main sort) and
     /// whether one runs after `realign` (the trailing sort). `None` without a
     /// coordinate-sorted grouped output.
-    fn side_sort_roles(&self) -> Option<SideSortRoles> {
+    fn side_sort_roles(&self) -> Option<SortRoles> {
         use crate::pipeline::chains::{SideBoundary, SideOrder};
         let coordinate = self.spec.side_outputs.iter().any(|side| {
             side.boundary == SideBoundary::Group && side.order == SideOrder::Coordinate
@@ -5251,15 +5254,31 @@ impl<'a> ChainBuilder<'a> {
         }
         let stages = &self.spec.stages;
         let after = |stage: Stage| stages.iter().position(|s| *s == stage);
-        Some(SideSortRoles {
+        Some(SortRoles {
             has_main: after(Stage::Group).is_some_and(|g| stages[..g].contains(&Stage::Sort)),
+            side: true,
             trailing: after(Stage::Realign).is_some_and(|r| stages[r..].contains(&Stage::Sort)),
         })
     }
 
+    /// Sorts that share a descriptor budget. A coordinate side sort shares
+    /// with any other sort; without one, the raw-read sort's merge can overlap
+    /// the trailing sort's ingest and consolidation through the streaming
+    /// consensus and realign stages. A lone trailing sort keeps its own budget.
+    /// This does not create a memory gate for realign-only chains.
+    fn temp_file_sort_roles(&self) -> Option<SortRoles> {
+        if let Some(roles) = self.side_sort_roles().filter(|roles| roles.shared()) {
+            return Some(roles);
+        }
+        let stages = &self.spec.stages;
+        let realign = stages.iter().position(|s| *s == Stage::Realign)?;
+        (stages[..realign].contains(&Stage::Sort) && stages[realign..].contains(&Stage::Sort))
+            .then_some(SortRoles { has_main: true, side: false, trailing: true })
+    }
+
     /// The chain's memory hand-off gate over `budget` bytes, created by the
     /// first sort that asks: only in a chain whose side sort shares it with
-    /// another sort ([`SideSortRoles::shared`]). With no main sort the gate is
+    /// another sort ([`SortRoles::shared`]). With no main sort the gate is
     /// created already released (`held = 0`), so the downstream sorts split
     /// the whole budget.
     fn chain_sort_gate(
@@ -5300,8 +5319,8 @@ impl<'a> ChainBuilder<'a> {
         (SortGate::Reader { gate, downstream }, SortBudget { total: budget.total, merge })
     }
 
-    /// One sort's `--max-temp-files`. In a chain whose side sort shares it
-    /// with another sort ([`SideSortRoles::shared`]) the sorts split the
+    /// One sort's `--max-temp-files`. When sorts overlap
+    /// ([`Self::temp_file_sort_roles`]) they split the
     /// open-file budget, `D` = the soft `RLIMIT_NOFILE` less
     /// [`CHAIN_FD_RESERVE`]: `auto` gives the main sort `D / 2` and each
     /// downstream sort an equal share of the rest (or of all of `D` with no
@@ -5321,7 +5340,7 @@ impl<'a> ChainBuilder<'a> {
         downstream_sort: bool,
     ) -> Result<usize> {
         use crate::commands::common::MaxTempFiles;
-        let Some(roles) = self.side_sort_roles().filter(|roles| roles.shared()) else {
+        let Some(roles) = self.temp_file_sort_roles() else {
             return Ok(resolved_max_temp_files(limit));
         };
         let soft = chain_soft_nofile();
@@ -9000,37 +9019,38 @@ enum SortGate {
     Reader { gate: Arc<fgumi_pipeline_io::sort::MemoryGate>, downstream: std::num::NonZeroU32 },
 }
 
-/// The sorts of a chain with a coordinate-sorted grouped output, read from
-/// its spec alone ([`ChainBuilder::side_sort_roles`]). The side sort is
-/// always a downstream sort.
+/// The sorts sharing a descriptor budget ([`ChainBuilder::temp_file_sort_roles`])
+/// or a memory gate ([`ChainBuilder::side_sort_roles`]). At least one downstream
+/// sort is present; a memory gate additionally requires a coordinate side sort.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SideSortRoles {
-    /// A sort before `group`: the upstream (main) sort.
+struct SortRoles {
+    /// The upstream (main) sort, before group or consensus.
     has_main: bool,
-    /// A sort after `realign` (`--realign`'s trailing sort): a second
-    /// downstream sort.
+    /// A coordinate-sorted grouped output: a downstream sort.
+    side: bool,
+    /// A sort after `realign` (`--realign`'s trailing sort): a downstream sort.
     trailing: bool,
 }
 
-impl SideSortRoles {
-    /// The downstream sorts: the side sort, and the trailing sort if any.
+impl SortRoles {
+    /// The downstream sorts: the side sort and/or the trailing sort.
     fn downstream(self) -> std::num::NonZeroU32 {
-        if self.trailing {
+        debug_assert!(self.side || self.trailing);
+        if self.side && self.trailing {
             std::num::NonZeroU32::MIN.saturating_add(1)
         } else {
             std::num::NonZeroU32::MIN
         }
     }
 
-    /// Whether the side sort shares the chain with another sort: only then
-    /// do the sorts share a gate and split the descriptor budget.
+    /// Whether more than one sort shares the budget.
     fn shared(self) -> bool {
-        self.has_main || self.trailing
+        self.has_main || (self.side && self.trailing)
     }
 }
 
-/// The builder's state for the sorts of a chain with a coordinate-sorted
-/// side output.
+/// The builder's state for a coordinate side sort's memory gate and any
+/// overlapping sorts' descriptor limits.
 #[derive(Default)]
 struct SideSortState {
     /// The chain's memory hand-off gate, created by the first sort that needs
@@ -11031,8 +11051,9 @@ mod tests {
     /// The sorts of a chain with a coordinate-sorted grouped output share the
     /// open-file budget (the soft limit less 64): `auto` gives the main sort
     /// half and splits the rest between the downstream sorts; an explicit
-    /// limit is every sort's and must fit at the chain's peak. Any other
-    /// chain, and a side sort alone, resolve the limit as a lone sort does.
+    /// limit is every sort's and must fit at the chain's peak. A realign-only
+    /// chain with a raw-read sort shares descriptors too, but no memory gate. A
+    /// single-sort chain resolves the limit as a lone sort does.
     #[rstest::rstest]
     #[case::no_side_output(sort_group_simplex(true, None), 1024, None, &[("sort", 992)])]
     #[case::side_sort(
@@ -11057,7 +11078,36 @@ mod tests {
         realign_chain(true, None),
         1024,
         None,
-        &[("sort", 992), ("realign-sort", 992)]
+        &[("sort", 480), ("realign-sort", 480)]
+    )]
+    #[case::realign_no_side_macos(
+        realign_chain(true, None), 256, None, &[("sort", 96), ("realign-sort", 96)]
+    )]
+    #[case::realign_as_produced_side(
+        realign_chain(true, Some(SideOrder::AsProduced)), 256, None,
+        &[("sort", 96), ("realign-sort", 96)]
+    )]
+    #[case::trailing_sort_only(
+        realign_chain(false, None), 256, None, &[("realign-sort", 224)]
+    )]
+    #[case::realign_floor(
+        realign_chain(true, None), 80, None, &[("sort", 16), ("realign-sort", 16)]
+    )]
+    #[case::raw_sort_without_trailing(
+        GateChain { stages: vec![Stage::Sort, Stage::Group, Stage::Duplex, Stage::Realign],
+                    sam: true, side: None },
+        256, None, &[("sort", 224)]
+    )]
+    #[case::sort_before_consensus_without_group(
+        GateChain { stages: vec![Stage::Sort, Stage::Duplex, Stage::Realign, Stage::Sort],
+                    sam: true, side: None },
+        256, None, &[("sort", 96), ("realign-sort", 96)]
+    )]
+    #[case::explicit_realign_peak_fits(
+        realign_chain(true, None), 256, Some(96), &[("sort", 96), ("realign-sort", 96)]
+    )]
+    #[case::explicit_trailing_sort_keeps_standalone_behavior(
+        realign_chain(false, None), 256, Some(200), &[("realign-sort", 200)]
     )]
     #[case::side_sort_only(side_sort_only(), 1024, None, &[("group-output-sort", 992)])]
     #[case::explicit_fits(
@@ -11089,11 +11139,13 @@ mod tests {
     /// An explicit `--sort::max-temp-files` that does not fit the open-file
     /// budget at the chain's peak fails the build, naming the limit, the
     /// peak, the budget and `ulimit -n`.
-    #[test]
-    fn an_explicit_temp_file_limit_must_fit_the_shared_budget() {
+    #[rstest::rstest]
+    #[case::side_sort(sort_group_simplex(true, Some(SideOrder::Coordinate)))]
+    #[case::realign_no_side(realign_chain(true, None))]
+    #[case::realign_as_produced_side(realign_chain(true, Some(SideOrder::AsProduced)))]
+    fn an_explicit_temp_file_limit_must_fit_the_shared_budget(#[case] case: GateChain) {
         use crate::commands::common::MaxTempFiles;
         let tmp = tempfile::tempdir().unwrap();
-        let case = sort_group_simplex(true, Some(SideOrder::Coordinate));
         let err = step_settings::with_soft_nofile(256, || {
             wire_gate_chain(tmp.path(), &case, |sort| {
                 sort.max_temp_files = MaxTempFiles::Fixed(150);
@@ -11102,7 +11154,7 @@ mod tests {
         .err()
         .expect("the limit does not fit")
         .to_string();
-        for want in ["--sort::max-temp-files 150", "225", "192", "ulimit -n"] {
+        for want in ["--sort::max-temp-files 150", "300", "192", "ulimit -n"] {
             assert!(err.contains(want), "{want} not in {err}");
         }
     }
@@ -11111,28 +11163,35 @@ mod tests {
     /// limit and the soft limit; under 1024 with the `ulimit -n` hint.
     #[rstest::rstest]
     #[case::main_and_side(
-        SideSortRoles { has_main: true, trailing: false },
+        SortRoles { has_main: true, side: true, trailing: false },
         Some(480),
         480,
         Some(1024),
         "Max temp files: sort 480, group-output-sort 480 (shared from the open-file limit 1024, 64 reserved)"
     )]
     #[case::all_three_low(
-        SideSortRoles { has_main: true, trailing: true },
+        SortRoles { has_main: true, side: true, trailing: true },
         Some(96),
         48,
         Some(256),
         "Max temp files: sort 96, group-output-sort 48, realign-sort 48 (shared from the open-file limit 256, 64 reserved); raise \"ulimit -n\" to consolidate less"
     )]
+    #[case::realign_only_low(
+        SortRoles { has_main: true, side: false, trailing: true },
+        Some(16),
+        16,
+        Some(80),
+        "Max temp files: sort 16, realign-sort 16 (shared from the open-file limit 80, 64 reserved); raise \"ulimit -n\" to consolidate less"
+    )]
     #[case::no_main(
-        SideSortRoles { has_main: false, trailing: true },
+        SortRoles { has_main: false, side: true, trailing: true },
         None,
         480,
         Some(1024),
         "Max temp files: group-output-sort 480, realign-sort 480 (shared from the open-file limit 1024, 64 reserved)"
     )]
     fn shared_temp_file_line_names_each_sort(
-        #[case] roles: SideSortRoles,
+        #[case] roles: SortRoles,
         #[case] main: Option<usize>,
         #[case] each: usize,
         #[case] soft: Option<u64>,
@@ -11143,10 +11202,10 @@ mod tests {
 
     /// Auto limits warn when their peak overruns the budget: at `ulimit -n 80`
     /// the side and trailing sorts' shares are floored at 16, so the sorts can
-    /// hold 32 files against a budget of 16; the default limits fit.
+    /// hold 48 files against a budget of 16; the default limits fit.
     #[rstest::rstest]
-    #[case::floored_side_and_trailing(Some(80), true, 2, Some(32), 16)]
-    #[case::floored_side(Some(80), true, 1, Some(24), 16)]
+    #[case::floored_side_and_trailing(Some(80), true, 2, Some(48), 16)]
+    #[case::floored_side_or_realign(Some(80), true, 1, Some(32), 16)]
     #[case::linux_default(Some(1024), true, 2, None, 960)]
     #[case::macos_default(Some(256), true, 2, None, 192)]
     #[case::unknown_limit(None, true, 2, None, 0)]

@@ -186,26 +186,20 @@ pub fn shared_temp_file_limits(
 }
 
 impl SharedTempFileLimits {
-    /// The descriptors the chain's sorts need at peak with these limits and
-    /// `downstream` downstream sorts: the larger of the peak during the
-    /// upstream sort's merge (all of its runs open, plus a consolidation's
-    /// half of each downstream limit) and the peak after it (every downstream
-    /// sort's runs open). A share raised to the floor can make this exceed
-    /// the budget the limits were split from.
+    /// A conservative descriptor peak with `downstream` downstream sorts:
+    /// every sort's runs open at once. Serial-merge supply steps can retain
+    /// their file handles until the pipeline finishes, even when final merges
+    /// run in sequence. A share raised to the floor can make this exceed the
+    /// budget the limits were split from.
     #[must_use]
     pub fn peak(&self, downstream: usize) -> usize {
-        let main = self.main.unwrap_or(0);
-        let during_main_merge =
-            main.saturating_add(self.downstream.div_ceil(2).saturating_mul(downstream));
-        during_main_merge.max(self.downstream.saturating_mul(downstream))
+        self.main.unwrap_or(0).saturating_add(self.downstream.saturating_mul(downstream))
     }
 }
 
-/// The descriptors a chain's sorts need at peak when each uses `limit`: the
-/// larger of the peak during the upstream sort's merge (all of its runs open,
-/// plus a consolidation's half of the limit in each of the `downstream`
-/// sorts) and the peak after it (every downstream sort's runs open).
-/// `has_main` is whether the chain has an upstream sort.
+/// A conservative descriptor peak when every sort uses `limit`: the sum of
+/// all sorts' limits (see [`SharedTempFileLimits::peak`]). `has_main` is whether
+/// the chain has an upstream sort.
 #[must_use]
 pub fn shared_temp_file_peak(limit: usize, has_main: bool, downstream: usize) -> usize {
     SharedTempFileLimits { main: has_main.then_some(limit), downstream: limit }.peak(downstream)
@@ -331,16 +325,15 @@ mod tests {
         );
     }
 
-    /// The peak: during main's merge, all of main's runs plus a
-    /// consolidation's half of each downstream limit; afterwards every
-    /// downstream run.
+    /// The conservative peak counts every sort's retained descriptors.
     #[rstest]
-    #[case::side_only(480, true, 1, 720)]
-    #[case::side_and_trailing(240, true, 2, 480)]
+    #[case::side_only(480, true, 1, 960)]
+    #[case::side_and_trailing(240, true, 2, 720)]
     #[case::no_main(480, false, 2, 960)]
-    #[case::even_tie(100, true, 2, 200)]
-    #[case::odd_limit_rounds_the_half_up(101, true, 1, 152)]
-    #[case::floor(16, true, 1, 24)]
+    #[case::three_sorts(100, true, 2, 300)]
+    #[case::odd_limit(101, true, 1, 202)]
+    #[case::floor(16, true, 1, 32)]
+    #[case::saturated(usize::MAX, true, 2, usize::MAX)]
     fn shared_peak_follows_the_rule(
         #[case] limit: usize,
         #[case] has_main: bool,
@@ -351,12 +344,11 @@ mod tests {
     }
 
     /// The peak of split limits, including the floored shares that overrun
-    /// a small budget (`ulimit -n 80` leaves 16: main 16 + 2 x 8 during its
-    /// merge).
+    /// a small budget (`ulimit -n 80` leaves 16: main 16 + 2 x 16 retained).
     #[rstest]
-    #[case::side_only(Some(480), 480, 1, 720)]
-    #[case::side_and_trailing(Some(480), 240, 2, 720)]
-    #[case::floored_side_and_trailing(Some(16), 16, 2, 32)]
+    #[case::side_only(Some(480), 480, 1, 960)]
+    #[case::side_and_trailing(Some(480), 240, 2, 960)]
+    #[case::floored_side_and_trailing(Some(16), 16, 2, 48)]
     #[case::no_main(None, 480, 2, 960)]
     fn split_peak_follows_the_rule(
         #[case] main: Option<usize>,
@@ -367,7 +359,7 @@ mod tests {
         assert_eq!(SharedTempFileLimits { main, downstream: each }.peak(downstream), peak);
     }
 
-    /// Whatever the rule returns fits the budget at both peaks, computed from
+    /// Whatever the rule returns fits the conservative peak, computed from
     /// each sort's own limit, unless a share was raised to the floor.
     #[rstest]
     fn auto_limits_fit_their_budget(
@@ -380,13 +372,12 @@ mod tests {
         assert_eq!(limits.main.is_some(), has_main);
         let raised =
             limits.main.is_some_and(|m| m == MIN_TEMP_FILES) || limits.downstream == MIN_TEMP_FILES;
-        let during_main_merge = main + limits.downstream.div_ceil(2) * downstream;
-        let after_main_merge = limits.downstream * downstream;
-        assert_eq!(limits.peak(downstream), during_main_merge.max(after_main_merge));
+        let retained = main + limits.downstream * downstream;
+        assert_eq!(limits.peak(downstream), retained);
         let budget = usize::try_from(soft - CHAIN_RESERVE).unwrap();
         assert!(
             raised || limits.peak(downstream) <= budget,
-            "{limits:?}: peaks {during_main_merge} / {after_main_merge} over {budget}"
+            "{limits:?}: retained peak {retained} over {budget}"
         );
     }
 }

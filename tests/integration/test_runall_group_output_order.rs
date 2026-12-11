@@ -438,6 +438,8 @@ fn coordinate_group_output_compression_level(#[case] level: Option<&str>) {
                 "--sort::max-memory",
                 SPILL_MEMORY,
                 "--sort::sort-stats",
+                "--max-memory",
+                "1M",
             ]
             .map(String::from),
         );
@@ -817,7 +819,134 @@ fn descriptors_are_shared_under_a_low_limit(
     }
 }
 
-/// Without a side output a chain logs today's single-sort temp-file limit.
+/// Without a coordinate side output, raw-read merge overlaps trailing-sort
+/// ingest and consolidation. Both sorts must consolidate within one descriptor
+/// budget, and produce the same records as a run at the default soft limit.
+#[cfg(unix)]
+#[rstest]
+#[case::no_side_auto(256, false, None, Some(96))]
+#[case::as_produced_auto(256, true, None, Some(96))]
+#[case::explicit_peak_fits(256, false, Some("96"), Some(96))]
+#[case::explicit_peak_too_large(256, false, Some("97"), None)]
+#[case::auto_floor_warns(80, false, None, Some(16))]
+fn realign_sorts_share_descriptors_under_a_low_limit(
+    #[case] soft: usize,
+    #[case] side: bool,
+    #[case] explicit: Option<&str>,
+    #[case] expected: Option<usize>,
+) {
+    let tmp = TempDir::new().unwrap();
+    let input = far_mates_bam(tmp.path(), FAR_MATE_FAMILIES);
+    let length = 16 * FAR_MATE_FAMILIES + 2_000;
+    let reference = tmp.path().join("ref.fa");
+    std::fs::write(&reference, format!(">chr1\n{}\n", "ACGT".repeat(length / 4))).unwrap();
+    std::fs::write(
+        reference.with_extension("dict"),
+        format!("@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:{length}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        reference.with_extension("fa.fai"),
+        format!("chr1\t{length}\t6\t{length}\t{}\n", length + 1),
+    )
+    .unwrap();
+    // Fixed, far-apart placements make each coordinate-sort chunk start a new
+    // run. The reads are their own reverse complement, so echoing SEQ is valid.
+    let aligner = format!(
+        "mawk 'BEGIN {{ OFS = \"\\t\"; print \"@HD\", \"VN:1.6\"; \
+         print \"@SQ\", \"SN:chr1\", \"LN:{length}\" }} \
+         NR % 4 == 1 {{ name = substr($1, 2) }} NR % 4 == 2 {{ seq = $0 }} \
+         NR % 4 == 0 {{ n++; cigar = length(seq) \"M\"; \
+         if (n % 2) print name, 99, \"chr1\", 101, 60, cigar, \"=\", 300001, 299912, seq, $0; \
+         else print name, 147, \"chr1\", 300001, 60, cigar, \"=\", 101, -299912, seq, $0 }}' \
+         # {{ref}}"
+    );
+    let command = |tag: &str| {
+        let main = tmp.path().join(format!("{tag}_main.bam"));
+        let side_path = tmp.path().join(format!("{tag}_side.bam"));
+        let mut args: Vec<String> = vec!["runall".into()];
+        args.extend(SORT_TO_FILTER.iter().map(ToString::to_string));
+        args.extend(
+            [
+                "--realign",
+                "--ref",
+                p(&reference),
+                "--aligner::command",
+                &aligner,
+                "-i",
+                p(&input),
+                "-o",
+                p(&main),
+                "--threads",
+                "2",
+                "--sort::max-memory",
+                "4K",
+                "--sort::tmp-dir",
+                p(tmp.path()),
+                "--sort::sort-stats",
+                "--max-memory",
+                "1M",
+            ]
+            .map(String::from),
+        );
+        if side {
+            args.extend(["--group::output".into(), p(&side_path).into()]);
+        }
+        if let Some(n) = explicit {
+            args.extend(["--sort::max-temp-files".into(), n.into()]);
+        }
+        (args, main, side_path)
+    };
+    let (args, main, side_path) = command("low");
+    let quoted: Vec<_> = args.iter().map(|a| format!("'{}'", a.replace('\'', "'\\''"))).collect();
+    let script =
+        format!("ulimit -n {soft} && exec '{}' {}", env!("CARGO_BIN_EXE_fgumi"), quoted.join(" "));
+    let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let Some(limit) = expected else {
+        assert!(!out.status.success(), "the peak exceeds the budget:\n{stderr}");
+        for want in ["--sort::max-temp-files 97", "194", "192", "ulimit -n"] {
+            assert!(stderr.contains(want), "{want} not in {stderr}");
+        }
+        assert!(!main.exists() && !side_path.exists(), "no output is created");
+        return;
+    };
+    assert!(out.status.success(), "the run completes under ulimit -n {soft}:\n{stderr}");
+    assert!(
+        stderr.contains(&format!("Max temp files: sort {limit}, realign-sort {limit}")),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.contains("hold 32 temp files open at once, more than the 16"),
+        soft == 80,
+        "floored shares warn about overrunning the budget:\n{stderr}"
+    );
+    let merge_start = stderr.find("Sort merge mode:").expect("raw-read merge starts");
+    let merge_end =
+        stderr.find("Sort merge complete: 120000 records").expect("raw-read merge ends");
+    assert!(
+        stderr[merge_start..merge_end].contains("Consolidating "),
+        "the trailing sort consolidates while the raw-read sort merges:\n{stderr}"
+    );
+    assert!(!stderr.contains("os error 24"), "{stderr}");
+    let runs = spill_runs_per_sort(&stderr);
+    let consolidations = stderr.lines().filter(|l| l.contains("Consolidating ")).count();
+    assert!(
+        runs.len() == 2 && runs.iter().all(|&r| r > limit) && consolidations >= 2,
+        "both sorts exceed their share and consolidate: runs {runs:?}, \
+         {consolidations} consolidations\n{stderr}"
+    );
+    let (default_args, default_main, default_side) = command("default");
+    run_ok(&default_args, "realign at the default open-file limit");
+    let records = read_bam_output(&main).1;
+    assert_eq!(records.len(), 2 * FAR_MATE_FAMILIES, "one consensus pair per family");
+    assert_eq!(records, read_bam_output(&default_main).1, "--output");
+    if side {
+        assert_eq!(read_bam_output(&side_path).1, read_bam_output(&default_side).1, "side");
+    }
+}
+
+/// Without realignment or a side output a chain keeps the single-sort limit.
 #[cfg(unix)]
 #[test]
 fn no_side_output_keeps_the_single_sort_limit() {
