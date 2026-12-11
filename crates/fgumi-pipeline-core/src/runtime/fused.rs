@@ -254,9 +254,9 @@ pub fn run_fused_single_thread(
     // Re-bind `steps` as a local declared *after* `contexts` so reverse-declaration
     // drop order runs `steps` before `contexts` on EVERY exit — the normal return,
     // and a panic unwinding out of `try_run_erased` or the stall `debug_assert!`.
-    // The typed-handle cache in `TypedStep`/`TypedStep2` stores handles borrowed
-    // from `contexts` as `'static` (see the "Approved typed-handle cache" note in
-    // CLAUDE.md), which is sound only while every step is dropped before the
+    // The typed-handle cache in `TypedStep`/`TypedStep2`/`TypedStepK` stores
+    // handles borrowed from `contexts` as `'static` (see the invariants on
+    // `TypedStep` in `erased.rs`), which is sound only while every step is dropped before the
     // `ChainContexts` it cached from. A by-value parameter drops *after* locals, so
     // without this shadow an unwind would free `contexts` while the cached refs in
     // `steps` still point into it. `mut` because the drive loop dispatches steps.

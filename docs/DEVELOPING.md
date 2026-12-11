@@ -160,6 +160,36 @@ Please read the [documentation](https://doc.rust-lang.org/rust-by-example/testin
 We use [`rstest`](https://docs.rs/rstest/latest/rstest/) for writing tests, and we use [`nextest`](https://nexte.st/) for running tests in CI and recommend you use it locally.
 The Cargo `ci-test` alias will run the project tests in the same way they are run in CI.
 
+#### Profiling
+
+Reach for these in order. The first two answer most questions without new code; drop to a sampling profiler only when you need per-function attribution.
+
+1. `tricorder` for core utilization, memory and I/O:
+
+   ```sh
+   tricorder --interval 0.25 --summary --out agg.tsv --trace trace.tsv -- fgumi <cmd> ...
+   # tricorder: wall=23.68s cpu=23.22s mean_load=98% max_rss=20.3MiB io_in=4.5MiB
+   ```
+
+   Read `mean_load` first: 98% means one core busy, so the command is single-threaded whatever `--threads` was passed. `--trace` gives cores over time, which separates "parallel throughout" from "a parallel phase then a serial tail". `io_in` drops to near zero once the input is in the page cache, so a low value means that run was CPU-bound, not that the tool does little I/O.
+
+2. In-tree phase timers. `fgumi sort` logs a `=== Sort Phase Timing ===` block (read+decompress, in-memory sort, spill write, consolidation, k-way merge, write output) and the per-step `Pipeline end-of-run stats:` table it is rolled up from. Standalone `fgumi sort` has no `--pipeline-stats` flag; enable the report with the environment:
+
+   ```sh
+   RUST_LOG=info FGUMI_PIPELINE_STATS=1 fgumi sort -i in.bam -o out.bam --order coordinate
+   ```
+
+   Percentages are shares of cumulative per-step busy time (the steps run concurrently), not of wall clock: use them for "which phase dominates the work" and pair them with `tricorder` for the wall-clock picture. The block is printed only for a standalone sort; a fused pipeline such as `runall` does not print it, and SAM-input parsing is not counted. When optimizing another command, time the phases you would name in a design doc: it works the same on macOS and Linux and cannot be defeated by inlining or missing symbols.
+
+3. `perf record` / `perf stat` on a Linux host, when per-function or per-instruction attribution is genuinely required. This is the reliable path for function-level work.
+
+`samply` works on macOS, but three traps silently produce a plausible, wrong profile:
+
+* Release builds strip debug info, so frames symbolicate to raw addresses. Build with `--profile profiling` (release plus `debug = "line-tables-only"`), or set `CARGO_PROFILE_PROFILING_DEBUG=2` for full DWARF.
+* samply samples every thread on a timer, including threads parked on a channel or condvar. Counting raw samples credits an idle worker pool with as much CPU as the busy thread. Weight samples by `threadCPUDelta` instead.
+* `atos -o target/profiling/fgumi` resolves addresses from other images (`libsystem_kernel`, `libsystem_pthread`, `libsystem_malloc`) against the fgumi image, landing on whatever symbol sits at that offset. Map each frame to its library first (Gecko `funcTable.resource` → `resourceTable` → `libs`) and symbolicate only frames in the fgumi image. Under fat LTO even in-image resolution can land on a neighbouring function, so treat a suspiciously hot dependency symbol as misattribution until corroborated.
+
+Corroborate a sampling result against `tricorder` or a phase timer before acting on it.
 
 ### Commit messages
 

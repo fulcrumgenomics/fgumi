@@ -25,6 +25,12 @@ pub const RETAINED_PURGE_DELAY_MS: i32 = 60_000;
 
 /// Platform-specific FFI helpers isolated from the main module to contain the
 /// `#[allow(unsafe_code)]` surface to the smallest possible scope.
+///
+/// There is no safe alternative: mimalloc reads `MIMALLOC_*` from the
+/// environment only at process start and `libmimalloc-sys` exports no safe
+/// setter, and on macOS `task_info(TASK_VM_INFO)` (`mach2`) is the only way to
+/// read `phys_footprint`. mimalloc synchronizes these calls internally, so they
+/// may be made concurrently from any thread.
 #[allow(unsafe_code)]
 mod platform_ffi {
     /// Force mimalloc to release retained arena segments back to the OS.

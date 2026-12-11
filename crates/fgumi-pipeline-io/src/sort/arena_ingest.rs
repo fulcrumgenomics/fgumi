@@ -11,16 +11,22 @@
 //! Sealed mid-stream runs emit [`ArenaBlock`]s with [`RunSeal::Spill`]; the
 //! final run emits with [`RunSeal::FinalSpill`] when the merge will run in
 //! range mode over at least one spilled run, else [`RunSeal::Residual`].
-//! This is the second `unsafe` site in `fgumi-pipeline-io`; see CLAUDE.md
-//! §"Approved hot-path unsafe (parallel-inflate sort ingest, fgumi-pipeline-io)"
-//! for the full justification.
 //!
 //! `InflateToArena`: each worker decompresses one BGZF block directly into its
 //! disjoint arena slot via [`fgumi_bgzf::decompress_into_slice_with_crc`] under
-//! the step's CRC policy.  This is the first
-//! `unsafe` site in `fgumi-pipeline-io`; see CLAUDE.md §"Approved hot-path
-//! unsafe (parallel-inflate sort ingest, fgumi-pipeline-io)" for the
-//! full justification and SAFETY invariant.
+//! the step's CRC policy.
+//!
+//! # Unsafe
+//!
+//! This front calls `SegmentedBuf`'s two `unsafe` methods under their
+//! documented contracts at three production sites: `ReadBlocks::ensure_arena`
+//! (`grow_uninit` once per segment, before it is shared), `InflateToArena`'s
+//! `inflate_one` (`slice_mut` over the block's slot) and
+//! `FindRecordBoundaries::ingest_block` in `arena_split` (`slice_mut` for the
+//! straddler carry below `FRONT_REGION`). Each states its invariant in a
+//! `// SAFETY:` comment. The safe alternatives, zero-filling the segment or
+//! inflating into an owned buffer and copying it in, add a full extra pass over
+//! every inflated byte.
 //!
 //! Together `ReadBlocks` and `InflateToArena` form the head of the BAM sort's
 //! block-input front. The chain builder's `add_sort`
@@ -483,10 +489,7 @@ impl ReadBlocks {
     /// Acquires an arena from the pool, calls `reserve_full_capacity`, then grows
     /// the ENTIRE segment to `segment_size` live bytes via a single `unsafe`
     /// `grow_uninit` call (see the `// SAFETY:` comment inside), and wraps it in an
-    /// `Arc<PooledSegmentedBuf>`.  This `grow_uninit` is the second `unsafe` site in
-    /// `fgumi-pipeline-io`; see CLAUDE.md §"Approved hot-path unsafe (parallel-inflate
-    /// sort ingest, fgumi-pipeline-io)" — the `ReadBlocks::ensure_arena` grow-once
-    /// bullet — for the full justification.  Growing once, before sharing, is the
+    /// `Arc<PooledSegmentedBuf>`.  Growing once, before sharing, is the
     /// soundness keystone: every block's slot offset is then computed arithmetically
     /// (`FRONT_REGION` + prefix-sum of ISIZE) so no further `&mut` growth is needed
     /// while inflate workers hold disjoint `slice_mut` views.

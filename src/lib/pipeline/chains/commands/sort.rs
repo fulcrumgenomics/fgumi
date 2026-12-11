@@ -167,7 +167,7 @@ impl FinalizeHook for SortSummaryFinalizeHook {
 // attached, so this hook re-derives the same per-phase breakdown from that
 // snapshot rather than re-running the retired engine. That restores the
 // `=== Sort Phase Timing ===` grep string and the project's documented
-// sort-profiling signal (see `CLAUDE.md`, "Benchmarking Notes"). It is
+// sort-profiling signal (see `docs/DEVELOPING.md`, "Profiling"). It is
 // registered only when stats collection is on (`--pipeline-stats` where the
 // command exposes it, else `FGUMI_PIPELINE_STATS=1` — standalone `fgumi sort`
 // uses the env var), so the default sort path keeps its zero-overhead behavior

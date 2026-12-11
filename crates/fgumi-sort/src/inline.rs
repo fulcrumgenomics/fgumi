@@ -1771,8 +1771,7 @@ fn radix_sort_sized(
     let mut aux: Vec<RecordRef> = Vec::with_capacity(n);
     // SAFETY: `aux` is written exactly once per radix pass (the scatter loop
     // below) before any element is read; `RecordRef` is `Copy`/`Pod`, so leaving
-    // it uninitialized until the first scatter is sound. See CLAUDE.md
-    // "Approved hot-path unsafe".
+    // it uninitialized until the first scatter is sound.
     unsafe {
         aux.set_len(n);
     }
@@ -1780,7 +1779,7 @@ fn radix_sort_sized(
     // SAFETY: `src`/`dst` always point at the disjoint, properly-aligned
     // `[RecordRef]` storage of `refs`/`aux` (same length `n`); each pass writes
     // every `dst` slot exactly once (the scatter loop) before that buffer is read
-    // as `src` on the next pass. See CLAUDE.md "Approved hot-path unsafe".
+    // as `src` on the next pass.
     let mut src = std::ptr::from_mut::<[RecordRef]>(refs);
     let mut dst = std::ptr::from_mut::<[RecordRef]>(aux.as_mut_slice());
     let mut precomputed = first_counts.copied();
@@ -1987,9 +1986,8 @@ pub fn radix_sort_template_refs<K: TemplateLaneKey>(refs: &mut [TemplateRecordRe
     let mut aux: Vec<TemplateRecordRef<K>> = Vec::with_capacity(n);
     // SAFETY: `aux` is written exactly once per radix pass (the scatter loop in
     // `radix_sort_template_field`) before any element is read; `TemplateRecordRef<K>`
-    // is `Copy`/`Pod`, so leaving it uninitialized until the first scatter is sound.
-    // (Unchanged invariant from the non-generic version — see CLAUDE.md
-    // "Approved hot-path unsafe".)
+    // is `Copy`/`Pod` for any `K: TemplateLaneKey`, so leaving it uninitialized
+    // until the first scatter is sound.
     unsafe {
         aux.set_len(n);
     }
@@ -2070,8 +2068,7 @@ fn radix_sort_template_field<K: TemplateLaneKey>(
     // SAFETY: `src`/`dst` always point at the disjoint, properly-aligned
     // `[TemplateRecordRef<K>]` storage of `refs`/`aux` (same length `n`); each
     // pass writes every `dst` slot exactly once (the scatter loop) before that
-    // buffer is read as `src` on the next pass. Unchanged invariant from the
-    // non-generic version — see CLAUDE.md "Approved hot-path unsafe".
+    // buffer is read as `src` on the next pass.
     let mut src = std::ptr::from_mut::<[TemplateRecordRef<K>]>(refs);
     let mut dst = std::ptr::from_mut::<[TemplateRecordRef<K>]>(aux);
 
