@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::sort::{GateMain, MemoryGate};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
@@ -142,7 +143,7 @@ fn a_gated_multi_run_serial_merge_reads_every_run_from_disk(
     let (header, records) = synthesize_records(6_000, 23);
     let input = (&header, records.as_slice());
     let ungated = sort_through(front, order, 96 * 1024, input, threads, None);
-    assert!(ungated.runs >= 2, "{order:?}: at least three runs gated (got {})", ungated.runs + 1);
+    assert!(ungated.runs >= 2, "{order:?}: at least two runs ungated (got {})", ungated.runs);
     let (gate, main) = big_gate();
     let gated = sort_through(front, order, 96 * 1024, input, threads, Some(&main));
     assert_eq!(gated.records, ungated.records, "{order:?}: the gate changed the output");
@@ -405,4 +406,408 @@ fn two_sorts_hand_memory_through_the_gate(
     assert!(reads.windows(2).all(|w| w[0].1 <= w[1].1), "limits fell: {reads:?}");
     // 6. Main's merge released everything.
     assert_eq!(gate.held(), 0);
+}
+
+// ── A side sort beside the main sort's output ───────────────────────────────
+
+/// The byte limit of [`Fork`]'s side queue: below one batch, so the queue
+/// holds one batch at a time and a second push is refused until the side
+/// pops the first.
+const SIDE_QUEUE_LIMIT: u64 = 1;
+
+/// What [`Fork`]'s side branch refused, and how many of those copies a
+/// later retry delivered.
+#[derive(Default)]
+struct SideRefusals {
+    refused: AtomicUsize,
+    retried: AtomicUsize,
+}
+
+impl SideRefusals {
+    /// `(refused, retried)`.
+    fn counts(&self) -> (usize, usize) {
+        (self.refused.load(Ordering::Acquire), self.retried.load(Ordering::Acquire))
+    }
+}
+
+/// Sends each batch on branch 0 and a copy on branch 1, whose queue is
+/// fixed-limit (at [`SIDE_QUEUE_LIMIT`]): a stage tee's shape. Counts the
+/// side copies the queue refused and the retries that delivered them.
+struct Fork {
+    held_main: HeldSlot<Unpushed<RecordBatch>>,
+    held_side: HeldSlot<Unpushed<RecordBatch>>,
+    side: Arc<SideRefusals>,
+}
+
+impl Fork {
+    fn new(side: Arc<SideRefusals>) -> Self {
+        Self { held_main: HeldSlot::new(), held_side: HeldSlot::new(), side }
+    }
+}
+
+/// A copy of `batch`, with its ordinal.
+fn copy_batch(batch: &RecordBatch) -> RecordBatch {
+    let mut copy = crate::types::RecordBatchBuilder::with_capacity(
+        batch.batch_serial(),
+        batch.total_bytes(),
+        batch.len(),
+    );
+    for record in batch.iter_record_bytes() {
+        copy.push_record_bytes(record);
+    }
+    copy.build()
+}
+
+impl Step for Fork {
+    type Input = RecordBatch;
+    type Outputs = fgumi_pipeline_core::outputs::OrderedBytesTuple2<RecordBatch, RecordBatch>;
+
+    fn profile(&self) -> StepProfile {
+        StepProfile {
+            name: "Fork",
+            kind: StepKind::Serial,
+            sticky: false,
+            output_queues: vec![
+                QueueSpec::ByteBounded { limit_bytes: OUTPUT_BYTE_LIMIT },
+                QueueSpec::FixedByteBounded { limit_bytes: SIDE_QUEUE_LIMIT },
+            ],
+            branch_ordering: vec![BranchOrdering::ByItemOrdinal, BranchOrdering::ByItemOrdinal],
+        }
+    }
+
+    fn try_run(&mut self, ctx: &mut StepCtx<'_, Self>) -> io::Result<StepOutcome> {
+        let view = ctx.outputs.view();
+        if let Some(unpushed) = self.held_main.take()
+            && let Err(again) = view.a.retry(unpushed)
+        {
+            self.held_main.put(again);
+            return Ok(StepOutcome::Contention);
+        }
+        if let Some(unpushed) = self.held_side.take() {
+            if let Err(again) = view.b.retry(unpushed) {
+                self.held_side.put(again);
+                return Ok(StepOutcome::Contention);
+            }
+            self.side.retried.fetch_add(1, Ordering::AcqRel);
+        }
+        let Some(batch) = ctx.input.pop() else {
+            return Ok(if ctx.input.is_drained() {
+                StepOutcome::Finished
+            } else {
+                StepOutcome::NoProgress
+            });
+        };
+        let copy = copy_batch(&batch);
+        if let Err(unpushed) = view.a.push(batch) {
+            self.held_main.put(unpushed);
+        }
+        if let Err(unpushed) = view.b.push(copy) {
+            self.side.refused.fetch_add(1, Ordering::AcqRel);
+            self.held_side.put(unpushed);
+        }
+        Ok(StepOutcome::Progress)
+    }
+}
+
+/// Holds each batch for three dispatches before passing it on, reporting
+/// `NoProgress` while it holds: a slow consumer, with no sleep. Built with
+/// [`Self::after_refusal`], it pops nothing until [`Fork`] has had a side
+/// copy refused (or [`Self::AWAIT_POLLS`] dispatches pass with a batch
+/// waiting, so a fork that never refuses fails the test's refusal check
+/// instead of hanging), so the fork's retry path runs on every schedule.
+struct Trickle {
+    holding: Option<(RecordBatch, u8)>,
+    held: HeldSlot<Unpushed<RecordBatch>>,
+    await_refusal: Option<(Arc<SideRefusals>, u32)>,
+}
+
+impl Trickle {
+    /// Dispatches each batch waits.
+    const WAITS: u8 = 3;
+    /// Dispatches with a batch waiting that an [`Self::after_refusal`]
+    /// intake waits for a refusal before it pops anyway.
+    const AWAIT_POLLS: u32 = 200;
+
+    fn new() -> Self {
+        Self { holding: None, held: HeldSlot::new(), await_refusal: None }
+    }
+
+    /// A `Trickle` that pops its first batch only once `side` counts a
+    /// refusal (with the side queue holding one batch, the fork's next
+    /// copy is refused while this pops nothing).
+    fn after_refusal(side: Arc<SideRefusals>) -> Self {
+        Self { await_refusal: Some((side, 0)), ..Self::new() }
+    }
+}
+
+impl Step for Trickle {
+    type Input = RecordBatch;
+    type Outputs = OrderedBytesSingle<RecordBatch>;
+
+    fn profile(&self) -> StepProfile {
+        StepProfile {
+            name: "Trickle",
+            kind: StepKind::Serial,
+            sticky: false,
+            output_queues: vec![QueueSpec::FixedByteBounded { limit_bytes: OUTPUT_BYTE_LIMIT }],
+            branch_ordering: vec![BranchOrdering::ByItemOrdinal],
+        }
+    }
+
+    fn try_run(&mut self, ctx: &mut StepCtx<'_, Self>) -> io::Result<StepOutcome> {
+        if let Some(unpushed) = self.held.take()
+            && let Err(again) = ctx.outputs.retry(unpushed)
+        {
+            self.held.put(again);
+            return Ok(StepOutcome::Contention);
+        }
+        match self.holding.take() {
+            Some((batch, waits)) if waits < Self::WAITS => {
+                self.holding = Some((batch, waits + 1));
+                return Ok(StepOutcome::NoProgress);
+            }
+            Some((batch, _)) => {
+                if let Err(unpushed) = ctx.outputs.push(batch) {
+                    self.held.put(unpushed);
+                }
+                return Ok(StepOutcome::Progress);
+            }
+            None => {}
+        }
+        if let Some((side, polls)) = &mut self.await_refusal {
+            if side.refused.load(Ordering::Acquire) == 0 && *polls < Self::AWAIT_POLLS {
+                if !ctx.input.is_empty() {
+                    *polls += 1;
+                }
+                return Ok(StepOutcome::NoProgress);
+            }
+            self.await_refusal = None;
+        }
+        match ctx.input.pop() {
+            Some(batch) => {
+                self.holding = Some((batch, 0));
+                Ok(StepOutcome::Progress)
+            }
+            None if ctx.input.is_drained() => Ok(StepOutcome::Finished),
+            None => Ok(StepOutcome::NoProgress),
+        }
+    }
+}
+
+/// How the main sort merges.
+#[derive(Clone, Copy, Debug)]
+enum MainMerge {
+    /// By key range, when its pool is wide enough (else serial).
+    Range,
+    /// Serially (no range eligibility).
+    Serial,
+}
+
+/// Which side step is slow.
+#[derive(Clone, Copy, Debug)]
+enum SlowSide {
+    /// The side sort's intake, before its `SortBuffer`.
+    Intake,
+    /// The side sort's sink, after its merge.
+    Sink,
+}
+
+/// What a main sort with an optional side sort wrote, and how many chunks
+/// each sort spilled (a spilled chunk that continues the open run in order
+/// extends it, so these can exceed the runs written).
+struct SideSortRun {
+    main: RecordBytes,
+    side: RecordBytes,
+    main_spills: usize,
+    side_spills: usize,
+    /// The side copies [`Fork`]'s queue refused, and those a retry delivered.
+    side_refusals: (usize, usize),
+}
+
+/// The records a `VecSink` received, in batch order.
+fn received_records(out: &Arc<Mutex<Vec<RecordBatch>>>) -> RecordBytes {
+    let mut batches = std::mem::take(&mut *out.lock());
+    batches.sort_by_key(RecordBatch::batch_serial);
+    batches.iter().flat_map(|b| b.iter_record_bytes().map(<[u8]>::to_vec)).collect()
+}
+
+/// `VecSource → SortBuffer` (main: template-coordinate, the gate's main) `→`
+/// its spill and merge `→` (with `side`) `Fork`: branch 0 `→ VecSink`;
+/// branch 1, fixed-limit throughout, `→ [Trickle] → SortBuffer` (coordinate,
+/// the gate's reader) `→` its spill and merge `→ [Trickle] → VecSink`. The
+/// buffers sort at `(main, side)` bytes (a coordinate run holds more records
+/// in the same bytes than a template-coordinate one); `slow` puts the
+/// `Trickle`. An intake `Trickle` waits for the fork's first refused side
+/// copy before it pops.
+#[allow(clippy::too_many_arguments)]
+fn main_with_side_sort(
+    (header, records): (&Header, &[RawRecord]),
+    (main_limit, side_limit): (usize, usize),
+    merge: MainMerge,
+    threads: usize,
+    instrumentation: fgumi_pipeline_core::builder::InstrumentationLevel,
+    side: Option<(SlowSide, &GateMain, &crate::sort::GateReader)>,
+) -> SideSortRun {
+    let main_config = buffer_config(SortOrder::TemplateCoordinate, main_limit, threads);
+    let side_config = buffer_config(SortOrder::Coordinate, side_limit, threads);
+    let main_keys = fgumi_sort::QnSortState::new(false);
+    let side_keys = fgumi_sort::QnSortState::new(false);
+    let range = match merge {
+        MainMerge::Range => {
+            Some(crate::sort::RangeEligibility::for_test(threads, 256 << 20, 256 << 20))
+        }
+        MainMerge::Serial => None,
+    };
+    let main_caps = ChainCaps {
+        gate_main: side.map(|(_, main, _)| main.clone()),
+        range,
+        ..ChainCaps::default()
+    };
+    let builder = Pipeline::builder();
+    let mut main = SortBuffer::new(main_config, header, OUTPUT_BYTE_LIMIT)
+        .expect("main SortBuffer")
+        .with_queryname_keys(main_keys.clone());
+    if let Some(elig) = range {
+        main = main.with_range_eligibility(elig);
+    }
+    if let Some((_, gate_main, _)) = side {
+        main = main.with_memory_gate_main(gate_main);
+    }
+    let front =
+        builder.chain(VecSource::new(pack_batches(records, 256), OUTPUT_BYTE_LIMIT)).chain(main);
+    let SortStage { out, boundaries: main_spills, .. } = sort_stage::<RecordBatchOutput>(
+        front,
+        &main_keys.table,
+        SortOrder::TemplateCoordinate,
+        OUTPUT_BYTE_LIMIT,
+        threads,
+        SupplyTuning::default(),
+        ZSTD_1,
+        &main_caps,
+    )
+    .expect("main sort stage");
+    let main_out: Arc<Mutex<Vec<RecordBatch>>> = Arc::default();
+    let side_out: Arc<Mutex<Vec<RecordBatch>>> = Arc::default();
+    let mut side_spills = None;
+    let refusals: Arc<SideRefusals> = Arc::default();
+    let sink = |received: &Arc<Mutex<Vec<RecordBatch>>>| VecSink {
+        received: Arc::clone(received),
+        kind: StepKind::Serial,
+        progress: None,
+    };
+    match side {
+        None => out.chain(sink(&main_out)).into_sink_marker(),
+        Some((slow, _, reader)) => {
+            let fan = out.chain(Fork::new(Arc::clone(&refusals))).into_multi();
+            fan.b0.chain(sink(&main_out)).into_sink_marker();
+            let side_buffer = SortBuffer::new(side_config, header, OUTPUT_BYTE_LIMIT)
+                .expect("side SortBuffer")
+                .with_queryname_keys(side_keys.clone())
+                .with_memory_gate_reader(reader.clone())
+                .with_fixed_output_limit(true);
+            let intake = match slow {
+                SlowSide::Intake => {
+                    fan.b1.chain(Trickle::after_refusal(Arc::clone(&refusals))).chain(side_buffer)
+                }
+                SlowSide::Sink => fan.b1.chain(side_buffer),
+            };
+            let side_caps = ChainCaps { fixed_queues: true, ..ChainCaps::default() };
+            let stage = sort_stage::<RecordBatchOutput>(
+                intake,
+                &side_keys.table,
+                SortOrder::Coordinate,
+                OUTPUT_BYTE_LIMIT,
+                threads,
+                SupplyTuning::default(),
+                ZSTD_1,
+                &side_caps,
+            )
+            .expect("side sort stage");
+            side_spills = Some(stage.boundaries);
+            match slow {
+                SlowSide::Intake => stage.out.chain(sink(&side_out)).into_sink_marker(),
+                SlowSide::Sink => {
+                    stage.out.chain(Trickle::new()).chain(sink(&side_out)).into_sink_marker();
+                }
+            }
+        }
+    }
+    builder
+        .build()
+        .expect("build")
+        .run(PipelineConfig { threads, instrumentation, ..Default::default() })
+        .expect("the sorts run");
+    let spills = |boundaries: &Arc<Mutex<Vec<u64>>>| boundaries.lock().len();
+    SideSortRun {
+        main: received_records(&main_out),
+        side: received_records(&side_out),
+        main_spills: spills(&main_spills),
+        side_spills: side_spills.as_ref().map_or(0, spills),
+        side_refusals: refusals.counts(),
+    }
+}
+
+/// A side sort beside the main sort's output, on fixed-limit queues and the
+/// drivers the main sort uses, with its intake or its sink slow: the run
+/// completes; the main output is the one without the side sort; the side
+/// output is the main order's stable coordinate sort; the main sort releases
+/// the gate, and every run limit the side sort read keeps the gate's bound.
+/// Both sorts spill at least three chunks. The fork's side queue holds one
+/// batch; with a slow intake it refuses a copy (the intake waits for that)
+/// and a later retry delivers every refused copy, and the side output proves
+/// none was lost or duplicated. One worker runs with instrumentation on
+/// (instrumented queues).
+#[rstest]
+fn a_side_sort_shares_the_drivers_with_a_slow_side(
+    #[values(MainMerge::Range, MainMerge::Serial)] merge: MainMerge,
+    #[values(SlowSide::Intake, SlowSide::Sink)] slow: SlowSide,
+    #[values(1usize, 4)] threads: usize,
+) {
+    use fgumi_pipeline_core::builder::InstrumentationLevel;
+    let limits = (96 * 1024, 32 * 1024);
+    let budget = 1 << 30;
+    let (header, records) = synthesize_records(3_000, 41);
+    let input = (&header, records.as_slice());
+    let instrumentation =
+        if threads == 1 { InstrumentationLevel::Summary } else { InstrumentationLevel::Off };
+    let gate = MemoryGate::new(budget);
+    let main = GateMain::new(&gate, budget);
+    let early = MemoryGate::default_early_limit(budget);
+    let one = std::num::NonZeroU32::new(1).expect("one downstream sort");
+    let reader = crate::sort::GateReader::new(&gate, one, early, "group-output-sort");
+    let with_side = main_with_side_sort(
+        input,
+        limits,
+        merge,
+        threads,
+        instrumentation,
+        Some((slow, &main, &reader)),
+    );
+    let alone = main_with_side_sort(input, limits, merge, threads, instrumentation, None);
+    assert!(with_side.main_spills >= 3, "main spills: {}", with_side.main_spills);
+    assert!(with_side.side_spills >= 3, "the side sort spills: {}", with_side.side_spills);
+    let (refused, retried) = with_side.side_refusals;
+    if matches!(slow, SlowSide::Intake) {
+        assert!(refused > 0, "the side queue refused a copy");
+    }
+    assert_eq!(retried, refused, "a retry delivered every refused copy");
+    // 1. The main output is the one without the side sort.
+    assert_eq!(with_side.main, alone.main);
+    // 2. The side output is the main order's stable coordinate sort.
+    let main_sorted: Vec<RawRecord> =
+        reference_sort(SortOrder::TemplateCoordinate, &header, &records, None)
+            .into_iter()
+            .map(RawRecord::from)
+            .collect();
+    assert_eq!(with_side.side, reference_sort(SortOrder::Coordinate, &header, &main_sorted, None));
+    // 3. The main sort released the gate.
+    assert_eq!(gate.held(), 0);
+    // 4. Every read kept the rule and its bound.
+    let reads = reader.reads_for_test();
+    assert!(!reads.is_empty(), "the side sort read the gate");
+    for &(held, limit) in &reads {
+        let rule = crate::sort::run_limit_for(budget, held, one, early);
+        assert_eq!(limit, rule.min(limits.1 as u64), "held {held}");
+        assert!(held + limit <= budget.max(held + early), "held {held}, limit {limit}");
+    }
 }
