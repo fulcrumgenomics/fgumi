@@ -54,8 +54,10 @@
 //! holds its read-ahead ceiling, not the buffer) and on its merge
 //! (`SortMerge::with_memory_gate_main`, which publishes); a downstream sort
 //! takes a [`GateReader`] on its `SortBuffer`
-//! (`SortBuffer::with_memory_gate_reader`). No chain creates a gate yet:
-//! nothing outside tests calls those methods.
+//! (`SortBuffer::with_memory_gate_reader`). The chain builder creates a gate only for a chain
+//! with a coordinate-sorted grouped output (a `runall` side output whose side sort is a
+//! downstream sort) and another sort: the sort before `group` is the main sort, and the side
+//! sort and `--realign`'s trailing sort are the downstream sorts.
 
 use std::num::NonZeroU32;
 use std::sync::Arc;

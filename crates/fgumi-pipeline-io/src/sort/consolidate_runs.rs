@@ -80,6 +80,9 @@ pub struct ConsolidateRuns {
     class_table: Option<Arc<QnClassTable>>,
     block_size: usize,
     output_byte_limit: u64,
+    /// Whether the output queue is fixed-limit
+    /// ([`Self::with_fixed_output_limit`]). Default `false`.
+    fixed_output_limit: bool,
     outbox: VecDeque<SpillBlockEvent>,
     held: HeldSlot<Unpushed<SpillBlockEvent>>,
     records_per_call: usize,
@@ -106,6 +109,7 @@ impl ConsolidateRuns {
             class_table: None,
             block_size: block_size.max(1),
             output_byte_limit,
+            fixed_output_limit: false,
             outbox: VecDeque::new(),
             held: HeldSlot::new(),
             records_per_call: RECORDS_PER_CALL,
@@ -116,6 +120,15 @@ impl ConsolidateRuns {
             records_merged: 0,
             buf_pool: None,
         }
+    }
+
+    /// Whether the output queue is [`QueueSpec::FixedByteBounded`]: outside
+    /// the run's queue budget and never rebalanced. Default `false`
+    /// (budgeted); `true` only on a side sort (a stage tee's sorted output).
+    #[must_use]
+    pub fn with_fixed_output_limit(mut self, fixed: bool) -> Self {
+        self.fixed_output_limit = fixed;
+        self
     }
 
     /// Frame blocks into buffers recycled through `pool`: the tail's compressor
@@ -329,7 +342,10 @@ impl Step for ConsolidateRuns {
             name: "ConsolidateRuns",
             kind: StepKind::Detached,
             sticky: false,
-            output_queues: vec![QueueSpec::ByteBounded { limit_bytes: self.output_byte_limit }],
+            output_queues: vec![QueueSpec::byte_bounded(
+                self.output_byte_limit,
+                self.fixed_output_limit,
+            )],
             branch_ordering: vec![BranchOrdering::ByItemOrdinal],
         }
     }

@@ -192,8 +192,8 @@ pub use arena_pool::{ArenaPool, PooledSegmentedBuf};
 pub use chunk_sorter::{CoordinateChunkSorter, TemplateChunkSorter};
 pub use codec::SpillCodec;
 pub use fd_limit::{
-    FALLBACK_MAX_TEMP_FILES, FD_RESERVE, fits_nofile_budget, soft_nofile,
-    temp_file_limit_from_nofile,
+    FALLBACK_MAX_TEMP_FILES, FD_RESERVE, SharedTempFileLimits, fits_nofile_budget,
+    shared_temp_file_limits, shared_temp_file_peak, soft_nofile, temp_file_limit_from_nofile,
 };
 pub use inline::{
     CbKey32, ChunkRef, InMemoryChunk, PackedCoordinateKey, RecordBuffer, RecordRef,

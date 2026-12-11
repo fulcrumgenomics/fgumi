@@ -1,0 +1,1277 @@
+//! `fgumi runall --group::output-order coordinate [--group::write-index]`: the
+//! grouped BAM sorted by coordinate (and indexed) by a second sort that runs
+//! beside the chain.
+//!
+//! The coordinate file must equal `fgumi sort --order coordinate` applied to
+//! the template-coordinate side output of the same chain, its index must
+//! answer region queries as the standalone sort's does, and neither may
+//! perturb the main `--output`.
+
+use std::path::{Path, PathBuf};
+
+use fgumi_lib::sam::SamTag;
+use noodles::sam::alignment::RecordBuf;
+use noodles::sam::header::record::value::map::header::tag as hd_tag;
+use rstest::rstest;
+use tempfile::TempDir;
+
+use crate::helpers::assertions::assert_has_bgzf_eof;
+use crate::helpers::bam_generator::{create_minimal_header, create_umi_family_at_pos, write_bam};
+use crate::helpers::cli::utf8_path as p;
+use crate::helpers::read_bam_output;
+use crate::test_runall_command::{fgumi_with_env, run_ok, run_ok_with_env};
+use crate::test_runall_group_output::{
+    Aligner, Input, Runtime, assert_headers_match, compressed_body, has_aligner_pg,
+};
+use crate::test_sort_wiring_parity::{UNMAPPED_QUERY, bai_query_results, many_families_bam};
+
+/// Families in the spilling input ([`many_families_bam`]): enough for every
+/// sort of a chain to spill at least three chunks under [`SPILL_MEMORY`].
+const FAMILIES: usize = 6_000;
+
+/// Families in the input that makes the main sort write more runs than a
+/// 96-file share holds at `--sort::max-memory 4K`.
+const CONSOLIDATING_FAMILIES: usize = 60_000;
+
+/// The `--sort::max-memory` that makes every sort of a [`FAMILIES`] chain spill.
+const SPILL_MEMORY: &str = "16K";
+
+const SORT_TO_FILTER: &[&str] = &[
+    "--start-from",
+    "sort",
+    "--stop-after",
+    "filter",
+    "--consensus",
+    "simplex",
+    "--group::strategy",
+    "adjacency",
+    "--simplex::min-reads",
+    "1",
+    "--filter::min-reads",
+    "1",
+];
+/// [`SORT_TO_FILTER`] keeping fully unmapped templates.
+const SORT_TO_FILTER_UNMAPPED: &[&str] = &[
+    "--start-from",
+    "sort",
+    "--stop-after",
+    "filter",
+    "--consensus",
+    "simplex",
+    "--group::strategy",
+    "adjacency",
+    "--group::allow-unmapped",
+    "--simplex::min-reads",
+    "1",
+    "--filter::min-reads",
+    "1",
+];
+const GROUP_DUPLEX_FILTER: &[&str] = &[
+    "--start-from",
+    "group",
+    "--stop-after",
+    "filter",
+    "--consensus",
+    "duplex",
+    "--group::strategy",
+    "paired",
+    "--group::edits",
+    "1",
+    "--duplex::min-reads",
+    "1",
+    "--filter::min-reads",
+    "1",
+];
+const GROUP_SIMPLEX_FILTER: &[&str] = &[
+    "--start-from",
+    "group",
+    "--stop-after",
+    "filter",
+    "--consensus",
+    "simplex",
+    "--group::strategy",
+    "adjacency",
+    "--simplex::min-reads",
+    "1",
+    "--filter::min-reads",
+    "1",
+];
+const EXTRACT_TO_FILTER: &[&str] = &[
+    "--start-from",
+    "extract",
+    "--stop-after",
+    "filter",
+    "--consensus",
+    "simplex",
+    "--group::strategy",
+    "adjacency",
+    "--simplex::min-reads",
+    "1",
+    "--filter::min-reads",
+    "1",
+];
+const EXTRACT_TO_FILTER_REALIGN: &[&str] = &[
+    "--start-from",
+    "extract",
+    "--stop-after",
+    "filter",
+    "--consensus",
+    "simplex",
+    "--group::strategy",
+    "adjacency",
+    "--simplex::min-reads",
+    "1",
+    "--filter::min-reads",
+    "1",
+    "--realign",
+];
+
+/// The input of a case: one of the group-output suite's, a
+/// [`many_families_bam`] large enough for every sort to spill, or
+/// [`families_with_unplaced_bam`] (for a chain with `--group::allow-unmapped`).
+#[derive(Clone, Copy, Debug)]
+enum Source {
+    Tg(Input),
+    ManyFamilies,
+    WithUnplaced,
+}
+
+/// Families of unplaced (unmapped, no position) reads in
+/// [`families_with_unplaced_bam`].
+const UNPLACED_FAMILIES: usize = 40;
+
+/// [`FAMILIES`] placed two-read UMI families on `chr1` followed by
+/// [`UNPLACED_FAMILIES`] families of unmapped reads with no reference or
+/// position, which a coordinate sort puts last and an index returns only
+/// from its unmapped query.
+fn families_with_unplaced_bam(dir: &Path) -> PathBuf {
+    let header = create_minimal_header("chr1", 10 * FAMILIES + 1_000);
+    let umis = ["ACGT", "TGCA", "GGCC"];
+    let mut records: Vec<_> = (0..FAMILIES)
+        .rev()
+        .flat_map(|i| {
+            create_umi_family_at_pos(
+                umis[i % 3],
+                2,
+                &format!("fam{i}"),
+                "ACGTACGTACGT",
+                30,
+                100 + i * 10,
+            )
+        })
+        .collect();
+    for i in 0..UNPLACED_FAMILIES {
+        let mut family = create_umi_family_at_pos(
+            umis[i % 3],
+            2,
+            &format!("unplaced{i}"),
+            "ACGTACGTACGT",
+            30,
+            1,
+        );
+        for record in &mut family {
+            let mut b = fgumi_raw_bam::SamBuilder::new();
+            b.read_name(record.read_name())
+                .ref_id(-1)
+                .pos(-1)
+                .mapq(0)
+                .flags(fgumi_raw_bam::flags::UNMAPPED)
+                .sequence(b"ACGTACGTACGT")
+                .qualities(&[30; 12]);
+            b.add_string_tag(SamTag::RX, umis[i % 3].as_bytes());
+            *record = b.build();
+        }
+        records.extend(family);
+    }
+    let path = dir.join("families_with_unplaced.bam");
+    write_bam(&path, &header, &records);
+    path
+}
+
+impl Source {
+    /// The run's input arguments, written under `dir`, or `None` when the
+    /// case needs `bwa-mem3` and none is on `PATH`.
+    fn setup(self, dir: &Path, test: &str) -> Option<Vec<String>> {
+        match self {
+            Self::Tg(input) => input.setup(dir, test),
+            Self::ManyFamilies => {
+                Some(vec!["-i".to_string(), p(&many_families_bam(dir, FAMILIES)).to_string()])
+            }
+            Self::WithUnplaced => {
+                Some(vec!["-i".to_string(), p(&families_with_unplaced_bam(dir)).to_string()])
+            }
+        }
+    }
+}
+
+/// The sort memory a case runs at.
+#[derive(Clone, Copy, Debug)]
+enum Memory {
+    /// The default `--sort::max-memory`.
+    Default,
+    /// [`SPILL_MEMORY`], with `--sort::sort-stats`; every sort must spill at
+    /// least three chunks when the input is [`Source::ManyFamilies`].
+    Spills,
+}
+
+/// The `--group::output` arguments asking for a coordinate-sorted, indexed
+/// side output at `path`.
+fn coordinate_indexed(path: &Path) -> Vec<String> {
+    vec![
+        "--group::output".into(),
+        p(path).into(),
+        "--group::output-order".into(),
+        "coordinate".into(),
+        "--group::write-index".into(),
+    ]
+}
+
+/// Runs `runall <chain> <input> -o <output> <extra>` and returns its stderr.
+fn runall(
+    chain: &[&str],
+    input: &[String],
+    output: &Path,
+    extra: &[String],
+    envs: &[(&str, &str)],
+    context: &str,
+) -> String {
+    let mut args: Vec<String> = vec!["runall".into()];
+    args.extend(chain.iter().map(ToString::to_string));
+    args.extend(input.iter().cloned());
+    args.extend(["-o".into(), p(output).into()]);
+    args.extend(extra.iter().cloned());
+    let out = run_ok_with_env(&args, envs, context);
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// The sorted chunks each `Spill runs: R from C chunks` line reports, one per
+/// sort that logs its diagnostics.
+fn spilled_chunks_per_sort(stderr: &str) -> Vec<usize> {
+    stderr
+        .lines()
+        .filter_map(|l| l.split_once(" from ").map(|(_, rest)| rest))
+        .filter_map(|rest| rest.strip_suffix(')')?.split_once(" chunks (")?.0.parse().ok())
+        .collect()
+}
+
+/// Each region query through `bai` on `bam`, answered instead by scanning the
+/// file's records and keeping those that overlap the region.
+fn scanned_query_results(bam: &Path, bai: &Path) -> Vec<(String, Vec<RecordBuf>)> {
+    let (header, records) = read_bam_output(bam);
+    bai_query_results(bam, bai)
+        .into_iter()
+        .map(|(region, _)| {
+            let kept = records.iter().filter(|r| in_query(&header, r, &region)).cloned().collect();
+            (region, kept)
+        })
+        .collect()
+}
+
+/// Whether `record` is in the query `name` as an index returns it: for
+/// [`UNMAPPED_QUERY`] an unplaced record (no reference sequence), else a
+/// placed record overlapping the region `name` parses as.
+fn in_query(header: &noodles::sam::Header, record: &RecordBuf, name: &str) -> bool {
+    if name == UNMAPPED_QUERY {
+        return record.reference_sequence_id().is_none();
+    }
+    let parsed: noodles::core::Region = name.parse().expect("a query region");
+    let Some(id) = record.reference_sequence_id() else { return false };
+    let (record_name, _) = header.reference_sequences().get_index(id).unwrap();
+    if record_name.as_slice() != parsed.name() {
+        return false;
+    }
+    let Some(start) = record.alignment_start() else { return false };
+    let end = record.alignment_end().unwrap_or(start);
+    let interval = parsed.interval();
+    interval.start().is_none_or(|s| end >= s) && interval.end().is_none_or(|e| start <= e)
+}
+
+/// The coordinate file equals `fgumi sort --order coordinate --write-index`
+/// applied to the template-coordinate side output of the same chain: the
+/// same records in the same order, a coordinate header with the side
+/// output's `@SQ`/`@RG`/`@PG`, an index that answers every region query as
+/// the standalone sort's and as a scan does; it passes `fgumi sort --verify`;
+/// and `--output` is the same with the coordinate side output, the
+/// template-coordinate one and none.
+#[rstest]
+#[case::sort_group_simplex(Source::ManyFamilies, SORT_TO_FILTER, false)]
+#[case::unplaced_reads(Source::WithUnplaced, SORT_TO_FILTER_UNMAPPED, false)]
+#[case::group_duplex_filter(Source::Tg(Input::PairedSorted), GROUP_DUPLEX_FILTER, false)]
+#[case::align_chain(Source::Tg(Input::Fastq(Aligner::BwaMem3)), EXTRACT_TO_FILTER, true)]
+#[case::align_chain_stand_in(Source::Tg(Input::Fastq(Aligner::StandIn)), EXTRACT_TO_FILTER, true)]
+#[case::realign(Source::Tg(Input::Fastq(Aligner::BwaMem3)), EXTRACT_TO_FILTER_REALIGN, true)]
+#[case::empty_input(Source::Tg(Input::Empty), GROUP_SIMPLEX_FILTER, false)]
+fn coordinate_group_output_matches_a_sort_of_the_grouped_bam(
+    #[case] source: Source,
+    #[case] chain: &[&str],
+    #[case] aligner_pg: bool,
+    #[values(Runtime::OneThread, Runtime::OneThreadTraced, Runtime::FourThreads)] runtime: Runtime,
+    #[values(Memory::Default, Memory::Spills)] memory: Memory,
+) {
+    let tmp = TempDir::new().unwrap();
+    let test = "coordinate_group_output_matches_a_sort_of_the_grouped_bam";
+    let Some(input) = source.setup(tmp.path(), test) else { return };
+    let dir = |name: &str| tmp.path().join(name);
+    let mut common: Vec<String> = vec!["--threads".into(), runtime.threads().into()];
+    if let Memory::Spills = memory {
+        common.extend(["--sort::max-memory".into(), SPILL_MEMORY.into()]);
+        common.push("--sort::sort-stats".into());
+    }
+    let with = |extra: Vec<String>| [common.clone(), extra].concat();
+    let context = format!("{runtime:?}, {memory:?}");
+
+    let (tc, co) = (dir("tc.bam"), dir("co.bam"));
+    runall(
+        chain,
+        &input,
+        &dir("main_tc.bam"),
+        &with(vec!["--group::output".into(), p(&tc).into()]),
+        runtime.envs(),
+        &format!("template-coordinate side output ({context})"),
+    );
+    let stderr = runall(
+        chain,
+        &input,
+        &dir("main_co.bam"),
+        &with(coordinate_indexed(&co)),
+        runtime.envs(),
+        &format!("coordinate side output ({context})"),
+    );
+    runall(
+        chain,
+        &input,
+        &dir("main_none.bam"),
+        &with(Vec::new()),
+        runtime.envs(),
+        &format!("no side output ({context})"),
+    );
+    if matches!((source, memory), (Source::ManyFamilies, Memory::Spills)) {
+        let chunks = spilled_chunks_per_sort(&stderr);
+        assert!(
+            chunks.len() >= 2 && chunks.iter().all(|&c| c >= 3),
+            "every sort spills at least three chunks: {chunks:?}\n{stderr}"
+        );
+    }
+
+    // 1. The standalone sort of the template-coordinate side output.
+    let standalone = dir("standalone.bam");
+    run_ok(
+        ["sort", "-i", p(&tc), "-o", p(&standalone), "--order", "coordinate", "--write-index"],
+        "standalone fgumi sort of the template-coordinate side output",
+    );
+    let (co_header, co_records) = read_bam_output(&co);
+    let (tc_header, tc_records) = read_bam_output(&tc);
+    let (_, standalone_records) = read_bam_output(&standalone);
+    assert_eq!(co_records, standalone_records, "coordinate file vs standalone sort");
+    assert_has_bgzf_eof(&co);
+
+    // 2. The same records as the template-coordinate side output.
+    let key = |r: &RecordBuf| format!("{r:?}");
+    let mut co_keys: Vec<String> = co_records.iter().map(key).collect();
+    let mut tc_keys: Vec<String> = tc_records.iter().map(key).collect();
+    co_keys.sort();
+    tc_keys.sort();
+    assert_eq!(co_keys, tc_keys, "the coordinate file holds the grouped records");
+
+    // 3. The header.
+    let hd = co_header.header().expect("@HD");
+    let field = |tag| hd.other_fields().get(&tag).map(ToString::to_string);
+    assert_eq!(field(hd_tag::SORT_ORDER).as_deref(), Some("coordinate"), "SO:coordinate");
+    assert_eq!(field(hd_tag::GROUP_ORDER), None, "no GO");
+    assert_eq!(field(hd_tag::SUBSORT_ORDER), None, "no SS");
+    assert_eq!(co_header.reference_sequences(), tc_header.reference_sequences(), "@SQ");
+    assert_eq!(co_header.read_groups(), tc_header.read_groups(), "@RG");
+    assert_eq!(co_header.programs(), tc_header.programs(), "@PG");
+    if aligner_pg {
+        assert!(has_aligner_pg(&co_header), "aligner @PG");
+    }
+
+    // 4. The index answers every region query as the standalone sort's
+    // index does, and as a scan of the file does.
+    let co_bai = dir("co.bam.bai");
+    let standalone_bai = dir("standalone.bam.bai");
+    let queried = bai_query_results(&co, &co_bai);
+    assert_eq!(queried, bai_query_results(&standalone, &standalone_bai), "index queries");
+    assert_eq!(queried, scanned_query_results(&co, &co_bai), "index queries vs a scan");
+    let unmapped = queried.iter().find(|(name, _)| name == UNMAPPED_QUERY).map(|(_, r)| r.len());
+    if let Source::WithUnplaced = source {
+        assert!(unmapped.is_some_and(|n| n > 0), "the unmapped query returns the unplaced reads");
+    }
+
+    // 5. `--output` does not depend on the side output.
+    let (main_co_header, main_co) = read_bam_output(&dir("main_co.bam"));
+    let (main_tc_header, main_tc) = read_bam_output(&dir("main_tc.bam"));
+    let (main_none_header, main_none) = read_bam_output(&dir("main_none.bam"));
+    assert_eq!(main_co, main_none, "--output with the coordinate side output");
+    assert_eq!(main_tc, main_none, "--output with the template-coordinate side output");
+    assert_headers_match(&main_co_header, &main_none_header);
+    assert_headers_match(&main_tc_header, &main_none_header);
+
+    // 6. The file is coordinate-sorted.
+    run_ok(["sort", "-i", p(&co), "--verify", "--order", "coordinate"], "fgumi sort --verify");
+}
+
+/// `--group::compression-level` sets the coordinate file's final level only:
+/// the records are the same at every level, level 0 stores the side file's
+/// blocks while `--output` is deflated, unset compresses as the run's
+/// `--compression-level`, and the main sort's spills do not depend on it.
+#[rstest]
+#[case::unset(None)]
+#[case::level_0(Some("0"))]
+#[case::level_9(Some("9"))]
+fn coordinate_group_output_compression_level(#[case] level: Option<&str>) {
+    const RUN_LEVEL: &str = "6";
+    let tmp = TempDir::new().unwrap();
+    let input = vec!["-i".to_string(), p(&many_families_bam(tmp.path(), FAMILIES)).to_string()];
+    // Returns (side compressed body, main compressed body, side records,
+    // spill lines).
+    let run = |tag: &str, side_level: Option<&str>| {
+        let side = tmp.path().join(format!("{tag}_side.bam"));
+        let main = tmp.path().join(format!("{tag}_main.bam"));
+        let mut extra = coordinate_indexed(&side);
+        extra.extend(
+            [
+                "--threads",
+                "1",
+                "--compression-level",
+                RUN_LEVEL,
+                "--sort::max-memory",
+                SPILL_MEMORY,
+                "--sort::sort-stats",
+            ]
+            .map(String::from),
+        );
+        if let Some(level) = side_level {
+            extra.extend(["--group::compression-level".into(), level.into()]);
+        }
+        let stderr = runall(SORT_TO_FILTER, &input, &main, &extra, &[], tag);
+        // One `Spill runs:` line per sort; the main sort's comes first. The
+        // side sort's chunk count follows the gate's limits, so it varies
+        // with timing, not with the level.
+        let spill_lines: Vec<String> = stderr
+            .lines()
+            .map(|l| l.split_once("] ").map_or(l, |(_, rest)| rest))
+            .filter(|l| l.starts_with("Spill runs:"))
+            .map(|l| l.split(" (").next().unwrap_or(l).to_string())
+            .collect();
+        (compressed_body(&side), compressed_body(&main), read_bam_output(&side).1, spill_lines)
+    };
+    let (unset_side, unset_main, unset_records, unset_spills) = run("unset", None);
+    let (side, main, records, spills) = run("case", level);
+    assert!(!records.is_empty(), "the side output has records");
+    assert_eq!(records, unset_records, "records do not depend on the level");
+    assert!(main == unset_main, "--output does not depend on --group::compression-level");
+    assert_eq!(spills.len(), 2, "both sorts log their spills: {spills:?}");
+    assert_eq!(spills[0], unset_spills[0], "the main sort's spills do not depend on the level");
+    match level {
+        None => {
+            let (explicit_side, ..) = run("explicit", Some(RUN_LEVEL));
+            assert!(unset_side == explicit_side, "unset means the run's --compression-level");
+        }
+        Some("0") => {
+            let stored = |body: &[u8]| {
+                // BTYPE 00 (stored) in the first deflate block of each member.
+                let block = fgumi_bgzf::header::block_size_checked(body).unwrap();
+                (body[18] >> 1).trailing_zeros() >= 2 && block <= body.len()
+            };
+            assert!(stored(&side), "level 0 stores the side file's blocks");
+            assert!(!stored(&main), "--output is deflated");
+        }
+        Some(_) => {
+            let (level_0_side, ..) = run("level_0", Some("0"));
+            assert!(side.len() < level_0_side.len(), "level 9 is smaller than level 0");
+        }
+    }
+}
+
+/// One `Sort run limit (<label>): L bytes (upstream holds H of M)` line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LimitLine {
+    limit: u64,
+    held: u64,
+    budget: u64,
+}
+
+/// The `Sort run limit (<label>)` lines of `stderr`, in order.
+fn limit_lines(stderr: &str, label: &str) -> Vec<LimitLine> {
+    let prefix = format!("Sort run limit ({label}): ");
+    stderr
+        .lines()
+        .filter_map(|l| l.split_once(&prefix).map(|(_, rest)| rest))
+        .map(|rest| {
+            let (limit, rest) = rest.split_once(" bytes (upstream holds ").unwrap();
+            let (held, rest) = rest.split_once(" of ").unwrap();
+            let budget = rest.strip_suffix(')').unwrap();
+            LimitLine {
+                limit: limit.parse().unwrap(),
+                held: held.parse().unwrap(),
+                budget: budget.parse().unwrap(),
+            }
+        })
+        .collect()
+}
+
+/// The early limit a gate over `budget` bytes gives a downstream sort.
+fn early_limit(budget: u64) -> u64 {
+    (budget / 16).clamp(1, 512 << 20)
+}
+
+/// The `Sort merge mode:` lines of `stderr` (`range` or `serial`), in order.
+fn merge_modes(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .filter_map(|l| l.split_once("Sort merge mode: ").map(|(_, rest)| rest))
+        .map(|rest| rest.split([' ', '(']).next().unwrap().to_string())
+        .collect()
+}
+
+/// How the gate sizes the side sort's runs.
+#[derive(Clone, Copy, Debug)]
+enum GateCase {
+    /// Main merges by range, spilling its last run.
+    Range,
+    /// `FGUMI_SORT_SERIAL_MERGE=1`: main merges serially and spills its last
+    /// run because one is already on disk.
+    Serial,
+    /// Main holds its whole input in one run.
+    SingleRunMain,
+}
+
+/// The side sort reads its run limits from the gate: each logged limit is
+/// the gate's rule for one downstream sort at the memory main held when the
+/// run started, the limits never fall, and main has released everything by
+/// the last one. When main first holds memory and when it releases it depends
+/// on how far group has got, so the cases pin the main merge's mode, not the
+/// order of the reads.
+#[rstest]
+#[case::range(GateCase::Range)]
+#[case::serial(GateCase::Serial)]
+#[case::single_run_main(GateCase::SingleRunMain)]
+fn the_gate_sizes_the_side_sort(#[case] case: GateCase) {
+    let tmp = TempDir::new().unwrap();
+    let input = vec!["-i".to_string(), p(&many_families_bam(tmp.path(), FAMILIES)).to_string()];
+    let memory = match case {
+        GateCase::Range | GateCase::Serial => SPILL_MEMORY,
+        GateCase::SingleRunMain => "768M",
+    };
+    let run = |tag: &str, side: bool, envs: &[(&str, &str)]| {
+        let mut extra: Vec<String> =
+            ["--threads", "4", "--sort::sort-stats", "--sort::max-memory", memory]
+                .map(String::from)
+                .to_vec();
+        if side {
+            extra.extend(coordinate_indexed(&tmp.path().join(format!("{tag}_side.bam"))));
+        }
+        let main = tmp.path().join(format!("{tag}_main.bam"));
+        runall(SORT_TO_FILTER, &input, &main, &extra, envs, tag)
+    };
+    let serial: &[(&str, &str)] = &[("FGUMI_SORT_SERIAL_MERGE", "1")];
+    let envs = match case {
+        GateCase::Serial => serial,
+        GateCase::Range | GateCase::SingleRunMain => &[],
+    };
+    let stderr = run("side", true, envs);
+    let lines = limit_lines(&stderr, "group-output-sort");
+    assert!(!lines.is_empty(), "the side sort logs its run limits:\n{stderr}");
+    for line in &lines {
+        let early = early_limit(line.budget);
+        let rule = early.min(line.budget).max(1).max(line.budget - line.held);
+        assert_eq!(line.limit, rule, "the gate's rule for one downstream sort: {line:?}");
+    }
+    assert!(lines.windows(2).all(|w| w[0].limit <= w[1].limit), "the limits never fall: {lines:?}");
+    assert_eq!(lines.last().unwrap().held, 0, "main releases its memory: {lines:?}");
+    let modes = merge_modes(&stderr);
+    match case {
+        GateCase::Range => {
+            assert_eq!(modes.first().map(String::as_str), Some("range"), "main: {modes:?}");
+        }
+        GateCase::Serial => {
+            assert!(modes.iter().all(|m| m == "serial"), "{modes:?}");
+            // A gated main spills its last run when one is already on disk.
+            let without = run("none", false, envs);
+            let main_chunks = |s: &str| spilled_chunks_per_sort(s).first().copied().unwrap();
+            assert_eq!(
+                main_chunks(&stderr),
+                main_chunks(&without) + 1,
+                "gated main spills its last run too"
+            );
+            // The side output does not depend on the main merge's mode.
+            run("range", true, &[]);
+            assert!(
+                compressed_body(&tmp.path().join("side_side.bam"))
+                    == compressed_body(&tmp.path().join("range_side.bam")),
+                "the side output is the same under either main merge"
+            );
+        }
+        GateCase::SingleRunMain => {
+            assert!(spilled_chunks_per_sort(&stderr).iter().all(|&c| c == 0), "{stderr}");
+        }
+    }
+}
+
+/// With `--realign`, the side sort and the trailing sort share the gate as two
+/// downstream sorts, and `--output` is the same with and without the side
+/// output; without a side output no sort reads a gate.
+#[rstest]
+#[case::with_a_side_sort(true)]
+#[case::without_a_side_output(false)]
+fn a_realign_chain_with_a_side_sort(#[case] side: bool) {
+    let tmp = TempDir::new().unwrap();
+    let Some(input) =
+        Input::Fastq(Aligner::StandIn).setup(tmp.path(), "a_realign_chain_with_a_side_sort")
+    else {
+        return;
+    };
+    let run = |tag: &str, with_side: bool| {
+        let mut extra: Vec<String> =
+            ["--threads", "4", "--sort::sort-stats"].map(String::from).to_vec();
+        if with_side {
+            extra.extend(coordinate_indexed(&tmp.path().join(format!("{tag}_side.bam"))));
+        }
+        let main = tmp.path().join(format!("{tag}_main.bam"));
+        let stderr = runall(EXTRACT_TO_FILTER_REALIGN, &input, &main, &extra, &[], tag);
+        (stderr, read_bam_output(&main).1)
+    };
+    let (stderr, main) = run("case", side);
+    let (_, plain) = run("plain", false);
+    assert_eq!(main, plain, "--output does not depend on the side output");
+    let realign = limit_lines(&stderr, "realign-sort");
+    if side {
+        assert!(!realign.is_empty(), "the trailing sort reads the gate:\n{stderr}");
+        for line in &realign {
+            let early = early_limit(line.budget);
+            let floor = early.min(line.budget / 2).max(1);
+            assert!(
+                line.limit <= floor.max((line.budget - line.held) / 2),
+                "a share of two downstream sorts: {line:?}"
+            );
+        }
+    } else {
+        assert!(!stderr.contains("Sort run limit ("), "no sort reads a gate:\n{stderr}");
+    }
+}
+
+/// Families in [`far_mates_bam`]'s input: enough pairs for both the main and
+/// the side sort to write more runs than a 96-file share at `--sort::max-memory 4K`.
+const FAR_MATE_FAMILIES: usize = 30_000;
+
+/// `families` two-pair UMI families whose mates lie half the reference apart:
+/// R1 forward at `100 + 10 i`, R2 reverse `5 families + 1000` bp later, in
+/// descending family order. Group emits each template's records together, so
+/// the side sort's input alternates between the two halves of the reference
+/// and every chunk starts a new run, which a coordinate sort must consolidate.
+fn far_mates_bam(dir: &Path, families: usize) -> PathBuf {
+    let offset = 5 * families + 1_000;
+    let header = create_minimal_header("chr1", 16 * families + 2_000);
+    let umis = ["ACGT", "TGCA", "GGCC"];
+    let seq = b"ACGTACGTACGT";
+    let pos = |p: usize| i32::try_from(p).unwrap();
+    let mut records = Vec::new();
+    for i in (0..families).rev() {
+        let (r1, r2) = (100 + 10 * i, 100 + 10 * i + offset);
+        let tlen = pos(r2 + seq.len() - r1);
+        for k in 0..2 {
+            let name = format!("far{i}_{k}");
+            for (first, at, mate_at, flags, tlen) in [
+                (true, r1, r2, fgumi_raw_bam::flags::MATE_REVERSE, tlen),
+                (false, r2, r1, fgumi_raw_bam::flags::REVERSE, -tlen),
+            ] {
+                let segment = if first {
+                    fgumi_raw_bam::flags::FIRST_SEGMENT
+                } else {
+                    fgumi_raw_bam::flags::LAST_SEGMENT
+                };
+                let mut b = fgumi_raw_bam::SamBuilder::new();
+                b.read_name(name.as_bytes())
+                    .ref_id(0)
+                    .pos(pos(at - 1))
+                    .mapq(60)
+                    .flags(fgumi_raw_bam::flags::PAIRED | segment | flags)
+                    .mate_ref_id(0)
+                    .mate_pos(pos(mate_at - 1))
+                    .template_length(tlen)
+                    .cigar_ops(&[u32::try_from(seq.len()).unwrap() << 4])
+                    .sequence(seq)
+                    .qualities(&[30; 12]);
+                b.add_string_tag(SamTag::RX, umis[i % 3].as_bytes());
+                b.add_string_tag(SamTag::MC, b"12M");
+                records.push(b.build());
+            }
+        }
+    }
+    let path = dir.join("far_mates.bam");
+    write_bam(&path, &header, &records);
+    path
+}
+
+/// The input of a low-limit case.
+#[derive(Clone, Copy, Debug)]
+enum LowLimitInput {
+    /// [`many_families_bam`]: the main sort consolidates; the side sort's
+    /// input arrives nearly in coordinate order, so its chunks extend one run.
+    Families,
+    /// [`far_mates_bam`]: the main and the side sort both consolidate, so
+    /// both hold temp files (the side sort spills while main merges).
+    FarMates,
+    /// The stand-in aligner's FASTQ with `--realign`: too small to spill.
+    StandInRealign,
+}
+
+/// The runs each `Spill runs: R from C chunks` line reports, one per sort
+/// that spilled.
+fn spill_runs_per_sort(stderr: &str) -> Vec<usize> {
+    stderr
+        .lines()
+        .filter_map(|l| l.split_once("Spill runs: ")?.1.split_once(" from ")?.0.parse().ok())
+        .collect()
+}
+
+/// Under a low open-file limit the sorts of one chain split the descriptors
+/// and complete, writing what the same run writes at the default limit; the
+/// sorts that write more runs than their share consolidate. An explicit
+/// `--sort::max-temp-files` the split cannot give fails at startup and
+/// creates no output.
+#[cfg(unix)]
+#[rstest]
+#[case::side(LowLimitInput::Families, None, Some("sort 96, group-output-sort 96"))]
+#[case::side_spills_too(LowLimitInput::FarMates, None, Some("sort 96, group-output-sort 96"))]
+#[case::side_and_trailing(
+    LowLimitInput::StandInRealign,
+    None,
+    Some("sort 96, group-output-sort 48, realign-sort 48")
+)]
+#[case::explicit_too_large(LowLimitInput::Families, Some("150"), None)]
+fn descriptors_are_shared_under_a_low_limit(
+    #[case] source: LowLimitInput,
+    #[case] explicit: Option<&str>,
+    #[case] expected: Option<&str>,
+) {
+    let tmp = TempDir::new().unwrap();
+    let input: Vec<String> = match source {
+        LowLimitInput::StandInRealign => {
+            let Some(input) = Input::Fastq(Aligner::StandIn)
+                .setup(tmp.path(), "descriptors_are_shared_under_a_low_limit")
+            else {
+                return;
+            };
+            input
+        }
+        LowLimitInput::Families => vec![
+            "-i".to_string(),
+            p(&many_families_bam(tmp.path(), CONSOLIDATING_FAMILIES)).to_string(),
+        ],
+        LowLimitInput::FarMates => {
+            vec!["-i".to_string(), p(&far_mates_bam(tmp.path(), FAR_MATE_FAMILIES)).to_string()]
+        }
+    };
+    let realign = matches!(source, LowLimitInput::StandInRealign);
+    let chain = if realign { EXTRACT_TO_FILTER_REALIGN } else { SORT_TO_FILTER };
+    let command = |tag: &str| -> (Vec<String>, PathBuf, PathBuf) {
+        let main = tmp.path().join(format!("{tag}_main.bam"));
+        let side = tmp.path().join(format!("{tag}_side.bam"));
+        let mut args: Vec<String> = vec!["runall".into()];
+        args.extend(chain.iter().map(ToString::to_string));
+        args.extend(input.iter().cloned());
+        args.extend(["-o".into(), p(&main).into()]);
+        args.extend(coordinate_indexed(&side));
+        args.extend(
+            ["--threads", "2", "--sort::max-memory", "4K", "--sort::sort-stats"].map(String::from),
+        );
+        if let Some(n) = explicit {
+            args.extend(["--sort::max-temp-files".into(), n.into()]);
+        }
+        (args, main, side)
+    };
+    let (args, main, side) = command("low");
+    let quoted: Vec<String> =
+        args.iter().map(|a| format!("'{}'", a.replace('\'', "'\\''"))).collect();
+    let script =
+        format!("ulimit -n 256 && exec '{}' {}", env!("CARGO_BIN_EXE_fgumi"), quoted.join(" "));
+    let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if let Some(limits) = expected {
+        assert!(out.status.success(), "the run completes under ulimit -n 256:\n{stderr}");
+        assert!(stderr.contains(&format!("Max temp files: {limits}")), "{stderr}");
+        assert!(!stderr.contains("Too many open files"), "{stderr}");
+        let consolidations = stderr.lines().filter(|l| l.contains("Consolidating ")).count();
+        let runs = spill_runs_per_sort(&stderr);
+        match source {
+            LowLimitInput::Families => {
+                assert!(consolidations > 0, "the main sort consolidates:\n{stderr}");
+            }
+            LowLimitInput::FarMates => assert!(
+                runs.len() == 2 && runs.iter().all(|&r| r > 96) && consolidations >= 2,
+                "both sorts write more runs than their 96-file share and consolidate: \
+                 runs {runs:?}, {consolidations} consolidations\n{stderr}"
+            ),
+            LowLimitInput::StandInRealign => {}
+        }
+        let (default_args, default_main, default_side) = command("default");
+        run_ok(&default_args, "the same run at the default limit");
+        assert_eq!(read_bam_output(&main).1, read_bam_output(&default_main).1, "--output");
+        assert_eq!(read_bam_output(&side).1, read_bam_output(&default_side).1, "side");
+    } else {
+        assert!(!out.status.success(), "the limit cannot be honoured:\n{stderr}");
+        assert!(stderr.contains("ulimit -n"), "the error says what to raise:\n{stderr}");
+        assert!(!main.exists() && !side.exists(), "no output is created");
+    }
+}
+
+/// Without a side output a chain logs today's single-sort temp-file limit.
+#[cfg(unix)]
+#[test]
+fn no_side_output_keeps_the_single_sort_limit() {
+    let tmp = TempDir::new().unwrap();
+    let input = many_families_bam(tmp.path(), 300);
+    let main = tmp.path().join("main.bam");
+    let script = format!(
+        "ulimit -n 256 && exec '{}' runall {} -i '{}' -o '{}' --threads 2 --sort::sort-stats",
+        env!("CARGO_BIN_EXE_fgumi"),
+        SORT_TO_FILTER.join(" "),
+        p(&input),
+        p(&main)
+    );
+    let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(!stderr.contains("shared from the open-file limit"), "{stderr}");
+}
+
+/// A coordinate-sorted CRAM side output holds the BAM side output's records
+/// (names and positions: a CRAM round trip regenerates tags), with a `.crai`
+/// that loads.
+#[cfg(feature = "cram")]
+#[rstest]
+#[case::sort_chain(Source::ManyFamilies, SORT_TO_FILTER)]
+#[case::align_chain(Source::Tg(Input::Fastq(Aligner::StandIn)), EXTRACT_TO_FILTER)]
+fn coordinate_group_output_cram(#[case] source: Source, #[case] chain: &[&str]) {
+    let tmp = TempDir::new().unwrap();
+    let Some(input) = source.setup(tmp.path(), "coordinate_group_output_cram") else {
+        return;
+    };
+    let (bam, cram) = (tmp.path().join("co.bam"), tmp.path().join("co.cram"));
+    runall(chain, &input, &tmp.path().join("main_bam.bam"), &coordinate_indexed(&bam), &[], "bam");
+    runall(
+        chain,
+        &input,
+        &tmp.path().join("main_cram.bam"),
+        &coordinate_indexed(&cram),
+        &[],
+        "cram",
+    );
+    let crai = tmp.path().join("co.cram.crai");
+    assert!(crai.exists(), "the .crai is written");
+    // A `.crai` is gzipped text, one container line of six fields.
+    let mut text = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::MultiGzDecoder::new(std::fs::File::open(&crai).unwrap()),
+        &mut text,
+    )
+    .expect("the .crai loads");
+    assert!(
+        !text.is_empty() && text.lines().all(|l| l.split('\t').count() == 6),
+        "the .crai holds container lines: {text:?}"
+    );
+    // Decode through `fgumi sort --order coordinate`, which keeps the order of
+    // a coordinate-sorted input.
+    let decoded = tmp.path().join("decoded.bam");
+    run_ok(["sort", "-i", p(&cram), "-o", p(&decoded), "--order", "coordinate"], "decode the CRAM");
+    let names = |path: &Path| -> Vec<String> {
+        read_bam_output(path)
+            .1
+            .iter()
+            .map(|r| format!("{:?} {:?} {:?}", r.name(), r.flags(), r.alignment_start()))
+            .collect()
+    };
+    let bam_names = names(&bam);
+    assert!(!bam_names.is_empty(), "the side output has records");
+    assert_eq!(names(&decoded), bam_names, "CRAM records vs BAM records");
+}
+
+/// Without the `cram` feature a `.cram` coordinate side output is refused.
+#[cfg(not(feature = "cram"))]
+#[test]
+fn coordinate_group_output_cram_is_rejected_without_the_feature() {
+    let tmp = TempDir::new().unwrap();
+    let input = many_families_bam(tmp.path(), 30);
+    let mut args: Vec<String> = vec!["runall".into()];
+    args.extend(SORT_TO_FILTER.iter().map(ToString::to_string));
+    args.extend(["-i".into(), p(&input).into(), "-o".into(), p(&tmp.path().join("m.bam")).into()]);
+    args.extend(coordinate_indexed(&tmp.path().join("co.cram")));
+    let out = fgumi_with_env(&args, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("requires fgumi built with `--features cram`"), "{stderr}");
+}
+
+/// How the main sort merges in a one-worker run.
+#[derive(Clone, Copy, Debug)]
+enum MainMerge {
+    /// The merge chooses (range when eligible).
+    Default,
+    /// `FGUMI_SORT_SERIAL_MERGE=1`.
+    Serial,
+}
+
+/// On one worker (instrumented, so the run is not fused), with spilling
+/// sorts and a small queue budget that keeps the side edges full, the run
+/// completes; `--output` is the run's without the side output, and the side
+/// output is the four-thread run's.
+#[rstest]
+#[case::default_merge(MainMerge::Default)]
+#[case::serial_merge(MainMerge::Serial)]
+fn a_side_sort_completes_on_one_worker(#[case] merge: MainMerge) {
+    let tmp = TempDir::new().unwrap();
+    let input = vec!["-i".to_string(), p(&many_families_bam(tmp.path(), FAMILIES)).to_string()];
+    let mut envs: Vec<(&'static str, &'static str)> = Runtime::OneThreadTraced.envs().to_vec();
+    if let MainMerge::Serial = merge {
+        envs.push(("FGUMI_SORT_SERIAL_MERGE", "1"));
+    }
+    let run = |tag: &str, threads: &str, side: bool, envs: Vec<(&'static str, &'static str)>| {
+        let dir = tmp.path().to_path_buf();
+        let input = input.clone();
+        let (tag, threads) = (tag.to_string(), threads.to_string());
+        crate::helpers::run_with_timeout(
+            "a one-worker side sort wedged",
+            std::time::Duration::from_mins(2),
+            move || {
+                let mut extra: Vec<String> = [
+                    "--threads",
+                    &threads,
+                    "--sort::max-memory",
+                    SPILL_MEMORY,
+                    "--max-memory",
+                    "1M",
+                ]
+                .map(String::from)
+                .to_vec();
+                if side {
+                    extra.extend(coordinate_indexed(&dir.join(format!("{tag}_side.bam"))));
+                }
+                let main = dir.join(format!("{tag}_main.bam"));
+                runall(SORT_TO_FILTER, &input, &main, &extra, &envs, &tag);
+            },
+        );
+    };
+    run("one", "1", true, envs.clone());
+    run("plain", "1", false, envs.clone());
+    run("four", "4", true, Vec::new());
+    let path = |name: &str| tmp.path().join(name);
+    assert_eq!(
+        read_bam_output(&path("one_main.bam")).1,
+        read_bam_output(&path("plain_main.bam")).1,
+        "--output does not depend on the side output"
+    );
+    assert_eq!(
+        read_bam_output(&path("one_side.bam")).1,
+        read_bam_output(&path("four_side.bam")).1,
+        "the side output does not depend on the worker count"
+    );
+}
+
+/// The worker pool a traced run reports (`pool utilisation: ... across N
+/// workers`).
+fn pool_workers(stderr: &str) -> usize {
+    stderr
+        .lines()
+        .find_map(|l| l.split_once(" across ")?.1.split_once(" workers")?.0.parse().ok())
+        .unwrap_or_else(|| panic!("no pool line:\n{stderr}"))
+}
+
+/// A coordinate side output runs on the chain's own pool: the traced run
+/// reports the same worker count with and without it. (Its steps take the
+/// main sort's driver labels; the builder's
+/// `side_sort_leaves_the_main_chain_alone` pins those, which the trace does
+/// not print.)
+#[rstest]
+#[case::sort_group_simplex(Source::ManyFamilies, SORT_TO_FILTER)]
+#[case::realign(Source::Tg(Input::Fastq(Aligner::StandIn)), EXTRACT_TO_FILTER_REALIGN)]
+fn a_side_sort_adds_no_threads(#[case] source: Source, #[case] chain: &[&str]) {
+    let tmp = TempDir::new().unwrap();
+    let Some(input) = source.setup(tmp.path(), "a_side_sort_adds_no_threads") else { return };
+    let envs = [("FGUMI_PIPELINE_TRACE", "summary")];
+    let run = |tag: &str, side: bool| {
+        let mut extra: Vec<String> = vec!["--threads".into(), "3".into()];
+        if side {
+            extra.extend(coordinate_indexed(&tmp.path().join(format!("{tag}_side.bam"))));
+        }
+        runall(chain, &input, &tmp.path().join(format!("{tag}_main.bam")), &extra, &envs, tag)
+    };
+    assert_eq!(pool_workers(&run("side", true)), pool_workers(&run("plain", false)));
+}
+
+/// A side output on a full device fails the run, and the sorts leave no
+/// spill directory behind.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_side_sink_fails_the_run() {
+    let tmp = TempDir::new().unwrap();
+    let input = many_families_bam(tmp.path(), FAMILIES);
+    let spill = tmp.path().join("spill");
+    std::fs::create_dir(&spill).unwrap();
+    let mut args: Vec<String> = vec!["runall".into()];
+    args.extend(SORT_TO_FILTER.iter().map(ToString::to_string));
+    args.extend(["-i".into(), p(&input).into(), "-o".into(), p(&tmp.path().join("m.bam")).into()]);
+    args.extend(["--sort::tmp-dir".into(), p(&spill).into()]);
+    args.extend(["--sort::max-memory".into(), SPILL_MEMORY.into()]);
+    args.extend(
+        ["--group::output", "/dev/full", "--group::output-order", "coordinate"].map(String::from),
+    );
+    let out = fgumi_with_env(&args, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert_eq!(std::fs::read_dir(&spill).unwrap().count(), 0, "spill left behind:\n{stderr}");
+}
+
+/// A run that fails after the outputs are opened removes a stale index of the
+/// coordinate side output: no `.bai` describes a file the run did not finish.
+#[test]
+fn a_stale_index_is_removed() {
+    let tmp = TempDir::new().unwrap();
+    let whole = std::fs::read(many_families_bam(tmp.path(), FAMILIES)).unwrap();
+    // Truncated mid-file: the header reads, a later record does not.
+    let input = tmp.path().join("truncated.bam");
+    std::fs::write(&input, &whole[..whole.len() / 2]).unwrap();
+    let side = tmp.path().join("g.bam");
+    let stale = tmp.path().join("g.bam.bai");
+    std::fs::write(&stale, b"an earlier run's index").unwrap();
+    let mut args: Vec<String> = vec!["runall".into()];
+    args.extend(SORT_TO_FILTER.iter().map(ToString::to_string));
+    args.extend(["-i".into(), p(&input).into(), "-o".into(), p(&tmp.path().join("m.bam")).into()]);
+    args.extend(coordinate_indexed(&side));
+    let out = fgumi_with_env(&args, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a truncated input fails the run:\n{stderr}");
+    assert!(!stale.exists(), "the stale index is removed:\n{stderr}");
+}
+
+/// The descriptors a chain with a coordinate-sorted side output keeps back
+/// from its sorts' temp files. Mirrors `CHAIN_FD_RESERVE` in
+/// `src/lib/pipeline/chains/builder.rs`, which is `pub(crate)` and so not
+/// reachable from the integration tests; change both together.
+const CHAIN_FD_RESERVE: usize = 64;
+
+/// A stand-in aligner for `chr1` of [`write_reserve_reference`]: every
+/// interleaved pair is a mapped FR pair at fixed positions, with `MC`.
+const RESERVE_STAND_IN_ALIGNER: &str = "awk 'BEGIN { OFS = \"\\t\"; \
+    print \"@HD\", \"VN:1.6\"; print \"@SQ\", \"SN:chr1\", \"LN:4000\"; \
+    print \"@PG\", \"ID:bwa\", \"PN:bwa\", \"VN:stand-in\" } \
+    NR % 4 == 1 { name = substr($1, 2) } NR % 4 == 2 { seq = $0 } \
+    NR % 4 == 0 { n++; cigar = length(seq) \"M\"; \
+    if (n % 2) print name, 99, \"chr1\", 101, 60, cigar, \"=\", 251, 186, seq, $0, \"MC:Z:\" cigar; \
+    else print name, 147, \"chr1\", 251, 60, cigar, \"=\", 101, -186, seq, $0, \"MC:Z:\" cigar }' \
+    # {ref}";
+
+/// A 4000-bp `chr1` FASTA with its `.fai` and `.dict`.
+fn write_reserve_reference(dir: &Path) -> PathBuf {
+    let len = 4000;
+    let mut state = 0x5eed_u64;
+    let sequence: String = (0..len)
+        .map(|_| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            char::from(b"ACGT"[usize::try_from(state >> 62).unwrap()])
+        })
+        .collect();
+    let fasta = dir.join("ref.fa");
+    std::fs::write(&fasta, format!(">chr1\n{sequence}\n")).unwrap();
+    std::fs::write(dir.join("ref.fa.fai"), format!("chr1\t{len}\t6\t{len}\t{}\n", len + 1))
+        .unwrap();
+    std::fs::write(dir.join("ref.dict"), format!("@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:{len}\n")).unwrap();
+    fasta
+}
+
+/// A paired FASTQ of `n` templates with 4-base UMIs drawn from 64
+/// molecules, 36 template bases each.
+fn write_reserve_fastq(dir: &Path, n: usize) -> (PathBuf, PathBuf) {
+    use std::fmt::Write as _;
+    let umi =
+        |i: usize| -> String { (0..4).map(|k| char::from(b"ACGT"[(i >> (2 * k)) & 3])).collect() };
+    let template = "ACGTTGCAAGCTTCGAACGTTGCAAGCTTCGAACGT";
+    let qual = "I".repeat(40);
+    let (mut r1, mut r2) = (String::new(), String::new());
+    for i in 0..n {
+        let molecule = i % 64;
+        writeln!(r1, "@t{i}\n{}{template}\n+\n{qual}", umi(molecule)).unwrap();
+        writeln!(r2, "@t{i}\n{}{template}\n+\n{qual}", umi(molecule + 64)).unwrap();
+    }
+    let paths = (dir.join("r1.fq"), dir.join("r2.fq"));
+    std::fs::write(&paths.0, r1).unwrap();
+    std::fs::write(&paths.1, r2).unwrap();
+    paths
+}
+
+/// The paths of the descriptors process `pid` has open (`/proc/<pid>/fd` on
+/// Linux, `lsof` elsewhere), or `None` once it has exited.
+#[cfg(unix)]
+fn open_descriptors(pid: u32) -> Option<Vec<String>> {
+    if cfg!(target_os = "linux") {
+        let entries = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+        return Some(
+            entries
+                .filter_map(Result::ok)
+                .map(|e| {
+                    std::fs::read_link(e.path())
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default()
+                })
+                .collect(),
+        );
+    }
+    let out = std::process::Command::new("lsof")
+        .args(["-n", "-P", "-p", &pid.to_string(), "-F", "fn"])
+        .output()
+        .expect("lsof runs");
+    let mut fds: Vec<String> = Vec::new();
+    let mut numeric = false;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(fd) = line.strip_prefix('f') {
+            numeric = fd.parse::<u32>().is_ok();
+            if numeric {
+                fds.push(String::new());
+            }
+        } else if let Some(name) = line.strip_prefix('n')
+            && numeric
+            && let Some(last) = fds.last_mut()
+        {
+            *last = name.to_string();
+        }
+    }
+    (!fds.is_empty()).then_some(fds)
+}
+
+/// Samples `child`'s open descriptors until it exits, as (descriptors other
+/// than files under `spill_dir`, files under it) per sample, and returns its
+/// exit status with the samples. Kills it and panics with its stderr (at
+/// `stderr_path`) if it runs for more than 120 s.
+#[cfg(unix)]
+fn sample_descriptors(
+    child: &mut std::process::Child,
+    stderr_path: &Path,
+    spill_dir: &str,
+) -> (std::process::ExitStatus, Vec<(usize, usize)>) {
+    let pid = child.id();
+    let mut samples: Vec<(usize, usize)> = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_mins(2);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the run did not finish within 120 s:\n{}",
+                std::fs::read_to_string(stderr_path).unwrap_or_default()
+            );
+        }
+        if let Some(fds) = open_descriptors(pid) {
+            let spill = fds.iter().filter(|p| p.contains(spill_dir)).count();
+            samples.push((fds.len() - spill, spill));
+        }
+        // Paces the `/proc` reads; an `lsof` call takes far longer.
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    (status, samples)
+}
+
+/// The widest chain the stand-in aligner allows (FASTQ through filter with
+/// `--realign`, `--rejects`, `--stats`, group metrics, both side outputs, the
+/// grouped one coordinate-sorted and indexed), run as a subprocess whose open
+/// descriptors are sampled from outside ([`sample_descriptors`]) until it exits: at
+/// every sample, the descriptors other than the sorts' spill files (the
+/// standard streams included) fit the chain's reserve with a quarter to
+/// spare. The samples must include one with spill files open, so the
+/// sampling covered the sorts' work.
+#[cfg(unix)]
+#[test]
+fn the_widest_chain_fits_the_descriptor_reserve() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let spill = dir.join("spill");
+    std::fs::create_dir(&spill).unwrap();
+    let spill_dir = std::fs::canonicalize(&spill).unwrap().display().to_string();
+    let reference = write_reserve_reference(dir);
+    let (r1, r2) = write_reserve_fastq(dir, 100_000);
+    let path = |name: &str| dir.join(name).display().to_string();
+    let mut args: Vec<String> = [
+        "runall",
+        "--start-from",
+        "extract",
+        "--stop-after",
+        "filter",
+        "--consensus",
+        "simplex",
+        "--realign",
+        "--group::strategy",
+        "adjacency",
+        "--simplex::min-reads",
+        "1",
+        "--filter::min-reads",
+        "1",
+        "--extract::read-structures",
+        "4M+T",
+        "4M+T",
+        "--extract::sample",
+        "s1",
+        "--extract::library",
+        "lib1",
+        "--aligner::command",
+        RESERVE_STAND_IN_ALIGNER,
+        "--sort::max-memory",
+        "1M",
+        "--sort::sort-stats",
+        "--threads",
+        "4",
+        "--group::output-order",
+        "coordinate",
+        "--group::write-index",
+    ]
+    .map(String::from)
+    .to_vec();
+    args.extend(["--extract::inputs".into(), p(&r1).into(), p(&r2).into()]);
+    args.extend([
+        "--ref".into(),
+        p(&reference).into(),
+        "--sort::tmp-dir".into(),
+        spill_dir.clone(),
+    ]);
+    for (flag, name) in [
+        ("-o", "out.bam"),
+        ("--rejects", "rejects.bam"),
+        ("--stats", "stats.txt"),
+        ("--group::metrics", "group"),
+        ("--group::output", "g.bam"),
+        ("--consensus::output", "c.bam"),
+    ] {
+        args.extend([flag.to_string(), path(name)]);
+    }
+    let stderr_path = dir.join("stderr.txt");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .args(&args)
+        .env("RUST_LOG", "info")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&stderr_path).unwrap())
+        .spawn()
+        .expect("spawn fgumi");
+    let (status, samples) = sample_descriptors(&mut child, &stderr_path, &spill_dir);
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap();
+    assert!(status.success(), "the run succeeds:\n{stderr}");
+    assert!(dir.join("g.bam.bai").exists(), "the side output is indexed");
+    assert!(stderr.contains("Spill runs: "), "the sorts spill:\n{stderr}");
+    assert!(samples.iter().any(|&(_, spill)| spill > 0), "a sample saw spill files open");
+    let peak = samples.iter().map(|&(other, _)| other).max().unwrap();
+    let ceiling = CHAIN_FD_RESERVE * 3 / 4;
+    let spilling = samples.iter().filter(|&&(_, spill)| spill > 0).count();
+    eprintln!(
+        "peak {peak} descriptors beyond the spill files (ceiling {ceiling}); {} samples, {spilling} \
+         with spill files open",
+        samples.len()
+    );
+    assert!(
+        peak <= ceiling,
+        "{peak} descriptors beyond the spill files, over {ceiling} (the reserve {CHAIN_FD_RESERVE} \
+         less a quarter); {} samples",
+        samples.len()
+    );
+}

@@ -169,6 +169,9 @@ pub struct SpillReadPlanner {
     announced: bool,
     sort_stats: bool,
     output_byte_limit: u64,
+    /// Whether the three output queues are fixed-limit
+    /// ([`Self::with_fixed_output_limit`]). Default `false`.
+    fixed_output_limit: bool,
     /// Fill sizes replacing the resolved ones at `AllAnnounced` (test support).
     #[cfg(test)]
     fills_for_test: Option<(u64, u64)>,
@@ -228,11 +231,22 @@ impl SpillReadPlanner {
             announced: false,
             sort_stats: false,
             output_byte_limit,
+            fixed_output_limit: false,
             #[cfg(test)]
             fills_for_test: None,
             #[cfg(test)]
             pool_for_test: None,
         }
+    }
+
+    /// Whether the three output queues (read requests, phase-2 events,
+    /// consolidation jobs) are [`QueueSpec::FixedByteBounded`]: outside the
+    /// run's queue budget and never rebalanced. Default `false` (budgeted);
+    /// `true` only on a side sort (a stage tee's sorted output).
+    #[must_use]
+    pub fn with_fixed_output_limit(mut self, fixed: bool) -> Self {
+        self.fixed_output_limit = fixed;
+        self
     }
 
     /// Adopt the input's read-stream policy (read only, never observed).
@@ -964,9 +978,11 @@ impl Step for SpillReadPlanner {
             kind: StepKind::Serial,
             sticky: false,
             output_queues: vec![
-                QueueSpec::ByteBounded { limit_bytes: self.output_byte_limit },
-                QueueSpec::ByteBounded { limit_bytes: self.output_byte_limit },
-                QueueSpec::ByteBounded { limit_bytes: self.output_byte_limit },
+                QueueSpec::byte_bounded(
+                    self.output_byte_limit,
+                    self.fixed_output_limit
+                );
+                3
             ],
             branch_ordering: vec![BranchOrdering::None, BranchOrdering::None, BranchOrdering::None],
         }

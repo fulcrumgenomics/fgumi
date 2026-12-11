@@ -653,6 +653,8 @@ mod chain_shape {
                 compression_level: 1,
                 flag: "--group::output",
                 level_flag: "--compression-level",
+                order: fgumi_lib::pipeline::chains::SideOrder::AsProduced,
+                write_index: false,
             }]
         } else {
             Vec::new()
