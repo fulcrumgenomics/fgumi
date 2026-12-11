@@ -219,7 +219,9 @@ pub(crate) fn sort_order_from_header(header: &Header) -> Result<SortOrder> {
         },
         Some("unsorted") if go.as_deref() == Some("query") => {
             match ss.as_deref().map(|s| ss_subsort(s, "unsorted")) {
-                Some(Ok("template-coordinate")) => Ok(SortOrder::TemplateCoordinate),
+                Some(Ok("template-coordinate" | "template-coordinate:hard-clips")) => {
+                    Ok(SortOrder::TemplateCoordinate)
+                }
                 _ => bail!(
                     "@HD SO:unsorted GO:query without SS:template-coordinate is not a sort \
                      order this engine can verify"
@@ -1145,6 +1147,12 @@ pub(crate) fn sort_verify_compare_opened_with_window(
             bam2.display()
         );
     }
+    let clipping_policy =
+        fgumi_sam::template_coordinate_clipping_policy(&header1).unwrap_or_default();
+    if order1 == SortOrder::TemplateCoordinate {
+        crate::commands::common::require_matching_clipping_policy(&header1, clipping_policy)?;
+        crate::commands::common::require_matching_clipping_policy(&header2, clipping_policy)?;
+    }
     let order = order1;
     let header_diffs = compare_headers(&header1, &header2);
 
@@ -1201,7 +1209,13 @@ pub(crate) fn sort_verify_compare_opened_with_window(
                 reader1,
                 reader2,
                 extract_key: move |bam: &[u8]| {
-                    extract_template_key_inline(bam, &lib_lookup, cell_tag, &hasher)
+                    extract_template_key_inline(
+                        bam,
+                        &lib_lookup,
+                        cell_tag,
+                        &hasher,
+                        clipping_policy,
+                    )
                 },
                 is_violation: |key: &TemplateKey, prev: &TemplateKey| {
                     key.core_cmp(prev) == Ordering::Less
@@ -1293,11 +1307,19 @@ impl OrderCheck {
             }
             SortOrder::TemplateCoordinate => {
                 let lib_lookup = LibraryLookup::from_header(header);
+                let clipping_policy =
+                    fgumi_sam::template_coordinate_clipping_policy(header).unwrap_or_default();
                 let hasher = cb_hasher();
                 let cell_tag = Some(SamTag::CB);
                 let mut prev: Option<TemplateKey> = None;
                 Box::new(move |bam: &[u8]| {
-                    let key = extract_template_key_inline(bam, &lib_lookup, cell_tag, &hasher);
+                    let key = extract_template_key_inline(
+                        bam,
+                        &lib_lookup,
+                        cell_tag,
+                        &hasher,
+                        clipping_policy,
+                    );
                     let violated = prev.as_ref().is_some_and(|p| key.core_cmp(p) == Ordering::Less);
                     prev = Some(key);
                     violated

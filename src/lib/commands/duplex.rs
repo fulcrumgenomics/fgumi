@@ -881,7 +881,10 @@ mod tests {
             );
 
         // Consensus callers require template-coordinate-sorted input (CONS-01).
-        fgumi_sam::header_as_template_coordinate(&builder.build())
+        fgumi_sam::header_as_template_coordinate(
+            &builder.build(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
     }
 
     fn to_record_buf(raw: fgumi_raw_bam::RawRecord) -> sam::alignment::RecordBuf {

@@ -217,6 +217,11 @@ EXAMPLES:
 )]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Sort {
+    /// Include hard clips in template-coordinate endpoints (default: soft clips only).
+    /// Use the same setting for `tc` tags, sorting, grouping and molecular metrics.
+    #[arg(long = "include-hard-clips", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub include_hard_clips: bool,
+
     /// Input BAM file.
     #[arg(short = 'i', long = "input")]
     pub input: PathBuf,
@@ -610,6 +615,11 @@ pub struct Sort {
 #[derive(Debug, Clone, clap::Args)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct SortOptions {
+    /// Include hard clips in template-coordinate endpoints (default: soft clips only).
+    /// Use the same setting when producing `tc` tags, sorting, grouping and collecting metrics.
+    #[arg(long = "include-hard-clips", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub include_hard_clips: bool,
+
     /// Sort order.
     ///
     /// Queryname sort supports sub-sort specifiers:
@@ -800,6 +810,7 @@ pub struct SortOptions {
 impl Default for SortOptions {
     fn default() -> Self {
         Self {
+            include_hard_clips: false,
             order: SortOrderArg::TemplateCoordinate,
             key_types: None,
             max_memory: parse_memory("768M").expect("valid default"),
@@ -861,6 +872,7 @@ impl Sort {
     #[must_use]
     pub fn to_sort_options(&self) -> SortOptions {
         SortOptions {
+            include_hard_clips: self.include_hard_clips,
             order: self.order,
             key_types: self.key_types,
             max_memory: self.max_memory,
@@ -1076,6 +1088,9 @@ pub(crate) fn parse_key_types(s: &str) -> Result<KeyTypesSpec, String> {
 
 impl Command for Sort {
     fn execute(&self, command_line: &str) -> Result<()> {
+        if self.include_hard_clips && self.order != SortOrderArg::TemplateCoordinate {
+            bail!("--include-hard-clips requires --order template-coordinate");
+        }
         if self.verify && self.output.is_some() {
             bail!("--verify cannot be used with --output");
         }
@@ -1423,6 +1438,12 @@ impl Sort {
         // through a tee and the consumed bytes replayed. Reading the path twice
         // is what used to make `--verify` reject a pipe.
         let (raw_reader, header) = open_raw_bam_record_reader_with_header(&self.input)?;
+        if self.order == SortOrderArg::TemplateCoordinate {
+            crate::commands::common::require_matching_clipping_policy(
+                &header,
+                crate::commands::common::molecular_clipping_policy(self.include_hard_clips),
+            )?;
+        }
 
         let (total_records, violations, first_violation) = match self.order {
             SortOrderArg::Coordinate => {
@@ -1454,7 +1475,17 @@ impl Sort {
                 let hasher = cb_hasher();
                 verify_sort_order(
                     raw_reader,
-                    |bam| extract_template_key_inline(bam, &lib_lookup, cell_tag, &hasher),
+                    |bam| {
+                        extract_template_key_inline(
+                            bam,
+                            &lib_lookup,
+                            cell_tag,
+                            &hasher,
+                            crate::commands::common::molecular_clipping_policy(
+                                self.include_hard_clips,
+                            ),
+                        )
+                    },
                     // Use core_cmp to ignore name_hash tie-breaker differences, so
                     // samtools-sorted files pass too (except where several CB or MI
                     // values share a position; see `TemplateKey::core_cmp`)
@@ -2326,6 +2357,7 @@ mod tests {
     /// Helper to construct a `Sort` struct with a given order.
     fn make_sort(order: SortOrderArg) -> Sort {
         Sort {
+            include_hard_clips: false,
             deadlock: crate::commands::common::DeadlockTimeoutOptions {
                 deadlock_timeout: crate::commands::common::DEFAULT_DEADLOCK_TIMEOUT_SECS,
             },

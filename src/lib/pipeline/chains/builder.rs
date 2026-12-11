@@ -508,12 +508,14 @@ fn build_consensus_metrics_captures(
     + Send
     + Sync
     + 'static,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 ) -> Result<crate::inline_metrics_collector::ConsensusMetricsCaptures> {
     let intervals = match intervals_path {
         Some(path) => crate::commands::shared_metrics::parse_intervals(path)?,
         None => Vec::new(),
     };
     Ok(crate::inline_metrics_collector::ConsensusMetricsCaptures {
+        clipping_policy,
         accumulator: crate::per_thread_accumulator::PerThreadAccumulator::new_with(
             num_threads,
             new_accumulator,
@@ -522,6 +524,19 @@ fn build_consensus_metrics_captures(
         output_prefix: metrics_prefix.to_path_buf(),
         reorder: Arc::new(crate::inline_metrics_collector::BoundaryReorder::new()),
     })
+}
+
+/// Resolved standalone molecular-metrics stage settings.
+#[cfg(feature = "consensus")]
+struct MetricsStageParams<'a> {
+    output: &'a std::path::Path,
+    intervals_path: Option<&'a std::path::PathBuf>,
+    new_slot: fn() -> crate::inline_metrics_collector::ConsensusMetricsSlot,
+    thresholds: crate::inline_metrics_collector::MetricsThresholds,
+    /// Strip the `/A` `/B` MI suffix so both duplex strands co-group.
+    strip_strand: bool,
+    banner: &'static str,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 }
 
 /// In-progress chain builder. Constructed by
@@ -1223,6 +1238,15 @@ impl<'a> ChainBuilder<'a> {
                     &mapped_header,
                     &dict_path,
                 )?;
+                let opts = spec.stage_opts.zipper.clone().unwrap_or_default();
+                let output_header = crate::commands::zipper::tc_output_header(
+                    output_header,
+                    &unmapped_header,
+                    &mapped_header,
+                    (!opts.skip_tc_tags).then(|| {
+                        crate::commands::common::molecular_clipping_policy(opts.include_hard_clips)
+                    }),
+                )?;
 
                 Ok((
                     output_header,
@@ -1889,7 +1913,8 @@ impl<'a> ChainBuilder<'a> {
         use noodles::sam::alignment::record::data::field::Tag;
         let cell_tag = Tag::from(SamTag::CB);
         let library_index = fgumi_bam_io::LibraryIndex::from_header(&self.header)?;
-        let config = fgumi_bam_io::GroupKeyConfig::new(library_index, cell_tag);
+        let config = fgumi_bam_io::GroupKeyConfig::new(library_index, cell_tag)
+            .with_clipping_policy(self.molecular_clipping_policy());
         // When a Group or Dedup stage is in the chain, cache the UMI (RX) value
         // position during decode so the per-template UMI-assignment lookup
         // (`fgumi group`'s and `fgumi dedup`'s) can slice it without re-scanning
@@ -1917,6 +1942,26 @@ impl<'a> ChainBuilder<'a> {
         } else {
             Ok(config)
         }
+    }
+
+    /// Coordinate convention of the position-consuming stage (soft-only by default).
+    fn molecular_clipping_policy(&self) -> fgumi_raw_bam::ClippingPolicy {
+        crate::commands::common::molecular_clipping_policy(
+            self.spec.stage_opts.group.as_ref().is_some_and(|o| o.include_hard_clips)
+                || self.spec.stage_opts.dedup.as_ref().is_some_and(|o| o.include_hard_clips)
+                || self
+                    .spec
+                    .stage_opts
+                    .simplex_metrics
+                    .as_ref()
+                    .is_some_and(|o| o.include_hard_clips)
+                || self
+                    .spec
+                    .stage_opts
+                    .duplex_metrics
+                    .as_ref()
+                    .is_some_and(|o| o.include_hard_clips),
+        )
     }
 
     /// Whether the chain's `Group` or `Dedup` stage options request `--no-umi`.
@@ -3796,12 +3841,13 @@ impl<'a> ChainBuilder<'a> {
         // The zipper merge every aligned template goes through, run by the
         // backend (the subprocess backend's shared `Parallel` merge step, or the
         // in-process pair/emit step).
-        let ZipperMergeRules { tag_info, skip_tc_tags, keep_aligner_qc_fail } =
+        let ZipperMergeRules { tag_info, skip_tc_tags, keep_aligner_qc_fail, clipping_policy } =
             self.fused_merge_rules()?;
         let merge_config = std::sync::Arc::new(MergeConfig {
             tag_info,
             skip_tc_tags,
             keep_aligner_qc_fail,
+            clipping_policy,
             lone_mates: false,
             records_emitted: std::sync::Arc::clone(&records_emitted),
             output_byte_limit: self.tuning.per_step_byte_limit,
@@ -3891,11 +3937,20 @@ impl<'a> ChainBuilder<'a> {
         use crate::pipeline::core::header::HeaderHandle;
         use crate::pipeline::steps::align::{AlignBackend, AlignWiringCtx, backend_for};
 
+        let partial_header = if merge.skip_tc_tags {
+            Arc::clone(partial_header)
+        } else {
+            Arc::new(fgumi_sam::header_with_template_coordinate_tag_policy(
+                partial_header,
+                merge.clipping_policy,
+            ))
+        };
+        self.header = partial_header.as_ref().clone();
         let backend: Box<dyn AlignBackend> = backend_for(resolved);
         log::info!("{label} backend: {}", backend.describe());
         let header_handle = HeaderHandle::new();
         let wiring_ctx = AlignWiringCtx {
-            partial_output_header: Arc::clone(partial_header),
+            partial_output_header: Arc::clone(&partial_header),
             header_handle: header_handle.clone(),
             per_step_byte_limit: self.tuning.per_step_byte_limit,
             num_threads: self.spec.threading.num_threads(),
@@ -4071,6 +4126,9 @@ impl<'a> ChainBuilder<'a> {
             tag_info: Arc::new(TagInfo::new(vec![], consensus(), consensus())),
             skip_tc_tags: false,
             keep_aligner_qc_fail: realign_opts.keep_aligner_qc_fail,
+            clipping_policy: crate::commands::common::molecular_clipping_policy(
+                realign_opts.include_hard_clips,
+            ),
             lone_mates: true,
             records_emitted: Arc::new(AtomicU64::new(0)),
             output_byte_limit: self.tuning.per_step_byte_limit,
@@ -4082,6 +4140,9 @@ impl<'a> ChainBuilder<'a> {
         let select = build_select_primary_step(
             self.tuning.per_step_byte_limit,
             SelectPrimaryCaptures {
+                clipping_policy: crate::commands::common::molecular_clipping_policy(
+                    realign_opts.include_hard_clips,
+                ),
                 reference,
                 header: partial_header,
                 scoring,
@@ -4368,6 +4429,7 @@ impl<'a> ChainBuilder<'a> {
         let after_realign = self.realign_added;
         if after_realign {
             sort.order = crate::commands::sort::SortOrderArg::Coordinate;
+            sort.include_hard_clips = false;
         }
 
         {
@@ -4517,6 +4579,17 @@ impl<'a> ChainBuilder<'a> {
             // `Some(CB)` for template-coordinate and `None` otherwise — so it is
             // applied conditionally rather than hardcoded.
             let sort_order: SortOrder = sort.order.into();
+            if sort.order == crate::commands::sort::SortOrderArg::TemplateCoordinate {
+                crate::commands::common::require_matching_tc_tag_policy(
+                    &self.header,
+                    crate::commands::common::molecular_clipping_policy(sort.include_hard_clips),
+                )?;
+            }
+            if sort.include_hard_clips
+                && sort.order != crate::commands::sort::SortOrderArg::TemplateCoordinate
+            {
+                bail!("--include-hard-clips requires template-coordinate sort order");
+            }
             let cell_tag = crate::commands::sort::parse_cell_tag(sort.order)?;
             // What the record-input `SortBuffer` reads — exactly its inputs, so
             // no knob can be set here and silently ignored (the chain once
@@ -4530,6 +4603,9 @@ impl<'a> ChainBuilder<'a> {
             // lanes are constant.
             let buffer_config = fgumi_pipeline_io::sort::SortBufferConfig {
                 sort_order,
+                clipping_policy: crate::commands::common::molecular_clipping_policy(
+                    sort.include_hard_clips,
+                ),
                 memory_limit: total_memory,
                 sort_threads: phases.phase1,
                 cell_tag,
@@ -4813,6 +4889,7 @@ impl<'a> ChainBuilder<'a> {
                         &self.header,
                         cell_tag,
                         sort.key_types.unwrap_or_default(),
+                        crate::commands::common::molecular_clipping_policy(sort.include_hard_clips),
                     );
                     let known_width = match sort_order {
                         SortOrder::Coordinate => CoordinateKeys::known_ref_width(&n_ref),
@@ -4903,8 +4980,17 @@ impl<'a> ChainBuilder<'a> {
                         .with_affinity(affinity)
                         .with_queryname_keys(qn_keys.clone());
                     if let Some(header) = &self.pending_header_handle {
-                        sort_buffer =
-                            sort_buffer.with_runtime_header(header.clone(), buffer_config);
+                        sort_buffer = sort_buffer.with_runtime_header(
+                            header.clone(),
+                            buffer_config,
+                            move |header| {
+                                crate::commands::common::require_matching_tc_tag_policy(
+                                    header,
+                                    buffer_config.clipping_policy,
+                                )
+                                .map_err(std::io::Error::other)
+                            },
+                        );
                     }
                     sort_buffer = sort_buffer
                         .with_phase_cap(phase1_cap.clone())
@@ -5182,7 +5268,11 @@ impl<'a> ChainBuilder<'a> {
             // rewrite is re-applied to the aligner's runtime-resolved header at
             // sink time (preserving its @PG/@RG/@CO) instead of dropping it.
             self.apply_output_header_transform(move |header| {
-                Ok(fgumi_sort::create_output_header(sort_order, &header))
+                Ok(fgumi_sort::create_output_header(
+                    sort_order,
+                    &header,
+                    crate::commands::common::molecular_clipping_policy(sort.include_hard_clips),
+                ))
             })?;
 
             // Streaming sort does NOT register a SortFinalizeHook
@@ -5309,6 +5399,10 @@ impl<'a> ChainBuilder<'a> {
         // than inlined here) so a future second caller cannot drift on
         // accepted orders, error text, or logging.
         crate::commands::common::require_group_input_ordering(&self.header, group.allow_unmapped)?;
+        crate::commands::common::require_matching_clipping_policy(
+            &self.header,
+            crate::commands::common::molecular_clipping_policy(group.include_hard_clips),
+        )?;
 
         // Tag constants per SAM specification.
         let raw_tag: [u8; 2] = *SamTag::RX;
@@ -5355,6 +5449,7 @@ impl<'a> ChainBuilder<'a> {
                 simplex.intervals.as_ref(),
                 num_threads,
                 crate::inline_metrics_collector::ConsensusMetricsSlot::new_simplex,
+                crate::commands::common::molecular_clipping_policy(group.include_hard_clips),
             )?))
         } else if let Some(duplex) = self
             .spec
@@ -5369,6 +5464,7 @@ impl<'a> ChainBuilder<'a> {
                 duplex.intervals.as_ref(),
                 num_threads,
                 || crate::inline_metrics_collector::ConsensusMetricsSlot::new_duplex(false),
+                crate::commands::common::molecular_clipping_policy(group.include_hard_clips),
             )?))
         } else if let Some(codec) = self
             .spec
@@ -5383,6 +5479,7 @@ impl<'a> ChainBuilder<'a> {
                 codec.intervals.as_ref(),
                 num_threads,
                 || crate::inline_metrics_collector::ConsensusMetricsSlot::new_duplex(false),
+                crate::commands::common::molecular_clipping_policy(group.include_hard_clips),
             )?))
         } else {
             None
@@ -5426,6 +5523,7 @@ impl<'a> ChainBuilder<'a> {
             library_index_arc,
             group.realign_window.then(|| Arc::new(self.header.clone())),
             group.assign_census.is_some(),
+            crate::commands::common::molecular_clipping_policy(group.include_hard_clips),
         );
         let mi_assign_step = build_group_mi_assign_step(self.tuning.per_step_byte_limit);
 
@@ -5581,21 +5679,15 @@ impl<'a> ChainBuilder<'a> {
         // Per-mode parameters resolved from whichever metrics slot is filled.
         // Simplex and duplex share everything else (front end, sink, finalize
         // wiring); they differ only in these fields.
-        struct MetricsStageParams<'a> {
-            output: &'a std::path::Path,
-            intervals_path: Option<&'a std::path::PathBuf>,
-            new_slot: fn() -> ConsensusMetricsSlot,
-            thresholds: MetricsThresholds,
-            /// Strip the `/A` `/B` MI suffix so both duplex strands co-group.
-            strip_strand: bool,
-            banner: &'static str,
-        }
 
         // At most one metrics slot is filled — the cross-stage validator rejects a
         // both-filled bag before build, so the `duplex`-first selection below is
         // unambiguous.
         let params = if let Some(duplex) = self.spec.stage_opts.duplex_metrics.as_ref() {
             MetricsStageParams {
+                clipping_policy: crate::commands::common::molecular_clipping_policy(
+                    duplex.include_hard_clips,
+                ),
                 output: &duplex.output,
                 intervals_path: duplex.intervals.as_ref(),
                 // Non-capturing, so each arm coerces to the same `fn` pointer.
@@ -5613,6 +5705,9 @@ impl<'a> ChainBuilder<'a> {
             }
         } else if let Some(simplex) = self.spec.stage_opts.simplex_metrics.as_ref() {
             MetricsStageParams {
+                clipping_policy: crate::commands::common::molecular_clipping_policy(
+                    simplex.include_hard_clips,
+                ),
                 output: &simplex.output,
                 intervals_path: simplex.intervals.as_ref(),
                 new_slot: ConsensusMetricsSlot::new_simplex,
@@ -5632,7 +5727,9 @@ impl<'a> ChainBuilder<'a> {
             thresholds,
             strip_strand,
             banner,
+            clipping_policy,
         } = params;
+        crate::commands::common::require_matching_clipping_policy(&self.header, clipping_policy)?;
 
         let input_path = self.resolve_log_input_path();
 
@@ -5664,6 +5761,7 @@ impl<'a> ChainBuilder<'a> {
             intervals_path,
             num_threads,
             new_slot,
+            clipping_policy,
         )?);
 
         // The metrics recorder reads INPUT records grouped by MI, whose ref ids
@@ -5975,6 +6073,7 @@ impl<'a> ChainBuilder<'a> {
                 simplex.intervals.as_ref(),
                 num_threads,
                 crate::inline_metrics_collector::ConsensusMetricsSlot::new_simplex,
+                crate::commands::common::molecular_clipping_policy_from_header(&input_header)?,
             )?);
             self.finalize_on_success.push(Box::new(
                 crate::inline_metrics_collector::ConsensusMetricsFinalizeHook {
@@ -6347,6 +6446,7 @@ impl<'a> ChainBuilder<'a> {
                 duplex.intervals.as_ref(),
                 num_threads,
                 || crate::inline_metrics_collector::ConsensusMetricsSlot::new_duplex(false),
+                crate::commands::common::molecular_clipping_policy_from_header(&input_header)?,
             )?);
             self.finalize_on_success.push(Box::new(
                 crate::inline_metrics_collector::ConsensusMetricsFinalizeHook {
@@ -6738,6 +6838,7 @@ impl<'a> ChainBuilder<'a> {
                 codec.intervals.as_ref(),
                 num_threads,
                 || crate::inline_metrics_collector::ConsensusMetricsSlot::new_duplex(false),
+                crate::commands::common::molecular_clipping_policy_from_header(&input_header)?,
             )?);
             self.finalize_on_success.push(Box::new(
                 crate::inline_metrics_collector::ConsensusMetricsFinalizeHook {
@@ -7649,6 +7750,10 @@ impl<'a> ChainBuilder<'a> {
                  fgumi sort -i merged.bam -o sorted.bam --order template-coordinate"
             );
         }
+        crate::commands::common::require_matching_clipping_policy(
+            &self.header,
+            crate::commands::common::molecular_clipping_policy(dedup.include_hard_clips),
+        )?;
         info!("Template-coordinate sorted");
 
         let timer = OperationTimer::new("Marking duplicates");
@@ -7718,14 +7823,13 @@ impl<'a> ChainBuilder<'a> {
             effective_edits,
             dedup.index_threshold,
             raw_tag,
-            dedup.min_umi_length,
-            dedup.no_umi,
             crate::commands::dedup::DedupPassthrough {
                 include_unmapped: dedup.include_unmapped,
                 include_invalid_umis: dedup.include_invalid_umis,
             },
             accumulators_for_process,
             assigner_pool,
+            crate::commands::common::molecular_clipping_policy(dedup.include_hard_clips),
         );
         // Duplication ladder recorder (`--duplication-ladder`).
         // `Some` only when the flag is set; shared (via `Arc`) between the serial
@@ -8853,6 +8957,7 @@ mod tests {
         spec.sink = SinkSpec::Bam(dir.join("out.bam"));
         spec.threading = crate::commands::common::ThreadingOptions { threads: Some(4) };
         spec.stage_opts.sort = Some(SortOptions {
+            include_hard_clips: false,
             order: SortOrderArg::TemplateCoordinate,
             key_types: None,
             max_memory: MemoryLimit::Fixed(64 * 1024 * 1024),
@@ -9013,6 +9118,7 @@ mod tests {
         };
         spec.stage_opts.aligner = Some(align());
         spec.stage_opts.realign = Some(crate::commands::realign::RealignOptions {
+            include_hard_clips: false,
             align: align(),
             xa_max_hits: None,
             xa_max_hits_option: "--xa-max-hits",

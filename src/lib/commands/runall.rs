@@ -855,6 +855,10 @@ aligner's group and removes temporary files before fgumi exits by that signal \
 )]
 #[allow(clippy::struct_excessive_bools)] // CLI flags: each bool is a distinct user-facing option
 pub struct RunAll {
+    /// Include hard clips in coordinates throughout this pipeline (default: soft clips only).
+    #[arg(long = "include-hard-clips", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub include_hard_clips: bool,
+
     /// Input BAM/SAM file. Optional because runall's input contract is
     /// stage-dependent, unlike the standard single-required-BAM commands
     /// that flatten `BamIoOptions`: `--start-from extract` reads FASTQ
@@ -2205,6 +2209,7 @@ impl RunAll {
 
                 Stage::Realign => {
                     bag.realign = Some(crate::commands::realign::RealignOptions {
+                        include_hard_clips: self.include_hard_clips,
                         align: self.realign_align_options(stages)?,
                         xa_max_hits: self.realign_xa_max_hits,
                         xa_max_hits_option: "--realign::xa-max-hits",
@@ -2261,6 +2266,23 @@ impl RunAll {
             }
         }
 
+        if self.include_hard_clips {
+            if let Some(o) = &mut bag.sort {
+                o.include_hard_clips = true;
+            }
+            if let Some(o) = &mut bag.zipper {
+                o.include_hard_clips = true;
+            }
+            if let Some(o) = &mut bag.group {
+                o.include_hard_clips = true;
+            }
+            if let Some(o) = &mut bag.dedup {
+                o.include_hard_clips = true;
+            }
+            if let Some(o) = &mut bag.realign {
+                o.include_hard_clips = true;
+            }
+        }
         Ok(bag)
     }
 }

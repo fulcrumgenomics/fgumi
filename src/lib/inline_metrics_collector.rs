@@ -260,6 +260,8 @@ impl ConsensusMetricsAccumulator {
 /// per-batch producers record into it directly via
 /// `split_into_runs`/`classify_batch_runs`.
 pub(crate) struct ConsensusMetricsCaptures {
+    /// Coordinate convention inherited from grouping (or selected by standalone metrics).
+    pub(crate) clipping_policy: fgumi_raw_bam::ClippingPolicy,
     pub(crate) accumulator: Arc<PerThreadAccumulator<ConsensusMetricsSlot>>,
     pub(crate) intervals: Vec<Interval>,
     pub(crate) output_prefix: PathBuf,
@@ -644,9 +646,10 @@ pub(crate) fn push_mi_group_entries(
     header: &noodles::sam::Header,
     library_index: &LibraryIndex,
     entries: &mut Vec<(TemplateInfo, ReadInfoKey)>,
+    policy: fgumi_raw_bam::ClippingPolicy,
 ) -> Result<()> {
     for (r1, r2) in pair_records_by_read_name(&mi_group.records) {
-        if let Some((info, key)) = build_template_info(r1, r2, header, library_index)? {
+        if let Some((info, key)) = build_template_info(r1, r2, header, library_index, policy)? {
             entries.push((info, key));
         }
     }
@@ -708,9 +711,14 @@ pub(crate) fn coordinate_group_from_processed_position(
         if !mate_pair_qualifies(r1) || !mate_pair_qualifies(r2) {
             continue;
         }
-        if let Some((info, _key)) =
-            build_template_info_with_mi(r1, r2, header, library_index, template.mi.to_string())?
-        {
+        if let Some((info, _key)) = build_template_info_with_mi(
+            r1,
+            r2,
+            header,
+            library_index,
+            template.mi.to_string(),
+            fgumi_sam::template_coordinate_clipping_policy(header).unwrap_or_default(),
+        )? {
             infos.push(info);
         }
     }
@@ -816,8 +824,14 @@ pub(crate) fn record_batch_metrics(
 ) -> std::io::Result<()> {
     let mut metrics_entries = Vec::new();
     for group in groups {
-        push_mi_group_entries(group, header, library_index, &mut metrics_entries)
-            .map_err(|e| std::io::Error::other(format!("metrics conversion error: {e:#}")))?;
+        push_mi_group_entries(
+            group,
+            header,
+            library_index,
+            &mut metrics_entries,
+            qc.clipping_policy,
+        )
+        .map_err(|e| std::io::Error::other(format!("metrics conversion error: {e:#}")))?;
     }
     let runs = split_into_runs(metrics_entries);
     let (interior, boundary) = classify_batch_runs(batch_serial, runs);
@@ -1590,7 +1604,14 @@ mod pair_and_push_tests {
         let group = MiGroup::new("0".to_string(), vec![a1, a2, b1, b2]);
 
         let mut entries = Vec::new();
-        push_mi_group_entries(&group, &header, &library_index, &mut entries).expect("pushes");
+        push_mi_group_entries(
+            &group,
+            &header,
+            &library_index,
+            &mut entries,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("pushes");
 
         assert_eq!(entries.len(), 2, "each complete pair becomes one entry");
         let mut mis: Vec<&str> = entries.iter().map(|(info, _key)| info.mi.as_str()).collect();
@@ -1608,7 +1629,14 @@ mod pair_and_push_tests {
         // Pre-seed with one unrelated entry to prove the function appends
         // rather than replacing the caller-owned accumulator (batch semantics).
         let mut entries = vec![(template("seed", "chr1", 10, 1.0), key(0, 10))];
-        push_mi_group_entries(&group, &header, &library_index, &mut entries).expect("pushes");
+        push_mi_group_entries(
+            &group,
+            &header,
+            &library_index,
+            &mut entries,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("pushes");
 
         assert_eq!(entries.len(), 2, "the seed entry must be retained and the new pair appended");
     }

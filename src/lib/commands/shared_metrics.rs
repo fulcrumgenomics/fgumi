@@ -77,13 +77,13 @@ pub struct TemplateInfo {
 pub struct ReadInfoKey {
     /// Reference sequence index for read 1.
     pub ref_index1: usize,
-    /// Unclipped 5' position for read 1.
+    /// Policy-selected unclipped 5' (soft-only by default) position for read 1.
     pub start1: i32,
     /// `true` if read 1 is reverse-complemented.
     pub strand1: bool,
     /// Reference sequence index for read 2.
     pub ref_index2: usize,
-    /// Unclipped 5' position for read 2.
+    /// Policy-selected unclipped 5' (soft-only by default) position for read 2.
     pub start2: i32,
     /// `true` if read 2 is reverse-complemented.
     pub strand2: bool,
@@ -109,16 +109,16 @@ pub struct TemplateMetadata<'a> {
     pub is_b_strand: bool,
 }
 
-/// Computes the unclipped 5' position for a read.
+/// Computes the 5' molecular position using the selected clipping policy.
 ///
-/// Delegates to [`unclipped_5prime_from_raw_bam`], which subtracts both soft- **and**
-/// hard-clip bases on the 5' side. This deliberately matches samtools
-/// (`unclipped_start` in `bam.c`, used by `markdup` and template-coordinate sort) and
-/// htsjdk `getUnclippedStart`, keeping this grouping key consistent with how fgumi's
-/// own `group`/`dedup` compute coordinates. It intentionally diverges from fgbio's
-/// `positionOf`/`unSoftClippedStart`, which counts soft clips only. Returns `None` for
-/// unmapped records or records missing CIGAR ops.
-fn unclipped_five_prime_position_raw(record: &RawRecord) -> Option<i32> {
+/// Delegates to [`unclipped_5prime_from_raw_bam`]. The default soft-only policy matches the
+/// `GroupReadsByUmi.ReadInfo` key used by fgbio's `CollectDuplexSeqMetrics` and
+/// fgumi's `group`/`dedup` molecular coordinates. Returns `None` for unmapped
+/// records or records missing CIGAR ops.
+fn unclipped_five_prime_position_raw(
+    record: &RawRecord,
+    policy: fgumi_raw_bam::ClippingPolicy,
+) -> Option<i32> {
     let flags = record.flags();
     if flags & raw_flags::UNMAPPED != 0 {
         return None;
@@ -126,7 +126,7 @@ fn unclipped_five_prime_position_raw(record: &RawRecord) -> Option<i32> {
     if record.n_cigar_op() == 0 {
         return None;
     }
-    Some(unclipped_5prime_from_raw_bam(record.as_ref()))
+    Some(unclipped_5prime_from_raw_bam(record.as_ref(), policy))
 }
 
 /// Computes an fgbio-compatible Murmur3 downsampling score.
@@ -815,10 +815,11 @@ pub(crate) fn build_template_info(
     r2: &RawRecord,
     header: &noodles::sam::Header,
     library_index: &LibraryIndex,
+    policy: fgumi_raw_bam::ClippingPolicy,
 ) -> Result<Option<(TemplateInfo, ReadInfoKey)>> {
     let read_name = String::from_utf8_lossy(fgumi_raw_bam::read_name(r1.as_ref())).into_owned();
     let mi = required_z_tag(r1, SamTag::MI, &read_name)?;
-    build_template_info_with_mi_and_name(r1, r2, header, library_index, read_name, mi)
+    build_template_info_with_mi_and_name(r1, r2, header, library_index, read_name, mi, policy)
 }
 
 /// Same as [`build_template_info`], but takes `mi` explicitly instead of
@@ -844,9 +845,10 @@ pub(crate) fn build_template_info_with_mi(
     header: &noodles::sam::Header,
     library_index: &LibraryIndex,
     mi: String,
+    policy: fgumi_raw_bam::ClippingPolicy,
 ) -> Result<Option<(TemplateInfo, ReadInfoKey)>> {
     let read_name = String::from_utf8_lossy(fgumi_raw_bam::read_name(r1.as_ref())).into_owned();
-    build_template_info_with_mi_and_name(r1, r2, header, library_index, read_name, mi)
+    build_template_info_with_mi_and_name(r1, r2, header, library_index, read_name, mi, policy)
 }
 
 /// Shared core of [`build_template_info`] and [`build_template_info_with_mi`]:
@@ -859,6 +861,7 @@ fn build_template_info_with_mi_and_name(
     library_index: &LibraryIndex,
     read_name: String,
     mi: String,
+    policy: fgumi_raw_bam::ClippingPolicy,
 ) -> Result<Option<(TemplateInfo, ReadInfoKey)>> {
     let rx = required_z_tag(r1, SamTag::RX, &read_name)?;
 
@@ -878,11 +881,13 @@ fn build_template_info_with_mi_and_name(
     let ref_name = header.reference_sequences().get_index(r1_ref).map(|(name, _)| name.to_string());
 
     // None here implies a malformed mapped record (no CIGAR); skip defensively.
-    let (s1, s2) =
-        match (unclipped_five_prime_position_raw(r1), unclipped_five_prime_position_raw(r2)) {
-            (Some(s1), Some(s2)) => (s1, s2),
-            _ => return Ok(None),
-        };
+    let (s1, s2) = match (
+        unclipped_five_prime_position_raw(r1, policy),
+        unclipped_five_prime_position_raw(r2, policy),
+    ) {
+        (Some(s1), Some(s2)) => (s1, s2),
+        _ => return Ok(None),
+    };
 
     let r1_strand = (r1.flags() & raw_flags::REVERSE) != 0;
     let r2_strand = (r2.flags() & raw_flags::REVERSE) != 0;
@@ -977,11 +982,13 @@ pub fn process_templates_from_bam<F>(
     intervals: &[Interval],
     num_fractions: usize,
     mut process_group: F,
+    policy: fgumi_raw_bam::ClippingPolicy,
 ) -> Result<(usize, Vec<usize>)>
 where
     F: FnMut(&[TemplateInfo], &mut Vec<usize>) -> Result<()>,
 {
     let (reader, header) = create_raw_bam_reader(input, 1)?;
+    crate::commands::common::require_matching_clipping_policy(&header, policy)?;
 
     // Library index (RG -> LB) for partitioning families by library, matching fgbio's
     // ReadInfo.library and fgumi's own group/dedup grouping.
@@ -1034,7 +1041,7 @@ where
         };
 
         let Some((template_info, read_info_key)) =
-            build_template_info(r1, r2, &header, &library_index)?
+            build_template_info(r1, r2, &header, &library_index, policy)?
         else {
             continue;
         };
@@ -1170,6 +1177,80 @@ pub(crate) mod tests {
 
     use rstest::rstest;
 
+    #[rstest]
+    #[case::soft_forward_hard_only(false, false, false, 100, true)]
+    #[case::soft_forward_hard_and_soft(false, true, false, 95, true)]
+    #[case::soft_reverse_hard_only(true, false, false, 149, true)]
+    #[case::soft_reverse_hard_and_soft(true, true, false, 154, true)]
+    #[case::hard_forward_hard_only(false, false, true, 90, false)]
+    #[case::hard_forward_hard_and_soft(false, true, true, 85, false)]
+    #[case::hard_reverse_hard_only(true, false, true, 159, false)]
+    #[case::hard_reverse_hard_and_soft(true, true, true, 164, false)]
+    fn molecular_metrics_and_read_info_use_selected_policy(
+        #[case] reverse: bool,
+        #[case] soft_clip: bool,
+        #[case] hard: bool,
+        #[case] expected: i32,
+        #[case] same_key: bool,
+    ) {
+        use crate::read_info::{ReadInfo, build_library_lookup};
+        use crate::template::Template;
+        use noodles::sam::alignment::record::data::field::Tag;
+
+        let policy = crate::commands::common::molecular_clipping_policy(hard);
+        let header = test_header();
+        let library_index = LibraryIndex::from_header(&header).expect("library index");
+        let build = |ref_id, pos, first, hard_clip| {
+            let mut cigar = Vec::new();
+            if hard_clip {
+                cigar.push(encode_op(5, 10));
+            }
+            if soft_clip {
+                cigar.push(encode_op(4, 5));
+            }
+            cigar.push(encode_op(0, 50));
+            if reverse {
+                cigar.reverse();
+            }
+            let mut builder = RawSamBuilder::new();
+            builder
+                .read_name(b"pair")
+                .flags(
+                    raw_flags::PAIRED
+                        | if first { raw_flags::FIRST_SEGMENT } else { raw_flags::LAST_SEGMENT }
+                        | if reverse { raw_flags::REVERSE } else { 0 },
+                )
+                .ref_id(ref_id)
+                .pos(pos)
+                .cigar_ops(&cigar)
+                .sequence(&vec![b'A'; if soft_clip { 55 } else { 50 }])
+                .add_string_tag(SamTag::MI, b"1/A")
+                .add_string_tag(SamTag::RX, b"AAA-TTT");
+            builder.build()
+        };
+        let r1 = build(0, 99, true, true);
+        let r2 = build(1, 199, false, true);
+        let (_, key) = build_template_info(&r1, &r2, &header, &library_index, policy)
+            .expect("metrics info")
+            .expect("mapped pair");
+        assert_eq!((key.start1, key.start2), (expected, expected + 100));
+        let (_, without_hard_clips) = build_template_info(
+            &build(0, 99, true, false),
+            &build(1, 199, false, false),
+            &header,
+            &library_index,
+            policy,
+        )
+        .expect("metrics info")
+        .expect("mapped pair");
+        assert_eq!(key == without_hard_clips, same_key);
+        let template = Template::from_records(vec![r1, r2]).expect("template");
+        let info =
+            ReadInfo::from(&template, Tag::CELL_BARCODE_ID, &build_library_lookup(&header), policy)
+                .expect("read info");
+        assert_eq!((key.start1, key.start2), (info.start1, info.start2));
+    }
+
     /// Reference values captured directly from htsjdk `Murmur3(42)
     /// .hashUnencodedChars(s)` against the 3.1.2 `Murmur3.class` on a set of
     /// read-name-shaped strings.  If this test fails, the Rust port has
@@ -1220,10 +1301,16 @@ pub(crate) mod tests {
         let bam = write_test_bam(vec![s1r1, s1r2, s2r1, s2r2, ir1, ir2]);
 
         let mut groups: Vec<Vec<String>> = Vec::new();
-        let (total, _) = process_templates_from_bam(bam.path(), &[], 1, |group, _| {
-            groups.push(group.iter().map(|t| t.mi.clone()).collect());
-            Ok(())
-        })
+        let (total, _) = process_templates_from_bam(
+            bam.path(),
+            &[],
+            1,
+            |group, _| {
+                groups.push(group.iter().map(|t| t.mi.clone()).collect());
+                Ok(())
+            },
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
         .expect("process_templates_from_bam");
 
         assert_eq!(total, 3, "inter-reference pair must not be dropped");
@@ -1254,9 +1341,15 @@ pub(crate) mod tests {
         let r2 = fgumi_raw_bam::encode_record_buf_to_raw(&r2_buf, &header).expect("encode r2");
         let library_index = LibraryIndex::from_header(&header).expect("builds");
 
-        let (info, key) = build_template_info(&r1, &r2, &header, &library_index)
-            .expect("build_template_info succeeds")
-            .expect("both records map, so Some");
+        let (info, key) = build_template_info(
+            &r1,
+            &r2,
+            &header,
+            &library_index,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("build_template_info succeeds")
+        .expect("both records map, so Some");
 
         // TemplateInfo: tags carried through verbatim; ref_name is always R1's ref
         // (chr1 at index 0). The two mates share a reference, so the template span

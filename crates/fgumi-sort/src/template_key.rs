@@ -109,6 +109,7 @@ pub struct TemplateKeySeed {
     /// Fixed seed — feeds the sort key. Never reseed (byte identity).
     cb_hasher: ahash::RandomState,
     key_types: KeyTypesSpec,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 }
 
 impl TemplateKeySeed {
@@ -116,16 +117,27 @@ impl TemplateKeySeed {
     /// groups and the fixed-seed CB hasher, so every front keys records
     /// identically.
     #[must_use]
-    pub fn from_header(header: &Header, cell_tag: Option<SamTag>, key_types: KeyTypesSpec) -> Self {
+    pub fn from_header(
+        header: &Header,
+        cell_tag: Option<SamTag>,
+        key_types: KeyTypesSpec,
+        clipping_policy: fgumi_raw_bam::ClippingPolicy,
+    ) -> Self {
         let lib_lookup = LibraryLookup::from_header(header);
-        Self { lib_lookup, cell_tag, cb_hasher: cb_hasher(), key_types }
+        Self { lib_lookup, cell_tag, cb_hasher: cb_hasher(), key_types, clipping_policy }
     }
 
     /// The seed's parts: library lookup, cell tag, CB hasher, and `--key-types`.
     pub(crate) fn into_parts(
         self,
-    ) -> (LibraryLookup, Option<SamTag>, ahash::RandomState, KeyTypesSpec) {
-        (self.lib_lookup, self.cell_tag, self.cb_hasher, self.key_types)
+    ) -> (
+        LibraryLookup,
+        Option<SamTag>,
+        ahash::RandomState,
+        KeyTypesSpec,
+        fgumi_raw_bam::ClippingPolicy,
+    ) {
+        (self.lib_lookup, self.cell_tag, self.cb_hasher, self.key_types, self.clipping_policy)
     }
 
     /// The lanes `--key-types` fixes before any record is seen; `None` under
@@ -164,6 +176,7 @@ impl TemplateKeySeed {
             lib_lookup: self.lib_lookup.clone(),
             cell_tag: self.cell_tag,
             cb_hasher: self.cb_hasher.clone(),
+            clipping_policy: self.clipping_policy,
             first_key: TemplateKey::default(),
             variant: select_template_variant(None, KeyTypesSpec::Full),
         })
@@ -175,12 +188,14 @@ impl TemplateKeySeed {
             &self.lib_lookup,
             self.cell_tag,
             &self.cb_hasher,
+            self.clipping_policy,
         );
         let variant = select_template_variant(Some(&first_key), self.key_types);
         Arc::new(TemplateKeyContext {
             lib_lookup: self.lib_lookup.clone(),
             cell_tag: self.cell_tag,
             cb_hasher: self.cb_hasher.clone(),
+            clipping_policy: self.clipping_policy,
             first_key,
             variant,
         })
@@ -193,6 +208,8 @@ pub struct TemplateKeyContext {
     pub(crate) lib_lookup: LibraryLookup,
     pub(crate) cell_tag: Option<SamTag>,
     pub(crate) cb_hasher: ahash::RandomState,
+    /// Clipping policy shared by extraction, spill and merge paths.
+    pub clipping_policy: fgumi_raw_bam::ClippingPolicy,
     /// The first record's full key: the dropped-lane verify baseline.
     pub first_key: TemplateKey,
     /// The lanes the narrowed key retains.
@@ -265,8 +282,13 @@ impl TemplateKeyContext {
     #[inline]
     #[must_use]
     pub fn extract_one(&self, body: &[u8]) -> (TemplateKey, Option<DroppedLaneViolation>) {
-        let full =
-            extract_template_key_inline(body, &self.lib_lookup, self.cell_tag, &self.cb_hasher);
+        let full = extract_template_key_inline(
+            body,
+            &self.lib_lookup,
+            self.cell_tag,
+            &self.cb_hasher,
+            self.clipping_policy,
+        );
         let violation = verify_dropped_lanes(&self.first_key, &full, self.variant);
         (full, violation)
     }
@@ -549,6 +571,7 @@ pub fn extract_template_key_inline(
     lib_lookup: &LibraryLookup,
     cell_tag: Option<SamTag>,
     cb_hasher: &ahash::RandomState,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 ) -> TemplateKey {
     use fgumi_raw_bam;
     use fgumi_raw_bam::{
@@ -641,8 +664,9 @@ pub fn extract_template_key_inline(
     if is_unmapped {
         if is_paired && !mate_unmapped {
             // Unmapped read with mapped mate - use mate's position as primary key
-            let mate_unclipped =
-                aux.mc.map_or(mate_pos, |mc| mate_unclipped_5prime(mate_pos, mate_reverse, mc));
+            let mate_unclipped = aux.mc.map_or(mate_pos, |mc| {
+                mate_unclipped_5prime(mate_pos, mate_reverse, mc, clipping_policy)
+            });
 
             return TemplateKey::new(
                 mate_tid,
@@ -667,11 +691,13 @@ pub fn extract_template_key_inline(
     }
 
     // Calculate unclipped 5' position for this read (zero-alloc: reads cigar directly)
-    let this_pos = unclipped_5prime_raw(bam_bytes, pos, is_reverse);
+    let this_pos = unclipped_5prime_raw(bam_bytes, pos, is_reverse, clipping_policy);
 
     // Calculate mate's unclipped 5' position
     let mate_unclipped = if is_paired && !mate_unmapped {
-        aux.mc.map_or(mate_pos, |mc| mate_unclipped_5prime(mate_pos, mate_reverse, mc))
+        aux.mc.map_or(mate_pos, |mc| {
+            mate_unclipped_5prime(mate_pos, mate_reverse, mc, clipping_policy)
+        })
     } else {
         mate_pos
     };
@@ -890,6 +916,125 @@ mod tests {
         make_bam_bytes(0, pos, 0x3, name, &[], 20, 0, pos + 50, aux)
     }
 
+    #[rstest::rstest]
+    #[case::forward_hard(false, "10H10M", "10M")]
+    #[case::reverse_hard(true, "10M10H", "10M")]
+    #[case::forward_mixed(false, "10H5S10M", "5S10M")]
+    #[case::reverse_mixed(true, "10M5S10H", "10M5S")]
+    fn molecular_sort_key_ignores_hard_clips(
+        #[case] reverse: bool,
+        #[case] clipped: &str,
+        #[case] soft_only: &str,
+        #[values(false, true)] clip_own: bool,
+    ) {
+        let lookup = LibraryLookup::from_header(&Header::default());
+        let hasher = cb_hasher();
+        let flag = fgumi_raw_bam::flags::PAIRED
+            | if reverse {
+                fgumi_raw_bam::flags::REVERSE | fgumi_raw_bam::flags::MATE_REVERSE
+            } else {
+                0
+            };
+        let key = |own: &str, mate: &str| {
+            let mut aux = b"MCZ".to_vec();
+            aux.extend_from_slice(mate.as_bytes());
+            aux.push(0);
+            let ops = fgumi_raw_bam::parse_cigar_string_ops(own).expect("valid CIGAR");
+            let rec = make_bam_bytes(
+                0,
+                100,
+                flag,
+                b"rea",
+                &ops,
+                fgumi_raw_bam::query_length_from_cigar(&ops),
+                0,
+                200,
+                &aux,
+            );
+            extract_template_key_inline(
+                &rec,
+                &lookup,
+                None,
+                &hasher,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            )
+        };
+        let baseline = key(soft_only, soft_only);
+        let clipped_key = if clip_own { key(clipped, soft_only) } else { key(soft_only, clipped) };
+        assert_eq!(clipped_key, baseline);
+    }
+
+    #[rstest::rstest]
+    #[case::forward_hard(false, "10H10M", [[100, 200], [90, 190]])]
+    #[case::reverse_hard(true, "10M10H", [[109, 209], [119, 219]])]
+    #[case::forward_mixed(false, "10H5S10M", [[95, 195], [85, 185]])]
+    #[case::reverse_mixed(true, "10M5S10H", [[114, 214], [124, 224]])]
+    fn hard_clip_policy_reaches_all_sort_paths(
+        #[case] reverse: bool,
+        #[case] cigar: &str,
+        #[case] positions: [[i32; 2]; 2],
+        #[values(
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            fgumi_raw_bam::ClippingPolicy::SoftAndHard
+        )]
+        policy: fgumi_raw_bam::ClippingPolicy,
+    ) {
+        let positions =
+            positions[usize::from(policy == fgumi_raw_bam::ClippingPolicy::SoftAndHard)];
+        let ops = fgumi_raw_bam::parse_cigar_string_ops(cigar).unwrap();
+        let mut aux = b"MCZ".to_vec();
+        aux.extend_from_slice(cigar.as_bytes());
+        aux.push(0);
+        let flags = fgumi_raw_bam::flags::PAIRED
+            | if reverse {
+                fgumi_raw_bam::flags::REVERSE | fgumi_raw_bam::flags::MATE_REVERSE
+            } else {
+                0
+            };
+        let record = make_bam_bytes(
+            0,
+            100,
+            flags,
+            b"rea",
+            &ops,
+            fgumi_raw_bam::query_length_from_cigar(&ops),
+            0,
+            200,
+            &aux,
+        );
+        let lookup = LibraryLookup::from_header(&Header::default());
+        let expected = TemplateKey::new(
+            0,
+            positions[0],
+            reverse,
+            0,
+            positions[1],
+            reverse,
+            0,
+            0,
+            (0, true),
+            lookup.hash_name(b"rea"),
+            false,
+        );
+        let seed =
+            TemplateKeySeed::from_header(&Header::default(), None, KeyTypesSpec::Full, policy);
+        let context = seed.provision(&record);
+        let (arena, start, end) = arena_with(std::slice::from_ref(&record), 0);
+        let batch = context.extract_batch::<TemplateKey40>(&arena, start, end, 1, 0).unwrap();
+        let mut serial = crate::TemplateChunkSorter::new(1024, seed, 1).unwrap();
+        serial.push(&record).unwrap();
+        let chunk = serial.take_sorted_chunk();
+        assert_eq!(
+            [
+                extract_template_key_inline(&record, &lookup, None, &cb_hasher(), policy),
+                context.extract_one(&record).0,
+                batch.refs[0].key,
+                *chunk.key_at(0)
+            ],
+            [expected; 4]
+        );
+    }
+
     /// One-segment arena holding `base` bytes of padding, then the records as
     /// `[u32 LE len][body]*` frames. Returns the arena and `(byte_start, byte_end)`.
     fn arena_with(records: &[Vec<u8>], base: usize) -> (PooledSegmentedBuf, u64, u64) {
@@ -909,7 +1054,12 @@ mod tests {
     }
 
     fn seed(cell_tag: Option<SamTag>, key_types: KeyTypesSpec) -> TemplateKeySeed {
-        TemplateKeySeed::from_header(&Header::default(), cell_tag, key_types)
+        TemplateKeySeed::from_header(
+            &Header::default(),
+            cell_tag,
+            key_types,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
     }
 
     /// For every lane width, each ref's key must equal the narrowing of the key
@@ -944,6 +1094,7 @@ mod tests {
                         &ctx.lib_lookup,
                         ctx.cell_tag,
                         &ctx.cb_hasher,
+                        fgumi_raw_bam::ClippingPolicy::SoftOnly,
                     );
                     assert_eq!(r.key, <$k as TemplateLaneKey>::from_full(&direct));
                     assert_eq!((r.offset, r.len as usize), (off, body.len()));
@@ -958,8 +1109,13 @@ mod tests {
             (true, true) => check!(TemplateKey40),
         }
         for r in &records {
-            let direct =
-                extract_template_key_inline(r, &ctx.lib_lookup, ctx.cell_tag, &ctx.cb_hasher);
+            let direct = extract_template_key_inline(
+                r,
+                &ctx.lib_lookup,
+                ctx.cell_tag,
+                &ctx.cb_hasher,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            );
             assert_eq!(ctx.extract_one(r).0, direct, "extract_one is exactly the inline extractor");
         }
     }
@@ -1168,6 +1324,7 @@ mod tests {
             &Header::default(),
             Some(SamTag::CB),
             KeyTypesSpec::None,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
         );
         acc.push(&records[0], 4, u32::try_from(records[0].len()).unwrap()).unwrap();
         let serial = acc
@@ -1373,7 +1530,13 @@ mod moved_key_tests {
         let lib_lookup = LibraryLookup::from_header(&Header::builder().build());
         let aux = mi.map(|v| [b"MIZ".as_slice(), v.as_bytes(), b"\0"].concat()).unwrap_or_default();
         let bam = build_mapped_bam(0, 100, b"read1", &aux);
-        extract_template_key_inline(&bam, &lib_lookup, None, &test_cb_hasher())
+        extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            None,
+            &test_cb_hasher(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
     }
 
     /// The MI lane orders an absent MI first (as samtools' empty MI string does), then
@@ -1410,8 +1573,13 @@ mod moved_key_tests {
         let aux = cb_aux(b"ACGTACGT");
         let bam = build_mapped_bam(0, 100, b"read1", &aux);
 
-        let key =
-            extract_template_key_inline(&bam, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
+        let key = extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
         assert_ne!(key.cb_hash, 0, "CB present should produce non-zero cb_hash");
     }
 
@@ -1422,8 +1590,13 @@ mod moved_key_tests {
         // No CB tag in aux data
         let bam = build_mapped_bam(0, 100, b"read1", &[]);
 
-        let key =
-            extract_template_key_inline(&bam, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
+        let key = extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
         assert_eq!(key.cb_hash, 0, "missing CB tag should produce cb_hash=0");
     }
 
@@ -1434,7 +1607,13 @@ mod moved_key_tests {
         let aux = cb_aux(b"ACGTACGT");
         let bam = build_mapped_bam(0, 100, b"read1", &aux);
 
-        let key = extract_template_key_inline(&bam, &lib_lookup, None, &test_cb_hasher());
+        let key = extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            None,
+            &test_cb_hasher(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
         assert_eq!(key.cb_hash, 0, "cell_tag=None should produce cb_hash=0");
     }
 
@@ -1445,13 +1624,23 @@ mod moved_key_tests {
 
         let aux1 = cb_aux(b"ACGTACGT");
         let bam1 = build_mapped_bam(0, 100, b"read1", &aux1);
-        let key1 =
-            extract_template_key_inline(&bam1, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
+        let key1 = extract_template_key_inline(
+            &bam1,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         let aux2 = cb_aux(b"TGCATGCA");
         let bam2 = build_mapped_bam(0, 100, b"read1", &aux2);
-        let key2 =
-            extract_template_key_inline(&bam2, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
+        let key2 = extract_template_key_inline(
+            &bam2,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         assert_ne!(
             key1.cb_hash, key2.cb_hash,
@@ -1466,10 +1655,20 @@ mod moved_key_tests {
         let aux = cb_aux(b"ACGTACGT");
         let bam = build_mapped_bam(0, 100, b"read1", &aux);
 
-        let key1 =
-            extract_template_key_inline(&bam, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
-        let key2 =
-            extract_template_key_inline(&bam, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
+        let key1 = extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
+        let key2 = extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
         assert_eq!(key1.cb_hash, key2.cb_hash, "same input should produce same cb_hash");
     }
 
@@ -1549,13 +1748,25 @@ mod moved_key_tests {
         // coordinate (pos1) is 1000, carried in `tc` 1-based as zipper writes it.
         let tc = tc_aux(&[0, 1001, 0, 0, 1401, 1]);
         let supp = build_secondary_or_supplementary_bam(9000, 1400, sec_supp_flag, b"tmpl", &tc);
-        let supp_key = extract_template_key_inline(&supp, &lib_lookup, None, &test_cb_hasher());
+        let supp_key = extract_template_key_inline(
+            &supp,
+            &lib_lookup,
+            None,
+            &test_cb_hasher(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         // A different template whose true coordinate (pos1) is 1200 — between the
         // read's exact coordinate (1000, from tc) and the mate-only approximation
         // (1400).
         let filler = build_mapped_bam(0, 1200, b"fillr", &[]);
-        let filler_key = extract_template_key_inline(&filler, &lib_lookup, None, &test_cb_hasher());
+        let filler_key = extract_template_key_inline(
+            &filler,
+            &lib_lookup,
+            None,
+            &test_cb_hasher(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         assert!(
             supp_key < filler_key,
@@ -1579,12 +1790,24 @@ mod moved_key_tests {
 
         // Same geometry as the tc test, but no `tc` tag.
         let supp = build_secondary_or_supplementary_bam(9000, 1400, sec_supp_flag, b"tmpl", &[]);
-        let supp_key = extract_template_key_inline(&supp, &lib_lookup, None, &test_cb_hasher());
+        let supp_key = extract_template_key_inline(
+            &supp,
+            &lib_lookup,
+            None,
+            &test_cb_hasher(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         // Fallback keys off the mate coordinate (1400), so it sorts AFTER the
         // pos1=1200 template — the unchanged, pre-tc behavior.
         let filler = build_mapped_bam(0, 1200, b"fillr", &[]);
-        let filler_key = extract_template_key_inline(&filler, &lib_lookup, None, &test_cb_hasher());
+        let filler_key = extract_template_key_inline(
+            &filler,
+            &lib_lookup,
+            None,
+            &test_cb_hasher(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         assert!(
             supp_key > filler_key,
@@ -1618,8 +1841,15 @@ mod moved_key_tests {
 
         let header = Header::builder().build();
         let lib_lookup = LibraryLookup::from_header(&header);
-        let key =
-            |bam: &[u8]| extract_template_key_inline(bam, &lib_lookup, None, &test_cb_hasher());
+        let key = |bam: &[u8]| {
+            extract_template_key_inline(
+                bam,
+                &lib_lookup,
+                None,
+                &test_cb_hasher(),
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            )
+        };
 
         // Primaries through the per-record path. R1 (forward, lower) is lane 1;
         // R2 (reverse, upper) is lane 2. Both canonicalize to the same coordinate.
@@ -1690,8 +1920,13 @@ mod moved_key_tests {
         bam.extend_from_slice(b"read1\0");
         bam.extend_from_slice(&aux);
 
-        let key =
-            extract_template_key_inline(&bam, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
+        let key = extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
         assert_ne!(key.cb_hash, 0, "unmapped read with CB should have non-zero cb_hash");
         assert_eq!(key.primary, u64::MAX, "unmapped both-mates should have MAX primary");
     }

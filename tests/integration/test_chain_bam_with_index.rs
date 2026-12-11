@@ -90,6 +90,7 @@ fn bam_with_index_produces_inline_sidecar_not_reread() {
     write_bam(&input_bam, &header, &records);
 
     let sort_options = SortOptions {
+        include_hard_clips: false,
         order: SortOrderArg::Coordinate,
         key_types: None,
         max_memory: MemoryLimit::Fixed(64 * 1024 * 1024),
@@ -306,6 +307,7 @@ fn oversized_record(ref_id: i32, pos: i32, len: usize) -> RawRecord {
 /// `max_memory` and `tmp_dirs` vary per test below.
 fn sort_options(max_memory: MemoryLimit, tmp_dirs: Vec<PathBuf>) -> SortOptions {
     SortOptions {
+        include_hard_clips: false,
         order: SortOrderArg::Coordinate,
         key_types: None,
         max_memory,

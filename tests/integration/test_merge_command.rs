@@ -108,6 +108,7 @@ fn merge_with_command_line(
     command_line: &str,
 ) -> anyhow::Result<()> {
     Merge {
+        include_hard_clips: false,
         deadlock: fgumi_lib::commands::common::DeadlockTimeoutOptions {
             deadlock_timeout: fgumi_lib::commands::common::DEFAULT_DEADLOCK_TIMEOUT_SECS,
         },
@@ -988,7 +989,11 @@ fn merge_records_and_header_match_the_reference(
     assert_eq!(got, sort_for(order, &header, &concat));
     assert_eq!(
         header_text_without_pg(&got_header),
-        header_text_without_pg(&create_output_header(order, &header)),
+        header_text_without_pg(&create_output_header(
+            order,
+            &header,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly
+        )),
         "the same header, beside the merge's own @PG"
     );
     assert_eq!(got_header.programs().as_ref().len(), 1, "one @PG: this merge's");
@@ -1032,6 +1037,7 @@ fn template_merge_keeps_cb_when_the_first_record_has_none() {
     let header = create_output_header(
         SortOrder::TemplateCoordinate,
         &create_minimal_header("chr1", 100_000),
+        fgumi_raw_bam::ClippingPolicy::SoftOnly,
     );
     // Same positions and UMIs in every input: only CB separates the templates.
     let pair = |name: &str, cb: Option<&str>| mapped_pair_cb(name, "ACGTACGT", 1_000, cb);
@@ -1063,7 +1069,11 @@ fn template_merge_keeps_cb_when_the_first_record_has_none() {
 #[test]
 fn empty_inputs_merge_to_empty() {
     let dir = TempDir::new().unwrap();
-    let header = create_output_header(SortOrder::Coordinate, &create_minimal_header("chr1", 1_000));
+    let header = create_output_header(
+        SortOrder::Coordinate,
+        &create_minimal_header("chr1", 1_000),
+        fgumi_raw_bam::ClippingPolicy::SoftOnly,
+    );
     let inputs: Vec<PathBuf> = (0..3)
         .map(|i| {
             let p = dir.path().join(format!("e{i}.bam"));

@@ -222,6 +222,12 @@ impl AlignBackend for InProcessBwaMem3Backend {
         );
         validate_sq_consistency(&ctx.partial_output_header, &synth)?;
         let merged = merge_aligner_header(&ctx.partial_output_header, &synth);
+        let merged = crate::commands::zipper::tc_output_header(
+            merged,
+            &ctx.partial_output_header,
+            &synth,
+            (!ctx.merge.skip_tc_tags).then_some(ctx.merge.clipping_policy),
+        )?;
         ctx.header_handle.set(merged).map_err(|_| {
             anyhow::anyhow!(
                 "in-process bwa-mem3 backend: output HeaderHandle was already resolved before \

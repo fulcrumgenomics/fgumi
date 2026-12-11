@@ -266,8 +266,14 @@ impl Step for DecodeRecords {
                 // pass, #334) in the SAME aux scan that builds the key, so a
                 // `KeyMode::Full` record is not walked a second time (folded via
                 // `key_and_umi_for_mode`).
-                let (key, umi_pos) =
-                    key_and_umi_for_mode(key_mode, raw.as_ref(), library_index, cell_tag, umi_tag);
+                let (key, umi_pos) = key_and_umi_for_mode(
+                    key_mode,
+                    raw.as_ref(),
+                    library_index,
+                    cell_tag,
+                    umi_tag,
+                    self.key_config.clipping_policy,
+                );
                 let mut decoded = DecodedRecord::from_raw_bytes(raw, key);
                 apply_cached_umi(&mut decoded, umi_pos, umi_tag);
                 Ok(decoded)
@@ -423,8 +429,14 @@ impl Step for DecodeFromRecords {
                 // the downstream stage reads (see `KeyMode`).
                 // Fold the UMI-position cache (#334) into the key's aux scan, as
                 // in `DecodeRecords::try_run`.
-                let (key, umi_pos) =
-                    key_and_umi_for_mode(key_mode, bytes, library_index, cell_tag, umi_tag);
+                let (key, umi_pos) = key_and_umi_for_mode(
+                    key_mode,
+                    bytes,
+                    library_index,
+                    cell_tag,
+                    umi_tag,
+                    self.key_config.clipping_policy,
+                );
                 let mut decoded = DecodedRecord::from_raw_bytes(
                     fgumi_raw_bam::RawRecord::from(bytes.to_vec()),
                     key,
@@ -535,7 +547,12 @@ mod tests {
         ];
 
         for raw in &records {
-            let full = compute_group_key_from_raw(raw.as_ref(), &lib, Some(cb));
+            let full = compute_group_key_from_raw(
+                raw.as_ref(),
+                &lib,
+                Some(cb),
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            );
             let name_only = name_hash_key(raw.as_ref());
             assert_eq!(
                 name_only.name_hash, full.name_hash,
@@ -612,8 +629,17 @@ mod tests {
             mate(b"tmpl-B", b"RG2", 400, false),
         ];
 
-        let full: Vec<_> =
-            records.iter().map(|r| compute_group_key_from_raw(r.as_ref(), &lib, cb)).collect();
+        let full: Vec<_> = records
+            .iter()
+            .map(|r| {
+                compute_group_key_from_raw(
+                    r.as_ref(),
+                    &lib,
+                    cb,
+                    fgumi_raw_bam::ClippingPolicy::SoftOnly,
+                )
+            })
+            .collect();
         let name_only: Vec<_> = records.iter().map(|r| name_hash_key(r.as_ref())).collect();
 
         for (i, (full_key, name_key)) in full.iter().zip(&name_only).enumerate() {
@@ -718,7 +744,12 @@ mod tests {
                     let key = if name_hash_only {
                         name_hash_key(raw)
                     } else {
-                        compute_group_key_from_raw(raw, &lib, cell_tag)
+                        compute_group_key_from_raw(
+                            raw,
+                            &lib,
+                            cell_tag,
+                            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+                        )
                     };
                     Ok(key)
                 })

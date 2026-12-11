@@ -284,10 +284,16 @@ fn primary_tc_array(r1: &RawRecord, r2: &RawRecord) -> [i32; 6] {
     };
     [
         fgumi_raw_bam::ref_id(r1.as_ref()),
-        fgumi_raw_bam::unclipped_5prime_from_raw_bam(r1.as_ref()),
+        fgumi_raw_bam::unclipped_5prime_from_raw_bam(
+            r1.as_ref(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        ),
         strand_of(r1),
         fgumi_raw_bam::ref_id(r2.as_ref()),
-        fgumi_raw_bam::unclipped_5prime_from_raw_bam(r2.as_ref()),
+        fgumi_raw_bam::unclipped_5prime_from_raw_bam(
+            r2.as_ref(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        ),
         strand_of(r2),
     ]
 }

@@ -172,6 +172,7 @@ pub(crate) fn build_group_process_step(
     // position group's processing time into the accumulators (see
     // `crate::commands::group_census`).
     assign_census: bool,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 ) -> ProcessOrdered<
     BatchedRawPositionGroups,
     BatchedProcessedPositionGroups,
@@ -237,6 +238,7 @@ pub(crate) fn build_group_process_step(
                     filter_config.min_umi_length,
                     no_umi,
                     census_start.is_some().then_some(&mut census_calls),
+                    clipping_policy,
                 ) {
                     Ok(count) => count,
                     Err(e) => {

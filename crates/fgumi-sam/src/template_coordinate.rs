@@ -33,7 +33,7 @@ pub const TC_TAG: Tag = SamTag::TC.to_noodles_tag();
 /// `[tid1, pos1, neg1, tid2, pos2, neg2]`
 /// where `neg1`/`neg2` are 0 for forward, 1 for reverse strand.
 ///
-/// `pos1`/`pos2` are **1-based** unclipped 5' positions. zipper writes the tag,
+/// `pos1`/`pos2` are **1-based** unclipped 5' positions under the selected policy (soft-only by default). zipper writes the tag,
 /// and the sort and grouper read it, through `fgumi_raw_bam::TemplateCoordinateTag`,
 /// which defines its basis and ordering; this type is the noodles-side view.
 ///
@@ -43,14 +43,14 @@ pub const TC_TAG: Tag = SamTag::TC.to_noodles_tag();
 pub struct TemplateCoordinateInfo {
     /// Reference ID of the earlier mate (lower position).
     pub tid1: i32,
-    /// 1-based unclipped 5' position of the earlier mate.
+    /// 1-based policy-selected unclipped 5' position of the earlier mate.
     pub pos1: i32,
     /// True if earlier mate is on reverse strand.
     pub neg1: bool,
     /// Reference ID of the later mate, or `i32::MAX` when the template has only
     /// one mapped primary (see `fgumi_raw_bam::TemplateCoordinateTag::one_primary`).
     pub tid2: i32,
-    /// 1-based unclipped 5' position of the later mate, or `i32::MAX` when the
+    /// 1-based policy-selected unclipped 5' position of the later mate, or `i32::MAX` when the
     /// template has only one mapped primary. zipper 0.9.0 and earlier instead
     /// copied the one primary into this slot; `TemplateCoordinateTag::from_record_aux`
     /// reads both.

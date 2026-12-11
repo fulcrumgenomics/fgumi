@@ -128,6 +128,7 @@ pub fn parse_sam_chunk_into_decoded(
             library_index,
             cell_tag,
             key_config.umi_tag,
+            key_config.clipping_policy,
         );
         let mut record = DecodedRecord::from_raw_bytes(body_bytes, key);
         super::decode::apply_cached_umi(&mut record, umi_pos, key_config.umi_tag);
@@ -454,6 +455,7 @@ read2\t16\tchr1\t20\t60\t5M\t*\t0\t0\tTGCAT\t!!!!!\n";
                 &bam_body,
                 &key_config.library_index,
                 key_config.cell_tag,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
             ),
         );
 
@@ -510,6 +512,7 @@ read2\t16\tchr1\t20\t60\t5M\t*\t0\t0\tTGCAT\t!!!!!\n";
                     raw,
                     &key_config.library_index,
                     key_config.cell_tag,
+                    fgumi_raw_bam::ClippingPolicy::SoftOnly
                 ),
                 "name_hash_only key must differ from the full position/library key for a mapped read",
             );

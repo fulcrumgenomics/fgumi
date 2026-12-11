@@ -27,6 +27,94 @@ use fgumi_umi::IndexThreshold;
 use log::{info, warn};
 use noodles::sam::Header;
 
+/// Resolve the shared `--include-hard-clips` coordinate convention.
+#[must_use]
+pub fn molecular_clipping_policy(include_hard_clips: bool) -> fgumi_raw_bam::ClippingPolicy {
+    if include_hard_clips {
+        fgumi_raw_bam::ClippingPolicy::SoftAndHard
+    } else {
+        fgumi_raw_bam::ClippingPolicy::SoftOnly
+    }
+}
+
+/// Reject a template-coordinate input whose declared coordinate convention differs.
+/// Query-grouped inputs without a template-coordinate declaration are checked elsewhere.
+pub(crate) fn require_matching_clipping_policy(
+    header: &Header,
+    policy: fgumi_raw_bam::ClippingPolicy,
+) -> anyhow::Result<()> {
+    require_matching_tc_tag_policy(header, policy)?;
+    if let Some(input_policy) = fgumi_sam::template_coordinate_clipping_policy(header)
+        && input_policy != policy
+    {
+        anyhow::bail!(
+            "Template-coordinate clipping policy mismatch: input is {input_policy:?}, requested {policy:?}. Use the same --include-hard-clips setting for zipper, sort, merge, group, dedup and molecular metrics."
+        );
+    }
+    Ok(())
+}
+
+/// A sort may change endpoint order, but cannot reinterpret existing `tc` coordinates.
+pub(crate) fn require_matching_tc_tag_policy(
+    header: &Header,
+    policy: fgumi_raw_bam::ClippingPolicy,
+) -> anyhow::Result<()> {
+    if let Some(input_policy) = validated_tc_tag_policy(header)?
+        && input_policy != policy
+    {
+        anyhow::bail!(
+            "tc tag clipping policy mismatch: tags are {input_policy:?}, requested {policy:?}. Rerun fgumi zipper with the same --include-hard-clips setting as sort/group/dedup; re-sorting cannot recompute secondary coordinates."
+        );
+    }
+    Ok(())
+}
+
+/// Read a tc-stamp declaration without treating an unknown value as unversioned input.
+pub(crate) fn validated_tc_tag_policy(
+    header: &Header,
+) -> anyhow::Result<Option<fgumi_raw_bam::ClippingPolicy>> {
+    let declared =
+        header.header().and_then(|hd| hd.other_fields().get(&*fgumi_raw_bam::SamTag::TC));
+    if declared.is_none() {
+        return Ok(None);
+    }
+    fgumi_sam::template_coordinate_tag_clipping_policy(header).map(Some)
+        .ok_or_else(|| anyhow::anyhow!("Unrecognized @HD tc clipping policy; rerun fgumi zipper with the intended --include-hard-clips setting"))
+}
+
+/// Infer molecular coordinates from sorted-input policy or retained tc provenance.
+/// Query-grouped inputs without SS may still declare the tc convention.
+///
+/// # Errors
+/// Rejects unknown declarations and disagreements between sort and tc policies.
+pub(crate) fn molecular_clipping_policy_from_header(
+    header: &Header,
+) -> anyhow::Result<fgumi_raw_bam::ClippingPolicy> {
+    let tc_policy = validated_tc_tag_policy(header)?;
+    // Consensus accepts omitted SO as unsorted; infer policy with that same default
+    // without relaxing the shared sort predicate or changing the input header.
+    let mut inference_header = header.clone();
+    if fgumi_sam::is_query_grouped_unsorted(header)
+        && let Some(hd) = inference_header.header_mut()
+        && !hd.other_fields().contains_key(b"SO")
+    {
+        hd.other_fields_mut().insert((*b"SO").try_into().expect("valid SO tag"), "unsorted".into());
+    }
+    let sort_policy = fgumi_sam::template_coordinate_clipping_policy(&inference_header);
+    let has_ss = header.header().is_some_and(|hd| hd.other_fields().contains_key(b"SS"));
+    if has_ss && sort_policy.is_none() {
+        anyhow::bail!("Unrecognized molecular clipping policy in @HD SS");
+    }
+    if let (Some(sort), Some(tc)) = (sort_policy, tc_policy)
+        && sort != tc
+    {
+        anyhow::bail!(
+            "Molecular clipping policy mismatch: @HD SS is {sort:?}, tc provenance is {tc:?}"
+        );
+    }
+    Ok(sort_policy.or(tc_policy).unwrap_or_default())
+}
+
 /// The `--methylation-mode` value for [`MethylationModeArg::EmSeq`].
 pub(crate) const EM_SEQ_MODE_NAME: &str = "em-seq";
 /// The `--methylation-mode` value for [`MethylationModeArg::Taps`].
@@ -2329,7 +2417,7 @@ pub(crate) fn serialize_raw_bam_records<R: AsRef<[u8]>>(
 /// Shared by `group` and `dedup` so their paired-UMI assignment can't drift.
 /// Uses zero-allocation CIGAR iteration; unmapped reads return position 0
 /// (matching noodles `unwrap_or(0)` behavior). Ordering is by reference id,
-/// then unclipped 5' coordinate, then strand.
+/// then the selected unclipped 5' coordinate, then strand.
 ///
 /// The strand tie-break mirrors fgbio `GroupReadsByUmi.umiForRead`'s
 /// `pos1 == pos2 && r1.positiveStrand`: when both mates share an unclipped 5'
@@ -2338,7 +2426,11 @@ pub(crate) fn serialize_raw_bam_records<R: AsRef<[u8]>>(
 /// unconditionally on a tie, which assigns the lower/higher paired-UMI prefix
 /// inconsistently between the two duplex strands — so the strands fail to
 /// reverse-match and one duplex molecule is incorrectly split into two.
-pub(crate) fn is_r1_genomically_earlier_raw(r1: &[u8], r2: &[u8]) -> bool {
+pub(crate) fn is_r1_genomically_earlier_raw(
+    r1: &[u8],
+    r2: &[u8],
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
+) -> bool {
     use fgumi_raw_bam::RawRecordView;
 
     let ref1 = fgumi_raw_bam::ref_id(r1);
@@ -2346,8 +2438,8 @@ pub(crate) fn is_r1_genomically_earlier_raw(r1: &[u8], r2: &[u8]) -> bool {
     if ref1 != ref2 {
         return ref1 < ref2;
     }
-    let r1_pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(r1);
-    let r2_pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(r2);
+    let r1_pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(r1, clipping_policy);
+    let r2_pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(r2, clipping_policy);
     if r1_pos != r2_pos {
         return r1_pos < r2_pos;
     }
@@ -2672,6 +2764,61 @@ pub(crate) mod test_log_capture {
 mod tests {
     use super::*;
     use crate::pipeline::core::builder::InstrumentationLevel;
+
+    #[rstest::rstest]
+    #[case::forward_hard_only(false, false, false)]
+    #[case::forward_hard_and_soft(false, true, false)]
+    #[case::reverse_hard_only(true, false, true)]
+    #[case::reverse_hard_and_soft(true, true, true)]
+    fn molecular_hard_clips_do_not_flip_paired_umi_orientation(
+        #[case] reverse: bool,
+        #[case] soft_clip: bool,
+        #[case] clipped_read_earlier: bool,
+        #[values(false, true)] swap_mates: bool,
+    ) {
+        use fgumi_raw_bam::{SamBuilder, flags, testutil::encode_op};
+
+        let mut cigar = vec![encode_op(5, 20)];
+        if soft_clip {
+            cigar.push(encode_op(4, 5));
+        }
+        cigar.push(encode_op(0, 50));
+        if reverse {
+            cigar.reverse();
+        }
+        let build = |pos, cigar: &[u32], first| {
+            let query_len = cigar
+                .iter()
+                .filter(|op| matches!(**op & 0xf, 0 | 4))
+                .map(|op| (op >> 4) as usize)
+                .sum();
+            let mut builder = SamBuilder::new();
+            builder
+                .read_name(b"pair")
+                .flags(
+                    flags::PAIRED
+                        | if first { flags::FIRST_SEGMENT } else { flags::LAST_SEGMENT }
+                        | if reverse { flags::REVERSE } else { 0 },
+                )
+                .ref_id(0)
+                .pos(pos)
+                .cigar_ops(cigar)
+                .sequence(&vec![b'A'; query_len]);
+            builder.build()
+        };
+        // Counting H would move the clipped read across its mate in either strand.
+        let clipped = build(if reverse { 99 } else { 109 }, &cigar, !swap_mates);
+        let plain = build(if reverse { 109 } else { 99 }, &[encode_op(0, 50)], swap_mates);
+        let (r1, r2, expected) = if swap_mates {
+            (&plain, &clipped, !clipped_read_earlier)
+        } else {
+            (&clipped, &plain, clipped_read_earlier)
+        };
+        assert_eq!(
+            is_r1_genomically_earlier_raw(r1, r2, fgumi_raw_bam::ClippingPolicy::SoftOnly),
+            expected
+        );
+    }
 
     /// A write target aliasing an input — directly, through `./`, a symlink or a
     /// hard link — is refused naming both flags; a distinct or not-yet-existing
