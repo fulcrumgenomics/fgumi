@@ -681,7 +681,8 @@ and macOS only):
   memory, so up to one full buffer stays resident through the merge (the
   upstream sort of a chain with a memory hand-off gate,
   `sort/memory_gate.rs`, spills its last run instead whenever a run is
-  already on disk; no chain creates a gate yet). Every
+  already on disk; only a `runall` chain with a coordinate-sorted grouped
+  output and another sort creates a gate). Every
   slot may hold its cold allowance (an even share of `R` after a 48 MiB hot
   reserve, never below one 256 KiB IOP); everything a slot holds above that
   is charged to one pool, `P = max(R - k x cold, 3 x 16 MiB)`, which the hot

@@ -6,9 +6,13 @@
 /// extraction on the pool between them — and `SpillGather` range planning — the pool frames and
 /// compresses the ranges) plus the phase-2 `SortMerge`. One dedicated
 /// thread runs all of them off the pool — the true N+2 model (mirrors main's
-/// single main thread). Phase 1 and phase 2 are temporally disjoint, so the
-/// coordination steps finish and leave the driver's live set before the merge
-/// runs, giving the merge a dedicated thread in phase 2.
+/// single main thread). Within one sort phase 1 and phase 2 are temporally
+/// disjoint, so the coordination steps finish and leave the driver's live set
+/// before the merge runs, giving the merge a dedicated thread in phase 2. A
+/// `runall` chain with a coordinate-sorted side output is the exception: every
+/// sort of the chain shares this driver (and [`SORT_IO_GROUP`]'s), so the side
+/// sort's phase 1 runs on it while the upstream sort merges, and the driver
+/// alternates between them.
 pub const SORT_COORD_GROUP: &str = "sort-coord";
 
 /// `DetachedGroup::Shared` label for the sort's **I/O writer** driver thread:

@@ -959,9 +959,11 @@ impl Step for SpillWrite {
 
     fn detached_group(&self) -> DetachedGroup {
         // When detached (standalone-sort spill path), share the sort's I/O
-        // writer driver thread with the terminal `WriteBgzfFile` — phase-1 spill
-        // and phase-2 output writes are temporally disjoint (true N+2). Consulted
-        // only when the step is Detached.
+        // writer driver thread with the terminal `WriteBgzfFile` — within one
+        // sort, phase-1 spill and phase-2 output writes are temporally disjoint
+        // (true N+2). In a chain with a side sort, that sort's spill writes share
+        // the driver with the upstream sort's output writes and run at the same
+        // time. Consulted only when the step is Detached.
         DetachedGroup::Shared(crate::sort::SORT_IO_GROUP)
     }
 
