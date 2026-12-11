@@ -2948,3 +2948,300 @@ fn a_downstream_sort_sees_each_hand_off() {
         .sum();
     assert_eq!(records, 3 * 1200);
 }
+
+// ── Detached sort steps return when they cannot run ─────────────────────────
+//
+// A chain with a side sort shares the `sort-coord` / `sort-io` driver threads
+// between two sorts: main's merge output → group → tee → side intake → side
+// `SpillGather` closes a loop through one thread. That is safe only if no
+// detached sort step blocks or spins inside `try_run` when it cannot run.
+
+/// Why a detached sort step cannot run, one state per case.
+#[derive(Clone, Copy, Debug)]
+enum CannotRun {
+    MergeSerialOutputFull,
+    MergeRangeOutputFull,
+    MergeRangeJobsUnclaimed,
+    MergeSerialInputNotReady,
+    MergeSetupIncomplete,
+    GatherOutputFull,
+    GatherInputEmpty,
+    ConsolidateOutputFull,
+    ConsolidateInputNotReady,
+    WriteConsolidatedInputEmpty,
+}
+
+/// Drive `step` until it stops making progress when `settle` (the output
+/// fills on the way), then call `try_run` `calls` times with nothing changed
+/// between calls and return the outcomes.
+fn calls_after_settling<S: fgumi_pipeline_core::step::Step>(
+    step: &mut S,
+    probe: &fgumi_pipeline_core::testing::StepProbe<S>,
+    settle: bool,
+    calls: usize,
+) -> Vec<StepOutcome> {
+    if settle {
+        let mut settled = false;
+        for _ in 0..100_000 {
+            if probe.try_run(step).expect("try_run") != StepOutcome::Progress {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "the step never stopped making progress");
+    }
+    (0..calls).map(|_| probe.try_run(step).expect("try_run")).collect()
+}
+
+/// Pop every item `out` holds.
+fn drain_count<T: Send + fgumi_pipeline_core::HeapSize + 'static>(
+    out: &fgumi_pipeline_core::BranchInputHandle<T>,
+) -> usize {
+    use fgumi_pipeline_core::step::InputHandle as _;
+    std::iter::from_fn(|| out.pop()).count()
+}
+
+/// A merge fed `events` (its input closed when `close`), its output edge
+/// `limit` bytes with one-record batches; with `settle`, driven until it
+/// stops making progress before the probed calls.
+fn cannot_run_merge(
+    events: Vec<SortPhase2Event>,
+    supply: Option<&SpillSupply>,
+    limit: u64,
+    (close, settle): (bool, bool),
+    calls: usize,
+) -> (Vec<StepOutcome>, usize) {
+    use fgumi_pipeline_core::testing::StepProbe;
+    let mut step =
+        SortMerge::<RecordBatchOutput>::with_target_batch_count(SortOrder::Coordinate, limit, 1);
+    if let Some(supply) = supply {
+        step = step.with_spill_supply(supply);
+    }
+    let mut probe = StepProbe::new(&step);
+    let out = probe.take_output::<RecordBatch>(0);
+    for event in events {
+        probe.push_input(event);
+    }
+    if close {
+        probe.close_input();
+    }
+    let outcomes = calls_after_settling(&mut step, &probe, settle, calls);
+    (outcomes, drain_count(&out))
+}
+
+/// A range-mode merge over three indexed runs, its block output edge tiny,
+/// with only `claim`'s side claiming jobs (nothing runs `MergeWork`).
+fn cannot_run_range_merge(
+    claim: super::claim::ClaimPolicy,
+    calls: usize,
+) -> (Vec<StepOutcome>, usize) {
+    use fgumi_pipeline_core::testing::StepProbe;
+    let inputs = RangeInputs::<RawCoordinateKey>::generate(3, 1500, 0, false);
+    let dir = tempfile::tempdir().unwrap();
+    let slots = inputs.write_runs(dir.path());
+    let supply = supply_with(range_mode(4));
+    let (mut step, _work) = SortMerge::<BlockOutput>::with_target_batch_count(
+        SortOrder::Coordinate,
+        1024,
+        RANGE_TARGET,
+    )
+    .with_spill_supply(&supply)
+    .with_range_sizing_for_test(RANGE_SIZING)
+    .with_claim_policy(claim)
+    .with_pooled_gather(4, None);
+    let mut probe = StepProbe::new(&step);
+    let _jobs = probe.take_output::<MergeTicket<BlockOutput>>(1);
+    let blocks = probe.take_output::<DecompressedBlock>(0);
+    for event in inputs.events(&slots) {
+        probe.push_input(event);
+    }
+    probe.close_input();
+    let outcomes = calls_after_settling(&mut step, &probe, true, calls);
+    (outcomes, drain_count(&blocks))
+}
+
+/// A `SpillGather` with a one-byte output edge: holding a sorted chunk when
+/// `settle`, else with an open, empty input.
+fn cannot_run_gather(settle: bool, calls: usize) -> (Vec<StepOutcome>, usize) {
+    use crate::sort::protocol::{SortChunkEvent, SpillBlockEvent};
+    use crate::sort::spill_gather::SpillGather;
+    use fgumi_pipeline_core::testing::StepProbe;
+    let mut step = SpillGather::new(1).with_block_size_for_test(256);
+    let mut probe = StepProbe::new(&step);
+    let out = probe.take_output::<SpillBlockEvent>(0);
+    if settle {
+        let records = (0..200u64)
+            .map(|i| (RawCoordinateKey { sort_key: i }, vec![u8::try_from(i % 251).unwrap(); 64]))
+            .collect();
+        probe.push_input(SortChunkEvent::Spill {
+            seq: 0,
+            chunk: MemoryChunkErased::Coordinate(fgumi_sort::InMemoryChunk::from_owned_records(
+                records,
+            )),
+            records_ingested_so_far: 200,
+            index_stride: 0,
+        });
+    }
+    let outcomes = calls_after_settling(&mut step, &probe, settle, calls);
+    (outcomes, drain_count(&out))
+}
+
+/// A `ConsolidateRuns` with one job over `slots`, its output edge `limit` bytes.
+fn cannot_run_consolidate(
+    slots: Vec<Arc<SortMergeSlot>>,
+    limit: u64,
+    settle: bool,
+    calls: usize,
+) -> (Vec<StepOutcome>, usize) {
+    use crate::sort::consolidate_runs::ConsolidateRuns;
+    use crate::sort::protocol::{ConsolidationJob, SpillBlockEvent};
+    use fgumi_pipeline_core::testing::StepProbe;
+    let mut step =
+        ConsolidateRuns::new(64, limit).with_merge_demand(Arc::new(fgumi_sort::MergeDemand::new()));
+    let mut probe = StepProbe::new(&step);
+    let out = probe.take_output::<SpillBlockEvent>(0);
+    probe.push_input(ConsolidationJob {
+        job_id: 0,
+        input_paths: (0..slots.len())
+            .map(|i| std::path::PathBuf::from(format!("run-{i}")))
+            .collect(),
+        slots,
+        key_kind: SpillKeyKind::TemplateK40,
+        index_stride: 0,
+    });
+    let outcomes = calls_after_settling(&mut step, &probe, settle, calls);
+    (outcomes, drain_count(&out))
+}
+
+/// The case's step in its state, then `calls` calls: the outcomes, and the
+/// number of items on its output edge afterwards.
+fn cannot_run(case: CannotRun, calls: usize) -> (Vec<StepOutcome>, usize) {
+    use crate::sort::consolidation::ConsolidationRegistry;
+    use crate::sort::spill_fixtures::{framed_template_records, loaded_slot};
+    use crate::sort::write_consolidated_run::WriteConsolidatedRun;
+    use fgumi_pipeline_core::testing::StepProbe;
+
+    let stashed_runs = |dir: &std::path::Path| {
+        let inputs = RangeInputs::<RawCoordinateKey>::generate(2, 300, 0, true);
+        let slots = inputs.write_runs(dir);
+        for slot in &slots {
+            stash_whole_run(slot);
+        }
+        inputs.events(&slots)
+    };
+    match case {
+        CannotRun::MergeSerialOutputFull => {
+            let dir = tempfile::tempdir().unwrap();
+            let supply = supply_with(MergeMode::Serial(SerialReason::ForcedByEnv));
+            cannot_run_merge(stashed_runs(dir.path()), Some(&supply), 256, (true, true), calls)
+        }
+        CannotRun::MergeRangeOutputFull => {
+            cannot_run_range_merge(super::claim::ClaimPolicy::Merge, calls)
+        }
+        CannotRun::MergeRangeJobsUnclaimed => {
+            cannot_run_range_merge(super::claim::ClaimPolicy::Pool, calls)
+        }
+        CannotRun::MergeSerialInputNotReady => {
+            // Slot 0 holds a record; slot 1 has nothing decompressed, so the
+            // merge cannot pick its first record.
+            let ready = Arc::new(SortMergeSlot::for_test(0, fgumi_sort::SpillCodec::Bgzf));
+            ready.push_decompressed_for_test(one_record_block(0));
+            let waiting = Arc::new(SortMergeSlot::for_test(1, fgumi_sort::SpillCodec::Bgzf));
+            let mut events: Vec<_> = [ready, waiting]
+                .into_iter()
+                .map(|slot| SortPhase2Event::SpillReady {
+                    slot,
+                    path: std::path::PathBuf::from("spill"),
+                    records_ingested_so_far: 2,
+                })
+                .collect();
+            events.push(SortPhase2Event::AllAnnounced {
+                slot_count: 2,
+                memory_chunk_count: 0,
+                total_records: 2,
+            });
+            cannot_run_merge(events, None, 1 << 20, (false, false), calls)
+        }
+        CannotRun::MergeSetupIncomplete => {
+            let slot = Arc::new(SortMergeSlot::for_test(0, fgumi_sort::SpillCodec::Bgzf));
+            slot.push_decompressed_for_test(one_record_block(0));
+            let events = vec![SortPhase2Event::SpillReady {
+                slot,
+                path: std::path::PathBuf::from("spill"),
+                records_ingested_so_far: 1,
+            }];
+            cannot_run_merge(events, None, 1 << 20, (false, false), calls)
+        }
+        CannotRun::GatherOutputFull => cannot_run_gather(true, calls),
+        CannotRun::GatherInputEmpty => cannot_run_gather(false, calls),
+        CannotRun::ConsolidateOutputFull => {
+            let slots = vec![
+                loaded_slot(0, 10, framed_template_records(0..400)),
+                loaded_slot(1, 11, framed_template_records(200..600)),
+            ];
+            cannot_run_consolidate(slots, 1, true, calls)
+        }
+        CannotRun::ConsolidateInputNotReady => {
+            // Neither input has a decompressed block or a read in flight.
+            let slots = (0..2u32)
+                .map(|id| {
+                    Arc::new(
+                        SortMergeSlot::new(
+                            id,
+                            Arc::new(tempfile::tempfile().unwrap()),
+                            0,
+                            1 << 20,
+                            fgumi_sort::SpillCodec::Zstd,
+                        )
+                        .with_slot_id(20 + id),
+                    )
+                })
+                .collect();
+            cannot_run_consolidate(slots, 1 << 20, false, calls)
+        }
+        CannotRun::WriteConsolidatedInputEmpty => {
+            let mut step = WriteConsolidatedRun::new(
+                fgumi_sort::SpillCodec::Zstd,
+                ConsolidationRegistry::new(),
+            );
+            let probe = StepProbe::new(&step);
+            (calls_after_settling(&mut step, &probe, false, calls), 0)
+        }
+    }
+}
+
+/// Every detached sort step returns from `try_run` when it cannot run, and
+/// keeps returning without moving anything: after a first call (which may
+/// report `Progress` for a new hold or an absorbed input), each call reports
+/// `NoProgress` or `Contention`, and the output edge holds what it held after
+/// the first call. The shared driver threads depend on it (a blocked or
+/// spinning step would starve the other sort's steps on the same thread).
+/// `output_full`: the state is a full output edge, so it holds items.
+#[rstest::rstest]
+#[case::merge_serial_output_full(CannotRun::MergeSerialOutputFull, true)]
+#[case::merge_range_output_full(CannotRun::MergeRangeOutputFull, true)]
+#[case::merge_range_jobs_unclaimed(CannotRun::MergeRangeJobsUnclaimed, false)]
+#[case::merge_serial_input_not_ready(CannotRun::MergeSerialInputNotReady, false)]
+#[case::merge_setup_incomplete(CannotRun::MergeSetupIncomplete, false)]
+#[case::gather_output_full(CannotRun::GatherOutputFull, true)]
+#[case::gather_input_empty(CannotRun::GatherInputEmpty, false)]
+#[case::consolidate_output_full(CannotRun::ConsolidateOutputFull, true)]
+#[case::consolidate_input_not_ready(CannotRun::ConsolidateInputNotReady, false)]
+#[case::write_consolidated_input_empty(CannotRun::WriteConsolidatedInputEmpty, false)]
+fn a_detached_sort_step_returns_when_it_cannot_run(
+    #[case] case: CannotRun,
+    #[case] output_full: bool,
+) {
+    let (outcomes, after_four) = cannot_run(case, 4);
+    let (_, after_one) = cannot_run(case, 1);
+    assert_eq!(after_one > 0, output_full, "{case:?}: {after_one} items on the output edge");
+    assert_eq!(outcomes.len(), 4, "{case:?}: every call returned");
+    for (i, outcome) in outcomes.iter().enumerate().skip(1) {
+        assert!(
+            matches!(outcome, StepOutcome::NoProgress | StepOutcome::Contention),
+            "{case:?}: call {} reported {outcome:?} with nothing changed ({outcomes:?})",
+            i + 1
+        );
+    }
+    assert_eq!(after_four, after_one, "{case:?}: the output moved after the first call");
+}
