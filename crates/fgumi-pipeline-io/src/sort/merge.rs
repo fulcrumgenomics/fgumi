@@ -1083,12 +1083,17 @@ fn slot_set_complete(
 /// wire `SortMerge → BgzfCompress` with no intervening serialize step
 /// (lever 1). The merge core — `LoserTree` driver, source ordering, tie-break,
 /// cooperative `try_run` body — is identical for both.
+// Independent configuration switches, not an encoded state machine.
+#[allow(clippy::struct_excessive_bools)]
 pub struct SortMerge<O: MergeOutput = RecordBatchOutput> {
     state: SortMergeState<O::Builder>,
     held: HeldSlot<Unpushed<O::Item>>,
     sort_order: SortOrder,
     target_batch_count: usize,
     output_byte_limit: u64,
+    /// Whether the record output queue (branch 0) is fixed-limit
+    /// ([`Self::with_fixed_output_limit`]). Default `false`.
+    fixed_output_limit: bool,
     /// Optional sink for the end-of-run sort summary, filled when the merge
     /// reaches `Done`. The standalone-sort summary finalize hook reads it to
     /// log records processed/written and the spill-chunk count.
@@ -1355,6 +1360,7 @@ impl<O: MergeOutput> SortMerge<O> {
             sort_order,
             target_batch_count: target_batch_count.max(1),
             output_byte_limit,
+            fixed_output_limit: false,
             stats_slot: None,
             spill_stats: None,
             sort_stats: false,
@@ -1410,6 +1416,16 @@ impl<O: MergeOutput> SortMerge<O> {
     #[must_use]
     pub fn with_memory_gate_main(mut self, main: GateMain) -> Self {
         self.gate = Some(main);
+        self
+    }
+
+    /// Whether the record output queue (branch 0) is
+    /// [`QueueSpec::FixedByteBounded`]: outside the run's queue budget and
+    /// never rebalanced. Default `false` (budgeted); `true` only on a side
+    /// sort (a stage tee's sorted output). The job branch is fixed either way.
+    #[must_use]
+    pub fn with_fixed_output_limit(mut self, fixed: bool) -> Self {
+        self.fixed_output_limit = fixed;
         self
     }
 
@@ -2398,7 +2414,7 @@ impl<O: MergeOutput> Step for SortMerge<O> {
             kind: StepKind::Detached,
             sticky: false,
             output_queues: vec![
-                QueueSpec::ByteBounded { limit_bytes: self.output_byte_limit },
+                QueueSpec::byte_bounded(self.output_byte_limit, self.fixed_output_limit),
                 // Fixed: a window of descriptors, not a share of the queue
                 // budget, so the data edges keep their full share.
                 QueueSpec::FixedByteBounded { limit_bytes: self.job_edge_limit() },

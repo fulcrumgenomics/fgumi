@@ -344,6 +344,9 @@ pub struct PreadSlices {
     pool: Arc<SliceBufferPool>,
     held: HeldSlot<Unpushed<ReadSlice>>,
     output_byte_limit: u64,
+    /// Whether the output queue is fixed-limit
+    /// ([`Self::with_fixed_output_limit`]). Default `false`.
+    fixed_output_limit: bool,
     /// `Some` only under `--sort-stats`.
     hist: Option<Arc<RequestSizeHist>>,
     /// `Some` only for the input instance.
@@ -369,6 +372,7 @@ impl PreadSlices {
             pool,
             held: HeldSlot::new(),
             output_byte_limit,
+            fixed_output_limit: false,
             hist: None,
             input_ledger: Some(ledger),
             cap: None,
@@ -385,6 +389,7 @@ impl PreadSlices {
             pool,
             held: HeldSlot::new(),
             output_byte_limit,
+            fixed_output_limit: false,
             hist: None,
             input_ledger: None,
             cap: None,
@@ -397,6 +402,16 @@ impl PreadSlices {
     #[must_use]
     pub fn with_step_cap(mut self, cap: impl Into<Option<StepCap>>) -> Self {
         self.cap = cap.into();
+        self
+    }
+
+    /// Whether the output queue is [`QueueSpec::FixedByteBounded`]: outside
+    /// the run's queue budget and never rebalanced. Default `false`
+    /// (budgeted); `true` only on a side sort's spill reads (a stage tee's
+    /// sorted output). Carried by every worker copy.
+    #[must_use]
+    pub fn with_fixed_output_limit(mut self, fixed: bool) -> Self {
+        self.fixed_output_limit = fixed;
         self
     }
 
@@ -506,6 +521,7 @@ impl Clone for PreadSlices {
             pool: Arc::clone(&self.pool),
             held: HeldSlot::new(),
             output_byte_limit: self.output_byte_limit,
+            fixed_output_limit: self.fixed_output_limit,
             hist: self.hist.clone(),
             input_ledger: self.input_ledger.clone(),
             cap: self.cap.clone(),
@@ -522,7 +538,10 @@ impl Step for PreadSlices {
             name: self.name,
             kind: StepKind::Parallel,
             sticky: false,
-            output_queues: vec![QueueSpec::ByteBounded { limit_bytes: self.output_byte_limit }],
+            output_queues: vec![QueueSpec::byte_bounded(
+                self.output_byte_limit,
+                self.fixed_output_limit,
+            )],
             branch_ordering: vec![if self.ordered {
                 BranchOrdering::ByItemOrdinal
             } else {

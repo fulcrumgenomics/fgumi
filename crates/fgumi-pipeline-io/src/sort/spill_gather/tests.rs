@@ -250,6 +250,26 @@ fn profile_runs_off_pool_on_the_coordination_driver() {
     assert_eq!(step.detached_group(), DetachedGroup::Shared(crate::sort::SORT_COORD_GROUP));
 }
 
+/// `with_fixed_output_limit` moves the output queue out of the queue budget;
+/// the default keeps today's budgeted queue, and nothing else in the profile
+/// moves.
+#[rstest::rstest]
+#[case::budgeted(false, QueueSpec::ByteBounded { limit_bytes: 4096 })]
+#[case::fixed(true, QueueSpec::FixedByteBounded { limit_bytes: 4096 })]
+fn with_fixed_output_limit_sets_the_output_queues(
+    #[case] fixed: bool,
+    #[case] expected: QueueSpec,
+) {
+    let step = SpillGather::new(4096).with_fixed_output_limit(fixed);
+    let (profile, default) = (step.profile(), SpillGather::new(4096).profile());
+    assert_eq!(profile.output_queues, vec![expected]);
+    assert_eq!(
+        (profile.name, profile.kind, profile.sticky, profile.branch_ordering),
+        (default.name, default.kind, default.sticky, default.branch_ordering)
+    );
+    assert_eq!(step.detached_group(), SpillGather::new(4096).detached_group());
+}
+
 #[test]
 fn ordinals_are_dense_and_monotonic_across_event_kinds() {
     // Downstream `ByItemOrdinal` reordering depends on a gap-free sequence, and
