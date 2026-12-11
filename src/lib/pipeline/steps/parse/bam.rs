@@ -27,6 +27,9 @@ use crate::pipeline::steps::types::{DecompressedBlock, RecordBatch};
 pub struct ParseBamRecords {
     held: HeldSlot<Unpushed<RecordBatch>>,
     output_byte_limit: u64,
+    /// Whether the output queue is fixed-limit
+    /// ([`Self::with_fixed_output_limit`]). Default `false`.
+    fixed_output_limit: bool,
     /// Records parsed across all Parallel workers (shared `Arc`), logged every
     /// 1M under `RUST_LOG=info`. Compared against `SortBuffer`'s ingest rate,
     /// this splits the read-supply (decode chain) cost from `SortBuffer.push`.
@@ -42,6 +45,7 @@ impl ParseBamRecords {
         Self {
             held: HeldSlot::new(),
             output_byte_limit,
+            fixed_output_limit: false,
             parse_progress: Arc::new(
                 ProgressTracker::new("Parse records").with_interval(1_000_000),
             ),
@@ -55,6 +59,16 @@ impl ParseBamRecords {
         self.cap = cap;
         self
     }
+
+    /// Whether the output queue is [`QueueSpec::FixedByteBounded`]: outside
+    /// the run's queue budget and never rebalanced. Default `false`
+    /// (budgeted); `true` only as the intake of a side sort (a stage tee's
+    /// sorted output). Carried by every worker copy.
+    #[must_use]
+    pub fn with_fixed_output_limit(mut self, fixed: bool) -> Self {
+        self.fixed_output_limit = fixed;
+        self
+    }
 }
 
 impl Clone for ParseBamRecords {
@@ -63,6 +77,7 @@ impl Clone for ParseBamRecords {
         Self {
             held: HeldSlot::new(),
             output_byte_limit: self.output_byte_limit,
+            fixed_output_limit: self.fixed_output_limit,
             parse_progress: Arc::clone(&self.parse_progress),
             cap: self.cap.clone(),
         }
@@ -78,7 +93,10 @@ impl Step for ParseBamRecords {
             name: "ParseBamRecords",
             kind: StepKind::Parallel,
             sticky: false,
-            output_queues: vec![QueueSpec::ByteBounded { limit_bytes: self.output_byte_limit }],
+            output_queues: vec![QueueSpec::byte_bounded(
+                self.output_byte_limit,
+                self.fixed_output_limit,
+            )],
             branch_ordering: vec![BranchOrdering::ByItemOrdinal],
         }
     }
@@ -350,6 +368,26 @@ mod tests {
         assert_eq!(p.name, "ParseBamRecords");
         assert_eq!(p.kind, StepKind::Parallel);
         assert_eq!(p.branch_ordering, vec![BranchOrdering::ByItemOrdinal]);
+    }
+
+    /// `with_fixed_output_limit` moves the output queue out of the queue
+    /// budget; the default keeps today's budgeted queue, nothing else in the
+    /// profile moves, and every worker copy carries the flag.
+    #[rstest]
+    #[case::budgeted(false, QueueSpec::ByteBounded { limit_bytes: 4096 })]
+    #[case::fixed(true, QueueSpec::FixedByteBounded { limit_bytes: 4096 })]
+    fn with_fixed_output_limit_sets_the_output_queues(
+        #[case] fixed: bool,
+        #[case] expected: QueueSpec,
+    ) {
+        let step = ParseBamRecords::new(4096).with_fixed_output_limit(fixed);
+        let (profile, default) = (step.profile(), ParseBamRecords::new(4096).profile());
+        assert_eq!(profile.output_queues, vec![expected]);
+        assert_eq!(
+            (profile.name, profile.kind, profile.sticky, profile.branch_ordering),
+            (default.name, default.kind, default.sticky, default.branch_ordering)
+        );
+        assert_eq!(step.new_worker_copy().profile().output_queues, vec![expected]);
     }
 
     /// Frame `payload` as one record: `block_size: u32 LE` + body.

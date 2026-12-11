@@ -298,6 +298,9 @@ pub struct SpillGather {
     /// Frames (blocks of `block_size`) planned into one range.
     frames_per_range: usize,
     output_byte_limit: u64,
+    /// Whether the output queue is fixed-limit
+    /// ([`Self::with_fixed_output_limit`]). Default `false`.
+    fixed_output_limit: bool,
 }
 
 impl SpillGather {
@@ -318,7 +321,17 @@ impl SpillGather {
             block_size: BGZF_MAX_BLOCK_SIZE,
             frames_per_range: FRAMES_PER_RANGE,
             output_byte_limit,
+            fixed_output_limit: false,
         }
+    }
+
+    /// Whether the output queue is [`QueueSpec::FixedByteBounded`]: outside
+    /// the run's queue budget and never rebalanced. Default `false`
+    /// (budgeted); `true` only on a side sort (a stage tee's sorted output).
+    #[must_use]
+    pub fn with_fixed_output_limit(mut self, fixed: bool) -> Self {
+        self.fixed_output_limit = fixed;
+        self
     }
 
     /// Take the next dense ordinal.
@@ -579,7 +592,10 @@ impl Step for SpillGather {
             // exactly as `Serial` did (transport-identical).
             kind: StepKind::Detached,
             sticky: false,
-            output_queues: vec![QueueSpec::ByteBounded { limit_bytes: self.output_byte_limit }],
+            output_queues: vec![QueueSpec::byte_bounded(
+                self.output_byte_limit,
+                self.fixed_output_limit,
+            )],
             branch_ordering: vec![BranchOrdering::ByItemOrdinal],
         }
     }
