@@ -18,6 +18,7 @@ use fgumi_raw_bam::{RawRecord, SamBuilder, flags};
 /// given phase-thread overrides.
 pub fn sort_options(sort_threads: Option<usize>, merge_threads: Option<usize>) -> SortOptions {
     SortOptions {
+        include_hard_clips: false,
         order: SortOrderArg::Coordinate,
         key_types: None,
         max_memory: MemoryLimit::Fixed(64 * 1024 * 1024),

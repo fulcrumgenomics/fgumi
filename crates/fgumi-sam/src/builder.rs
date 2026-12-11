@@ -252,7 +252,10 @@ impl SamBuilder {
     /// writing the input BAM (the records must already be grouped by molecule,
     /// which the builder's per-group insertion order satisfies).
     pub fn set_template_coordinate_sort_order(&mut self) -> &mut Self {
-        self.header = crate::header_as_template_coordinate(&self.header);
+        self.header = crate::header_as_template_coordinate(
+            &self.header,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
         self
     }
 

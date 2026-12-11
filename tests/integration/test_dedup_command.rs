@@ -19,6 +19,7 @@ use noodles::sam::alignment::io::Write as AlignmentWrite;
 use noodles::sam::alignment::record::data::field::Tag;
 use noodles::sam::alignment::record_buf::data::field::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
@@ -28,6 +29,25 @@ use crate::helpers::bam_generator::{create_minimal_header, planted_umi_families,
 use crate::helpers::cli::run_and_capture_logs;
 use crate::helpers::merge_fixtures::read_raw;
 use crate::helpers::umi_routing::pool_routing;
+
+/// Compare retained original BAM records, excluding only duplicate flags and assigned MI tags.
+fn assert_dedup_record_multiset<F: Fn(&[u8]) -> bool>(input: &Path, output: &Path, keep: F) {
+    let normalize = |bytes: Vec<u8>| {
+        let mut record = RawRecord::from(bytes);
+        record.set_flags(record.flags() & !flags::DUPLICATE);
+        fgumi_raw_bam::remove_tag(record.as_mut_vec(), SamTag::MI);
+        record.as_ref().to_vec()
+    };
+    let mut expected: Vec<_> =
+        read_raw(input).1.into_iter().filter(|r| keep(r)).map(normalize).collect();
+    let mut actual: Vec<_> = read_raw(output).1.into_iter().map(normalize).collect();
+    expected.sort();
+    actual.sort();
+    assert_eq!(
+        actual, expected,
+        "dedup must preserve every retained original record and its alignment data"
+    );
+}
 
 /// Create a template-coordinate sorted BAM with UMI-tagged reads.
 ///
@@ -2576,7 +2596,8 @@ fn test_dedup_no_umi_large_position_group() {
         }
     }
 
-    // All 10,000 records (5,000 pairs) should be present.
+    // All 10,000 original records (5,000 pairs) should be present, not substituted mates.
+    assert_dedup_record_multiset(&input_bam, &output_bam, |_| true);
     assert_eq!(total_records, NUM_TEMPLATES * 2, "all records should be present in output");
 
     // Exactly one template (2 records) should NOT be marked as duplicate.
@@ -3973,12 +3994,189 @@ fn test_dedup_warns_about_umis_too_long_to_correct(#[values("1", "4")] threads: 
         .into_iter()
         .map(|name| (name.to_string(), 2))
         .collect();
+    assert_dedup_record_multiset(&input_bam, &output_bam, |_| true);
     assert_eq!(reads, expected_reads, "every template's two reads are written");
     assert!(!duplicates.contains_key("near_0"), "near_0 is not a duplicate: {duplicates:?}");
     let prefixes: Vec<&str> =
         duplicates.keys().map(|name| name.split('_').next().unwrap_or_default()).collect();
     assert_eq!(prefixes, ["far", "long"], "one duplicate template per position: {duplicates:?}");
     assert!(duplicates.values().all(|&reads| reads == 2), "both reads of each: {duplicates:?}");
+}
+
+/// Declared sort and tc-stamp policies must not be silently reinterpreted.
+#[rstest]
+#[case::soft_sort("SO:unsorted\tGO:query\tSS:unsorted:template-coordinate", true)]
+#[case::hard_sort("SO:unsorted\tGO:query\tSS:unsorted:template-coordinate:hard-clips", false)]
+#[case::soft_tags(
+    "SO:unsorted\tGO:query\tSS:unsorted:template-coordinate:hard-clips\ttc:soft-only",
+    true
+)]
+#[case::hard_tags(
+    "SO:unsorted\tGO:query\tSS:unsorted:template-coordinate\ttc:soft-and-hard",
+    false
+)]
+fn test_molecular_clipping_policy_mismatch(
+    #[case] hd: &str,
+    #[case] include_hard_clips: bool,
+    #[values("dedup", "group", "merge", "verify")] consumer: &str,
+) {
+    let temp = TempDir::new().unwrap();
+    let input = temp.path().join("input.sam");
+    let output = temp.path().join("output.bam");
+    fs::write(&input, format!("@HD\tVN:1.6\t{hd}\n@SQ\tSN:chr1\tLN:1000\n")).unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_fgumi"));
+    match consumer {
+        "merge" => {
+            command.arg("merge").arg(&input).arg("-o").arg(&output);
+        }
+        "verify" => {
+            command.args(["sort", "--verify"]).arg("-i").arg(&input);
+        }
+        _ => {
+            command
+                .arg(consumer)
+                .args(["--no-umi", "--verify"])
+                .arg("-i")
+                .arg(&input)
+                .arg("-o")
+                .arg(&output);
+        }
+    }
+    if consumer == "group" {
+        command.args(["--strategy", "identity"]);
+    }
+    if include_hard_clips {
+        command.arg("--include-hard-clips");
+    }
+    let result = command.output().unwrap();
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "mismatched policy must fail");
+    assert!(error.contains("clipping policy mismatch"), "{error}");
+}
+
+/// A new template sort cannot repair secondary tc stamps made under the other policy.
+#[rstest]
+#[case::soft_tags("soft-only", true)]
+#[case::hard_tags("soft-and-hard", false)]
+fn test_sort_rejects_mismatched_tc_policy(#[case] policy: &str, #[case] hard: bool) {
+    let temp = TempDir::new().unwrap();
+    let input = temp.path().join("input.sam");
+    fs::write(&input, format!("@HD\tVN:1.6\tSO:queryname\ttc:{policy}\n@SQ\tSN:chr1\tLN:1000\n"))
+        .unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_fgumi"));
+    command.arg("sort").arg("-i").arg(&input).arg("-o").arg(temp.path().join("out.bam"));
+    if hard {
+        command.arg("--include-hard-clips");
+    }
+    let result = command.output().unwrap();
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(error.contains("tc tag clipping policy mismatch"), "{error}");
+    assert!(error.contains("Rerun fgumi zipper"), "{error}");
+}
+
+/// No-UMI defaults to soft-only coordinates; hard-inclusive endpoints are opt-in.
+#[rstest]
+#[case::soft_same_start(100, false, 2)]
+#[case::soft_offset_start(105, false, 0)]
+#[case::hard_distinct_endpoints(100, true, 0)]
+#[case::hard_equal_endpoints(105, true, 2)]
+fn test_dedup_no_umi_hard_clipping(
+    #[case] clipped_start: u32,
+    #[case] include_hard_clips: bool,
+    #[case] expected_duplicates: usize,
+    #[values("1", "4")] threads: &str,
+    #[values(false, true)] remove: bool,
+    #[values(false, true)] fused: bool,
+    #[values(false, true)] with_secondary: bool,
+) {
+    let temp = TempDir::new().unwrap();
+    let input = temp.path().join("input.sam");
+    let sorted = temp.path().join("sorted.bam");
+    let output = temp.path().join("output.bam");
+    let mut sam = String::from("@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr1\tLN:1000\n");
+    for (name, start, cigar, quality) in
+        [("A", clipped_start, "5H10M", "IIIIIIIIII"), ("B", 100, "10M", "5555555555")]
+    {
+        writeln!(
+            sam,
+            "{name}\t99\tchr1\t{start}\t60\t{cigar}\t=\t200\t0\tAAAAAAAAAA\t{quality}\tMC:Z:10M"
+        )
+        .unwrap();
+        writeln!(
+            sam,
+            "{name}\t147\tchr1\t200\t60\t10M\t=\t{start}\t0\tAAAAAAAAAA\t{quality}\tMC:Z:{cigar}"
+        )
+        .unwrap();
+        if with_secondary {
+            let endpoint = start - if include_hard_clips && name == "A" { 5 } else { 0 };
+            writeln!(sam,"{name}\t355\tchr1\t700\t60\t10M\t=\t200\t0\tAAAAAAAAAA\t{quality}\tMC:Z:10M\ttc:B:i,0,{endpoint},0,0,209,1").unwrap();
+            writeln!(sam,"{name}\t2195\tchr1\t800\t60\t10M\t=\t{start}\t0\tAAAAAAAAAA\t{quality}\tMC:Z:{cigar}\ttc:B:i,0,{endpoint},0,0,209,1").unwrap();
+        }
+    }
+    fs::write(&input, sam).unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_fgumi"));
+    if fused {
+        command.args([
+            "runall",
+            "--start-from",
+            "sort",
+            "--stop-after",
+            "dedup",
+            "--dedup::no-umi",
+            "--dedup::verify",
+        ]);
+        if remove {
+            command.arg("--dedup::remove-duplicates");
+        }
+        if include_hard_clips {
+            command.arg("--include-hard-clips");
+        }
+        command.arg("-i").arg(&input);
+    } else {
+        let mut sort = std::process::Command::new(env!("CARGO_BIN_EXE_fgumi"));
+        sort.arg("sort");
+        if include_hard_clips {
+            sort.arg("--include-hard-clips");
+        }
+        let status = sort
+            .args(["--order", "template-coordinate", "--threads", threads])
+            .arg("-i")
+            .arg(&input)
+            .arg("-o")
+            .arg(&sorted)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        command.args(["dedup", "--no-umi", "--verify"]).arg("-i").arg(&sorted);
+        if include_hard_clips {
+            command.arg("--include-hard-clips");
+        }
+        if remove {
+            command.arg("--remove-duplicates");
+        }
+    }
+    let result = command.args(["--threads", threads]).arg("-o").arg(&output).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let (_, records) = read_raw(&output);
+    let reads_per_template = if with_secondary { 4 } else { 2 };
+    let expected_duplicates = expected_duplicates * reads_per_template / 2;
+    assert_dedup_record_multiset(&input, &output, |r| {
+        !remove || expected_duplicates == 0 || fgumi_raw_bam::read_name(r) == b"A"
+    });
+    assert_eq!(
+        records.len(),
+        2 * reads_per_template - if remove { expected_duplicates } else { 0 }
+    );
+    let duplicates: Vec<_> = records
+        .iter()
+        .filter(|r| fgumi_raw_bam::RawRecordView::new(r).flags() & flags::DUPLICATE != 0)
+        .collect();
+    assert_eq!(duplicates.len(), if remove { 0 } else { expected_duplicates });
+    assert!(duplicates.iter().all(|r| fgumi_raw_bam::read_name(r) == b"B"));
+    if remove && expected_duplicates != 0 {
+        assert!(records.iter().all(|r| fgumi_raw_bam::read_name(r) == b"A"));
+    }
 }
 
 /// `dedup` output is identical at `--threads 1` and `--threads 4`, including when a position

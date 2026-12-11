@@ -206,15 +206,36 @@ keeping templates from different cells at the same locus separate:
 fgumi sort --order template-coordinate --input aligned.bam --output sorted.bam
 ```
 
+By default, molecular 5' coordinates include terminal soft clips but ignore hard clips, matching current fgbio grouping and samtools 1.23.2 and later template-coordinate sorting. On the forward strand, subtract leading soft clips from the alignment start; on the reverse strand, add trailing soft clips to the alignment end. Hard clips are skipped when locating the soft clips. Coordinates can extend before the start of the reference.
+
+Pass `--include-hard-clips` to count both soft and hard clips. This selects the hard-inclusive endpoint definition used by Picard and dupblaster; it does not promise identical duplicate decisions, orphan handling or representative selection. `group` and `dedup` use the same coordinate policy, including with `--no-umi`, which disables UMI matching rather than implicitly enabling Picard compatibility.
+
+Use the same policy for producers and consumers:
+
+```bash
+fgumi sort --order template-coordinate --include-hard-clips --input aligned.bam --output sorted.bam
+fgumi group --include-hard-clips --strategy adjacency --input sorted.bam --output grouped.bam
+```
+
+Pass the flag to zipper/realign too when they produce `tc` tags, and to standalone molecular-metrics commands. Inline metrics use the declared template-coordinate sort policy, or recognized `tc` provenance when query-grouped input lacks `SS`; contradictory declarations are rejected. `runall --include-hard-clips` applies the policy across its relevant stages.
+
+Hard-inclusive sort order is identified by `SS:unsorted:template-coordinate:hard-clips`; zipper/realign record the `tc` stamp policy separately in the local `@HD tc` field. Known mismatches are rejected rather than silently reinterpreting stored coordinates. When merging files in any sort order, all inputs must have the same recognized `tc` declaration or all must lack one. Conflicting declarations, unrecognized values and mixtures of declared and legacy-unknown policies are rejected; regenerate the inputs consistently with zipper before merging.
+
+Skipping `tc` regeneration in zipper retains the mapped input's stamps and provenance rather than relabelling them. Alignment-derived `tc` tags from the unmapped input are not copied onto the mapped records.
+
+Earlier fgumi releases included hard clips by default, without policy metadata. Re-sort existing template-coordinate input with the selected policy before grouping with this version, and regroup raw reads to recover families affected by the changed definition. If an earlier zipper wrote `tc` tags from hard-clipped primaries, re-run zipper before switching to soft-only coordinates: those tags store the old coordinates and cannot be corrected from the secondary/supplementary alignment alone. Legacy headers cannot distinguish the two coordinate definitions.
+
 Template-coordinate order sorts reads by:
-1. The earlier unclipped 5' coordinate of the read pair
-2. The higher unclipped 5' coordinate of the read pair
+1. The reference IDs of the earlier and later ends
+2. The earlier and later 5' positions under the selected clipping policy
 3. Strand orientation
-4. The cellular barcode (CB tag, if present)
-5. The molecular identifier (MI tag, if present)
-6. Read name
-7. Library (from read group)
-8. Whether R1 has the lower coordinates of the pair
+4. Library (from read group)
+5. The cellular barcode (CB tag, if present)
+6. The molecular identifier (MI tag, if present)
+7. Read name
+8. Whether this record is the upper end of the pair
+
+Matching coordinate definitions does not make all template-coordinate orders interchangeable: fgumi still compares cell barcodes by hash, MI numerically, and read names by hash, whereas samtools compares strings.
 
 Reads grouped by `fgumi group` with the same MI will share the same outer start/stop coordinates.
 Because 5' coordinates are strand-aware, reads from opposite strands with the same UMI and

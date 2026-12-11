@@ -636,8 +636,10 @@ pub fn read_tc_template_coordinate(aux_data: &[u8]) -> Option<[i32; 6]> {
 ///
 /// # Coordinate basis
 ///
-/// `pos1`/`pos2` are the primaries' unclipped 5' positions, **1-based**, exactly
-/// as zipper computes them with [`crate::unclipped_5prime_from_raw_bam`]. The
+/// `pos1`/`pos2` are the primaries' unclipped 5' positions, **1-based**, computed
+/// by [`crate::unclipped_5prime_from_raw_bam`] with the selected [`crate::ClippingPolicy`].
+/// The default counts soft clips only; `--include-hard-clips` counts both soft
+/// and hard clips. Producers and consumers must use the same policy. The
 /// grouper keys primaries 1-based and uses them as-is. The sort keys primaries
 /// 0-based and must convert with [`Self::zero_based_positions`]; reading the positions
 /// unconverted keys every secondary/supplementary read 1 bp to the right of its
@@ -659,19 +661,20 @@ pub fn read_tc_template_coordinate(aux_data: &[u8]) -> Option<[i32; 6]> {
 /// same "no mate" the sort and the grouper key that primary with (see
 /// [`Self::one_primary`]). zipper 0.9.0 and earlier instead copied the one
 /// primary into both slots; readers use [`Self::from_record_aux`], which
-/// recognizes those tags from the record's own flags so existing BAMs need not
-/// be re-run through zipper.
+/// recognizes that layout from the record's own flags. This normalization does
+/// not change the coordinate policy: old hard-inclusive tags must be regenerated
+/// through zipper before use with soft-only coordinates.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TemplateCoordinateTag {
     /// Reference ID of the lower primary.
     pub tid1: i32,
-    /// 1-based unclipped 5' position of the lower primary.
+    /// 1-based 5' position under the selected clipping policy of the lower primary.
     pub pos1: i32,
     /// Whether the lower primary is on the reverse strand.
     pub neg1: bool,
     /// Reference ID of the upper primary.
     pub tid2: i32,
-    /// 1-based unclipped 5' position of the upper primary.
+    /// 1-based 5' position under the selected clipping policy of the upper primary.
     pub pos2: i32,
     /// Whether the upper primary is on the reverse strand.
     pub neg2: bool,
@@ -690,7 +693,7 @@ impl TemplateCoordinateTag {
     pub const UNKNOWN_REF: i32 = i32::MAX;
 
     /// The coordinate of a template whose only mapped primary is `primary`,
-    /// `(tid, 1-based unclipped 5' position, is_reverse)`.
+    /// `(tid, 1-based 5' position under the selected clipping policy, is_reverse)`.
     #[must_use]
     pub const fn one_primary(primary: (i32, i32, bool)) -> Self {
         let (tid1, pos1, neg1) = primary;
@@ -698,7 +701,7 @@ impl TemplateCoordinateTag {
     }
 
     /// The coordinate of a template whose two mapped primaries are `a` and `b`,
-    /// each `(tid, 1-based unclipped 5' position, is_reverse)`, in either order.
+    /// each `(tid, 1-based 5' position under the selected clipping policy, is_reverse)`, in either order.
     #[must_use]
     pub fn from_primaries(a: (i32, i32, bool), b: (i32, i32, bool)) -> Self {
         let ((tid1, pos1, neg1), (tid2, pos2, neg2)) = if a <= b { (a, b) } else { (b, a) };
@@ -3456,7 +3459,15 @@ mod tests {
         assert_eq!(result.mc, Some([0xFF, 0xFE, 0xFD].as_slice()));
         // Garbage from the first byte still parses to no clips, so this value
         // places the mate exactly where discarding the tag used to.
-        assert_eq!(crate::cigar::mate_unclipped_5prime(100, false, result.mc.expect("mc")), 100);
+        assert_eq!(
+            crate::cigar::mate_unclipped_5prime(
+                100,
+                false,
+                result.mc.expect("mc"),
+                crate::ClippingPolicy::SoftAndHard
+            ),
+            100
+        );
     }
 
     #[test]
@@ -4568,7 +4579,10 @@ mod tests {
         let aux = b"MCZ10S40M\0";
         let rec = make_bam_bytes(0, 0, 0, b"r", &[], 0, -1, -1, aux);
         let mc = extract_template_aux_tags(&rec, None).mc.expect("MC present");
-        assert_eq!(crate::cigar::mate_unclipped_5prime(100, false, mc), 90);
+        assert_eq!(
+            crate::cigar::mate_unclipped_5prime(100, false, mc, crate::ClippingPolicy::SoftAndHard),
+            90
+        );
     }
 
     #[test]

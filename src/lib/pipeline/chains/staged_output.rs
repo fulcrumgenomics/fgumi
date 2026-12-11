@@ -267,6 +267,7 @@ mod tests {
             .unwrap();
         let before = std::fs::read(&input).unwrap();
         let config = crate::sort::SortConfig {
+            include_hard_clips: false,
             input: input.clone(),
             output: output.clone(),
             order: crate::commands::sort::SortOrderArg::Coordinate,

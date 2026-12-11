@@ -2235,6 +2235,7 @@ mod tests {
                 &header,
                 Some(fgumi_raw_bam::SamTag::CB),
                 fgumi_sort::KeyTypesSpec::Auto,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
             ));
         assert_eq!(template.ref_width(), None, "lanes unknown before the first record");
         let body = make_bam_bytes(0, 100, 0x63, b"rd_1", &[], 20, 0, 300, aux);

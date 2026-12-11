@@ -1085,6 +1085,7 @@ fn zipper_split_matches_zippermergestep_bytes(
     // preserve); true drops them and bumps `missing_count` — the ZipperZipStep
     // exclude branch this case exercises.
     let make_cfg = || ZipperMergeConfig {
+        clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
         tag_info: Arc::new(crate::umi::TagInfo::new(vec![], vec![], vec![])),
         skip_tc_tags: true,
         keep_aligner_qc_fail: false,
@@ -1257,6 +1258,7 @@ fn zipper_split_cfg(
     output_byte_limit: u64,
 ) -> crate::commands::zipper::merge_step::ZipperMergeConfig {
     crate::commands::zipper::merge_step::ZipperMergeConfig {
+        clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
         tag_info: Arc::new(crate::umi::TagInfo::new(vec![], vec![], vec![])),
         skip_tc_tags: true,
         keep_aligner_qc_fail: false,

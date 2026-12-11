@@ -192,6 +192,7 @@ fn buffer_config(
     sort_threads: usize,
 ) -> SortBufferConfig {
     SortBufferConfig {
+        clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
         sort_order,
         memory_limit,
         sort_threads,
@@ -641,9 +642,14 @@ fn run_ledger_for(config: SortBufferConfig, header: &Header) -> Arc<RunLedger> {
         SortOrder::Queryname(_) => QuerynameKeys::<fgumi_sort::QnLex>::known_ref_width(
             &fgumi_sort::QnSortState::new(false),
         ),
-        SortOrder::TemplateCoordinate => TemplateKeys::known_ref_width(
-            &fgumi_sort::TemplateKeySeed::from_header(header, config.cell_tag, config.key_types),
-        ),
+        SortOrder::TemplateCoordinate => {
+            TemplateKeys::known_ref_width(&fgumi_sort::TemplateKeySeed::from_header(
+                header,
+                config.cell_tag,
+                config.key_types,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            ))
+        }
     })
 }
 
@@ -687,12 +693,19 @@ fn arena_front<'b>(
     qn_keys: &fgumi_sort::QnSortState,
 ) -> Chain<'b, Single<SortChunkEvent>> {
     let n_ref = u32::try_from(header.reference_sequences().len()).expect("n_ref fits u32");
-    let SortBufferConfig { sort_order, sort_threads, cell_tag, key_types, memory_limit } = config;
+    let SortBufferConfig {
+        clipping_policy,
+        sort_order,
+        sort_threads,
+        cell_tag,
+        key_types,
+        memory_limit,
+    } = config;
     let budget = (ledger, memory_limit);
     match (front, sort_order) {
         (ArenaFront::Split, SortOrder::TemplateCoordinate) => split_steps::<TemplateKeys>(
             head,
-            fgumi_sort::TemplateKeySeed::from_header(header, cell_tag, key_types),
+            fgumi_sort::TemplateKeySeed::from_header(header, cell_tag, key_types, clipping_policy),
             sort_threads,
             output_byte_limit,
             budget,
@@ -976,6 +989,7 @@ fn sort_buffer_chain_fails_the_pipeline_on_a_dropped_lane_violation() {
         .collect();
 
     let sorter = SortBufferConfig {
+        clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
         key_types: KeyTypesSpec::None,
         ..buffer_config(SortOrder::TemplateCoordinate, 256 * 1024 * 1024, 1)
     };
@@ -5185,6 +5199,7 @@ fn template_split_matches_reference_across_runs(
     let (header, records) = template_records(3_000, 0x7E4A + threads as u64, cb, mi);
     let n_ref = u32::try_from(header.reference_sequences().len()).unwrap();
     let config = SortBufferConfig {
+        clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
         sort_order: SortOrder::TemplateCoordinate,
         memory_limit: 96 * 1024,
         sort_threads: threads,
@@ -5242,6 +5257,7 @@ fn violation_report_is_identical_across_template_paths() {
     let header = synthetic_header();
     let n_ref = u32::try_from(header.reference_sequences().len()).unwrap();
     let config = SortBufferConfig {
+        clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
         key_types: KeyTypesSpec::None,
         ..buffer_config(SortOrder::TemplateCoordinate, 64 * 1024, 2)
     };

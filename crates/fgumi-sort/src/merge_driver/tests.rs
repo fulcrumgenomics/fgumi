@@ -1631,8 +1631,13 @@ mod bam_slot_tests {
                 )
             })
             .collect();
-        let ctx = TemplateKeySeed::from_header(&header, Some(SamTag::CB), KeyTypesSpec::Full)
-            .provision(recs[0].as_ref());
+        let ctx = TemplateKeySeed::from_header(
+            &header,
+            Some(SamTag::CB),
+            KeyTypesSpec::Full,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .provision(recs[0].as_ref());
         recs.sort_by_key(|r| ctx.extract_one(r.as_ref()).0);
         let p = dir.join(format!("{name}.bam"));
         write_records(&p, &header, &recs);
@@ -1756,8 +1761,13 @@ mod bam_slot_tests {
         let (a, ra) = write_template_sorted_test_bam(dir.path(), "a", 0..50);
         let (b, rb) = write_template_sorted_test_bam(dir.path(), "b", 25..75);
         let header = read_header_for_test(&a);
-        let ctx = TemplateKeySeed::from_header(&header, Some(SamTag::CB), KeyTypesSpec::Full)
-            .provision(&ra[0]);
+        let ctx = TemplateKeySeed::from_header(
+            &header,
+            Some(SamTag::CB),
+            KeyTypesSpec::Full,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .provision(&ra[0]);
         let slots = vec![open_file_slot(&a, 0), open_file_slot(&b, 1)];
         let mut d =
             MergeDriver::<TemplateKey>::from_slots(slots, vec![], 1, Some(Arc::clone(&ctx)));
@@ -1802,8 +1812,13 @@ mod bam_slot_tests {
             .iter()
             .map(|name| template_test_record_at(name, 100, None, None).as_ref().to_vec())
             .collect();
-        let ctx = TemplateKeySeed::from_header(&header, Some(SamTag::CB), KeyTypesSpec::Full)
-            .provision(&recs[0]);
+        let ctx = TemplateKeySeed::from_header(
+            &header,
+            Some(SamTag::CB),
+            KeyTypesSpec::Full,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .provision(&recs[0]);
         // Descending full key: same core lanes, so only the name hash orders them.
         recs.sort_by_key(|body| std::cmp::Reverse(ctx.extract_one(body).0));
         let (first, second) = (ctx.extract_one(&recs[0]).0, ctx.extract_one(&recs[1]).0);
@@ -1855,12 +1870,23 @@ mod bam_slot_tests {
     ) {
         let header = one_ref_header();
         let rec = template_test_record(cb, mi);
-        let ctx = TemplateKeySeed::from_header(&header, Some(SamTag::CB), KeyTypesSpec::Full)
-            .provision(&template_test_record(None, None));
+        let ctx = TemplateKeySeed::from_header(
+            &header,
+            Some(SamTag::CB),
+            KeyTypesSpec::Full,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .provision(&template_test_record(None, None));
         let merge_ctx: <TemplateKey as RawSortKey>::MergeCtx = Some(Arc::clone(&ctx));
         assert_eq!(
             TemplateKey::extract_from_record_in(&merge_ctx, &mut (), &rec),
-            extract_template_key_inline(&rec, &ctx.lib_lookup, ctx.cell_tag, &ctx.cb_hasher)
+            extract_template_key_inline(
+                &rec,
+                &ctx.lib_lookup,
+                ctx.cell_tag,
+                &ctx.cb_hasher,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly
+            )
         );
     }
 }

@@ -840,6 +840,7 @@ mod tests {
     fn sort_opts_with_order(order: SortOrderArg) -> SortOptions {
         use crate::commands::common::{MaxTempFiles, MemoryLimit, MemoryReserve};
         SortOptions {
+            include_hard_clips: false,
             order,
             key_types: None,
             max_memory: MemoryLimit::Auto,
@@ -1695,11 +1696,13 @@ mod tests {
         let mut spec = empty_spec(vec![Stage::Metrics]);
         spec.sink = SinkSpec::None;
         spec.stage_opts.simplex_metrics = Some(SimplexMetricsOptions {
+            include_hard_clips: false,
             output: PathBuf::from("out"),
             min_reads: 1,
             intervals: None,
         });
         spec.stage_opts.duplex_metrics = Some(DuplexMetricsOptions {
+            include_hard_clips: false,
             output: PathBuf::from("out"),
             min_ab_reads: 1,
             min_ba_reads: 1,
@@ -1723,11 +1726,13 @@ mod tests {
         use crate::commands::simplex_metrics::SimplexMetricsOptions;
         let mut spec = empty_spec(vec![Stage::Group]);
         spec.stage_opts.simplex_metrics = Some(SimplexMetricsOptions {
+            include_hard_clips: false,
             output: PathBuf::from("out"),
             min_reads: 1,
             intervals: None,
         });
         spec.stage_opts.duplex_metrics = Some(DuplexMetricsOptions {
+            include_hard_clips: false,
             output: PathBuf::from("out"),
             min_ab_reads: 1,
             min_ba_reads: 1,

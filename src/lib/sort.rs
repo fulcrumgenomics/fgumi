@@ -18,6 +18,8 @@ pub use fgumi_sort::{KeyTypesSpec, SortStats};
 /// its lane is kept is `key_types`'.
 #[derive(Debug, Clone)]
 pub struct SortConfig {
+    /// Include hard clips in template-coordinate endpoints.
+    pub include_hard_clips: bool,
     /// The input BAM (or SAM).
     pub input: PathBuf,
     /// The output BAM.
@@ -54,6 +56,7 @@ pub fn sort_bam(config: &SortConfig) -> Result<SortStats> {
         bail!("write_index is only valid for coordinate sort");
     }
     let mut sort = SortOptions {
+        include_hard_clips: config.include_hard_clips,
         order: config.order,
         key_types: Some(config.key_types),
         tmp_dirs: config.tmp_dirs.clone(),

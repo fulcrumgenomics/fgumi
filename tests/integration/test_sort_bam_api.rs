@@ -39,6 +39,7 @@ fn lane_varying_records(n: usize) -> Vec<RawRecord> {
 
 fn config(input: &Path, output: &Path, order: SortOrderArg, threads: usize) -> SortConfig {
     SortConfig {
+        include_hard_clips: false,
         input: input.to_path_buf(),
         output: output.to_path_buf(),
         order,

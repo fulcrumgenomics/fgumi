@@ -76,6 +76,7 @@ pub use cigar::{
     // -- typed CIGAR iteration --
     CigarKind,
     CigarOp,
+    ClippingPolicy,
     alignment_end_from_raw,
     alignment_start_from_raw,
     cigar_to_bytes_into,

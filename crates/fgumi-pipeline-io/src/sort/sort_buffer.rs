@@ -188,6 +188,8 @@ pub struct SortBufferConfig {
     pub cell_tag: Option<SamTag>,
     /// Template-coordinate key-lane spec.
     pub key_types: KeyTypesSpec,
+    /// Coordinate policy used consistently by serial and batched template sorts.
+    pub clipping_policy: fgumi_raw_bam::ClippingPolicy,
 }
 
 /// Order-erased record-input arena sorter. Each variant pairs an [`ArenaAccum`]
@@ -204,8 +206,14 @@ impl ChunkSorter {
     /// Build the arena sorter matching `config.sort_order`, provisioning each
     /// order's strategy exactly as the block-input arena front does.
     fn new(config: SortBufferConfig, header: &Header) -> Result<Self> {
-        let SortBufferConfig { sort_order, memory_limit, sort_threads, cell_tag, key_types } =
-            config;
+        let SortBufferConfig {
+            clipping_policy,
+            sort_order,
+            memory_limit,
+            sort_threads,
+            cell_tag,
+            key_types,
+        } = config;
         Ok(match sort_order {
             SortOrder::Coordinate => {
                 let n_ref = u32::try_from(header.reference_sequences().len())
@@ -217,7 +225,12 @@ impl ChunkSorter {
                 ))
             }
             SortOrder::TemplateCoordinate => {
-                let acc = TemplateArenaAccumulator::from_header(header, cell_tag, key_types);
+                let acc = TemplateArenaAccumulator::from_header(
+                    header,
+                    cell_tag,
+                    key_types,
+                    clipping_policy,
+                );
                 Self::Template(ArenaAccum::new(
                     TemplateStrategy::new(acc),
                     memory_limit,
@@ -506,13 +519,23 @@ fn ingest_batch_records(
     (batch_records, None)
 }
 
+/// Validation applied once to the resolved input header, before records are keyed.
+type HeaderValidator = Box<dyn Fn(&Header) -> io::Result<()> + Send + Sync>;
+
+/// Input-header state owned by this sort, independent of later output-header changes.
+struct RuntimeSortHeader {
+    handle: fgumi_pipeline_core::header::HeaderHandle,
+    config: SortBufferConfig,
+    validate: HeaderValidator,
+}
+
 /// `Serial` step that buffers, sorts, and emits sorted chunks for the spill steps.
 pub struct SortBuffer {
     /// In-memory buffering sorter. `Some` while ingesting; `None` after the
     /// residual has been taken (finalized).
     sorter: Option<ChunkSorter>,
     /// Rebuild the template-library lookup before ingesting any records from an aligner.
-    runtime_header: Option<(fgumi_pipeline_core::header::HeaderHandle, SortBufferConfig)>,
+    runtime_header: Option<RuntimeSortHeader>,
     /// Sorted chunks awaiting output (spill chunks during ingest; the residual +
     /// `AllAnnounced` after finalize). Drained before the next batch is ingested.
     pending: VecDeque<SortChunkEvent>,
@@ -570,18 +593,24 @@ impl SortBuffer {
         })
     }
 
-    /// Resolve template-coordinate library ordering from the aligner's completed
-    /// header on the first runtime dispatch, never during pipeline construction.
+    /// Validate the aligner's completed input header and resolve template-coordinate
+    /// library ordering before ingesting any records. Validation belongs to this sort,
+    /// not a later sink whose output header may be replaced by consensus or realignment.
     /// Other orders do not depend on read groups and retain their eager sorter.
     /// Call before the step runs, with the same config passed to `new`.
     #[must_use]
-    pub fn with_runtime_header(
+    pub fn with_runtime_header<F>(
         mut self,
         header: fgumi_pipeline_core::header::HeaderHandle,
         config: SortBufferConfig,
-    ) -> Self {
+        validate: F,
+    ) -> Self
+    where
+        F: Fn(&Header) -> io::Result<()> + Send + Sync + 'static,
+    {
         if config.sort_order == SortOrder::TemplateCoordinate {
-            self.runtime_header = Some((header, config));
+            self.runtime_header =
+                Some(RuntimeSortHeader { handle: header, config, validate: Box::new(validate) });
         }
         self
     }
@@ -834,14 +863,16 @@ impl Step for SortBuffer {
         // that is structurally indistinguishable from a complete one.
         self.check_not_failed()?;
 
-        if let Some((handle, config)) = &self.runtime_header {
-            let Some(header) = handle.try_get() else {
+        if let Some(runtime) = &self.runtime_header {
+            let Some(header) = runtime.handle.try_get() else {
                 if ctx.input.is_drained() {
                     return Err(io::Error::other("sort input drained before its header resolved"));
                 }
                 return Ok(StepOutcome::NoProgress);
             };
-            let mut sorter = ChunkSorter::new(*config, header?).map_err(io::Error::other)?;
+            let header = header?;
+            (runtime.validate)(header)?;
+            let mut sorter = ChunkSorter::new(runtime.config, header).map_err(io::Error::other)?;
             sorter.set_phase_cap(self.cap.clone());
             self.sorter = Some(sorter);
             self.runtime_header = None;
@@ -939,6 +970,7 @@ mod tests {
     ) {
         let handle = fgumi_pipeline_core::header::HeaderHandle::new();
         let config = SortBufferConfig {
+            clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
             sort_order: SortOrder::TemplateCoordinate,
             memory_limit: 1024,
             sort_threads: 1,
@@ -947,7 +979,7 @@ mod tests {
         };
         let mut step = SortBuffer::new(config, &Header::default(), 1024)
             .unwrap()
-            .with_runtime_header(handle.clone(), config);
+            .with_runtime_header(handle.clone(), config, |_| Ok(()));
         let probe = fgumi_pipeline_core::testing::StepProbe::new(&step);
         if drained {
             probe.close_input();
@@ -963,6 +995,40 @@ mod tests {
             probe.close_input();
             assert_eq!(probe.try_run(&mut step).unwrap(), StepOutcome::Progress);
         }
+    }
+
+    /// The input header is validated before even a queued malformed record can be keyed.
+    #[rstest]
+    fn runtime_header_validation_precedes_ingest(#[values(false, true)] queued_record: bool) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let handle = fgumi_pipeline_core::header::HeaderHandle::new();
+        let config = SortBufferConfig {
+            clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            sort_order: SortOrder::TemplateCoordinate,
+            memory_limit: 1024,
+            sort_threads: 1,
+            cell_tag: None,
+            key_types: KeyTypesSpec::Auto,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let checked = Arc::clone(&calls);
+        let mut step = SortBuffer::new(config, &Header::default(), 1024)
+            .unwrap()
+            .with_runtime_header(handle.clone(), config, move |_| {
+                checked.fetch_add(1, Ordering::Relaxed);
+                Err(io::Error::other("input header rejected"))
+            });
+        let probe = fgumi_pipeline_core::testing::StepProbe::new(&step);
+        if queued_record {
+            probe.push_input(batch_of(&[vec![0; 1]]));
+        }
+        assert_eq!(probe.try_run(&mut step).unwrap(), StepOutcome::NoProgress);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        handle.set(Header::default()).unwrap();
+        probe.close_input();
+        assert_eq!(probe.try_run(&mut step).unwrap_err().to_string(), "input header rejected");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(step.sorter.as_ref().unwrap().total_records(), 0);
     }
 
     /// A coordinate run is charged each record's bytes plus its 24-byte ref:
@@ -1006,6 +1072,7 @@ mod tests {
         #[case] pieces: usize,
     ) {
         let config = SortBufferConfig {
+            clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
             sort_order,
             memory_limit: 1 << 30,
             sort_threads,
@@ -1037,6 +1104,7 @@ mod tests {
     #[test]
     fn empty_template_residual_still_carries_the_variant() {
         let config = SortBufferConfig {
+            clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
             sort_order: SortOrder::TemplateCoordinate,
             memory_limit: 1 << 20,
             sort_threads: 4,
@@ -1073,6 +1141,7 @@ mod tests {
     /// `ChunkSorter::push` failure.
     fn template_sorter_dropping_mi(memory_limit: usize) -> ChunkSorter {
         let config = SortBufferConfig {
+            clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
             sort_order: SortOrder::TemplateCoordinate,
             memory_limit,
             sort_threads: 1,
@@ -1172,6 +1241,7 @@ mod tests {
         #[case] expected_message: Option<&str>,
     ) {
         let config = SortBufferConfig {
+            clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
             sort_order: SortOrder::Coordinate,
             memory_limit: 1 << 20,
             sort_threads: 1,
@@ -1219,6 +1289,7 @@ mod tests {
             })
             .collect();
         let config = SortBufferConfig {
+            clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
             sort_order,
             memory_limit: 3 * (records[0].len() + ref_width),
             sort_threads: 4,
@@ -1355,6 +1426,7 @@ mod tests {
             let (_, records) = three_record_runs();
             let ref_width = if matches!(sort_order, SortOrder::Coordinate) { 24 } else { 40 };
             let config = SortBufferConfig {
+                clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
                 sort_order,
                 memory_limit: 3 * (records[0].len() + ref_width),
                 sort_threads,
@@ -1424,6 +1496,7 @@ mod tests {
         let records = same_size_records(20_000);
         assert_eq!(records[0].len(), 65);
         let config = SortBufferConfig {
+            clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
             sort_order: SortOrder::Coordinate,
             memory_limit: 356_000,
             sort_threads: 1,

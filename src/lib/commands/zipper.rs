@@ -135,6 +135,11 @@ will re-compress anyway.
 #[command(verbatim_doc_comment)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Zipper {
+    /// Include hard clips in template-coordinate endpoints (default: soft clips only).
+    /// Use the same setting when producing `tc` tags, sorting, grouping and collecting metrics.
+    #[arg(long = "include-hard-clips", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub include_hard_clips: bool,
+
     /// Input mapped SAM or BAM file (or `-` for stdin; SAM or BAM is auto-detected).
     /// For streaming pipelines, uncompressed BAM (e.g. `bwa-mem3 mem --bam=0`) is the
     /// fastest option — it skips both SAM text formatting on the aligner side and SAM
@@ -279,6 +284,11 @@ pub struct Zipper {
 #[derive(Debug, Clone, Default, clap::Args)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ZipperOptions {
+    /// Include hard clips in template-coordinate endpoints (default: soft clips only).
+    /// Use the same setting when producing `tc` tags, sorting, grouping and collecting metrics.
+    #[arg(long = "include-hard-clips", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub include_hard_clips: bool,
+
     /// Tags to remove from mapped reads before copying unmapped tags.
     #[arg(long, value_delimiter = ',')]
     pub tags_to_remove: Vec<String>,
@@ -356,6 +366,7 @@ pub(crate) const RESTORE_UNCONVERTED_BASES_REMOVED: &str = "--restore-unconverte
 /// fused align-and-merge (`ChainBuilder::add_align`), so the merges cannot
 /// drift apart.
 pub(crate) struct ZipperMergeRules {
+    pub(crate) clipping_policy: fgumi_raw_bam::ClippingPolicy,
     /// Tags to remove / reverse / reverse-complement on the merged records.
     pub(crate) tag_info: std::sync::Arc<TagInfo>,
     /// Whether to skip adding `tc` tags to secondary/supplementary records.
@@ -392,6 +403,9 @@ impl ZipperOptions {
         }
 
         Ok(ZipperMergeRules {
+            clipping_policy: crate::commands::common::molecular_clipping_policy(
+                self.include_hard_clips,
+            ),
             tag_info: std::sync::Arc::new(tag_info),
             skip_tc_tags: self.skip_tc_tags,
             keep_aligner_qc_fail: self.keep_aligner_qc_fail,
@@ -404,6 +418,7 @@ impl Zipper {
     #[must_use]
     pub fn to_zipper_options(&self) -> ZipperOptions {
         ZipperOptions {
+            include_hard_clips: self.include_hard_clips,
             tags_to_remove: self.tags_to_remove.clone(),
             tags_to_reverse: self.tags_to_reverse.clone(),
             tags_to_revcomp: self.tags_to_revcomp.clone(),
@@ -413,6 +428,34 @@ impl Zipper {
             restore_unconverted_bases: self.restore_unconverted_bases,
         }
     }
+}
+
+/// Resolve provenance independently of the @HD chosen by the ordinary header merge.
+/// `Some(policy)` regenerates tc tags; `None` retains the mapped records' existing tags.
+///
+/// # Errors
+/// Rejects unknown or conflicting retained provenance, including an unmapped-only declaration
+/// that cannot certify the mapped records' unversioned tags.
+pub(crate) fn tc_output_header(
+    output: Header,
+    unmapped: &Header,
+    mapped: &Header,
+    regenerate: Option<fgumi_raw_bam::ClippingPolicy>,
+) -> Result<Header> {
+    if let Some(policy) = regenerate {
+        return Ok(fgumi_sam::header_with_template_coordinate_tag_policy(&output, policy));
+    }
+    let unmapped_policy = crate::commands::common::validated_tc_tag_policy(unmapped)?;
+    let mapped_policy = crate::commands::common::validated_tc_tag_policy(mapped)?;
+    if unmapped_policy.is_some() && unmapped_policy != mapped_policy {
+        bail!(
+            "Incompatible tc tag provenance with --skip-tc-tags: the unmapped header cannot certify or override retained mapped tc tags. Rerun fgumi zipper without --skip-tc-tags using the intended --include-hard-clips setting."
+        );
+    }
+    Ok(match mapped_policy {
+        Some(policy) => fgumi_sam::header_with_template_coordinate_tag_policy(&output, policy),
+        None => output,
+    })
 }
 
 /// Builds the output BAM header from unmapped and mapped headers
@@ -676,6 +719,7 @@ pub fn merge_raw(
     mapped: &mut Template,
     tag_info: &TagInfo,
     skip_tc_tags: bool,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 ) -> Result<()> {
     let mut aux_scratch = Vec::new();
     merge_raw_with(
@@ -685,6 +729,7 @@ pub fn merge_raw(
         skip_tc_tags,
         false,
         &mut aux_scratch,
+        clipping_policy,
     )
 }
 
@@ -709,6 +754,7 @@ pub(crate) fn merge_raw_with(
     skip_tc_tags: bool,
     keep_aligner_qc_fail: bool,
     aux_scratch: &mut Vec<u8>,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 ) -> Result<()> {
     // Step 1: Fix mate info
     mapped.fix_mate_info()?;
@@ -761,15 +807,16 @@ pub(crate) fn merge_raw_with(
         let u_tags: Vec<fgumi_raw_bam::TagEntry<'_>> =
             RawRecordView::new(u).tags().iter().collect();
 
-        // Pre-filter the copy set by the strand-independent conditions (skip the
-        // configured remove-set). `PG` is additionally skipped per record when the
+        // Never copy alignment-derived tc from unmapped input: retain mapped tc when
+        // regeneration is skipped, or recompute it below. Also skip the remove-set.
+        // `PG` is additionally skipped per record when the
         // destination already carries a `PG`, so `adds_no_pg` is the copy set for a
         // destination that already has `PG`. A copied `PG` naming an unmapped @PG that the
         // output header renamed is rewritten to the new ID.
         let adds_all: Vec<fgumi_raw_bam::TagEntry<'_>> = u_tags
             .iter()
             .copied()
-            .filter(|e| !tags.remove.contains(e.tag))
+            .filter(|e| e.tag != *SamTag::TC && !tags.remove.contains(e.tag))
             .map(|e| {
                 if e.tag == *SamTag::PG
                     && e.type_byte == b'Z'
@@ -893,7 +940,7 @@ pub(crate) fn merge_raw_with(
 
     // Step 6: Add tc (template coordinate) tags
     if !skip_tc_tags {
-        mapped.add_template_coordinate_tags();
+        mapped.add_template_coordinate_tags(clipping_policy);
     }
 
     Ok(())
@@ -1284,6 +1331,7 @@ impl Zipper {
                         rules.skip_tc_tags,
                         rules.keep_aligner_qc_fail,
                         &mut aux_scratch,
+                        rules.clipping_policy,
                     )?;
                     for rec in mapped_template.records() {
                         writer.write_raw_record(rec)?;
@@ -1479,6 +1527,14 @@ impl Command for Zipper {
         check_sort(&mapped_header, &self.input, "mapped");
 
         let output_header = build_output_header(&unmapped_header, &mapped_header, &dict_path)?;
+        let output_header = tc_output_header(
+            output_header,
+            &unmapped_header,
+            &mapped_header,
+            (!self.skip_tc_tags).then(|| {
+                crate::commands::common::molecular_clipping_policy(self.include_hard_clips)
+            }),
+        )?;
 
         // Normalize the @HD line (fgbio parity) before @PG, matching the order
         // `ChainBuilder::new` uses for the chain path — so the serial process_raw
@@ -1584,6 +1640,7 @@ pub(crate) mod merge_step {
     /// crammed into one struct so the call-site builder stays small.
     #[derive(Clone)]
     pub struct ZipperMergeConfig {
+        pub clipping_policy: fgumi_raw_bam::ClippingPolicy,
         pub tag_info: Arc<TagInfo>,
         pub skip_tc_tags: bool,
         /// Keep a QC-fail flag the aligner set (see
@@ -1789,6 +1846,7 @@ pub(crate) mod merge_step {
                 self.cfg.skip_tc_tags,
                 self.cfg.keep_aligner_qc_fail,
                 &mut self.aux_scratch,
+                self.cfg.clipping_policy,
             )
             .map_err(|e| io::Error::other(format!("ZipperMergeStep: {e}")))?;
             Ok(self.push_template(mapped, ctx))
@@ -2383,6 +2441,7 @@ pub(crate) mod merge_step {
                             self.cfg.skip_tc_tags,
                             self.cfg.keep_aligner_qc_fail,
                             &mut self.aux_scratch,
+                            self.cfg.clipping_policy,
                         )
                         .map_err(|e| io::Error::other(format!("ZipperMerge: {e}")))?;
                         mapped
@@ -2430,6 +2489,7 @@ pub(crate) mod merge_step {
 
         fn make_cfg(exclude: bool) -> ZipperMergeConfig {
             ZipperMergeConfig {
+                clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
                 tag_info: Arc::new(TagInfo::new(vec![], vec![], vec![])),
                 skip_tc_tags: true,
                 keep_aligner_qc_fail: false,
@@ -2519,6 +2579,7 @@ pub(crate) mod merge_step {
                     step.cfg.skip_tc_tags,
                     step.cfg.keep_aligner_qc_fail,
                     &mut Vec::new(),
+                    fgumi_raw_bam::ClippingPolicy::SoftOnly,
                 )
                 .expect("merge ok");
 
@@ -2578,6 +2639,7 @@ pub(crate) mod merge_step {
                     step.cfg.skip_tc_tags,
                     step.cfg.keep_aligner_qc_fail,
                     &mut Vec::new(),
+                    fgumi_raw_bam::ClippingPolicy::SoftOnly,
                 )
                 .expect("merge ok");
 
@@ -2803,6 +2865,7 @@ mod tests {
         mapped.write_sam(&mapped_path)?;
 
         let zipper = Zipper {
+            include_hard_clips: false,
             deadlock: crate::commands::common::DeadlockTimeoutOptions {
                 deadlock_timeout: crate::commands::common::DEFAULT_DEADLOCK_TIMEOUT_SECS,
             },
@@ -2851,6 +2914,7 @@ mod tests {
         let missing = dir.path().join("will-create.bam");
 
         let zipper = |output: &std::path::Path, level: Option<u32>| Zipper {
+            include_hard_clips: false,
             deadlock: crate::commands::common::DeadlockTimeoutOptions {
                 deadlock_timeout: crate::commands::common::DEFAULT_DEADLOCK_TIMEOUT_SECS,
             },
@@ -3605,7 +3669,15 @@ mod tests {
         ])?;
 
         let tags = ZipperTags::from_tag_info(&TagInfo::new(vec![], vec![], vec![]));
-        merge_raw_with(&unmapped, &mut mapped, &tags, true, keep_aligner_qc_fail, &mut Vec::new())?;
+        merge_raw_with(
+            &unmapped,
+            &mut mapped,
+            &tags,
+            true,
+            keep_aligner_qc_fail,
+            &mut Vec::new(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )?;
 
         let qc_fail = |want: u16, unwanted: u16| {
             let record = mapped
@@ -3840,6 +3912,7 @@ mod tests {
         mapped.write_sam(&mapped_path)?;
 
         let zipper = Zipper {
+            include_hard_clips: false,
             deadlock: crate::commands::common::DeadlockTimeoutOptions {
                 deadlock_timeout: crate::commands::common::DEFAULT_DEADLOCK_TIMEOUT_SECS,
             },
@@ -3919,6 +3992,7 @@ mod tests {
         for threads in [0usize, 1, 2, 4, 8] {
             let output_path = dir.path().join(format!("output.t{threads}.bam"));
             let zipper = Zipper {
+                include_hard_clips: false,
                 deadlock: crate::commands::common::DeadlockTimeoutOptions {
                     deadlock_timeout: crate::commands::common::DEFAULT_DEADLOCK_TIMEOUT_SECS,
                 },
@@ -3998,6 +4072,7 @@ mod tests {
         mapped.write_sam(&mapped_path)?;
 
         let make = |threads: usize, output: &Path| Zipper {
+            include_hard_clips: false,
             deadlock: crate::commands::common::DeadlockTimeoutOptions {
                 deadlock_timeout: crate::commands::common::DEFAULT_DEADLOCK_TIMEOUT_SECS,
             },
@@ -4141,6 +4216,7 @@ mod tests {
         mapped.write_sam(&mapped_path)?;
 
         let zipper = Zipper {
+            include_hard_clips: false,
             deadlock: crate::commands::common::DeadlockTimeoutOptions {
                 deadlock_timeout: crate::commands::common::DEFAULT_DEADLOCK_TIMEOUT_SECS,
             },
@@ -4658,6 +4734,7 @@ mod tests {
         mapped.write_sam(&mapped_path)?;
 
         let zipper = Zipper {
+            include_hard_clips: false,
             deadlock: crate::commands::common::DeadlockTimeoutOptions {
                 deadlock_timeout: crate::commands::common::DEFAULT_DEADLOCK_TIMEOUT_SECS,
             },
@@ -4749,6 +4826,7 @@ mod tests {
         mapped.write_sam(&mapped_path)?;
 
         let zipper = Zipper {
+            include_hard_clips: false,
             deadlock: crate::commands::common::DeadlockTimeoutOptions {
                 deadlock_timeout: crate::commands::common::DEFAULT_DEADLOCK_TIMEOUT_SECS,
             },
@@ -4827,7 +4905,7 @@ mod tests {
         let mut template = Template::from_records(vec![primary_r1, supplementary_r1])?;
 
         // Call Template::add_template_coordinate_tags
-        template.add_template_coordinate_tags();
+        template.add_template_coordinate_tags(fgumi_raw_bam::ClippingPolicy::SoftOnly);
 
         // Check that supplementary has tc tag
         let supp = template
@@ -4887,7 +4965,7 @@ mod tests {
 
         let mut template = Template::from_records(vec![primary_r1, secondary_r1])?;
 
-        template.add_template_coordinate_tags();
+        template.add_template_coordinate_tags(fgumi_raw_bam::ClippingPolicy::SoftOnly);
 
         let secondary =
             template.records().iter().find(|r| r.is_secondary()).expect("Should have secondary");
@@ -5002,7 +5080,7 @@ mod tests {
 
         let mut template = Template::from_records(vec![r1, r2, non_primary])?;
         template.fix_mate_info()?;
-        template.add_template_coordinate_tags();
+        template.add_template_coordinate_tags(fgumi_raw_bam::ClippingPolicy::SoftOnly);
 
         let records = template.records();
         let is_non_primary = |r: &RawRecord| r.is_secondary() || r.is_supplementary();
@@ -5037,7 +5115,13 @@ mod tests {
         let (own_primary, tagged) = tc_tagged_template(layout, which)?;
         let lib_lookup = LibraryLookup::from_header(&noodles::sam::Header::default());
         let key = |rec: &RawRecord| {
-            extract_template_key_inline(rec.as_ref(), &lib_lookup, None, &cb_hasher())
+            extract_template_key_inline(
+                rec.as_ref(),
+                &lib_lookup,
+                None,
+                &cb_hasher(),
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            )
         };
 
         // `core_cmp` covers every positional lane; the last tiebreak (`is_upper`,
@@ -5069,7 +5153,13 @@ mod tests {
         let (own_primary, tagged) = tc_tagged_template(layout, which)?;
         let library_index = LibraryIndex::from_header(&noodles::sam::Header::default())?;
         let key = |rec: &RawRecord| {
-            compute_group_key_from_raw(rec.as_ref(), &library_index, None).position_key()
+            compute_group_key_from_raw(
+                rec.as_ref(),
+                &library_index,
+                None,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            )
+            .position_key()
         };
 
         assert_eq!(
@@ -5161,7 +5251,7 @@ mod tests {
 
         let mut template = Template::from_records(records)?;
         template.fix_mate_info()?;
-        template.add_template_coordinate_tags();
+        template.add_template_coordinate_tags(fgumi_raw_bam::ClippingPolicy::SoftOnly);
 
         let is_non_primary = |r: &RawRecord| r.is_secondary() || r.is_supplementary();
         let mut tagged =
@@ -5203,7 +5293,13 @@ mod tests {
 
         let lib_lookup = LibraryLookup::from_header(&noodles::sam::Header::default());
         let sort_key = |rec: &RawRecord| {
-            extract_template_key_inline(rec.as_ref(), &lib_lookup, None, &cb_hasher())
+            extract_template_key_inline(
+                rec.as_ref(),
+                &lib_lookup,
+                None,
+                &cb_hasher(),
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            )
         };
         // The full key, `is_upper` tiebreak included: a one-primary template's
         // primary is always the lower lane, whichever segment it is.
@@ -5215,7 +5311,13 @@ mod tests {
 
         let library_index = LibraryIndex::from_header(&noodles::sam::Header::default())?;
         let group_key = |rec: &RawRecord| {
-            compute_group_key_from_raw(rec.as_ref(), &library_index, None).position_key()
+            compute_group_key_from_raw(
+                rec.as_ref(),
+                &library_index,
+                None,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            )
+            .position_key()
         };
         assert_eq!(
             group_key(&tagged),
@@ -5276,7 +5378,7 @@ mod tests {
 
         let mut template = Template::from_records(vec![primary_r1, primary_r2, supplementary_r2])?;
 
-        template.add_template_coordinate_tags();
+        template.add_template_coordinate_tags(fgumi_raw_bam::ClippingPolicy::SoftOnly);
 
         let supp = template
             .records()
@@ -5321,7 +5423,7 @@ mod tests {
 
         let mut template = Template::from_records(vec![supplementary])?;
 
-        template.add_template_coordinate_tags();
+        template.add_template_coordinate_tags(fgumi_raw_bam::ClippingPolicy::SoftOnly);
 
         let supp = template
             .records()
@@ -5438,7 +5540,7 @@ mod tests {
         let mut template = Template::from_records(vec![primary_r1, primary_r2])?;
 
         // Call Template::add_template_coordinate_tags - should return early
-        template.add_template_coordinate_tags();
+        template.add_template_coordinate_tags(fgumi_raw_bam::ClippingPolicy::SoftOnly);
 
         // Verify no tc tags were added (primaries don't get tc tags)
         for record in template.records() {
@@ -5483,7 +5585,7 @@ mod tests {
 
         let mut template = Template::from_records(vec![primary_r1, secondary_r1])?;
 
-        template.add_template_coordinate_tags();
+        template.add_template_coordinate_tags(fgumi_raw_bam::ClippingPolicy::SoftOnly);
 
         // Check each record
         for record in template.records() {
@@ -5545,7 +5647,13 @@ mod tests {
         let tag_info = TagInfo::new(vec![], vec![], vec![]);
 
         // Test with skip_tc_tags = true
-        merge_raw(&unmapped, &mut template, &tag_info, true)?;
+        merge_raw(
+            &unmapped,
+            &mut template,
+            &tag_info,
+            true,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )?;
 
         // Supplementary should NOT have tc tag when skip_tc_tags is true
         for record in template.records() {
@@ -5606,7 +5714,13 @@ mod tests {
         let tag_info = TagInfo::new(vec![], vec![], vec![]);
 
         // Test with skip_tc_tags = false
-        merge_raw(&unmapped, &mut template, &tag_info, false)?;
+        merge_raw(
+            &unmapped,
+            &mut template,
+            &tag_info,
+            false,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )?;
 
         // Supplementary SHOULD have tc tag when skip_tc_tags is false
         let has_tc_tag = template
@@ -5777,7 +5891,13 @@ mod tests {
         let unmapped = Template::from_records(vec![unmapped_record])?;
 
         let tag_info = TagInfo::new(vec![], vec![], vec![]);
-        merge_raw(&unmapped, &mut template, &tag_info, true)?;
+        merge_raw(
+            &unmapped,
+            &mut template,
+            &tag_info,
+            true,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )?;
 
         // Every mapped record — including the supplementary R2 no unmapped primary
         // selected — has AS/XS re-encoded to signed `s` with its value preserved.

@@ -29,7 +29,7 @@ pub fn read_raw(path: &Path) -> (Header, Vec<Vec<u8>>) {
 
 /// `n_inputs` BAMs partitioning `tie_heavy_records(n, seed)` round-robin, each
 /// stably sorted in `order` (the reference sort) and written under
-/// `create_output_header(order, &header)`. Returns the paths, the common header
+/// `create_output_header(order, &header, fgumi_raw_bam::ClippingPolicy::SoftOnly)`. Returns the paths, the common header
 /// and the records concatenated in input order (input 0's sorted records, then
 /// input 1's, …): the sequence whose stable sort is the merge's oracle.
 pub fn sorted_inputs(
@@ -40,7 +40,7 @@ pub fn sorted_inputs(
     seed: u64,
 ) -> (Vec<PathBuf>, Header, Vec<RawRecord>) {
     let (header, records) = tie_heavy_records(n, seed);
-    let header = create_output_header(order, &header);
+    let header = create_output_header(order, &header, fgumi_raw_bam::ClippingPolicy::SoftOnly);
     let by_xi: HashMap<u32, &RawRecord> = records.iter().map(|r| (xi_of(r.as_ref()), r)).collect();
     let mut paths = Vec::new();
     let mut concat = Vec::new();

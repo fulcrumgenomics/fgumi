@@ -157,6 +157,8 @@ pub(crate) const ERR_ALIGNER_EXITED_BEFORE_OUTPUT: &str = "exited before emittin
 /// One `Arc`-cheap clone of the inner is made per spawned thread.
 #[derive(Clone)]
 pub(crate) struct SubprocessConfig {
+    /// Policy for regenerated tc tags, or None when retaining the aligner's tags.
+    pub(crate) tc_policy: Option<fgumi_raw_bam::ClippingPolicy>,
     /// Partial output header built at construction time
     /// (dict-derived `@SQ` + unmapped-derived `@HD`/`@CO`/`@RG`/`@PG` +
     /// fgumi's own `@PG`). The reader thread merges the aligner's emitted
@@ -973,6 +975,13 @@ fn reader_loop_inner(
     //    aligner is discarded because the partial header already has
     //    the dict-derived canonical reference list.
     let merged = merge_aligner_header(&cfg.partial_output_header, &aligner_header);
+    let merged = crate::commands::zipper::tc_output_header(
+        merged,
+        &cfg.partial_output_header,
+        &aligner_header,
+        cfg.tc_policy,
+    )
+    .map_err(io::Error::other)?;
     // The handle should be unresolved at this point in production —
     // this step is the sole producer. A pre-set handle indicates either a
     // test (where `from_header` was used) or a wiring bug. We log
@@ -2068,6 +2077,7 @@ impl AlignBackend for SubprocessBackend {
         );
         let step = SubprocessAlignStep::new(
             SubprocessConfig {
+                tc_policy: (!ctx.merge.skip_tc_tags).then_some(ctx.merge.clipping_policy),
                 partial_output_header: Arc::clone(&ctx.partial_output_header),
                 header_handle: ctx.header_handle.clone(),
                 output_byte_limit: ctx.per_step_byte_limit,
@@ -2854,6 +2864,7 @@ mod tests {
 
     fn make_test_cfg() -> SubprocessConfig {
         SubprocessConfig {
+            tc_policy: Some(fgumi_raw_bam::ClippingPolicy::SoftOnly),
             partial_output_header: Arc::new(Header::default()),
             header_handle: HeaderHandle::new(),
             output_byte_limit: 1024 * 1024,

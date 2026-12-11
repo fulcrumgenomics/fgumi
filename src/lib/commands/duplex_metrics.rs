@@ -38,6 +38,8 @@ const R_SCRIPT: &str = include_str!("../../../resources/CollectDuplexSeqMetrics.
 /// [`crate::pipeline::chains::SingleStageContext`], so they are not carried here.
 #[derive(Debug, Clone)]
 pub struct DuplexMetricsOptions {
+    /// Whether template coordinates include hard clips.
+    pub include_hard_clips: bool,
     /// Output prefix for the metrics TSV files.
     pub output: PathBuf,
     /// Minimum AB reads to call a duplex (yield-metric threshold).
@@ -110,6 +112,11 @@ Within the metrics files the prefixes `CS`, `SS` and `DS` are used to mean:
 "#
 )]
 pub struct DuplexMetrics {
+    /// Include hard clips in template-coordinate endpoints (default: soft clips only).
+    /// Use the same setting when producing `tc` tags, sorting, grouping and collecting metrics.
+    #[arg(long = "include-hard-clips", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub include_hard_clips: bool,
+
     /// Input BAM file (UMI-grouped, from `group`)
     #[arg(short = 'i', long = "input")]
     pub input: PathBuf,
@@ -166,6 +173,7 @@ impl DuplexMetrics {
     #[must_use]
     pub fn to_duplex_metrics_options(&self) -> DuplexMetricsOptions {
         DuplexMetricsOptions {
+            include_hard_clips: self.include_hard_clips,
             output: self.output.clone(),
             min_ab_reads: self.min_ab_reads,
             min_ba_reads: self.min_ba_reads,
@@ -311,6 +319,7 @@ impl Command for DuplexMetrics {
                     self.duplex_umi_counts,
                 )
             },
+            crate::commands::common::molecular_clipping_policy(self.include_hard_clips),
         )?;
 
         info!("Processed {total_template_count} templates");
@@ -598,6 +607,7 @@ mod tests {
         let run = |threads: Option<usize>, prefix: &str| -> Result<std::path::PathBuf> {
             let out = dir.path().join(prefix);
             let cmd = DuplexMetrics {
+                include_hard_clips: false,
                 input: input.path().to_path_buf(),
                 output: out.clone(),
                 min_ab_reads: 1,
@@ -646,6 +656,7 @@ mod tests {
         prefix.push("/");
 
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: std::path::PathBuf::from(prefix),
             min_ab_reads: 1,
@@ -688,6 +699,7 @@ mod tests {
         let input = create_test_bam(vec![r1, r2])?;
         let output_dir = TempDir::new()?;
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output_dir.path().join("output"),
             min_ab_reads: 0,
@@ -726,6 +738,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_ab_reads: 1,
@@ -808,6 +821,7 @@ mod tests {
         let output_dir = TempDir::new()?;
         let output = output_dir.path().join("output");
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: temp_file.path().to_path_buf(),
             output: output.clone(),
             min_ab_reads: 1,
@@ -857,6 +871,7 @@ mod tests {
         let output_dir = TempDir::new()?;
         let output = output_dir.path().join("output");
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_ab_reads: 1,
@@ -898,6 +913,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_ab_reads: 1,
@@ -944,6 +960,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_ab_reads: 1,
@@ -1008,6 +1025,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_ab_reads: 1,
@@ -1076,6 +1094,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output,
             min_ab_reads: 1,
@@ -1127,6 +1146,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_ab_reads: 1,
@@ -1202,6 +1222,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_ab_reads: 1,
@@ -1393,6 +1414,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_ab_reads: 1,
@@ -1458,6 +1480,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_ab_reads: 1,
@@ -1540,6 +1563,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_ab_reads: 1,
@@ -1820,6 +1844,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_ab_reads: 1,
@@ -1949,6 +1974,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_ab_reads: 1,
@@ -2045,6 +2071,7 @@ mod tests {
             let output = output_dir.path().join("output");
 
             let cmd = DuplexMetrics {
+                include_hard_clips: false,
                 input: input.path().to_path_buf(),
                 output: output.clone(),
                 min_ab_reads: 1,
@@ -2075,6 +2102,7 @@ mod tests {
             let output = output_dir.path().join("output");
 
             let cmd = DuplexMetrics {
+                include_hard_clips: false,
                 input: input.path().to_path_buf(),
                 output: output.clone(),
                 min_ab_reads: 2,
@@ -2105,6 +2133,7 @@ mod tests {
             let output = output_dir.path().join("output");
 
             let cmd = DuplexMetrics {
+                include_hard_clips: false,
                 input: input.path().to_path_buf(),
                 output: output.clone(),
                 min_ab_reads: 2,
@@ -2232,6 +2261,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_ab_reads: 1,
@@ -2294,6 +2324,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_ab_reads: 1,
@@ -2533,6 +2564,7 @@ mod tests {
         let output_prefix = temp_output.path().join("metrics");
 
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: bam_path,
             output: output_prefix,
             min_ab_reads: 1,
@@ -2571,6 +2603,7 @@ mod tests {
     #[test]
     fn test_default_duplex_metrics_parameters() {
         let metrics = DuplexMetrics {
+            include_hard_clips: false,
             input: PathBuf::from("input.bam"),
             output: PathBuf::from("output"),
             min_ab_reads: 1,
@@ -2593,6 +2626,7 @@ mod tests {
     #[test]
     fn test_duplex_metrics_with_custom_thresholds() {
         let metrics = DuplexMetrics {
+            include_hard_clips: false,
             input: PathBuf::from("input.bam"),
             output: PathBuf::from("output"),
             min_ab_reads: 3,
@@ -2614,6 +2648,7 @@ mod tests {
     #[test]
     fn test_duplex_metrics_validation_fails_wrong_order() {
         let metrics = DuplexMetrics {
+            include_hard_clips: false,
             input: PathBuf::from("input.bam"),
             output: PathBuf::from("output"),
             min_ab_reads: 1,
@@ -2850,6 +2885,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_ab_reads: 1,
@@ -2939,6 +2975,7 @@ mod tests {
         let output = output_dir.path().join("output");
 
         let cmd = DuplexMetrics {
+            include_hard_clips: false,
             input: input.path().to_path_buf(),
             output: output.clone(),
             min_ab_reads: 1,

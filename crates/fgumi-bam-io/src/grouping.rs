@@ -359,6 +359,8 @@ pub struct GroupKeyConfig {
     /// `GroupKey::default()`, for stages that never read the key, e.g. the
     /// BAM→FASTQ encode).
     pub key_mode: KeyMode,
+    /// Which clipped bases contribute to position grouping.
+    pub clipping_policy: fgumi_raw_bam::ClippingPolicy,
     /// UMI tag (raw 2-byte form) whose value position should be cached on each
     /// [`DecodedRecord`] during decode. `None` disables caching — downstream
     /// code must fall back to scanning aux data. This is orthogonal to
@@ -399,6 +401,7 @@ impl GroupKeyConfig {
             library_index: Arc::new(library_index),
             cell_tag: Some(cell_tag),
             key_mode: KeyMode::Full,
+            clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
             umi_tag: None,
         }
     }
@@ -410,6 +413,7 @@ impl GroupKeyConfig {
             library_index: Arc::new(library_index),
             cell_tag: None,
             key_mode: KeyMode::Full,
+            clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
             umi_tag: None,
         }
     }
@@ -426,6 +430,7 @@ impl GroupKeyConfig {
             library_index: Arc::new(library_index),
             cell_tag: None,
             key_mode: KeyMode::NameHashOnly,
+            clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
             umi_tag: None,
         }
     }
@@ -442,8 +447,16 @@ impl GroupKeyConfig {
             library_index: Arc::new(library_index),
             cell_tag: None,
             key_mode: KeyMode::None,
+            clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
             umi_tag: None,
         }
+    }
+
+    /// Select the coordinate definition used for full position keys.
+    #[must_use]
+    pub fn with_clipping_policy(mut self, policy: fgumi_raw_bam::ClippingPolicy) -> Self {
+        self.clipping_policy = policy;
+        self
     }
 
     /// Enable UMI position caching for the given raw 2-byte UMI tag (e.g. `*b"RX"`).
@@ -464,6 +477,7 @@ impl Default for GroupKeyConfig {
             library_index: Arc::new(LibraryIndex::default()),
             cell_tag: Some(Tag::from([b'C', b'B'])), // Default cell barcode tag (CB)
             key_mode: KeyMode::Full,
+            clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
             umi_tag: None,
         }
     }
@@ -517,8 +531,9 @@ pub fn key_for_mode(
     raw: &[u8],
     library_index: &LibraryIndex,
     cell_tag: Option<Tag>,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 ) -> GroupKey {
-    key_and_umi_for_mode(mode, raw, library_index, cell_tag, None).0
+    key_and_umi_for_mode(mode, raw, library_index, cell_tag, None, clipping_policy).0
 }
 
 /// Like [`key_for_mode`], but also captures the UMI tag's value position in the
@@ -546,11 +561,18 @@ pub fn key_and_umi_for_mode(
     library_index: &LibraryIndex,
     cell_tag: Option<Tag>,
     umi_tag: Option<[u8; 2]>,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 ) -> (GroupKey, Option<(u32, u16)>) {
     match mode {
         KeyMode::None => (GroupKey::default(), None),
         KeyMode::NameHashOnly => (name_hash_key(raw), None),
-        KeyMode::Full => compute_group_key_and_umi_from_raw(raw, library_index, cell_tag, umi_tag),
+        KeyMode::Full => compute_group_key_and_umi_from_raw(
+            raw,
+            library_index,
+            cell_tag,
+            umi_tag,
+            clipping_policy,
+        ),
     }
 }
 
@@ -568,8 +590,9 @@ pub fn compute_group_key_from_raw(
     raw: &[u8],
     library_index: &LibraryIndex,
     cell_tag: Option<noodles::sam::alignment::record::data::field::Tag>,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 ) -> GroupKey {
-    compute_group_key_and_umi_from_raw(raw, library_index, cell_tag, None).0
+    compute_group_key_and_umi_from_raw(raw, library_index, cell_tag, None, clipping_policy).0
 }
 
 /// Return the aux-data offset (via [`fgumi_raw_bam::aux_data_offset_from_record`])
@@ -642,6 +665,7 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
     library_index: &LibraryIndex,
     cell_tag: Option<noodles::sam::alignment::record::data::field::Tag>,
     umi_tag: Option<[u8; 2]>,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 ) -> (GroupKey, Option<(u32, u16)>) {
     // Extract name hash (match noodles path: empty name → None → hash 0)
     let name_hash = raw_name_hash(raw);
@@ -699,7 +723,7 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
 
     // Own position (1-based, matching noodles) — zero-allocation CIGAR iteration
     let reverse = (flg & fgumi_raw_bam::flags::REVERSE) != 0;
-    let own_pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(raw);
+    let own_pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(raw, clipping_policy);
 
     // A mapped record with an empty or truncated CIGAR has no computable
     // unclipped 5' position, so `unclipped_5prime_from_raw_bam` returns the
@@ -751,9 +775,14 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
     let mate_pos_result = if mate_unmapped {
         None
     } else {
-        aux_tags
-            .mc
-            .map(|mc| fgumi_raw_bam::mate_unclipped_5prime_1based(raw_mate_pos, mate_reverse, mc))
+        aux_tags.mc.map(|mc| {
+            fgumi_raw_bam::mate_unclipped_5prime_1based(
+                raw_mate_pos,
+                mate_reverse,
+                mc,
+                clipping_policy,
+            )
+        })
     };
 
     let key = match mate_pos_result {
@@ -884,7 +913,12 @@ mod tests {
         let cb = noodles::sam::alignment::record::data::field::Tag::CELL_BARCODE_ID;
 
         let rec = paired_record_with_tags(1000, 1200, false, true);
-        let key = compute_group_key_from_raw(rec.as_ref(), &lib, Some(cb));
+        let key = compute_group_key_from_raw(
+            rec.as_ref(),
+            &lib,
+            Some(cb),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         // Mate slot is populated, not left at the single-end sentinels.
         assert_ne!(key.ref_id2, GroupKey::UNKNOWN_REF, "MC must populate the mate slot");
@@ -897,6 +931,7 @@ mod tests {
             fgumi_raw_bam::mate_pos(rec.as_ref()),
             true,
             b"50M",
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
         );
         assert_eq!(key.pos2, expected_mate_pos, "mate slot must hold the MC-derived position");
 
@@ -911,8 +946,107 @@ mod tests {
         assert_eq!(key.name_hash, LibraryIndex::hash_name(Some(b"pair_full")));
 
         // Own slot holds this record's own unclipped 5' position.
-        assert_eq!(key.pos1, fgumi_raw_bam::unclipped_5prime_from_raw_bam(rec.as_ref()));
+        assert_eq!(
+            key.pos1,
+            fgumi_raw_bam::unclipped_5prime_from_raw_bam(
+                rec.as_ref(),
+                fgumi_raw_bam::ClippingPolicy::SoftOnly
+            )
+        );
         assert_eq!(key.ref_id1, fgumi_raw_bam::ref_id(rec.as_ref()));
+    }
+
+    #[rstest]
+    #[case::forward_hard(false, "10H10M", "10M")]
+    #[case::reverse_hard(true, "10M10H", "10M")]
+    #[case::forward_mixed(false, "10H5S10M", "5S10M")]
+    #[case::reverse_mixed(true, "10M5S10H", "10M5S")]
+    fn molecular_group_key_ignores_hard_clips(
+        #[case] reverse: bool,
+        #[case] clipped: &str,
+        #[case] soft_only: &str,
+        #[values(false, true)] clip_own: bool,
+    ) {
+        let flag = flags::PAIRED | if reverse { flags::REVERSE | flags::MATE_REVERSE } else { 0 };
+        let position_key = |own: &str, mate: &str| {
+            let mut aux = b"MCZ".to_vec();
+            aux.extend_from_slice(mate.as_bytes());
+            aux.push(0);
+            let ops = fgumi_raw_bam::parse_cigar_string_ops(own).expect("valid CIGAR");
+            let rec = fgumi_raw_bam::testutil::make_bam_bytes(
+                0,
+                100,
+                flag,
+                b"rea",
+                &ops,
+                fgumi_raw_bam::query_length_from_cigar(&ops),
+                0,
+                200,
+                &aux,
+            );
+            compute_group_key_from_raw(
+                &rec,
+                &LibraryIndex::default(),
+                None,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            )
+            .position_key()
+        };
+        let baseline = position_key(soft_only, soft_only);
+        let clipped_key = if clip_own {
+            position_key(clipped, soft_only)
+        } else {
+            position_key(soft_only, clipped)
+        };
+        assert_eq!(clipped_key, baseline);
+    }
+
+    #[rstest]
+    #[case::forward_hard(false, "10H10M", [[101, 201], [91, 191]])]
+    #[case::reverse_hard(true, "10M10H", [[110, 210], [120, 220]])]
+    #[case::forward_mixed(false, "10H5S10M", [[96, 196], [86, 186]])]
+    #[case::reverse_mixed(true, "10M5S10H", [[115, 215], [125, 225]])]
+    fn hard_clip_policy_reaches_group_keys(
+        #[case] reverse: bool,
+        #[case] cigar: &str,
+        #[case] positions: [[i32; 2]; 2],
+        #[values(
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            fgumi_raw_bam::ClippingPolicy::SoftAndHard
+        )]
+        policy: fgumi_raw_bam::ClippingPolicy,
+    ) {
+        let expected = positions[usize::from(policy == fgumi_raw_bam::ClippingPolicy::SoftAndHard)];
+        let ops = fgumi_raw_bam::parse_cigar_string_ops(cigar).unwrap();
+        let mut aux = b"MCZ".to_vec();
+        aux.extend_from_slice(cigar.as_bytes());
+        aux.push(0);
+        let flag = flags::PAIRED | if reverse { flags::REVERSE | flags::MATE_REVERSE } else { 0 };
+        let rec = fgumi_raw_bam::testutil::make_bam_bytes(
+            0,
+            100,
+            flag,
+            b"rea",
+            &ops,
+            fgumi_raw_bam::query_length_from_cigar(&ops),
+            0,
+            200,
+            &aux,
+        );
+        let config =
+            GroupKeyConfig::new_raw_no_cell(LibraryIndex::default()).with_clipping_policy(policy);
+        let direct = compute_group_key_from_raw(&rec, &config.library_index, None, policy);
+        let configured = key_for_mode(
+            config.key_mode,
+            &rec,
+            &config.library_index,
+            config.cell_tag,
+            config.clipping_policy,
+        );
+        assert_eq!(
+            [(direct.pos1, direct.pos2), (configured.pos1, configured.pos2)],
+            [(expected[0], expected[1]); 2]
+        );
     }
 
     /// Both mates of the same template must normalize to one key — this is what
@@ -926,8 +1060,18 @@ mod tests {
         let forward = paired_record_with_tags(1000, 1200, false, true);
         let reverse = paired_record_with_tags(1200, 1000, true, false);
 
-        let key_forward = compute_group_key_from_raw(forward.as_ref(), &lib, Some(cb));
-        let key_reverse = compute_group_key_from_raw(reverse.as_ref(), &lib, Some(cb));
+        let key_forward = compute_group_key_from_raw(
+            forward.as_ref(),
+            &lib,
+            Some(cb),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
+        let key_reverse = compute_group_key_from_raw(
+            reverse.as_ref(),
+            &lib,
+            Some(cb),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         assert_eq!(key_forward, key_reverse, "both mates of a template must share one key");
     }
@@ -953,7 +1097,12 @@ mod tests {
             .add_array_i32(SamTag::TC, &[0, 1001, 0, 0, 1249, 1]);
         let rec = b.build();
 
-        let key = compute_group_key_from_raw(rec.as_ref(), &lib, None);
+        let key = compute_group_key_from_raw(
+            rec.as_ref(),
+            &lib,
+            None,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         // Both slots come from `tc`, NOT from this record's own pos (5000).
         assert_eq!((key.ref_id1, key.pos1, key.strand1), (0, 1001, 0));
@@ -983,7 +1132,12 @@ mod tests {
             .qualities(&[30, 30, 30, 30]);
         let rec = b.build();
 
-        let key = compute_group_key_from_raw(rec.as_ref(), &lib, None);
+        let key = compute_group_key_from_raw(
+            rec.as_ref(),
+            &lib,
+            None,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         assert_eq!(key, GroupKey { name_hash: key.name_hash, ..GroupKey::default() });
         assert_eq!(key.name_hash, LibraryIndex::hash_name(Some(b"sup_no_tc")));
@@ -1009,7 +1163,12 @@ mod tests {
             .qualities(&[30, 30, 30, 30]);
         let rec = b.build();
 
-        let key = compute_group_key_from_raw(rec.as_ref(), &lib, None);
+        let key = compute_group_key_from_raw(
+            rec.as_ref(),
+            &lib,
+            None,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         assert_eq!(key, GroupKey { name_hash: key.name_hash, ..GroupKey::default() });
         assert_eq!(key.name_hash, LibraryIndex::hash_name(Some(b"primary_no_cigar")));
@@ -1040,8 +1199,14 @@ mod tests {
             paired_record_with_tags(1000, 1200, false, true).as_ref(),
             &lib,
             None,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
         );
-        let key_b = compute_group_key_from_raw(other_library.as_ref(), &lib, None);
+        let key_b = compute_group_key_from_raw(
+            other_library.as_ref(),
+            &lib,
+            None,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         assert_ne!(key_a.library_idx, key_b.library_idx);
         assert_ne!(key_a, key_b, "a different library must not group with the first");
@@ -1105,7 +1270,12 @@ mod tests {
                 .qualities(&[30, 30, 30, 30]);
             let rec = b.build();
 
-            let key = compute_group_key_from_raw(rec.as_ref(), &lib, None);
+            let key = compute_group_key_from_raw(
+                rec.as_ref(),
+                &lib,
+                None,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            );
 
             // Only the name hash is set; every position field stays at default.
             assert_eq!(key, GroupKey { name_hash: expected_name_hash, ..GroupKey::default() });
@@ -1138,7 +1308,12 @@ mod tests {
             .qualities(&[30, 30, 30, 30]);
         let rec = b.build();
 
-        let key = compute_group_key_from_raw(rec.as_ref(), &lib, None);
+        let key = compute_group_key_from_raw(
+            rec.as_ref(),
+            &lib,
+            None,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         // Mate fields fall back to the single-end sentinels.
         assert_eq!(key.ref_id2, GroupKey::UNKNOWN_REF);
@@ -1212,11 +1387,24 @@ mod tests {
         }
         let rec = b.build();
 
-        let (key, umi_pos) =
-            compute_group_key_and_umi_from_raw(rec.as_ref(), &lib, None, Some(*SamTag::RX));
+        let (key, umi_pos) = compute_group_key_and_umi_from_raw(
+            rec.as_ref(),
+            &lib,
+            None,
+            Some(*SamTag::RX),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         // The key is identical to the non-UMI-capturing entry point.
-        assert_eq!(key, compute_group_key_from_raw(rec.as_ref(), &lib, None));
+        assert_eq!(
+            key,
+            compute_group_key_from_raw(
+                rec.as_ref(),
+                &lib,
+                None,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly
+            )
+        );
         // The captured position is byte-for-byte what the old standalone scan
         // (`cache_umi_position` → `find_string_tag_position`) would have cached.
         assert_eq!(umi_pos, standalone_umi_position(rec.as_ref(), *SamTag::RX));
@@ -1245,7 +1433,13 @@ mod tests {
         let rec = b.build();
 
         // `umi_tag = None` must never capture a position even though RX is present.
-        let (_key, umi_pos) = compute_group_key_and_umi_from_raw(rec.as_ref(), &lib, None, None);
+        let (_key, umi_pos) = compute_group_key_and_umi_from_raw(
+            rec.as_ref(),
+            &lib,
+            None,
+            None,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
         assert_eq!(umi_pos, None);
     }
 
@@ -1271,11 +1465,24 @@ mod tests {
             .add_string_tag(SamTag::RX, b"GGTTCCAA");
         let rec = b.build();
 
-        let (key, umi_pos) =
-            compute_group_key_and_umi_from_raw(rec.as_ref(), &lib, None, Some(*SamTag::RX));
+        let (key, umi_pos) = compute_group_key_and_umi_from_raw(
+            rec.as_ref(),
+            &lib,
+            None,
+            Some(*SamTag::RX),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         // Key is unchanged from the non-UMI-capturing entry point (still keyed on tc).
-        assert_eq!(key, compute_group_key_from_raw(rec.as_ref(), &lib, None));
+        assert_eq!(
+            key,
+            compute_group_key_from_raw(
+                rec.as_ref(),
+                &lib,
+                None,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly
+            )
+        );
         // The folded capture equals the standalone scan and slices to the RX bytes.
         assert_eq!(umi_pos, standalone_umi_position(rec.as_ref(), *SamTag::RX));
         let (off, len) = umi_pos.expect("UMI captured on the tc-secondary path");
@@ -1323,7 +1530,13 @@ mod tests {
             let raw = rec.as_ref();
             assert_eq!(
                 name_hash_key(raw).name_hash,
-                compute_group_key_from_raw(raw, &lib, None).name_hash,
+                compute_group_key_from_raw(
+                    raw,
+                    &lib,
+                    None,
+                    fgumi_raw_bam::ClippingPolicy::SoftOnly
+                )
+                .name_hash,
                 "name_hash parity mismatch",
             );
         }
@@ -1343,7 +1556,7 @@ mod tests {
         // `None` must not touch `raw`: an empty (unvalidated) slice that would
         // panic in `name_hash_key`/`compute_group_key_from_raw` is accepted here.
         assert_eq!(
-            key_for_mode(KeyMode::None, &[], &lib, None),
+            key_for_mode(KeyMode::None, &[], &lib, None, fgumi_raw_bam::ClippingPolicy::SoftOnly),
             GroupKey::default(),
             "KeyMode::None must return the default key without reading raw",
         );
@@ -1359,13 +1572,19 @@ mod tests {
         let raw = rec.as_ref();
 
         assert_eq!(
-            key_for_mode(KeyMode::NameHashOnly, raw, &lib, None),
+            key_for_mode(
+                KeyMode::NameHashOnly,
+                raw,
+                &lib,
+                None,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly
+            ),
             name_hash_key(raw),
             "KeyMode::NameHashOnly must match name_hash_key",
         );
         assert_eq!(
-            key_for_mode(KeyMode::Full, raw, &lib, None),
-            compute_group_key_from_raw(raw, &lib, None),
+            key_for_mode(KeyMode::Full, raw, &lib, None, fgumi_raw_bam::ClippingPolicy::SoftOnly),
+            compute_group_key_from_raw(raw, &lib, None, fgumi_raw_bam::ClippingPolicy::SoftOnly),
             "KeyMode::Full must match compute_group_key_from_raw",
         );
     }
