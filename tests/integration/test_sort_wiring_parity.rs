@@ -269,11 +269,16 @@ fn bam_has_records(path: &Path) -> bool {
     reader.records().next().is_some()
 }
 
+/// The name [`bai_query_results`] gives its unmapped query: `*`, which no
+/// reference sequence can be named, so it never reads as a region.
+pub(crate) const UNMAPPED_QUERY: &str = "*";
+
 /// What region queries through the `.bai` at `bai` return from the BAM at
 /// `bam`: for each reference, the whole sequence and eight windows tiling it,
-/// then the unmapped records, each as the region and its records in order.
-/// Two indexes that agree on these index the same records the same way.
-fn bai_query_results(bam: &Path, bai: &Path) -> Vec<(String, Vec<RecordBuf>)> {
+/// then the unmapped records (named [`UNMAPPED_QUERY`]), each as the region
+/// and its records in order. Two indexes that agree on these index the same
+/// records the same way.
+pub(crate) fn bai_query_results(bam: &Path, bai: &Path) -> Vec<(String, Vec<RecordBuf>)> {
     use noodles::core::{Position, Region};
     let index = noodles::bam::bai::fs::read(bai).unwrap();
     let mut reader = noodles::bam::io::indexed_reader::Builder::default()
@@ -304,7 +309,7 @@ fn bai_query_results(bam: &Path, bai: &Path) -> Vec<(String, Vec<RecordBuf>)> {
         out.push((region.to_string(), records(&mut query)));
     }
     let mut unmapped = reader.query_unmapped().unwrap();
-    out.push(("unmapped".to_string(), records(&mut unmapped)));
+    out.push((UNMAPPED_QUERY.to_string(), records(&mut unmapped)));
     out
 }
 
@@ -435,7 +440,7 @@ fn standalone_input(dir: &Path, sam: bool) -> PathBuf {
 /// positions, in descending position order: the runall rows' input, large
 /// enough for the raw-read sort to spill several runs under
 /// [`RUNALL_SPILL_MEMORY`].
-fn many_families_bam(dir: &Path, families: usize) -> PathBuf {
+pub(crate) fn many_families_bam(dir: &Path, families: usize) -> PathBuf {
     let header = create_minimal_header("chr1", 10 * families + 1_000);
     let umis = ["ACGT", "TGCA", "GGCC"];
     let records: Vec<_> = (0..families)
