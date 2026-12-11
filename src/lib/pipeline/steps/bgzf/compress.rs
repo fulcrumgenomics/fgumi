@@ -96,7 +96,8 @@ impl<I: CompressInput> BgzfCompress<I> {
 
     /// Whether the output queue is [`QueueSpec::FixedByteBounded`]: outside
     /// the run's queue budget and never rebalanced. Default `false`
-    /// (budgeted); `true` only on a stage tee's side writer.
+    /// (budgeted); `true` only on a side output's writer (a stage tee's, or a
+    /// side sort's sink).
     #[must_use]
     pub fn with_fixed_output_limit(mut self, fixed: bool) -> Self {
         self.fixed_output_limit = fixed;

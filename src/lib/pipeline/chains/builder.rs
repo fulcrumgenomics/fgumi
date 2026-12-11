@@ -546,6 +546,35 @@ struct SideWriter<'a> {
     stage_tee: bool,
 }
 
+/// `transform` applied after `prev` (when there is one), as one runtime
+/// header transform. Stores nothing: [`ChainBuilder::apply_output_header_transform`]
+/// keeps the result as the chain's pending transform, and a side sort
+/// ([`ChainBuilder::wire_side_sort`]) uses it for its own output only.
+fn compose_header_transform<F>(
+    prev: Option<fgumi_pipeline_io::sink::write_bgzf::ResolvedHeaderTransform>,
+    transform: F,
+) -> fgumi_pipeline_io::sink::write_bgzf::ResolvedHeaderTransform
+where
+    F: Fn(noodles::sam::Header) -> std::io::Result<noodles::sam::Header> + Send + Sync + 'static,
+{
+    Arc::new(move |header| match &prev {
+        Some(prev) => transform(prev(header)?),
+        None => transform(header),
+    })
+}
+
+/// `--max-temp-files` as one sort resolves it: `auto` against the host's
+/// `RLIMIT_NOFILE` (one snapshot), matching the standalone
+/// `Sort::resolved_max_temp_files`.
+fn resolved_max_temp_files(limit: crate::commands::common::MaxTempFiles) -> usize {
+    match limit {
+        crate::commands::common::MaxTempFiles::Auto => {
+            fgumi_sort::temp_file_limit_from_nofile(fgumi_sort::soft_nofile())
+        }
+        crate::commands::common::MaxTempFiles::Fixed(n) => n,
+    }
+}
+
 /// The creation-error description of a stage's rejects file.
 fn rejects_description(label: &str) -> String {
     format!("{label} rejects BAM")
@@ -2135,7 +2164,7 @@ impl<'a> ChainBuilder<'a> {
                             "a consensus stage replaces the header before its tail is finished"
                         );
                         let tee = build_tee_consensus_step(self.tuning.per_step_byte_limit);
-                        self.wire_stage_tee(tee, tail, side)
+                        self.wire_stage_tee(tee, tail, side)?
                     }
                     None => tail,
                 };
@@ -2202,9 +2231,11 @@ impl<'a> ChainBuilder<'a> {
         }
     }
 
-    /// Wire a side-output branch (rejects, or a stage tee's copy) to its
-    /// writer: `BgzfCompress → WriteBgzfFile` for a BAM name, created with the
-    /// other side outputs at the end of the build (see [`Self::defer_output`]).
+    /// Wire a side-output branch (rejects, or a stage tee's copy written as
+    /// produced; a coordinate-sorted copy goes through [`Self::wire_side_sort`]
+    /// instead) to its writer: `BgzfCompress → WriteBgzfFile` for a BAM name,
+    /// created with the other side outputs at the end of the build (see
+    /// [`Self::defer_output`]).
     /// With the `cram` feature, a `.cram` name gets the CRAM writer chain
     /// instead (`CramPack → CramEncode → CramWrite`, as `add_cram_sink` wires
     /// the primary output), so a `.cram` side output never holds BAM bytes.
@@ -2249,20 +2280,44 @@ impl<'a> ChainBuilder<'a> {
     /// the consensus caller has replaced it, and dropped any aligner handle,
     /// by then.
     ///
-    /// The side branch (the tee's branch 1 and the side writer) is outside
-    /// the queue budget, but the tee's branch 0 is an ordinary budgeted edge:
-    /// the main path gains one budgeted queue, so each main-path queue's share
-    /// of `queue_memory_total` is slightly smaller than without the tee.
+    /// A coordinate-sorted side output (`side.order` is
+    /// [`SideOrder::Coordinate`](crate::pipeline::chains::SideOrder::Coordinate),
+    /// the grouped BAM only) goes through a side sort instead
+    /// ([`Self::wire_side_sort`]), whose writer takes the same header with the
+    /// coordinate sort-order rewrite.
+    ///
+    /// The side branch (the tee's branch 1 and everything after it) is
+    /// outside the queue budget, but the tee's branch 0 is an ordinary
+    /// budgeted edge: the main path gains one budgeted queue, so each
+    /// main-path queue's share of `queue_memory_total` is slightly smaller
+    /// than without the tee.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::wire_side_sort`] for a coordinate-sorted side output.
     fn wire_stage_tee<S: crate::pipeline::core::step::Step>(
         &mut self,
         tee_step: S,
         tail: (StepIdx, BranchIdx),
         side: &crate::pipeline::chains::SideOutput,
-    ) -> (StepIdx, BranchIdx) {
+    ) -> Result<(StepIdx, BranchIdx)> {
+        use crate::pipeline::chains::SideOrder;
         use fgumi_pipeline_io::sink::write_bgzf::SinkHeader;
         let description = format!("{} ({})", side.boundary.output_noun(), side.flag);
-        log::info!("Writing {description} to {}", side.path.display());
         let tee = self.pipeline.append_step(tee_step, tail);
+        if side.order == SideOrder::Coordinate {
+            log::info!(
+                "Writing {description} to {}, coordinate-sorted{}",
+                side.path.display(),
+                match side.index() {
+                    Some((_, sidecar)) => format!(", indexed at {}", sidecar.display()),
+                    None => String::new(),
+                }
+            );
+            self.wire_side_sort((tee.0, BranchIdx(1)), side, description)?;
+            return Ok((tee.0, BranchIdx(0)));
+        }
+        log::info!("Writing {description} to {}", side.path.display());
         let header = match &self.pending_header_handle {
             Some(handle) => SinkHeader::Deferred {
                 handle: handle.clone(),
@@ -2279,7 +2334,129 @@ impl<'a> ChainBuilder<'a> {
             stage_tee: true,
         };
         self.wire_side_writer((tee.0, BranchIdx(1)), writer);
-        (tee.0, BranchIdx(0))
+        Ok((tee.0, BranchIdx(0)))
+    }
+
+    /// The header of a coordinate-sorted side output: the one a stage tee
+    /// would write here (the aligner's pending handle with its pending
+    /// transform, both cloned, or the build-time header) with the coordinate
+    /// sort-order rewrite composed on. A snapshot: the builder's header and
+    /// pending transform are left as they are for the main path.
+    ///
+    /// # Errors
+    ///
+    /// When the eager rewrite fails.
+    fn side_sort_header(&self) -> Result<OutputHeader> {
+        let order = fgumi_sort::SortOrder::Coordinate;
+        let rewrite = move |header: Header| -> std::io::Result<Header> {
+            Ok(fgumi_sort::create_output_header(order, &header))
+        };
+        Ok(match &self.pending_header_handle {
+            Some(handle) => OutputHeader::Pending {
+                handle: handle.clone(),
+                transform: Some(compose_header_transform(
+                    self.pending_header_transform.clone(),
+                    rewrite,
+                )),
+            },
+            None => OutputHeader::Eager(Box::new(rewrite(self.header.clone())?)),
+        })
+    }
+
+    /// The side sort of a coordinate-sorted side output: `branch` (a stage
+    /// tee's copy of the serialized records) → `ParseBamRecords` → the sort
+    /// core ([`Self::wire_sort_core`]) → its own sort sink
+    /// ([`Self::wire_sort_sink`]) writing `side`, under the owner
+    /// `group-output-sort`.
+    ///
+    /// The sort reads the bag's sort options (codec, spill level, temp
+    /// directories, `--sort-stats`, `--max-temp-files`) and the chain's
+    /// [`SortPlan`] and budget, sorts by coordinate, and declares every queue
+    /// fixed-limit, its writer non-sticky and pool-scheduled. Its output is
+    /// created with the other side outputs at the end of the build, indexed
+    /// when `side` asks, at `side`'s compression level; its header is the one
+    /// the tee would write (the aligner's pending header and transform,
+    /// cloned, or the build-time header) with the coordinate sort-order
+    /// rewrite composed on locally.
+    ///
+    /// It folds nothing into the builder: no refill hint, no drain-first
+    /// flag, no stats slot, no header change. So the main path's scheduler,
+    /// sticky owner, refill hints, header and queue limits are those of the
+    /// same chain without it.
+    ///
+    /// # Errors
+    ///
+    /// When the chain has no sort options (the validator refuses such a spec
+    /// first), the budget cannot be resolved, or the core or the writer cannot
+    /// be built.
+    fn wire_side_sort(
+        &mut self,
+        branch: (StepIdx, BranchIdx),
+        side: &crate::pipeline::chains::SideOutput,
+        description: String,
+    ) -> Result<()> {
+        use crate::pipeline::steps::parse::bam::ParseBamRecords;
+        use fgumi_sort::SortOrder;
+
+        let sort = self.spec.stage_opts.sort.clone().ok_or_else(|| {
+            anyhow!(
+                "{} with --group::output-order coordinate: the side sort needs sort options \
+                 (--sort::*), and the chain has none",
+                side.flag
+            )
+        })?;
+        let plan = self.sort_plan().expect("the chain has sort options");
+        let budget = self.resolved_sort_budget(&sort, &plan.phases)?;
+        let order = SortOrder::Coordinate;
+        let settings = SortSettings {
+            owner: "group-output-sort",
+            order,
+            cell_tag: None,
+            key_types: fgumi_sort::KeyTypesSpec::default(),
+            temp_codec: sort.temp_codec,
+            temp_compression: sort.temp_compression,
+            max_temp_files: resolved_max_temp_files(sort.max_temp_files),
+            tmp_dirs: sort.tmp_dirs.clone(),
+            sort_stats: sort.sort_stats,
+            budget,
+            plan: plan.clone(),
+            threads: self.spec.threading.num_threads(),
+            io_detached: false,
+            summary: false,
+            spill_reads: self.spill_read_policy(),
+            verify_crc: self.spec.verify_crc,
+            byte_limit: self.tuning.per_step_byte_limit,
+            fixed_queues: true,
+        };
+        self.note_io_detached(&settings);
+
+        let parse = ParseBamRecords::new(settings.byte_limit)
+            .with_phase_cap(plan.caps.phase1.clone())
+            .with_fixed_output_limit(true);
+        let tail = self.pipeline.append_step(parse, branch);
+        let input = SortInput {
+            tail,
+            kind: ChainTailKind::RecordBatch,
+            header: &self.header,
+            runtime_header: self.pending_header_handle.clone(),
+        };
+        let core = Self::wire_sort_core(&self.pipeline, &input, &settings)?;
+
+        let header = self.side_sort_header()?;
+        let dest = OutputDest {
+            path: side.path.clone(),
+            cram_name: fgumi_bam_io::is_cram_path(&side.path).then(|| side.path.clone()),
+            index: side.index(),
+            header,
+            compression_level: side.compression_level,
+            level_flag: side.level_flag,
+            creation: OutputCreation::Deferred { description },
+        };
+        // Fold nothing of the core into the builder: its refill hint,
+        // drain-first flag and stats handles are dropped with it, and the
+        // sink's tail is a leaf.
+        self.wire_sort_sink(core, &settings, dest)?;
+        Ok(())
     }
 
     /// The CRAM arm of [`Self::wire_side_writer`]. Like the primary CRAM
@@ -2596,7 +2773,8 @@ impl<'a> ChainBuilder<'a> {
     /// counters. A cap exists only for an explicit override (`--sort-threads`
     /// for phase 1, `--merge-threads` for phase 2); an unset flag creates none,
     /// so no step is capped, none reports a cap, and nothing takes a permit.
-    /// `None` when the chain has no sort stage.
+    /// `None` when the chain has no sort options (a sort stage, or a
+    /// coordinate-sorted side output's side sort, needs them).
     fn sort_plan(&mut self) -> Option<SortPlan> {
         if self.sort_plan.is_none() {
             let sort = self.spec.stage_opts.sort.as_ref()?;
@@ -2859,8 +3037,12 @@ impl<'a> ChainBuilder<'a> {
     }
 
     /// Wire the CRAM sink (`CramPack → CramEncode → CramWrite`) after `tail`,
-    /// writing `dest`, fed by `feed` and placed as `placement` says. Returns
-    /// the writer's tail.
+    /// writing `dest`, fed by `feed` and placed as `placement` says (with
+    /// `placement.fixed_queues`, `CramPack` and `CramEncode` declare
+    /// fixed-limit queues; `placement.sticky` is `CramWrite`'s). Returns the
+    /// writer's tail. `dest.creation` changes nothing here: `CramPack` creates
+    /// the file when it first runs, for the main output and a side output
+    /// alike.
     #[cfg(feature = "cram")]
     fn add_cram_sink(
         &mut self,
@@ -2875,7 +3057,15 @@ impl<'a> ChainBuilder<'a> {
         };
         use fgumi_pipeline_io::types::DecompressedBlock;
 
-        let OutputDest { path: output_path, cram_name, index, header, compression_level } = dest;
+        let OutputDest {
+            path: output_path,
+            cram_name,
+            index,
+            header,
+            compression_level,
+            level_flag,
+            creation: _,
+        } = dest;
         // The name the user asked for: `output_path` may be a staged temporary.
         let shown_path = cram_name.expect("add_cram_sink on a CRAM sink");
         // A deferred header can acquire mapped reads when its aligner runs.
@@ -2883,8 +3073,12 @@ impl<'a> ChainBuilder<'a> {
             OutputHeader::Pending { .. } => true,
             OutputHeader::Eager(header) => !header.reference_sequences().is_empty(),
         };
-        let policy =
-            fgumi_bam_io::CramOutputPolicy::new(&shown_path, may_be_mapped, compression_level);
+        let policy = fgumi_bam_io::CramOutputPolicy::with_level_flag(
+            &shown_path,
+            may_be_mapped,
+            compression_level,
+            level_flag,
+        );
         let header = match header {
             OutputHeader::Pending { handle, transform } => {
                 CramHeader::Deferred { handle, transform }
@@ -2918,7 +3112,8 @@ impl<'a> ChainBuilder<'a> {
                 // A sort's merge compresses no block for a CRAM output
                 // (`OutputDest::merge_compression`), so every block arrives raw.
                 let pack = CramPack::<OutputBlock>::new(setup, Arc::clone(&finisher), limit)
-                    .with_output_depth(depth);
+                    .with_output_depth(depth)
+                    .with_fixed_output_limit(placement.fixed_queues);
                 #[cfg(test)]
                 {
                     self.output_writer_depth = pack.output_depth_for_test().cloned();
@@ -2926,15 +3121,19 @@ impl<'a> ChainBuilder<'a> {
                 self.pipeline.append_step(pack, tail)
             }
             WriterFeed::Bytes => {
-                let pack = CramPack::<DecompressedBlock>::new(setup, Arc::clone(&finisher), limit);
+                let pack = CramPack::<DecompressedBlock>::new(setup, Arc::clone(&finisher), limit)
+                    .with_fixed_output_limit(placement.fixed_queues);
                 self.pipeline.append_step(pack, tail)
             }
         };
-        let tail = self.pipeline.append_step(CramEncode::new(limit).with_phase_cap(cap), tail);
+        let encode = CramEncode::new(limit)
+            .with_phase_cap(cap)
+            .with_fixed_output_limit(placement.fixed_queues);
+        let tail = self.pipeline.append_step(encode, tail);
         // Not recorded in `created_outputs`: unlike the BAM sink, nothing is
         // created at build time (`CramPack` creates the file when it runs), so
         // a build failure must not remove a pre-existing file of that name.
-        let write = CramWrite::new(finisher);
+        let write = CramWrite::new(finisher).with_sticky(placement.sticky);
         let write = if placement.detached {
             use crate::pipeline::core::step::DetachedGroup;
             use crate::pipeline::steps::sort::SORT_IO_GROUP;
@@ -3001,8 +3200,12 @@ impl<'a> ChainBuilder<'a> {
 
         let tail = self.current_tail.expect("add_sink called before add_source");
         let dest = self.main_output_dest();
-        let placement = WriterPlacement { phase_cap: None, detached: false };
-        let tail = self.wire_output_writer(tail, WriterFeed::Bytes, placement, dest)?;
+        let tail = self.wire_output_writer(
+            tail,
+            WriterFeed::Bytes,
+            WriterPlacement::main_on_pool(),
+            dest,
+        )?;
         self.current_tail = Some(tail);
         Ok(())
     }
@@ -3023,6 +3226,8 @@ impl<'a> ChainBuilder<'a> {
             index: self.spec.sink.index(),
             header,
             compression_level: self.tuning.compression_level,
+            level_flag: "--compression-level",
+            creation: OutputCreation::Now,
         }
     }
 
@@ -3031,15 +3236,25 @@ impl<'a> ChainBuilder<'a> {
     /// index), or the CRAM chain when `dest` is a CRAM output. `feed` says what
     /// reaches it (serialized bytes, or a terminal sort's output blocks with
     /// the compression settings its merge used), `placement` the compressor's
-    /// phase cap and whether the writer runs on the sort's I/O driver, and
-    /// `dest` the file, its index, its header and the compression level. Reads
-    /// nothing of `spec.sink` or the builder's header state.
+    /// phase cap, whether the writer runs on the sort's I/O driver, whether it
+    /// is sticky and whether its queues are fixed-limit, and `dest` the file,
+    /// its index, its header, the compression level and when the file is
+    /// created. Reads nothing of `spec.sink` or the builder's header state.
+    ///
+    /// [`OutputCreation::Now`] (the main output) creates the BAM here and
+    /// indexes it with `WriteBgzfFile::with_bai_index`, which needs a resolved
+    /// header. [`OutputCreation::Deferred`] (a side output) queues the file's
+    /// creation with the other side outputs ([`Self::defer_output`]) and
+    /// requests its index with `WriteBgzfFile::with_bai_index_from_header`,
+    /// which also takes a header that resolves at run time.
     ///
     /// # Errors
     ///
     /// As [`Self::add_sink`]; also when a sort's output blocks arrive with
     /// compression settings other than `dest`'s
-    /// ([`OutputDest::merge_compression`]), or at the BAM writer without any.
+    /// ([`OutputDest::merge_compression`]), or at the BAM writer without any,
+    /// or when a deferred output cannot carry its index (stdout, a non-regular
+    /// file, a sidecar that is the output).
     // The `step_settings` records (test builds only) take it past the limit.
     #[allow(clippy::too_many_lines)]
     fn wire_output_writer(
@@ -3082,8 +3297,12 @@ impl<'a> ChainBuilder<'a> {
                 !fgumi_bam_io::is_stdout_path(output_path),
                 "--write-index cannot target stdout"
             );
+            // A deferred output's index reads the header when it resolves
+            // (`with_bai_index_from_header`); CRAM's `.crai` is built by
+            // `CramWrite` from the header `CramPack` resolves.
             ensure!(
-                matches!(dest.header, OutputHeader::Eager(_)),
+                matches!(dest.creation, OutputCreation::Deferred { .. })
+                    || matches!(dest.header, OutputHeader::Eager(_)),
                 "inline {index_kind} indexing requires a resolved (non-deferred) header"
             );
             // The inline BAI indexer (`WriteBgzfFile::with_bai_index`) position-bins
@@ -3095,19 +3314,23 @@ impl<'a> ChainBuilder<'a> {
             // `--order`. This `debug_assert!` is a complementary developer-only
             // guardrail on the *produced* @HD SO header tag, catching a future
             // producer that advertises the wrong order despite passing spec
-            // validation; it is not the release-mode enforcement point.
+            // validation; it is not the release-mode enforcement point. A
+            // pending header (a side sort's) resolves at run time, with the
+            // coordinate rewrite in its transform, so only an eager one is
+            // checked here.
             debug_assert!(
-                matches!(&dest.header, OutputHeader::Eager(header) if header
-                .header()
-                .and_then(|hd| {
-                    hd.other_fields().get(
-                        &noodles::sam::header::record::value::map::header::tag::SORT_ORDER,
-                    )
-                })
-                .is_some_and(|so| {
-                    AsRef::<[u8]>::as_ref(so)
-                        == noodles::sam::header::record::value::map::header::sort_order::COORDINATE
-                })),
+                matches!(&dest.header, OutputHeader::Pending { .. })
+                    || matches!(&dest.header, OutputHeader::Eager(header) if header
+                    .header()
+                    .and_then(|hd| {
+                        hd.other_fields().get(
+                            &noodles::sam::header::record::value::map::header::tag::SORT_ORDER,
+                        )
+                    })
+                    .is_some_and(|so| {
+                        AsRef::<[u8]>::as_ref(so)
+                            == noodles::sam::header::record::value::map::header::sort_order::COORDINATE
+                    })),
                 "inline {index_kind} indexing requires an @HD SO:coordinate header"
             );
         }
@@ -3155,7 +3378,8 @@ impl<'a> ChainBuilder<'a> {
                     limit,
                     settings.index_bam,
                 )
-                .with_output_depth(depth);
+                .with_output_depth(depth)
+                .with_fixed_output_limit(placement.fixed_queues);
                 #[cfg(test)]
                 {
                     self.output_writer_depth = step.output_depth_for_test().cloned();
@@ -3167,10 +3391,38 @@ impl<'a> ChainBuilder<'a> {
                 step_settings::record("BgzfCompress", || {
                     format!("level={level} index={want_index} capped={}", cap.is_some())
                 });
-                let step = BgzfCompress::new(level, limit, want_index);
+                let step = BgzfCompress::new(level, limit, want_index)
+                    .with_fixed_output_limit(placement.fixed_queues);
                 self.pipeline.append_step(step.with_phase_cap(cap), tail)
             }
         };
+
+        // A side output: created with the other side outputs at the end of
+        // the build, its index (if any) attached from the header it opens with.
+        if let OutputCreation::Deferred { description } = dest.creation {
+            use fgumi_pipeline_io::sink::write_bgzf::SinkHeader;
+            let header = match dest.header {
+                OutputHeader::Pending { handle, transform } => {
+                    SinkHeader::Deferred { handle, transform }
+                }
+                OutputHeader::Eager(header) => SinkHeader::Eager(header),
+            };
+            let (write_step, open) =
+                WriteBgzfFile::deferred_from(output_path.to_path_buf(), header, level);
+            #[cfg(test)]
+            step_settings::record("WriteBgzfFile", || {
+                format!("level={level} bai={} detached={}", index.is_some(), placement.detached)
+            });
+            let write_step = match index {
+                Some((_, sidecar)) => write_step
+                    .with_bai_index_from_header(sidecar)
+                    .map_err(|e| anyhow!("{description} {}: {e}", output_path.display()))?,
+                None => write_step,
+            };
+            self.defer_output(description, open);
+            debug_assert!(!placement.detached, "a deferred output runs on the pool");
+            return Ok(self.pipeline.append_step(write_step.with_sticky(placement.sticky), tail));
+        }
 
         // When Stage::Align is in the chain, the merged output header is
         // resolved at pipeline-run time (the aligner contributes @PG/@RG/@CO
@@ -3206,6 +3458,7 @@ impl<'a> ChainBuilder<'a> {
         } else {
             write_step
         };
+        let write_step = write_step.with_sticky(placement.sticky);
         // Lever 2: on the standalone-sort terminal only, run the writer on the
         // sort's I/O driver thread (legacy "N + 2"), sharing it with the phase-1
         // `SpillWrite`. Every other chain keeps the pool-scheduled Serial +
@@ -3345,11 +3598,8 @@ impl<'a> ChainBuilder<'a> {
         // Runtime: compose onto the pending aligner-header transform chain so it
         // re-runs on the resolved header at sink time.
         if self.pending_header_handle.is_some() {
-            let prev = self.pending_header_transform.clone();
-            self.pending_header_transform = Some(Arc::new(move |header| match &prev {
-                Some(prev) => transform(prev(header)?),
-                None => transform(header),
-            }));
+            self.pending_header_transform =
+                Some(compose_header_transform(self.pending_header_transform.clone(), transform));
         }
         Ok(())
     }
@@ -4586,7 +4836,7 @@ impl<'a> ChainBuilder<'a> {
     /// built.
     #[allow(clippy::too_many_lines)]
     fn add_sort(&mut self, position: StagePosition) -> Result<()> {
-        use crate::commands::common::{MemoryLimit, resolve_memory_budget};
+        use crate::commands::common::MemoryLimit;
         use fgumi_sort::SortOrder;
 
         let mut sort = self
@@ -4657,24 +4907,7 @@ impl<'a> ChainBuilder<'a> {
                 phases.memory_budget_threads()
             );
         }
-        // The source's read buffer (`sort --read-buffer`, already sized by the
-        // command to a fraction of this budget) comes out of the budget, so
-        // `--max-memory` stays the total.
-        let max_memory = resolve_memory_budget(
-            sort.max_memory,
-            sort.memory_reserve,
-            phases.memory_budget_threads(),
-            sort.memory_per_thread,
-        )?;
-        let total_memory = sort_budget_net_of_read_buffer(max_memory, self.read_buffer)?;
-        // The final merge starts after the input has been read to its end,
-        // and from then on the read buffer holds at most the chunk being
-        // served (it frees drained chunks once the stream ends), so the
-        // merge's read-ahead gets the budget back but for one chunk.
-        // Everything sized during phase 1 (the run buffer, consolidation)
-        // keeps the reduced budget: the buffer is live then.
-        let merge_memory = max_memory
-            .saturating_sub(self.read_buffer.min(fgumi_bam_io::read_buffer::MAX_CHUNK_SIZE));
+        let budget = self.resolved_sort_budget(&sort, &phases)?;
         // One shared cap per phase, and only for an explicit override: at
         // most `phase1` workers inside ANY phase-1 step at once (likewise
         // phase 2), and the phase's off-pool parallel work — the per-run
@@ -4699,28 +4932,12 @@ impl<'a> ChainBuilder<'a> {
         let sort_order: SortOrder = sort.order.into();
         let cell_tag = crate::commands::sort::parse_cell_tag(sort.order)?;
 
-        // Resolve `--max-temp-files`: `Auto` resolves against the host
-        // `RLIMIT_NOFILE` (one snapshot), matching the standalone
-        // `Sort::resolved_max_temp_files`. The `SpillWrite` step enforces it
-        // (`with_consolidation` in the core) on every Phase-1 head.
-        let resolved_max_temp_files = match sort.max_temp_files {
-            crate::commands::common::MaxTempFiles::Auto => {
-                fgumi_sort::temp_file_limit_from_nofile(fgumi_sort::soft_nofile())
-            }
-            crate::commands::common::MaxTempFiles::Fixed(n) => n,
-        };
+        // Resolve `--max-temp-files` (`resolved_max_temp_files`). The
+        // `SpillWrite` step enforces it (`with_consolidation` in the core) on
+        // every Phase-1 head.
+        let resolved_max_temp_files = resolved_max_temp_files(sort.max_temp_files);
 
-        // The spill reads adopt the input's read-stream policy (the native
-        // input path's ratchet); with no native input, an explicit
-        // `--read-streams N` still applies to the spills (always seekable)
-        // and `auto` is one stream.
-        let spill_policy =
-            self.read_streams_policy.clone().unwrap_or_else(|| match self.spec.read_streams {
-                fgumi_bam_io::ReadStreams::Auto => fgumi_bam_io::pread::ReadStreamsPolicy::fixed(1),
-                fgumi_bam_io::ReadStreams::Fixed(n) => {
-                    fgumi_bam_io::pread::ReadStreamsPolicy::fixed(n)
-                }
-            });
+        let spill_policy = self.spill_read_policy();
         #[cfg(test)]
         {
             self.spill_read_streams = Some(Arc::clone(&spill_policy));
@@ -4736,7 +4953,7 @@ impl<'a> ChainBuilder<'a> {
             max_temp_files: resolved_max_temp_files,
             tmp_dirs: sort.tmp_dirs.clone(),
             sort_stats: sort.sort_stats,
-            budget: SortBudget { total: total_memory, merge: merge_memory },
+            budget,
             plan: plan.clone(),
             threads: num_threads,
             io_detached,
@@ -4744,6 +4961,7 @@ impl<'a> ChainBuilder<'a> {
             spill_reads: spill_policy,
             verify_crc: self.spec.verify_crc,
             byte_limit: self.tuning.per_step_byte_limit,
+            fixed_queues: false,
         };
         self.note_io_detached(&settings);
         let input = SortInput {
@@ -4862,6 +5080,53 @@ impl<'a> ChainBuilder<'a> {
         Ok(())
     }
 
+    /// One sort's memory budget from its options `sort` and the chain's
+    /// phase split `phases`: `--max-memory` resolved
+    /// (`resolve_memory_budget`), net of the source's read buffer for phase 1
+    /// (`total`), and for the merge (`merge`) the same budget less at most
+    /// one read-buffer chunk.
+    ///
+    /// # Errors
+    ///
+    /// When the budget cannot be resolved or the read buffer leaves none.
+    fn resolved_sort_budget(
+        &self,
+        sort: &crate::commands::sort::SortOptions,
+        phases: &crate::commands::common::PhaseThreads,
+    ) -> Result<SortBudget> {
+        use crate::commands::common::resolve_memory_budget;
+        // The source's read buffer (`sort --read-buffer`, already sized by the
+        // command to a fraction of this budget) comes out of the budget, so
+        // `--max-memory` stays the total.
+        let max_memory = resolve_memory_budget(
+            sort.max_memory,
+            sort.memory_reserve,
+            phases.memory_budget_threads(),
+            sort.memory_per_thread,
+        )?;
+        let total = sort_budget_net_of_read_buffer(max_memory, self.read_buffer)?;
+        // The final merge starts after the input has been read to its end,
+        // and from then on the read buffer holds at most the chunk being
+        // served (it frees drained chunks once the stream ends), so the
+        // merge's read-ahead gets the budget back but for one chunk.
+        // Everything sized during phase 1 (the run buffer, consolidation)
+        // keeps the reduced budget: the buffer is live then.
+        let merge = max_memory
+            .saturating_sub(self.read_buffer.min(fgumi_bam_io::read_buffer::MAX_CHUNK_SIZE));
+        Ok(SortBudget { total, merge })
+    }
+
+    /// The read-stream policy of a sort's spill reads: the input's (the
+    /// native input path's ratchet); with no native input, an explicit
+    /// `--read-streams N` still applies to the spills (always seekable) and
+    /// `auto` is one stream.
+    fn spill_read_policy(&self) -> Arc<fgumi_bam_io::pread::ReadStreamsPolicy> {
+        self.read_streams_policy.clone().unwrap_or_else(|| match self.spec.read_streams {
+            fgumi_bam_io::ReadStreams::Auto => fgumi_bam_io::pread::ReadStreamsPolicy::fixed(1),
+            fgumi_bam_io::ReadStreams::Fixed(n) => fgumi_bam_io::pread::ReadStreamsPolicy::fixed(n),
+        })
+    }
+
     /// Claims the `sort-io` driver for `s` when it runs its spill writer
     /// (and its sink writer, if any) there (`SortSettings::io_detached`).
     /// Called before [`Self::wire_sort_core`] for every sort; at most one
@@ -4916,6 +5181,11 @@ impl<'a> ChainBuilder<'a> {
     /// `DecodeFromRecords` ([`Self::wire_sort_stage`]), or
     /// `SortMerge<CompressibleBlockOutput>` emitting `OutputBlock`s
     /// ([`Self::wire_sort_blocks`]).
+    ///
+    /// With `s.fixed_queues` (a side sort's) every output queue of the sort's
+    /// steps (and the finishers' merge) is
+    /// [`FixedByteBounded`](crate::pipeline::core::queues::QueueSpec::FixedByteBounded),
+    /// outside the run's queue budget; otherwise every one is budgeted.
     ///
     /// # Errors
     ///
@@ -5074,7 +5344,8 @@ impl<'a> ChainBuilder<'a> {
         .with_merge_memory(merge_memory as u64)
         .with_sort_stats(s.sort_stats)
         .with_phase1_threads(phases.phase1)
-        .with_range_eligibility(range_eligibility);
+        .with_range_eligibility(range_eligibility)
+        .with_fixed_output_limit(s.fixed_queues);
         let planner = match &consolidation {
             Some(tail) => planner.with_consolidation(
                 Arc::clone(&tail.demand),
@@ -5088,7 +5359,8 @@ impl<'a> ChainBuilder<'a> {
         // Phase-2 cap (`--merge-threads`): bounds concurrent spill reads and
         // decompression together with the terminal output compressor.
         let mut pread =
-            fgumi_pipeline_io::pread::PreadSlices::spill(Arc::clone(&spill_slices), s.byte_limit);
+            fgumi_pipeline_io::pread::PreadSlices::spill(Arc::clone(&spill_slices), s.byte_limit)
+                .with_fixed_output_limit(s.fixed_queues);
         if let Some(cap) = &supply_cap {
             pread = pread.with_step_cap(cap.clone());
         }
@@ -5314,14 +5586,15 @@ impl<'a> ChainBuilder<'a> {
                 }
                 sort_buffer = sort_buffer
                     .with_phase_cap(phase1_cap.clone())
-                    .with_range_eligibility(range_eligibility);
+                    .with_range_eligibility(range_eligibility)
+                    .with_fixed_output_limit(s.fixed_queues);
                 pipeline.append_step(sort_buffer, tail)
             };
             // `SpillGather` runs on the off-pool coordination driver
             // (`StepKind::Detached`, group `sort-coord`) alongside the sort
             // head, so it never contends a pool worker — the driver frames the
             // just-sorted chunk into blocks while the pool inflates/compresses.
-            let serialize = SpillGather::new(byte_limit);
+            let serialize = SpillGather::new(byte_limit).with_fixed_output_limit(s.fixed_queues);
             // Compressed spill-block buffers circulate compress -> write ->
             // compress instead of being allocated per block.
             let spill_bufs = fgumi_pipeline_io::sort::SpillBufPool::new();
@@ -5338,7 +5611,8 @@ impl<'a> ChainBuilder<'a> {
             let compress = SpillBlockCompress::new(temp_codec, temp_compression, byte_limit)
                 .with_step_cap(phase1_cap.clone().map(fgumi_pipeline_core::StepCap::from))
                 .with_buf_pool(Arc::clone(&spill_bufs))
-                .with_run_index(indexable);
+                .with_run_index(indexable)
+                .with_fixed_output_limit(s.fixed_queues);
             // `--max-temp-files` bounds the live spill runs: `SpillWrite`
             // consolidates runs (at the spill compression level) whenever the
             // limit would be exceeded, so the merge never opens more files than
@@ -5356,7 +5630,8 @@ impl<'a> ChainBuilder<'a> {
             // stride the front stamps on each run's blocks says.
             let write = SpillWrite::new(alloc, temp_codec, byte_limit, temp_dirs)
                 .with_stats(spill_stats)
-                .with_buf_pool(spill_bufs);
+                .with_buf_pool(spill_bufs)
+                .with_fixed_output_limit(s.fixed_queues);
             #[cfg(test)]
             step_settings::record("SpillWrite", || {
                 // The limit reaches the writer only with consolidation.
@@ -5410,7 +5685,8 @@ impl<'a> ChainBuilder<'a> {
                     .with_buf_pool(Arc::clone(&tail_bufs))
                     .with_merge_demand(Arc::clone(&tail.demand))
                     .with_supply_ledger(Arc::clone(&supply.ledger))
-                    .with_class_table(Arc::clone(&qn_keys.table));
+                    .with_class_table(Arc::clone(&qn_keys.table))
+                    .with_fixed_output_limit(s.fixed_queues);
                 #[cfg(test)]
                 {
                     consolidation_class_table = Some(consolidate.class_table_for_test().cloned());
@@ -5424,7 +5700,8 @@ impl<'a> ChainBuilder<'a> {
                         // its inputs' indexes, which the phase-1 front
                         // already charged; the merge decision counts it in
                         // its `index_bytes`.
-                        .with_run_index(range_eligibility.can_range());
+                        .with_run_index(range_eligibility.can_range())
+                        .with_fixed_output_limit(s.fixed_queues);
                 if let Some(p) = &tail.phased {
                     compress =
                         compress.with_step_cap(fgumi_pipeline_core::StepCap::Phased(Arc::clone(p)));
@@ -5508,6 +5785,7 @@ impl<'a> ChainBuilder<'a> {
         let (mut merge, merge_work) = SortMerge::<RecordBatchOutput>::new(s.order, s.byte_limit)
             .with_sort_stats(s.sort_stats)
             .with_claim_policy(claim_policy)
+            .with_fixed_output_limit(s.fixed_queues)
             // Same pooled fast-path gather as the terminal merge (see
             // `wire_sort_blocks`): a large in-memory intermediate sort feeding
             // group/consensus gathers its single sorted chunk on the pool
@@ -5572,11 +5850,14 @@ impl<'a> ChainBuilder<'a> {
     /// file is created; the writer (`wire_output_writer`), fed the merge's
     /// output blocks with those settings and its output-depth gate. When
     /// `s.io_detached` the writer runs on the sort's I/O driver and its
-    /// compressor shares the phase-2 cap; otherwise neither.
+    /// compressor shares the phase-2 cap; otherwise neither. A side sort's
+    /// sink (`s.fixed_queues`) declares the writer's queues fixed-limit and
+    /// its writer non-sticky, like every other step of that sort.
     ///
     /// `dest` is resolved by the caller before the sink is wired, header
     /// included: the sink rewrites no header. The chain's main output is
-    /// [`Self::main_sort_dest`].
+    /// [`Self::main_sort_dest`]; a coordinate-sorted side output's is built by
+    /// [`Self::wire_side_sort`].
     ///
     /// # Errors
     ///
@@ -5594,6 +5875,8 @@ impl<'a> ChainBuilder<'a> {
         let placement = WriterPlacement {
             phase_cap: if s.io_detached { s.plan.caps.phase2.clone() } else { None },
             detached: s.io_detached,
+            sticky: !s.fixed_queues,
+            fixed_queues: s.fixed_queues,
         };
         let tail = self.wire_output_writer(blocks.tail, feed, placement, dest)?;
         Ok(SortSinkWired {
@@ -5643,7 +5926,8 @@ impl<'a> ChainBuilder<'a> {
             // The range merge's thread may compress the blocks its output
             // refuses, with the settings the output compressor is built
             // from, for `BgzfCompress` to pass through.
-            .with_output_depth(Arc::clone(&depth));
+            .with_output_depth(Arc::clone(&depth))
+            .with_fixed_output_limit(s.fixed_queues);
         #[cfg(test)]
         step_settings::record("SortMerge<CompressibleBlockOutput>", || {
             format!("output_compression={compression:?}")
@@ -5973,7 +6257,7 @@ impl<'a> ChainBuilder<'a> {
                         self.tuning.per_step_byte_limit,
                         assign_tag_bytes,
                     );
-                    self.wire_stage_tee(tee, tail, side)
+                    self.wire_stage_tee(tee, tail, side)?
                 }
                 None => tail,
             };
@@ -8412,8 +8696,9 @@ struct SortCaps {
 }
 
 /// What a sort reads besides its input edge, resolved by its caller
-/// (`ChainBuilder::add_sort`) from the sort options, the spec and the builder.
-/// The sort's wiring reads these and nothing of the builder's state.
+/// (`ChainBuilder::add_sort`, or `ChainBuilder::wire_side_sort` for a side
+/// sort) from the sort options, the spec and the builder. The sort's wiring
+/// reads these and nothing of the builder's state.
 #[allow(clippy::struct_excessive_bools)] // independent switches, not a state machine
 struct SortSettings {
     /// Who owns the sort: its refill hint is registered under this label
@@ -8459,6 +8744,12 @@ struct SortSettings {
     verify_crc: bool,
     /// Byte bound of each step's output queue.
     byte_limit: u64,
+    /// Declare every output queue of the sort's steps (and of a sort sink's
+    /// writer) [`FixedByteBounded`](crate::pipeline::core::queues::QueueSpec::FixedByteBounded):
+    /// outside the run's queue budget and never rebalanced, so the sort takes
+    /// no share of the main path's queues. Set only for a side sort (a stage
+    /// tee's coordinate-sorted output); `false` keeps every queue budgeted.
+    fixed_queues: bool,
 }
 
 /// A sort's memory budget: `total` bounds phase 1 (net of the source's read
@@ -8574,18 +8865,36 @@ enum OutputHeader {
     },
 }
 
+/// When an output writer's file is created.
+enum OutputCreation {
+    /// While the writer is wired: the chain's main output.
+    Now,
+    /// With the other side outputs at the end of the build
+    /// ([`ChainBuilder::defer_output`]); `description` names the file in the
+    /// error when it cannot be created (`creating {description} {path}`).
+    Deferred { description: String },
+}
+
 /// Where an output writer writes.
 struct OutputDest {
     /// The file the writer creates (may be a staged temporary).
     path: std::path::PathBuf,
     /// The name the user gave, when the output is CRAM.
     cram_name: Option<std::path::PathBuf>,
-    /// The index to write beside it, as `SinkSpec::index` returns it.
+    /// The index to write beside it, as `SinkSpec::index` (or
+    /// `SideOutput::index`) returns it.
     index: Option<(crate::pipeline::chains::sink_spec::IndexKind, std::path::PathBuf)>,
     /// The header the output starts from.
     header: OutputHeader,
     /// The output's compression level.
     compression_level: u32,
+    /// The flag that set `compression_level`, named by the warning a CRAM
+    /// output gives for a non-default level (`--compression-level`, or
+    /// `--group::compression-level` for the grouped BAM).
+    #[cfg_attr(not(feature = "cram"), allow(dead_code))]
+    level_flag: &'static str,
+    /// When the file is created.
+    creation: OutputCreation,
 }
 
 impl OutputDest {
@@ -8620,12 +8929,27 @@ type SinkDepths = (
     Option<Arc<fgumi_pipeline_io::output_compress::OutputDepth>>,
 );
 
-/// Where an output writer's steps run.
+/// Where an output writer's steps run, and how they declare their queues.
 struct WriterPlacement {
     /// The output compressor's phase cap (the standalone sort's phase-2 cap).
     phase_cap: Option<Arc<fgumi_pipeline_core::PhaseCap>>,
     /// Run the writer on the sort's I/O driver (`sort-io`) instead of the pool.
     detached: bool,
+    /// The pool-scheduled writer is sticky (it may take its worker's sticky
+    /// slot). `false` for a side output's writer, which must not take the
+    /// main output writer's slot.
+    sticky: bool,
+    /// The compressor's (or `CramPack`'s and `CramEncode`'s) output queue is
+    /// [`FixedByteBounded`](crate::pipeline::core::queues::QueueSpec::FixedByteBounded),
+    /// outside the queue budget: a side output's.
+    fixed_queues: bool,
+}
+
+impl WriterPlacement {
+    /// The main output's writer on the pool: no phase cap, sticky, budgeted.
+    fn main_on_pool() -> Self {
+        Self { phase_cap: None, detached: false, sticky: true, fixed_queues: false }
+    }
 }
 
 /// Pool-worker floor `add_zipper` applies: the per-template merge fan-out
@@ -9391,6 +9715,8 @@ mod tests {
                     SideBoundary::Consensus => "--consensus::output",
                 },
                 level_flag: "--compression-level",
+                order: crate::pipeline::chains::SideOrder::AsProduced,
+                write_index: false,
             })
             .collect();
         spec
@@ -9679,6 +10005,422 @@ mod tests {
         assert_eq!(out, tail);
         assert!(chain.deferred_outputs.is_empty(), "no side writer is queued");
         assert_eq!(chain.chain_tail_kind, ChainTailKind::SerializedBytes);
+    }
+
+    /// The chains a side sort is tested on: a sort-first chain (whose main
+    /// sort shares the drivers with the side sort), a group-first chain (the
+    /// side sort is its only sort), and that chain behind an aligner (a
+    /// stand-in pending header handle and transform, as `add_align` leaves).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SideSortChain {
+        SortGroupSimplex,
+        GroupSimplex,
+        Align,
+    }
+
+    /// `chain`'s spec writing the grouped side output `dir/name` in `order`,
+    /// indexed when `index`, with the sort options a sort chain gets
+    /// ([`sort_chain_spec`]'s) in the bag, at `--threads 4`.
+    fn side_sort_spec(
+        dir: &std::path::Path,
+        chain: SideSortChain,
+        name: &str,
+        order: crate::pipeline::chains::SideOrder,
+        index: bool,
+    ) -> ChainSpec {
+        let stages = match chain {
+            SideSortChain::SortGroupSimplex => vec![Stage::Sort, Stage::Group, Stage::Simplex],
+            SideSortChain::GroupSimplex | SideSortChain::Align => {
+                vec![Stage::Group, Stage::Simplex]
+            }
+        };
+        let mut spec =
+            stage_chain_spec(dir, stages, vec![(SideBoundary::Group, dir.join(name))], None);
+        let sort = sort_chain_spec(dir, template_coordinate_input(dir), vec![Stage::Sort]);
+        spec.stage_opts.sort = sort.stage_opts.sort;
+        spec.threading = sort.threading;
+        let side = &mut spec.side_outputs[0];
+        side.order = order;
+        side.write_index = index;
+        spec
+    }
+
+    /// What a side-sort test reads from a chain wired by hand: the refill
+    /// hints' owners, the drain-first flag, whether the pending header handle
+    /// and transform survived `add_group`, and the built pipeline.
+    struct WiredSideSort {
+        hint_owners: Vec<&'static str>,
+        drain_first: bool,
+        pending_after_group: (bool, bool),
+        built: BuiltPipeline,
+    }
+
+    /// Wire `spec`'s stages and sink by hand (with the stand-in aligner
+    /// header for [`SideSortChain::Align`]) and build.
+    fn wire_side_sort_chain(spec: &ChainSpec, chain: SideSortChain) -> WiredSideSort {
+        let mut builder = ChainBuilder::new(spec).unwrap();
+        builder.add_source().unwrap();
+        if chain == SideSortChain::Align {
+            builder.pending_header_handle =
+                Some(crate::pipeline::core::header::HeaderHandle::new());
+            builder.pending_header_transform = Some(Arc::new(Ok::<Header, std::io::Error>));
+        }
+        let mut pending_after_group = (false, false);
+        let stages = spec.stages.clone();
+        let (last, intermediate) = stages.split_last().unwrap();
+        for stage in intermediate {
+            builder.add_stage(*stage, StagePosition::Intermediate).unwrap();
+            if *stage == Stage::Group {
+                pending_after_group = (
+                    builder.pending_header_handle.is_some(),
+                    builder.pending_header_transform.is_some(),
+                );
+            }
+        }
+        builder.add_stage(*last, StagePosition::Terminal).unwrap();
+        builder.add_sink().unwrap();
+        let hint_owners = builder.refill_hints.iter().map(|(_, owner)| *owner).collect();
+        let drain_first = builder.use_drain_first_scheduler;
+        WiredSideSort {
+            hint_owners,
+            drain_first,
+            pending_after_group,
+            built: builder.build().expect("chain builds"),
+        }
+    }
+
+    /// The profiles of `profiles` split at the grouped side output's tee:
+    /// the side branch (the steps appended after `TeeGroups` before the main
+    /// path continues, `side_len` of them) and the rest of the chain.
+    fn split_side_branch(
+        profiles: &[crate::pipeline::core::step::StepProfile],
+        side_len: usize,
+    ) -> (
+        Vec<crate::pipeline::core::step::StepProfile>,
+        Vec<crate::pipeline::core::step::StepProfile>,
+    ) {
+        let tee = profiles.iter().position(|p| p.name == "TeeGroups").expect("the tee is wired");
+        let mut main = profiles.to_vec();
+        let side: Vec<_> = main.drain(tee + 1..tee + 1 + side_len).collect();
+        (side, main)
+    }
+
+    /// The side branch of a chain whose as-produced twin has `as_produced`
+    /// steps (the twin's side branch is `BgzfCompress → WriteBgzfFile`).
+    fn side_branch_len(with: usize, as_produced: usize) -> usize {
+        with - as_produced + 2
+    }
+
+    /// A coordinate-sorted grouped output is a side sort on the tee's branch
+    /// 1: `ParseBamRecords` into the record front, the spill path, the merge
+    /// and its own writer, every queue fixed-limit (the tee's side edge too),
+    /// the writer not sticky while the main writer keeps its slot, and the
+    /// detached steps on the shared `sort-coord` / `sort-io` drivers. The
+    /// failure message reports the side edges' count and total bytes.
+    #[rstest::rstest]
+    fn side_sort_sink_shape(
+        #[values(
+            SideSortChain::SortGroupSimplex,
+            SideSortChain::GroupSimplex,
+            SideSortChain::Align
+        )]
+        chain: SideSortChain,
+        #[values(false, true)] index: bool,
+    ) {
+        use crate::pipeline::chains::SideOrder;
+        use crate::pipeline::core::queues::QueueSpec;
+        let tmp = tempfile::tempdir().unwrap();
+        let coordinate = wire_side_sort_chain(
+            &side_sort_spec(tmp.path(), chain, "side.bam", SideOrder::Coordinate, index),
+            chain,
+        );
+        let as_produced = wire_side_sort_chain(
+            &side_sort_spec(tmp.path(), chain, "side.bam", SideOrder::AsProduced, false),
+            chain,
+        );
+        let profiles = coordinate.built.pipeline.step_profiles();
+        let twin = as_produced.built.pipeline.step_profiles();
+        let (side, main) =
+            split_side_branch(&profiles, side_branch_len(profiles.len(), twin.len()));
+        let names: Vec<_> = side.iter().map(|p| p.name).collect();
+
+        let expected = [
+            "ParseBamRecords",
+            "SortBuffer",
+            "SpillGather",
+            "SpillBlockCompress",
+            "SpillWrite",
+            "SpillReadPlanner",
+            "SortMerge",
+            "BgzfCompress",
+            "WriteBgzfFile",
+        ];
+        let mut rest = names.iter();
+        for want in expected {
+            assert!(rest.any(|name| *name == want), "{want} out of order in {names:?}");
+        }
+        assert!(!names.contains(&"ReadBlocks"), "{names:?}");
+        assert_eq!(names.last(), Some(&"WriteBgzfFile"), "{names:?}");
+
+        let tee = profiles.iter().find(|p| p.name == "TeeGroups").unwrap();
+        let edges: Vec<QueueSpec> = tee.output_queues[1..]
+            .iter()
+            .chain(side.iter().flat_map(|p| &p.output_queues))
+            .copied()
+            .collect();
+        let total: u64 = edges
+            .iter()
+            .map(|q| match q {
+                QueueSpec::FixedByteBounded { limit_bytes } => *limit_bytes,
+                other => panic!("a side edge is not fixed-limit: {other:?} in {side:?}"),
+            })
+            .sum();
+        assert!(
+            !edges.is_empty() && total > 0,
+            "side edges: {} totalling {total} bytes",
+            edges.len()
+        );
+
+        assert!(!side.last().unwrap().sticky, "the side writer must not take the sticky slot");
+        let main_writer = main.last().unwrap();
+        assert_eq!(main_writer.name, "WriteBgzfFile");
+        assert!(main_writer.sticky, "the main writer keeps its sticky slot");
+
+        let labels = |built: &BuiltPipeline| {
+            built
+                .pipeline
+                .detached_drivers()
+                .into_iter()
+                .map(|(_, label)| label)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let with = labels(&coordinate.built);
+        match chain {
+            SideSortChain::SortGroupSimplex => assert_eq!(with, labels(&as_produced.built)),
+            SideSortChain::GroupSimplex | SideSortChain::Align => {
+                assert_eq!(with, ["sort-coord", "sort-io"].into_iter().collect());
+            }
+        }
+    }
+
+    /// The side sort folds nothing into the builder: against the same chain
+    /// writing its grouped output as produced, the refill hints, the
+    /// drain-first flag, the main path's steps and their queues and
+    /// stickiness are the same, and the aligner's pending header handle and
+    /// transform are still there after `add_group`.
+    #[rstest::rstest]
+    fn side_sort_leaves_the_main_chain_alone(
+        #[values(
+            SideSortChain::SortGroupSimplex,
+            SideSortChain::GroupSimplex,
+            SideSortChain::Align
+        )]
+        chain: SideSortChain,
+    ) {
+        use crate::pipeline::chains::SideOrder;
+        let tmp = tempfile::tempdir().unwrap();
+        let coordinate = wire_side_sort_chain(
+            &side_sort_spec(tmp.path(), chain, "side.bam", SideOrder::Coordinate, true),
+            chain,
+        );
+        let as_produced = wire_side_sort_chain(
+            &side_sort_spec(tmp.path(), chain, "side.bam", SideOrder::AsProduced, false),
+            chain,
+        );
+        assert_eq!(coordinate.hint_owners, as_produced.hint_owners);
+        assert_eq!(coordinate.drain_first, as_produced.drain_first);
+        assert_eq!(coordinate.pending_after_group, as_produced.pending_after_group);
+        if chain == SideSortChain::Align {
+            assert_eq!(coordinate.pending_after_group, (true, true));
+        }
+        let profiles = coordinate.built.pipeline.step_profiles();
+        let twin = as_produced.built.pipeline.step_profiles();
+        let (_, main) = split_side_branch(&profiles, side_branch_len(profiles.len(), twin.len()));
+        let (_, twin_main) = split_side_branch(&twin, 2);
+        let shape = |profiles: &[crate::pipeline::core::step::StepProfile]| {
+            profiles
+                .iter()
+                .map(|p| (p.name, p.kind, p.sticky, p.output_queues.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shape(&main), shape(&twin_main));
+    }
+
+    /// The side sort's output is created with the other side outputs at the
+    /// end of the build, not while stages are added (its creation and index
+    /// are queued); and a build that fails, at the main output or at a side
+    /// output created after it, leaves neither the side BAM nor its sidecar.
+    #[rstest::rstest]
+    #[case::created(None, None)]
+    #[case::main_output_fails(Some("missing/out.bam"), None)]
+    #[case::later_side_output_fails(None, Some("missing/rejects.bam"))]
+    fn side_sort_output_is_created_at_the_end_of_build(
+        #[case] output: Option<&str>,
+        #[case] rejects: Option<&str>,
+    ) {
+        use crate::pipeline::chains::SideOrder;
+        let tmp = tempfile::tempdir().unwrap();
+        let side = tmp.path().join("side.bam");
+        let sidecar = tmp.path().join("side.bam.bai");
+        let mut spec = side_sort_spec(
+            tmp.path(),
+            SideSortChain::GroupSimplex,
+            "side.bam",
+            SideOrder::Coordinate,
+            true,
+        );
+        if let Some(output) = output {
+            spec.sink = SinkSpec::Bam(tmp.path().join(output));
+        }
+        if let Some(rejects) = rejects {
+            let mut simplex = crate::commands::simplex::SimplexOptions::default();
+            simplex.rejects_opts.rejects = Some(tmp.path().join(rejects));
+            spec.stage_opts.simplex = Some(simplex);
+        }
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        chain.add_source().unwrap();
+        chain.add_stage(Stage::Group, StagePosition::Intermediate).unwrap();
+        assert!(!side.exists(), "add_group must not create the side output");
+        let [(_, open)] = chain.deferred_outputs.as_slice() else {
+            panic!("one deferred output: {}", chain.deferred_outputs.len());
+        };
+        assert_eq!(open.path(), side.as_path());
+        assert_eq!(open.index_path(), Some(sidecar.clone()));
+        chain.add_stage(Stage::Simplex, StagePosition::Terminal).unwrap();
+        assert!(!side.exists(), "add_simplex must not create the side output");
+        let result = chain.add_sink().and_then(|()| chain.build());
+        if output.is_none() && rejects.is_none() {
+            drop(result.expect("chain builds"));
+            assert!(side.exists(), "build creates the side output");
+        } else {
+            assert!(result.is_err(), "the build fails");
+            assert!(!side.exists(), "the side output is removed or never created");
+        }
+        assert!(!sidecar.exists(), "no sidecar is written at build time");
+    }
+
+    /// The side sort's header is the tee's with the coordinate rewrite
+    /// (`SO:coordinate`, no `GO`/`SS`): eagerly, or as the pending transform
+    /// applied to the aligner's resolved header. The builder's own header and
+    /// pending transform still say template-coordinate.
+    #[rstest::rstest]
+    #[case::eager(false)]
+    #[case::pending(true)]
+    fn side_sort_header_is_coordinate(#[case] pending: bool) {
+        use crate::pipeline::chains::SideOrder;
+        use noodles::sam::header::record::value::map::header::tag::{GROUP_ORDER, SUBSORT_ORDER};
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = side_sort_spec(
+            tmp.path(),
+            SideSortChain::GroupSimplex,
+            "side.bam",
+            SideOrder::Coordinate,
+            false,
+        );
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        chain.add_source().unwrap();
+        let resolved: Header =
+            "@HD\tVN:1.6\tSO:unsorted\tGO:query\tSS:template-coordinate\n@SQ\tSN:chr1\tLN:1000\n"
+                .parse()
+                .unwrap();
+        if pending {
+            chain.pending_header_handle = Some(crate::pipeline::core::header::HeaderHandle::new());
+            chain.pending_header_transform = Some(Arc::new(Ok::<Header, std::io::Error>));
+        }
+        let header = match chain.side_sort_header().unwrap() {
+            OutputHeader::Eager(header) => {
+                assert!(!pending);
+                *header
+            }
+            OutputHeader::Pending { transform, .. } => {
+                assert!(pending);
+                transform.expect("a coordinate rewrite")(resolved.clone()).unwrap()
+            }
+        };
+        let fields = |header: &Header| header.header().unwrap().other_fields().clone();
+        assert_eq!(sort_order_of(&header).as_deref(), Some("coordinate"));
+        assert!(!fields(&header).contains_key(&GROUP_ORDER), "{header:?}");
+        assert!(!fields(&header).contains_key(&SUBSORT_ORDER), "{header:?}");
+
+        let own = match &chain.pending_header_transform {
+            Some(transform) => transform(resolved).unwrap(),
+            None => chain.header.clone(),
+        };
+        assert_eq!(
+            fields(&own).get(&SUBSORT_ORDER).map(ToString::to_string).as_deref(),
+            Some("template-coordinate"),
+            "the builder's header is untouched"
+        );
+    }
+
+    /// The side sort's writer and merge carry the side output's level and
+    /// index; its spill compressor carries the sort options' codec and level,
+    /// whatever the side level is.
+    #[rstest::rstest]
+    #[case::level_0_indexed(0, true)]
+    #[case::level_9(9, false)]
+    fn side_sort_settings(#[case] level: u32, #[case] index: bool) {
+        use crate::pipeline::chains::SideOrder;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = side_sort_spec(
+            tmp.path(),
+            SideSortChain::GroupSimplex,
+            "side.bam",
+            SideOrder::Coordinate,
+            index,
+        );
+        spec.compression.compression_level = 5;
+        spec.side_outputs[0].compression_level = level;
+        let (_, settings) =
+            step_settings::capture(|| wire_side_sort_chain(&spec, SideSortChain::GroupSimplex));
+        let has = |prefix: &str| settings.iter().any(|line| line.starts_with(prefix));
+        for want in [
+            format!(
+                "SortMerge<CompressibleBlockOutput>: output_compression=Some(OutputCompression {{ level: {level}, index_bam: {index} }})"
+            ),
+            format!("BgzfCompress<OutputBlock>: level={level} index={index}"),
+            format!("WriteBgzfFile: level={level} bai={index}"),
+            "SpillBlockCompress: codec=Zstd level=1".to_string(),
+            "BgzfCompress: level=5 index=false".to_string(),
+        ] {
+            assert!(has(&want), "{want} not in {settings:#?}");
+        }
+    }
+
+    /// A `.cram` coordinate-sorted grouped output ends in the CRAM writer
+    /// (`CramPack → CramEncode → CramWrite`), fixed-limit and non-sticky,
+    /// with a `.crai` as requested; the merge compresses nothing for it.
+    #[cfg(feature = "cram")]
+    #[rstest::rstest]
+    fn side_sort_cram_shape(#[values(false, true)] index: bool) {
+        use crate::pipeline::chains::SideOrder;
+        use crate::pipeline::core::queues::QueueSpec;
+        let tmp = tempfile::tempdir().unwrap();
+        let chain = SideSortChain::GroupSimplex;
+        let spec = side_sort_spec(tmp.path(), chain, "side.cram", SideOrder::Coordinate, index);
+        let (wired, settings) = step_settings::capture(|| wire_side_sort_chain(&spec, chain));
+        let twin = wire_side_sort_chain(
+            &side_sort_spec(tmp.path(), chain, "side.cram", SideOrder::AsProduced, false),
+            chain,
+        );
+        let profiles = wired.built.pipeline.step_profiles();
+        // The as-produced CRAM side branch is three steps, not two.
+        let twin_len = twin.built.pipeline.step_profiles().len() - 1;
+        let (side, _) = split_side_branch(&profiles, side_branch_len(profiles.len(), twin_len));
+        let names: Vec<_> = side.iter().map(|p| p.name).collect();
+        assert_eq!(names[names.len() - 3..], ["CramPack", "CramEncode", "CramWrite"], "{names:?}");
+        for p in &side {
+            for q in &p.output_queues {
+                assert!(matches!(q, QueueSpec::FixedByteBounded { .. }), "{p:?}");
+            }
+        }
+        assert!(!side.last().unwrap().sticky);
+        for want in [
+            "SortMerge<CompressibleBlockOutput>: output_compression=None".to_string(),
+            format!("CramPack: level=1 may_be_mapped=true crai={index} detached=false"),
+        ] {
+            assert!(settings.contains(&want), "{want} not in {settings:#?}");
+        }
     }
 
     /// `realign_reference` shares a FASTA an earlier stage already loaded (a
@@ -11626,12 +12368,14 @@ mod tests {
             path,
             header: OutputHeader::Eager(Box::new(chain.header.clone())),
             compression_level: level,
+            level_flag: "--compression-level",
+            creation: OutputCreation::Now,
         };
         let compression = merge.map(|(level, index_bam)| {
             fgumi_pipeline_io::sort::OutputCompression { level, index_bam }
         });
         let feed = WriterFeed::SortBlocks { compression, depth: None };
-        let placement = WriterPlacement { phase_cap: None, detached: false };
+        let placement = WriterPlacement::main_on_pool();
         let tail = chain.current_tail.unwrap();
         let err = chain.wire_output_writer(tail, feed, placement, dest).unwrap_err().to_string();
         assert!(err.starts_with("a sort's merge compresses its output blocks with"), "{err}");
@@ -11921,6 +12665,7 @@ mod tests {
             spill_reads: fgumi_bam_io::pread::ReadStreamsPolicy::fixed(1),
             verify_crc: false,
             byte_limit: chain.tuning.per_step_byte_limit,
+            fixed_queues: false,
         }
     }
 
@@ -12217,6 +12962,8 @@ mod tests {
                 index: None,
                 header: OutputHeader::Eager(Box::new(second_header)),
                 compression_level: 1,
+                level_flag: "--compression-level",
+                creation: OutputCreation::Now,
             };
             let other = chain.wire_sort_sink(core, &second, dest).unwrap();
             (sink, other, main_stats, second_stats)

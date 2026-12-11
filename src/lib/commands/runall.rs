@@ -1649,6 +1649,8 @@ impl RunAll {
                 } else {
                     "--compression-level"
                 },
+                order: crate::pipeline::chains::SideOrder::AsProduced,
+                write_index: false,
             })
         };
         [
@@ -6074,6 +6076,8 @@ mod side_output_tests {
                 compression_level,
                 flag,
                 level_flag,
+                order: crate::pipeline::chains::SideOrder::AsProduced,
+                write_index: false,
             })
             .collect();
         assert_eq!(r.side_outputs(), expected);
