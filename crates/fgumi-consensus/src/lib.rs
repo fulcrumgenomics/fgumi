@@ -73,6 +73,21 @@ impl MethylationMode {
     }
 }
 
+/// Returns true for a paired read that is mapped and whose mate is mapped.
+#[must_use]
+pub fn is_mapped_pair(flags: u16) -> bool {
+    use fgumi_raw_bam::flags::{MATE_UNMAPPED, PAIRED, UNMAPPED};
+    flags & PAIRED != 0 && flags & (UNMAPPED | MATE_UNMAPPED) == 0
+}
+
+/// Selects the reads whose UMIs build the consensus UMI: the reads of mapped pairs, or every
+/// read when none is part of a mapped pair. Takes the flags of all the reads of the consensus.
+#[cfg(feature = "simplex")]
+pub(crate) fn umi_source_filter(flags: impl IntoIterator<Item = u16>) -> impl Fn(u16) -> bool {
+    let any_mapped_pair = flags.into_iter().any(is_mapped_pair);
+    move |flags| !any_mapped_pair || is_mapped_pair(flags)
+}
+
 // Re-export commonly used items
 pub use base_builder::{ConsensusBaseBuilder, TieRule};
 pub use caller::{ConsensusCaller, calculate_error_rate, log_consensus_statistics};

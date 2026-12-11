@@ -132,7 +132,9 @@ pub struct Duplex {
     /// must be given high to low — no value may exceed the one before it — so `7,3,1` is
     /// accepted and `1,2` is rejected. Values may be 0: `1,1,0` emits a consensus for a
     /// molecule observed on only one strand, so every molecule is collapsed whether or not it
-    /// makes duplex.
+    /// makes duplex. With a third value of 0, a molecule that has a mapped pair and whose other
+    /// strand has reads at one end only, from half-mapped pairs, is also called: that end from
+    /// both strands and the other end from one.
     #[arg(short = 'M', long = "min-reads", value_delimiter = ',', default_value = "1")]
     pub min_reads: Vec<usize>,
 
