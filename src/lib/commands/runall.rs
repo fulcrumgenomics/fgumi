@@ -31,6 +31,15 @@ use crate::commands::common::{
 
 pub use explain::{GivenArg, GivenArgs};
 
+/// The record order of `runall --group::output`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, clap::ValueEnum)]
+pub enum GroupOutputOrder {
+    /// The order group writes (template-coordinate), as it streams on.
+    TemplateCoordinate,
+    /// Coordinate order, sorted by a second sort while the run goes on.
+    Coordinate,
+}
+
 /// Consensus mode selector for `runall`. Controls which consensus
 /// caller runs after the fused group + MI-grouping stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, clap::ValueEnum)]
@@ -479,11 +488,14 @@ impl clap::Args for RealignWindowGiven {
 /// `--sort::order` (`explicit` false: runall chooses every sort's order itself,
 /// so its default is not the user's to be told about). The raw-read sort (any
 /// `Sort` before `Realign`, or the only one without it) is template-coordinate;
-/// the trailing sort after `Realign` is coordinate.
+/// the trailing sort after `Realign` is coordinate. With `side_coordinate`
+/// (`--group::output-order coordinate`) the warning adds that the side output
+/// is sorted by coordinate.
 fn sort_order_override_warning(
     stages: &[crate::pipeline::chains::Stage],
     order: crate::commands::sort::SortOrderArg,
     explicit: bool,
+    side_coordinate: bool,
 ) -> Option<String> {
     use crate::commands::sort::SortOrderArg;
     use crate::pipeline::chains::Stage;
@@ -496,26 +508,84 @@ fn sort_order_override_warning(
         .enumerate()
         .any(|(i, s)| *s == Stage::Sort && realign_at.is_none_or(|r| i < r));
     let trailing_sort = realign_at.is_some_and(|r| stages[r..].contains(&Stage::Sort));
+    if !raw_sort && !trailing_sort {
+        // Only the side sort reads the options: it sorts by coordinate.
+        return (side_coordinate && order != SortOrderArg::Coordinate).then(|| {
+            format!(
+                "--sort::order {order:?} applies to no sort in this chain; the --group::output \
+                 side output is sorted by coordinate (--group::output-order coordinate)"
+            )
+        });
+    }
     let raw_ok = !raw_sort || order == SortOrderArg::TemplateCoordinate;
     let trailing_ok = !trailing_sort || order == SortOrderArg::Coordinate;
     if raw_ok && trailing_ok {
         return None;
     }
+    let side = if side_coordinate {
+        "; the --group::output side output is sorted by coordinate \
+         (--group::output-order coordinate)"
+    } else {
+        ""
+    };
     Some(match (raw_sort, trailing_sort) {
         (true, true) => format!(
             "--sort::order {order:?} is ignored; runall sorts the raw reads in \
              template-coordinate order and, with --realign, the re-aligned consensus reads by \
-             coordinate"
+             coordinate{side}"
         ),
         (false, true) => format!(
             "--sort::order {order:?} is ignored; with --realign runall sorts the re-aligned \
-             consensus reads by coordinate"
+             consensus reads by coordinate{side}"
         ),
         _ => format!(
             "--sort::order {order:?} is ignored; runall forces template-coordinate sort order \
-             for its sort step"
+             for its sort step{side}"
         ),
     })
+}
+
+/// The longest sequence of the FASTA `reference`, from its `.dict` (`@SQ`
+/// `LN:` fields) or, without one, its `.fai` (the second column); `None` when
+/// it has neither.
+///
+/// # Errors
+///
+/// When the `.dict` or `.fai` cannot be read, or a length does not parse.
+fn longest_reference_length(reference: &std::path::Path) -> Result<Option<usize>> {
+    use anyhow::Context;
+    let parse = |len: &str, file: &std::path::Path| {
+        len.trim()
+            .parse::<usize>()
+            .with_context(|| format!("invalid sequence length {len:?} in {}", file.display()))
+    };
+    if let Some(dict) = crate::reference::find_dict_path(reference) {
+        let text = std::fs::read_to_string(&dict)
+            .with_context(|| format!("failed to read {}", dict.display()))?;
+        let mut longest = None;
+        for line in text.lines().filter(|l| l.starts_with("@SQ\t")) {
+            for field in line.split('\t') {
+                if let Some(len) = field.strip_prefix("LN:") {
+                    longest = longest.max(Some(parse(len, &dict)?));
+                }
+            }
+        }
+        return Ok(longest);
+    }
+    let mut fai = reference.as_os_str().to_owned();
+    fai.push(".fai");
+    let fai = PathBuf::from(fai);
+    if !fai.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&fai)
+        .with_context(|| format!("failed to read {}", fai.display()))?;
+    let mut longest = None;
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let len = line.split('\t').nth(1).unwrap_or_default();
+        longest = longest.max(Some(parse(len, &fai)?));
+    }
+    Ok(longest)
 }
 
 /// Derive the ordered [`Stage`](crate::pipeline::chains::Stage) list for a
@@ -840,7 +910,10 @@ record while the staged run writes one `@PG` per command, and `@HD` `VN` and \
 
 `--group::output <PATH>` also writes the grouped BAM at the group boundary, \
 the file `--stop-after group` would write, while the reads stream on to \
-consensus (see \"Intermediate Output Options\").
+consensus (see \"Intermediate Output Options\"). With \
+`--group::output-order coordinate` that file is sorted by coordinate (and \
+indexed with `--group::write-index`) by a second sort that runs alongside \
+the rest of the chain.
 
 `--consensus::output <PATH>` also writes the unfiltered consensus BAM at the \
 consensus boundary, the file `--stop-after consensus` would write, while the \
@@ -1299,9 +1372,12 @@ pub struct RunAll {
     )]
     pub group_output: Option<PathBuf>,
 
-    /// BGZF compression level for a BAM `--group::output` (0-12). Defaults to
-    /// `--compression-level`. A `.cram` `--group::output` uses htslib's CRAM
-    /// codecs at their defaults and ignores it, warning when it is not 1.
+    /// BGZF compression level for a BAM `--group::output` (0-12): the final
+    /// file's level. Defaults to `--compression-level`. With
+    /// `--group::output-order coordinate` the side sort's spill files follow
+    /// `--sort::temp-compression`, not this level. A `.cram` `--group::output`
+    /// uses htslib's CRAM codecs at their defaults and ignores it, warning
+    /// when it is not 1.
     #[arg(
         long = "group::compression-level",
         value_name = "LEVEL",
@@ -1310,6 +1386,39 @@ pub struct RunAll {
         help_heading = "Intermediate Output Options"
     )]
     pub group_compression_level: Option<u32>,
+
+    /// Record order of `--group::output`. `template-coordinate` (the default)
+    /// writes the grouped reads as group produces them. `coordinate` sorts
+    /// them while the run goes on, with a second sort that shares
+    /// `--sort::max-memory`, the `--sort::*` spill settings and the sort
+    /// threads with the run's other sorts; the main `--output` is unaffected.
+    /// The coordinate-sorted file is complete only when the run ends, and its
+    /// spill files need about as much temp space again as the raw-read sort.
+    /// `coordinate` requires `--group::output`; the default is accepted
+    /// without it.
+    #[arg(
+        long = "group::output-order",
+        value_name = "ORDER",
+        value_enum,
+        help_heading = "Intermediate Output Options"
+    )]
+    pub group_output_order: Option<GroupOutputOrder>,
+
+    /// Write an index beside a coordinate-sorted `--group::output`: a `.bai`
+    /// for a BAM (`<path>.bai`), a `.crai` for a CRAM. Requires
+    /// `--group::output` and `--group::output-order coordinate`.
+    #[arg(
+        long = "group::write-index",
+        value_name = "true|false",
+        default_value = "false",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        hide_possible_values = true,
+        help_heading = "Intermediate Output Options"
+    )]
+    pub group_write_index: bool,
 
     /// Also write the unfiltered consensus BAM to this path while the
     /// consensus reads stream on to filter (or to `--realign`).
@@ -1634,24 +1743,32 @@ impl RunAll {
     /// `--consensus::output`), for the chain spec. Opens no file.
     pub(crate) fn side_outputs(&self) -> Vec<crate::pipeline::chains::SideOutput> {
         use crate::pipeline::chains::{SideBoundary, SideOutput};
-        let side = |boundary: SideBoundary,
-                    path: Option<&PathBuf>,
-                    own_level: Option<u32>,
-                    flag: &'static str,
-                    own_level_flag: &'static str| {
-            path.map(|path| SideOutput {
-                boundary,
-                path: path.clone(),
-                compression_level: own_level.unwrap_or(self.compression.compression_level),
-                flag,
-                level_flag: if own_level.is_some() {
-                    own_level_flag
-                } else {
-                    "--compression-level"
-                },
-                order: crate::pipeline::chains::SideOrder::AsProduced,
-                write_index: false,
-            })
+        let side =
+            |boundary: SideBoundary,
+             path: Option<&PathBuf>,
+             own_level: Option<u32>,
+             flag: &'static str,
+             own_level_flag: &'static str,
+             (order, write_index): (crate::pipeline::chains::SideOrder, bool)| {
+                path.map(|path| SideOutput {
+                    boundary,
+                    path: path.clone(),
+                    compression_level: own_level.unwrap_or(self.compression.compression_level),
+                    flag,
+                    level_flag: if own_level.is_some() {
+                        own_level_flag
+                    } else {
+                        "--compression-level"
+                    },
+                    order,
+                    write_index,
+                })
+            };
+        let group_order = match self.group_output_order {
+            Some(GroupOutputOrder::Coordinate) => crate::pipeline::chains::SideOrder::Coordinate,
+            Some(GroupOutputOrder::TemplateCoordinate) | None => {
+                crate::pipeline::chains::SideOrder::AsProduced
+            }
         };
         [
             side(
@@ -1660,6 +1777,7 @@ impl RunAll {
                 self.group_compression_level,
                 "--group::output",
                 "--group::compression-level",
+                (group_order, self.group_write_index),
             ),
             side(
                 SideBoundary::Consensus,
@@ -1667,6 +1785,7 @@ impl RunAll {
                 self.consensus_compression_level,
                 "--consensus::output",
                 "--consensus::compression-level",
+                (crate::pipeline::chains::SideOrder::AsProduced, false),
             ),
         ]
         .into_iter()
@@ -1679,8 +1798,19 @@ impl RunAll {
     /// must be a file (not a standard stream). Collisions with other outputs
     /// and inputs are checked with the rest of the run's write targets; a
     /// `.cram` name without the `cram` feature is refused by the chain
-    /// validator, as for a rejects file.
+    /// validator, as for a rejects file. `--group::output-order coordinate` and a
+    /// true `--group::write-index` need `--group::output` (the default order is
+    /// accepted without it, as is a false index flag); the index needs the
+    /// coordinate order and a file other than the null device.
     fn validate_side_outputs(&self, stages: &[crate::pipeline::chains::Stage]) -> Result<()> {
+        if self.group_output.is_none() {
+            if self.group_output_order == Some(GroupOutputOrder::Coordinate) {
+                bail!("--group::output-order coordinate requires --group::output");
+            }
+            if self.group_write_index {
+                bail!("--group::write-index requires --group::output");
+            }
+        }
         for side in self.side_outputs() {
             crate::pipeline::chains::validate::validate_side_output_stage(
                 side.flag,
@@ -1716,8 +1846,157 @@ impl RunAll {
                     side.path.display()
                 );
             }
+            if side.write_index {
+                if side.order != crate::pipeline::chains::SideOrder::Coordinate {
+                    bail!(
+                        "--group::write-index requires --group::output-order coordinate: an \
+                         index needs coordinate-sorted records"
+                    );
+                }
+                if side.path == std::path::Path::new("/dev/null")
+                    || crate::commands::common::is_null_device(&side.path)
+                {
+                    bail!(
+                        "--group::write-index cannot index {} ({}): it is the null device",
+                        side.path.display(),
+                        side.flag
+                    );
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Refuses, before anything is written, a `.bai` on a side output whose
+    /// header will come from `--ref` (a chain that aligns, or starts at
+    /// `zipper`) when the reference has a sequence longer than a `.bai` can
+    /// index; otherwise the inline indexer would refuse only when the header
+    /// arrives, mid-run, leaving a truncated side BAM. The lengths are read
+    /// from the reference's `.dict`, else its `.fai`; with neither the check
+    /// is left to the indexer.
+    ///
+    /// # Errors
+    ///
+    /// The shared BAI-limit error ([`fgumi_bam_io::bai_reference_too_long`]),
+    /// or an unreadable `.dict` / `.fai`.
+    fn check_side_index_reference_lengths(
+        &self,
+        stages: &[crate::pipeline::chains::Stage],
+    ) -> Result<()> {
+        use crate::pipeline::chains::Stage;
+        use crate::pipeline::chains::sink_spec::IndexKind;
+        let header_from_reference =
+            self.start_from == RunAllStage::Zipper || stages.contains(&Stage::Align);
+        let Some(reference) = self.reference.as_deref().filter(|_| header_from_reference) else {
+            return Ok(());
+        };
+        for side in self.side_outputs() {
+            if !matches!(side.index(), Some((IndexKind::Bai, _))) {
+                continue;
+            }
+            if let Some(longest) = longest_reference_length(reference)?
+                && longest > fgumi_bam_io::BAI_MAX_REFERENCE_LENGTH
+            {
+                bail!("{}", fgumi_bam_io::bai_reference_too_long(&side.path));
+            }
+        }
+        Ok(())
+    }
+
+    /// The sort options of the run's sorts, resolved once: the raw-read sort
+    /// (template-coordinate), `--realign`'s trailing sort and the
+    /// `--group::output-order coordinate` side sort (both by coordinate; the
+    /// chain builder sets their order) read the one bag slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the `--sort::*` options do not validate, or the
+    /// chain's aligner options do not resolve.
+    fn resolve_sort_options(
+        &self,
+        stages: &[crate::pipeline::chains::Stage],
+    ) -> Result<crate::commands::sort::SortOptions> {
+        use crate::commands::common::MemoryLimit;
+        use crate::commands::sort::{
+            DEFAULT_SORT_MAX_MEMORY, SortOrderArg, TMP_DIRS_ENV, resolve_tmp_dirs,
+        };
+        use crate::pipeline::chains::Stage;
+
+        let mut sort_opts = self.sort_opts.clone().validate()?;
+        // Runall's raw-read sort always produces template-coordinate
+        // output — the only order compatible with downstream Group —
+        // and the trailing `--realign` sort always sorts by coordinate.
+        // Warn before overriding a user-supplied order so the override
+        // is not silent (mirrors the max-memory warn below); the
+        // default order is runall's own choice and is not warned about.
+        let side_coordinate = self.group_output.is_some()
+            && self.group_output_order == Some(GroupOutputOrder::Coordinate);
+        if let Some(warning) = sort_order_override_warning(
+            stages,
+            sort_opts.order,
+            self.sort_order_given.0.is_some(),
+            side_coordinate,
+        ) {
+            log::warn!("{warning}");
+        }
+        sort_opts.order = SortOrderArg::TemplateCoordinate;
+        sort_opts.tmp_dirs =
+            resolve_tmp_dirs(&sort_opts.tmp_dirs, std::env::var(TMP_DIRS_ENV).ok().as_deref());
+        // --sort::max-memory=auto bails in any non-sole-[Sort] chain
+        // (builder.rs:2560), so override auto -> the standalone
+        // 768 MiB default when sort is fused with other stages. Use
+        // the exact expression SortOptions::default() uses so the
+        // value cannot diverge from the standalone default.
+        if stages != [Stage::Sort] && sort_opts.max_memory == MemoryLimit::Auto {
+            log::warn!(
+                "--sort::max-memory auto is not supported in a fused runall \
+                     chain; using {DEFAULT_SORT_MAX_MEMORY}"
+            );
+            sort_opts.max_memory = crate::commands::common::parse_memory(DEFAULT_SORT_MAX_MEMORY)
+                .expect("valid default");
+        }
+        // Same contract as standalone sort: `--sort::sort-threads` /
+        // `--sort::merge-threads` are caps within the pool the chain
+        // will run — `--threads`, raised by a zipper / subprocess
+        // aligner floor (`chain_worker_floor`, the prediction
+        // `add_sort` debug-asserts against the built pool). Warn here
+        // (once per run, naming the `--sort::` flags) — the chain
+        // builder only logs the effective split at debug.
+        let threads = self.threading.num_threads();
+        // The aligner the floor is predicted from: the align stage's,
+        // or the realign stage's (the same `--aligner::*` selection),
+        // which may come after this sort in `stages`.
+        let chain_aligner = stages
+            .iter()
+            .any(|s| matches!(s, Stage::Align | Stage::Realign))
+            .then(|| self.align_options())
+            .transpose()?;
+        let pool = threads.max(crate::pipeline::chains::builder::chain_worker_floor(
+            stages,
+            chain_aligner.as_ref(),
+        ));
+        crate::commands::common::PhaseThreads::resolve_in_pool(
+            threads,
+            pool,
+            sort_opts.sort_threads,
+            sort_opts.merge_threads,
+        )
+        .warn_if_clamped(
+            "sort::",
+            crate::commands::common::PhaseThreads::budget_scales_per_thread(
+                sort_opts.max_memory,
+                sort_opts.memory_per_thread,
+            ),
+        );
+        // Inherent cross-field check (mirrors the Codec/Extract
+        // branches below): reject `--sort::temp-codec zstd` paired
+        // with `--sort::temp-compression 0` here, before the chain
+        // builder wires `SpillBlockCompress`, rather than failing
+        // lazily on the first spill. The macro-generated
+        // `MultiSortOptions::validate` only converts staged-required
+        // fields; it does not run this check.
+        sort_opts.validate_spill_settings()?;
+        Ok(sort_opts)
     }
 
     /// Whether an enabled alignment output or a reopenable input uses a CRAM
@@ -2166,10 +2445,6 @@ impl RunAll {
         &self,
         stages: &[crate::pipeline::chains::Stage],
     ) -> Result<crate::pipeline::chains::StageOptionsBag> {
-        use crate::commands::common::MemoryLimit;
-        use crate::commands::sort::{
-            DEFAULT_SORT_MAX_MEMORY, SortOrderArg, TMP_DIRS_ENV, resolve_tmp_dirs,
-        };
         use crate::pipeline::chains::{Stage, StageOptionsBag};
 
         let mut bag = StageOptionsBag::default();
@@ -2208,81 +2483,7 @@ impl RunAll {
                     if bag.sort.is_some() {
                         continue;
                     }
-                    let mut sort_opts = self.sort_opts.clone().validate()?;
-                    // Runall's raw-read sort always produces template-coordinate
-                    // output — the only order compatible with downstream Group —
-                    // and the trailing `--realign` sort always sorts by coordinate.
-                    // Warn before overriding a user-supplied order so the override
-                    // is not silent (mirrors the max-memory warn below); the
-                    // default order is runall's own choice and is not warned about.
-                    if let Some(warning) = sort_order_override_warning(
-                        stages,
-                        sort_opts.order,
-                        self.sort_order_given.0.is_some(),
-                    ) {
-                        log::warn!("{warning}");
-                    }
-                    sort_opts.order = SortOrderArg::TemplateCoordinate;
-                    sort_opts.tmp_dirs = resolve_tmp_dirs(
-                        &sort_opts.tmp_dirs,
-                        std::env::var(TMP_DIRS_ENV).ok().as_deref(),
-                    );
-                    // --sort::max-memory=auto bails in any non-sole-[Sort] chain
-                    // (builder.rs:2560), so override auto -> the standalone
-                    // 768 MiB default when sort is fused with other stages. Use
-                    // the exact expression SortOptions::default() uses so the
-                    // value cannot diverge from the standalone default.
-                    if stages != [Stage::Sort] && sort_opts.max_memory == MemoryLimit::Auto {
-                        log::warn!(
-                            "--sort::max-memory auto is not supported in a fused runall \
-                             chain; using {DEFAULT_SORT_MAX_MEMORY}"
-                        );
-                        sort_opts.max_memory =
-                            crate::commands::common::parse_memory(DEFAULT_SORT_MAX_MEMORY)
-                                .expect("valid default");
-                    }
-                    // Same contract as standalone sort: `--sort::sort-threads` /
-                    // `--sort::merge-threads` are caps within the pool the chain
-                    // will run — `--threads`, raised by a zipper / subprocess
-                    // aligner floor (`chain_worker_floor`, the prediction
-                    // `add_sort` debug-asserts against the built pool). Warn here
-                    // (once per run, naming the `--sort::` flags) — the chain
-                    // builder only logs the effective split at debug.
-                    let threads = self.threading.num_threads();
-                    // The aligner the floor is predicted from: the align stage's,
-                    // or the realign stage's (the same `--aligner::*` selection),
-                    // which may come after this sort in `stages`.
-                    let chain_aligner = stages
-                        .iter()
-                        .any(|s| matches!(s, Stage::Align | Stage::Realign))
-                        .then(|| self.align_options())
-                        .transpose()?;
-                    let pool = threads.max(crate::pipeline::chains::builder::chain_worker_floor(
-                        stages,
-                        chain_aligner.as_ref(),
-                    ));
-                    crate::commands::common::PhaseThreads::resolve_in_pool(
-                        threads,
-                        pool,
-                        sort_opts.sort_threads,
-                        sort_opts.merge_threads,
-                    )
-                    .warn_if_clamped(
-                        "sort::",
-                        crate::commands::common::PhaseThreads::budget_scales_per_thread(
-                            sort_opts.max_memory,
-                            sort_opts.memory_per_thread,
-                        ),
-                    );
-                    // Inherent cross-field check (mirrors the Codec/Extract
-                    // branches below): reject `--sort::temp-codec zstd` paired
-                    // with `--sort::temp-compression 0` here, before the chain
-                    // builder wires `SpillBlockCompress`, rather than failing
-                    // lazily on the first spill. The macro-generated
-                    // `MultiSortOptions::validate` only converts staged-required
-                    // fields; it does not run this check.
-                    sort_opts.validate_spill_settings()?;
-                    bag.sort = Some(sort_opts);
+                    bag.sort = Some(self.resolve_sort_options(stages)?);
                 }
 
                 Stage::Group => {
@@ -2536,6 +2737,16 @@ impl RunAll {
                 }
             }
         }
+        // A coordinate-sorted `--group::output` needs sort options even when
+        // the chain has no sort stage (`--start-from group`); a chain that has
+        // one shares its slot with the side sort.
+        if bag.sort.is_none()
+            && self.group_output.is_some()
+            && self.group_output_order == Some(GroupOutputOrder::Coordinate)
+            && stages.contains(&Stage::Group)
+        {
+            bag.sort = Some(self.resolve_sort_options(stages)?);
+        }
 
         Ok(bag)
     }
@@ -2610,6 +2821,9 @@ impl RunAll {
         // A side output whose stage cannot write it is reported under its own
         // flag first, before the `--ref` checks below (which ignore it).
         self.validate_side_outputs(&stages)?;
+        if checks == FileChecks::All {
+            self.check_side_index_reference_lengths(&stages)?;
+        }
 
         // `--ref` pairs with `--methylation-mode` for the consensus stages, but
         // it is also legitimately consumed *without* methylation when the
@@ -3014,6 +3228,11 @@ impl RunAll {
         let side_outputs = self.side_outputs();
         for side in &side_outputs {
             write_targets.push((side.path.clone(), side.flag));
+            if side.write_index
+                && let Some((_, sidecar)) = side.index()
+            {
+                write_targets.push((sidecar, side.index_label()));
+            }
         }
         let borrowed_write_targets: Vec<(&std::path::Path, &str)> =
             write_targets.iter().map(|(path, label)| (path.as_path(), *label)).collect();
@@ -5372,7 +5591,42 @@ mod realign_tests {
         #[case] explicit: bool,
         #[case] expected: Option<&str>,
     ) {
-        let got = sort_order_override_warning(stages, order, explicit);
+        let got = sort_order_override_warning(stages, order, explicit, false);
+        match expected {
+            Some(needle) => assert!(got.as_deref().is_some_and(|w| w.contains(needle)), "{got:?}"),
+            None => assert_eq!(got, None),
+        }
+    }
+
+    /// With a coordinate-sorted side output, an overridden `--sort::order
+    /// coordinate` warning says the side output is sorted by coordinate; a
+    /// matching order still draws no warning.
+    #[rstest]
+    #[case::raw_sort_coordinate(&[Stage::Sort, Stage::Group, Stage::Simplex],
+        SortOrderArg::Coordinate,
+        Some("for its sort step; the --group::output side output is sorted by coordinate"))]
+    #[case::both_sorts_queryname(
+        &[Stage::Sort, Stage::Group, Stage::Simplex, Stage::Realign, Stage::Sort],
+        SortOrderArg::Queryname,
+        Some("re-aligned consensus reads by coordinate; the --group::output side output is \
+              sorted by coordinate (--group::output-order coordinate)")
+    )]
+    #[case::raw_sort_matches(
+        &[Stage::Sort, Stage::Group, Stage::Simplex], SortOrderArg::TemplateCoordinate, None
+    )]
+    #[case::side_sort_only(&[Stage::Group, Stage::Simplex, Stage::Filter],
+        SortOrderArg::TemplateCoordinate,
+        Some("applies to no sort in this chain; the --group::output side output is sorted by \
+              coordinate"))]
+    #[case::side_sort_only_coordinate(
+        &[Stage::Group, Stage::Simplex, Stage::Filter], SortOrderArg::Coordinate, None
+    )]
+    fn sort_order_override_warning_names_a_coordinate_side_output(
+        #[case] stages: &[Stage],
+        #[case] order: SortOrderArg,
+        #[case] expected: Option<&str>,
+    ) {
+        let got = sort_order_override_warning(stages, order, true, true);
         match expected {
             Some(needle) => assert!(got.as_deref().is_some_and(|w| w.contains(needle)), "{got:?}"),
             None => assert_eq!(got, None),
@@ -6234,6 +6488,436 @@ mod side_output_tests {
         let explained = err.contains("it includes group only when");
         assert_eq!(explained, expected == "no group stage", "{err}");
         assert!(!tmp.path().join("out.bam").exists(), "no output is created");
+    }
+
+    /// `--group::write-index` takes an optional boolean; `--group::output-order`
+    /// takes one of the two orders.
+    #[rstest]
+    #[case::bare_index(&["--group::write-index"], Some((None, true)))]
+    #[case::index_eq_true(&["--group::write-index=true"], Some((None, true)))]
+    #[case::index_true(&["--group::write-index", "true"], Some((None, true)))]
+    #[case::index_false(&["--group::write-index", "false"], Some((None, false)))]
+    #[case::absent(&[], Some((None, false)))]
+    #[case::coordinate(
+        &["--group::output-order", "coordinate"],
+        Some((Some(GroupOutputOrder::Coordinate), false))
+    )]
+    #[case::template_coordinate(
+        &["--group::output-order", "template-coordinate"],
+        Some((Some(GroupOutputOrder::TemplateCoordinate), false))
+    )]
+    #[case::unknown_order(&["--group::output-order", "queryname"], None)]
+    fn group_output_order_flags_parse(
+        #[case] extra: &[&str],
+        #[case] expected: Option<(Option<GroupOutputOrder>, bool)>,
+    ) {
+        match (parse_sort_to_simplex(extra), expected) {
+            (Ok(r), Some(expected)) => {
+                assert_eq!((r.group_output_order, r.group_write_index), expected);
+            }
+            (Err(_), None) => {}
+            (got, expected) => panic!("{extra:?}: expected {expected:?}, got {got:?}"),
+        }
+    }
+
+    /// The `--group::output-order` / `--group::write-index` errors, before any
+    /// file is touched. `{dir}` is the test's directory, `{input}` the input
+    /// BAM in it, and `-o` is `{dir}/out.bam` unless the arguments give one.
+    /// Every error contains each of `expected`.
+    #[rstest]
+    #[case::order_without_output(
+        &["--group::output-order", "coordinate"],
+        &["--group::output-order coordinate requires --group::output"]
+    )]
+    #[case::index_without_output(
+        &["--group::write-index"],
+        &["--group::write-index", "--group::output"]
+    )]
+    #[case::index_without_coordinate(
+        &["--group::output", "{dir}/g.bam", "--group::write-index"],
+        &["--group::output-order coordinate"]
+    )]
+    #[case::index_with_template_order(
+        &["--group::output", "{dir}/g.bam", "--group::output-order", "template-coordinate",
+          "--group::write-index"],
+        &["--group::output-order coordinate"]
+    )]
+    #[case::null_device_indexed(
+        &["--group::output", "/dev/null", "--group::output-order", "coordinate",
+          "--group::write-index"],
+        &["null device"]
+    )]
+    #[case::stdout_dash(
+        &["--group::output", "-", "--group::output-order", "coordinate"],
+        &["standard stream"]
+    )]
+    #[case::stdout_dev(
+        &["--group::output", "/dev/stdout", "--group::output-order", "coordinate",
+          "--group::write-index"],
+        &["standard stream"]
+    )]
+    #[case::stdout_fd(
+        &["--group::output", "/dev/fd/1", "--group::output-order", "coordinate"],
+        &["standard stream"]
+    )]
+    #[case::stdout_proc(
+        &["--group::output", "/proc/self/fd/1", "--group::output-order", "coordinate"],
+        &["standard stream"]
+    )]
+    #[case::sidecar_is_output(
+        &["-o", "{dir}/g.bam.bai", "--group::output", "{dir}/g.bam", "--group::output-order",
+          "coordinate", "--group::write-index"],
+        &["--output", "--group::write-index (.bai sidecar)"]
+    )]
+    #[case::sidecar_is_rejects(
+        &["--rejects", "{dir}/g.bam.bai", "--group::output", "{dir}/g.bam",
+          "--group::output-order", "coordinate", "--group::write-index"],
+        &["--rejects", "--group::write-index (.bai sidecar)"]
+    )]
+    #[case::sidecar_is_filter_stats(
+        &["--filter::stats", "{dir}/g.bam.bai", "--group::output", "{dir}/g.bam",
+          "--group::output-order", "coordinate", "--group::write-index"],
+        &["--filter::stats", "--group::write-index (.bai sidecar)"]
+    )]
+    #[case::sidecar_is_a_metrics_file(
+        &["--group::family-size-histogram", "{dir}/g.bam.bai", "--group::output",
+          "{dir}/g.bam", "--group::output-order", "coordinate", "--group::write-index"],
+        &["--group::family-size-histogram", "--group::write-index (.bai sidecar)"]
+    )]
+    #[case::sidecar_is_the_consensus_output(
+        &["--consensus::output", "{dir}/g.bam.bai", "--group::output", "{dir}/g.bam",
+          "--group::output-order", "coordinate", "--group::write-index"],
+        &["--consensus::output", "--group::write-index (.bai sidecar)"]
+    )]
+    #[case::sidecar_is_the_input(
+        &["--group::output", "{dir}/g.bam", "--group::output-order", "coordinate",
+          "--group::write-index", "-i", "{dir}/g.bam.bai"],
+        &["--input", "--group::write-index (.bai sidecar)"]
+    )]
+    fn group_output_order_is_rejected(#[case] extra: &[&str], #[case] expected: &[&str]) {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = group_order_plan(tmp.path(), SORT_TO_FILTER, extra)
+            .err()
+            .map(|e| format!("{e:#}"))
+            .expect("the arguments are refused");
+        for want in expected {
+            assert!(err.contains(want), "expected {want:?} in: {err}");
+        }
+        assert!(!tmp.path().join("out.bam").exists(), "no output is created");
+    }
+
+    /// With no group stage the stage rule is the error, not the order's.
+    #[test]
+    fn group_output_order_without_a_group_stage_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = group_order_plan(
+            tmp.path(),
+            FROM_CONSENSUS_TO_CONSENSUS,
+            &["--group::output", "{dir}/g.bam", "--group::output-order", "coordinate"],
+        )
+        .err()
+        .map(|e| format!("{e:#}"))
+        .expect("the arguments are refused");
+        assert!(err.contains("no group stage"), "{err}");
+    }
+
+    /// A symlink to `/dev/stdout`, or a path through a symlink to `/dev`, is
+    /// a standard stream for a coordinate-sorted, indexed `--group::output`
+    /// too.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::link_to_stdout("/dev/stdout", "link")]
+    #[case::through_linked_dir("/dev", "link/stdout")]
+    fn coordinate_group_output_through_a_symlink_to_stdout_is_rejected(
+        #[case] target: &str,
+        #[case] path: &str,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(target, tmp.path().join("link")).unwrap();
+        let side = format!("{{dir}}/{path}");
+        let err = group_order_plan(
+            tmp.path(),
+            SORT_TO_FILTER,
+            &[
+                "--group::output",
+                &side,
+                "--group::output-order",
+                "coordinate",
+                "--group::write-index",
+            ],
+        )
+        .err()
+        .map(|e| format!("{e:#}"))
+        .expect("the arguments are refused");
+        assert!(err.contains("standard stream"), "{err}");
+    }
+
+    /// `runall <chain> -i {input} -o {dir}/out.bam <extra>`, planned without
+    /// file checks, in `dir`; an `-i` or `-o` in `extra` replaces the default
+    /// (an `-i` file is a copy of the fixture).
+    fn group_order_plan(dir_path: &Path, chain: &[&str], extra: &[&str]) -> Result<RunPlan> {
+        let dir = dir_path.to_str().unwrap();
+        let input = fixture(dir_path);
+        let input = input.to_str().unwrap();
+        let fill = |a: &str| a.replace("{dir}", dir).replace("{input}", input);
+        if let Some(i) = extra.iter().position(|a| *a == "-i") {
+            std::fs::copy(input, fill(extra[i + 1])).unwrap();
+        }
+        let mut args: Vec<String> = vec!["runall".to_string()];
+        args.extend(chain.iter().map(|a| fill(a)));
+        if !extra.contains(&"-i") {
+            args.extend(["-i".to_string(), input.to_string()]);
+        }
+        if !extra.contains(&"-o") {
+            args.extend(["-o".to_string(), format!("{dir}/out.bam")]);
+        }
+        args.extend(extra.iter().map(|a| fill(a)));
+        RunAll::try_parse_from(&args).expect("the arguments parse").plan(FileChecks::None)
+    }
+
+    /// Accepted `--group::output-order` / `--group::write-index` combinations
+    /// reach the spec's group side output; a coordinate order fills the sort
+    /// slot (with the fused default memory when the chain has no sort stage),
+    /// and an index registers its sidecar as a write target.
+    #[rstest]
+    #[case::false_index_needs_nothing(SORT_TO_FILTER, &["--group::write-index", "false"], None)]
+    #[case::default_order_needs_nothing(
+        SORT_TO_FILTER,
+        &["--group::output-order", "template-coordinate"],
+        None
+    )]
+    #[case::explicit_template_order(
+        SORT_TO_FILTER,
+        &["--group::output", "{dir}/g.bam", "--group::output-order", "template-coordinate"],
+        Some((crate::pipeline::chains::SideOrder::AsProduced, false))
+    )]
+    #[case::coordinate(
+        SORT_TO_FILTER,
+        &["--group::output", "{dir}/g.bam", "--group::output-order", "coordinate"],
+        Some((crate::pipeline::chains::SideOrder::Coordinate, false))
+    )]
+    #[case::coordinate_indexed(
+        SORT_TO_FILTER,
+        &["--group::output", "{dir}/g.bam", "--group::output-order", "coordinate",
+          "--group::write-index"],
+        Some((crate::pipeline::chains::SideOrder::Coordinate, true))
+    )]
+    #[case::null_device_unindexed(
+        SORT_TO_FILTER,
+        &["--group::output", "/dev/null", "--group::output-order", "coordinate"],
+        Some((crate::pipeline::chains::SideOrder::Coordinate, false))
+    )]
+    #[case::coordinate_from_group_start(
+        GROUP_TO_FILTER,
+        &["--group::output", "{dir}/g.bam", "--group::output-order", "coordinate",
+          "--group::write-index"],
+        Some((crate::pipeline::chains::SideOrder::Coordinate, true))
+    )]
+    #[case::coordinate_with_realign(
+        SORT_TO_FILTER,
+        &["--realign", "--aligner::preset", "bwa-mem3", "--ref", "{dir}/ref.fa",
+          "--group::output", "{dir}/g.bam", "--group::output-order", "coordinate",
+          "--group::write-index"],
+        Some((crate::pipeline::chains::SideOrder::Coordinate, true))
+    )]
+    fn group_output_order_is_accepted(
+        #[case] chain: &[&str],
+        #[case] extra: &[&str],
+        #[case] expected: Option<(crate::pipeline::chains::SideOrder, bool)>,
+    ) {
+        use crate::pipeline::chains::{SideBoundary, SideOrder};
+        let tmp = tempfile::tempdir().unwrap();
+        let plan = group_order_plan(tmp.path(), chain, extra).expect("the arguments are accepted");
+        let group = plan.spec.side_outputs.iter().find(|s| s.boundary == SideBoundary::Group);
+        assert_eq!(group.map(|s| (s.order, s.write_index)), expected);
+        let Some(group) = group else { return };
+        if group.order == SideOrder::Coordinate {
+            let sort = plan.spec.stage_opts.sort.as_ref().expect("the side sort has options");
+            if chain == GROUP_TO_FILTER {
+                assert_eq!(
+                    sort.max_memory,
+                    crate::commands::common::parse_memory(
+                        crate::commands::sort::DEFAULT_SORT_MAX_MEMORY
+                    )
+                    .unwrap()
+                );
+            }
+        }
+        let sidecar = group.index().map(|(_, sidecar)| sidecar);
+        let registered = sidecar.as_ref().is_some_and(|sidecar| {
+            plan.write_targets.iter().any(|(path, label)| {
+                path == sidecar && *label == "--group::write-index (.bai sidecar)"
+            })
+        });
+        assert_eq!(registered, group.write_index, "{:?}", plan.write_targets);
+    }
+
+    /// How a test reference describes its sequence lengths.
+    #[derive(Clone, Copy, Debug)]
+    enum RefIndex {
+        /// A `<name>.dict` beside the FASTA.
+        Dict,
+        /// Only a `<fasta>.fai`.
+        Fai,
+        /// Neither.
+        None,
+    }
+
+    /// Writes `ref.fa` in `dir` with a `.dict` or `.fai` naming `lengths`.
+    fn reference_with_lengths(dir: &Path, index: RefIndex, lengths: &[usize]) -> PathBuf {
+        use std::fmt::Write as _;
+        let fasta = dir.join("ref.fa");
+        std::fs::write(&fasta, ">chr1\nACGT\n").unwrap();
+        match index {
+            RefIndex::Dict => {
+                let mut text = String::from("@HD\tVN:1.6\n");
+                for (i, len) in lengths.iter().enumerate() {
+                    writeln!(text, "@SQ\tSN:chr{i}\tLN:{len}\tM5:0").unwrap();
+                }
+                std::fs::write(dir.join("ref.dict"), text).unwrap();
+            }
+            RefIndex::Fai => {
+                let mut text = String::new();
+                for (i, len) in lengths.iter().enumerate() {
+                    writeln!(text, "chr{i}\t{len}\t6\t60\t61").unwrap();
+                }
+                std::fs::write(dir.join("ref.fa.fai"), text).unwrap();
+            }
+            RefIndex::None => {}
+        }
+        fasta
+    }
+
+    /// The longest sequence is read from the `.dict`, else the `.fai`, and is
+    /// unknown with neither.
+    #[rstest]
+    #[case::dict(RefIndex::Dict, &[1000, (1 << 29) + 1, 5], Some((1 << 29) + 1))]
+    #[case::fai(RefIndex::Fai, &[1 << 29, 7], Some(1 << 29))]
+    #[case::neither(RefIndex::None, &[], None)]
+    fn longest_reference_length_reads_the_dict_or_fai(
+        #[case] index: RefIndex,
+        #[case] lengths: &[usize],
+        #[case] expected: Option<usize>,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let fasta = reference_with_lengths(tmp.path(), index, lengths);
+        assert_eq!(longest_reference_length(&fasta).unwrap(), expected);
+    }
+
+    /// An indexed BAM side output on an aligning chain (or one starting at
+    /// `zipper`) is refused before the run when the reference has a sequence
+    /// longer than a `.bai` can index, in the shared BAI-limit words; one at
+    /// the limit, an unindexed or CRAM side output, and a chain whose header
+    /// does not come from `--ref` are accepted.
+    #[rstest]
+    #[case::too_long_from_align(EXTRACT_TO_FILTER_ARGS, "g.bam", true, (1 << 29) + 1, true)]
+    #[case::too_long_from_zipper(ZIPPER_TO_FILTER_ARGS, "g.bam", true, (1 << 29) + 1, true)]
+    #[case::at_the_limit(EXTRACT_TO_FILTER_ARGS, "g.bam", true, 1 << 29, false)]
+    #[case::unindexed(EXTRACT_TO_FILTER_ARGS, "g.bam", false, (1 << 29) + 1, false)]
+    #[case::cram(EXTRACT_TO_FILTER_ARGS, "g.cram", true, (1 << 29) + 1, false)]
+    #[case::header_from_the_input(SORT_TO_FILTER, "g.bam", true, (1 << 29) + 1, false)]
+    fn a_side_index_beyond_the_bai_limit_is_refused_before_the_run(
+        #[case] chain: &[&str],
+        #[case] side: &str,
+        #[case] write_index: bool,
+        #[case] longest: usize,
+        #[case] refused: bool,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let fasta = reference_with_lengths(tmp.path(), RefIndex::Dict, &[100, longest]);
+        let fill = |a: &str| a.replace("{dir}", tmp.path().to_str().unwrap());
+        let mut args: Vec<String> = vec!["runall".into()];
+        args.extend(chain.iter().map(|a| fill(a)));
+        args.extend(["-o".into(), fill("{dir}/out.bam")]);
+        args.extend(["--ref".into(), fasta.to_str().unwrap().into()]);
+        args.extend(["--group::output".into(), fill(&format!("{{dir}}/{side}"))]);
+        args.extend(["--group::output-order".into(), "coordinate".into()]);
+        if write_index {
+            args.push("--group::write-index".into());
+        }
+        let run = RunAll::try_parse_from(&args).expect("the arguments parse");
+        let stages = run.derive_stages().unwrap();
+        let result = run.check_side_index_reference_lengths(&stages);
+        if refused {
+            let err = result.expect_err("the reference is too long for a .bai").to_string();
+            assert_eq!(err, fgumi_bam_io::bai_reference_too_long(&tmp.path().join(side)), "{err}");
+        } else {
+            result.expect("the side output is accepted");
+        }
+    }
+
+    /// An extract-to-filter chain that aligns (`{dir}` is the test directory).
+    const EXTRACT_TO_FILTER_ARGS: &[&str] = &[
+        "--start-from",
+        "extract",
+        "--stop-after",
+        "filter",
+        "--consensus",
+        "simplex",
+        "--extract::inputs",
+        "{dir}/r1.fq",
+        "{dir}/r2.fq",
+        "--extract::read-structures",
+        "8M+T",
+        "+T",
+        "--extract::sample",
+        "s",
+        "--extract::library",
+        "l",
+        "--aligner::preset",
+        "bwa-mem3",
+    ];
+
+    /// A zipper-to-filter chain (`{dir}` is the test directory).
+    const ZIPPER_TO_FILTER_ARGS: &[&str] = &[
+        "--start-from",
+        "zipper",
+        "--stop-after",
+        "filter",
+        "--consensus",
+        "simplex",
+        "-i",
+        "{dir}/mapped.bam",
+        "--unmapped",
+        "{dir}/unmapped.bam",
+    ];
+
+    const GROUP_TO_FILTER: &[&str] = &[
+        "--start-from",
+        "group",
+        "--stop-after",
+        "filter",
+        "--consensus",
+        "simplex",
+        "--simplex::min-reads",
+        "1",
+        "--filter::min-reads",
+        "1",
+        "--group::strategy",
+        "adjacency",
+    ];
+
+    /// The side sort reads the run's sort slot: the coordinate flags do not
+    /// change it.
+    #[test]
+    fn the_side_sort_slot_is_the_run_s_sort_slot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sort_flags = ["--sort::temp-compression", "3", "--sort::max-memory", "100M"];
+        let slot = |extra: &[&str]| {
+            let args = [&sort_flags[..], extra].concat();
+            let plan = group_order_plan(tmp.path(), SORT_TO_FILTER, &args).unwrap();
+            format!("{:?}", plan.spec.stage_opts.sort)
+        };
+        let without = slot(&[]);
+        let with = slot(&[
+            "--group::output",
+            "{dir}/g.bam",
+            "--group::output-order",
+            "coordinate",
+            "--group::write-index",
+        ]);
+        assert!(without.starts_with("Some("), "{without}");
+        assert_eq!(with, without);
     }
 
     /// An output spelled through a symlink to its directory collides with

@@ -318,6 +318,8 @@ fn classify(arg: &clap::Arg) -> Option<ArgRole> {
         | "group::output"
         | "consensus::output"
         | "group::compression-level"
+        | "group::output-order"
+        | "group::write-index"
         | "consensus::compression-level"
         | "help" => ArgRole::Structural,
         "threads" => ArgRole::TopLevel { on: on(Tool::ALL, "threads") },
@@ -1883,6 +1885,8 @@ mod tests {
     #[case::group_output("group::output", ArgRole::Structural)]
     #[case::consensus_output("consensus::output", ArgRole::Structural)]
     #[case::group_level("group::compression-level", ArgRole::Structural)]
+    #[case::group_order("group::output-order", ArgRole::Structural)]
+    #[case::group_index("group::write-index", ArgRole::Structural)]
     #[case::consensus_level("consensus::compression-level", ArgRole::Structural)]
     #[cfg_attr(feature = "consensus", case::threads("threads", tools_on(&[
         (Tool::Extract, "threads"), (Tool::Correct, "threads"), (Tool::Fastq, "threads"),

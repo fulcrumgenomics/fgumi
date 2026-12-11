@@ -590,8 +590,10 @@ fn chain_soft_nofile() -> Option<u64> {
 /// side output and its index, rejects files, metrics and stats files, the
 /// aligner's pipes and the spill writers' and readers' transient files, with
 /// room to spare. `FD_RESERVE` (32) is the lone sort's figure. The widest
-/// chain's count is checked by `the_widest_chain_fits_the_descriptor_reserve`.
-const CHAIN_FD_RESERVE: u64 = 64;
+/// chain's count is checked by the integration test
+/// `the_widest_chain_fits_the_descriptor_reserve`, which samples a run's
+/// descriptors from outside the process.
+pub(crate) const CHAIN_FD_RESERVE: u64 = 64;
 
 /// The info line of the temp-file limits the sorts of a chain share: each
 /// sort's limit, the soft open-file limit they were shared from, and the
