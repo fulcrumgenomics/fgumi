@@ -248,6 +248,8 @@ pub(crate) fn write_index_footer<W: Write>(
 /// `Serial + Affinity::Writer` step that writes per-`file_id` spill files from
 /// the compressed block stream, bounds the live runs by consolidating them, and
 /// emits `SortPhase1Event`s.
+// Independent configuration switches, not an encoded state machine.
+#[allow(clippy::struct_excessive_bools)]
 pub struct SpillWrite {
     /// Shared temp-directory allocator (free-space-aware round-robin). `Serial`,
     /// so the lock is effectively uncontended (one writer worker).
@@ -278,6 +280,9 @@ pub struct SpillWrite {
     stats: Arc<SpillRunStats>,
     held: HeldSlot<Unpushed<SortPhase1Event>>,
     output_byte_limit: u64,
+    /// Whether the output queue is fixed-limit
+    /// ([`Self::with_fixed_output_limit`]). Default `false`.
+    fixed_output_limit: bool,
     /// Compressed spill bytes written, logged every 256 MiB under `RUST_LOG=info`
     /// so the spill-write rate over wall time is visible alongside ingest.
     spill_progress: ProgressTracker,
@@ -314,6 +319,15 @@ impl SpillWrite {
         self
     }
 
+    /// Whether the output queue is [`QueueSpec::FixedByteBounded`]: outside
+    /// the run's queue budget and never rebalanced. Default `false`
+    /// (budgeted); `true` only on a side sort (a stage tee's sorted output).
+    #[must_use]
+    pub fn with_fixed_output_limit(mut self, fixed: bool) -> Self {
+        self.fixed_output_limit = fixed;
+        self
+    }
+
     /// Build a `SpillWrite`. `alloc` names spill files across the configured temp
     /// dirs; `codec` selects the on-disk format; `temp_dirs` holds the RAII
     /// handles alive for the step's lifetime. `output_byte_limit` byte-bounds the
@@ -342,6 +356,7 @@ impl SpillWrite {
             stats: Arc::new(SpillRunStats::default()),
             held: HeldSlot::new(),
             output_byte_limit,
+            fixed_output_limit: false,
             spill_progress: ProgressTracker::new("Spill bytes written")
                 .with_interval(256 * 1024 * 1024),
             temp_dirs,
@@ -934,7 +949,10 @@ impl Step for SpillWrite {
             // irrelevant for Detached (it never enters a worker's worklist).
             kind: if self.detached { StepKind::Detached } else { StepKind::Serial },
             sticky: true,
-            output_queues: vec![QueueSpec::ByteBounded { limit_bytes: self.output_byte_limit }],
+            output_queues: vec![QueueSpec::byte_bounded(
+                self.output_byte_limit,
+                self.fixed_output_limit,
+            )],
             branch_ordering: vec![BranchOrdering::None],
         }
     }

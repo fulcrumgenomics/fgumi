@@ -684,6 +684,29 @@ fn job_branch_is_a_fixed_byte_bound(#[case] width: usize) {
     assert!(!queues[1].is_budgeted());
 }
 
+/// `with_fixed_output_limit` moves the record output queue (branch 0) out of
+/// the queue budget; the job branch stays fixed, the default keeps today's
+/// budgeted record queue, and nothing else in the profile moves.
+#[rstest::rstest]
+#[case::budgeted(false, QueueSpec::ByteBounded { limit_bytes: 4096 })]
+#[case::fixed(true, QueueSpec::FixedByteBounded { limit_bytes: 4096 })]
+fn with_fixed_output_limit_sets_the_output_queues(
+    #[case] fixed: bool,
+    #[case] expected: QueueSpec,
+) {
+    let build = || SortMerge::<RecordBatchOutput>::new(SortOrder::Coordinate, 4096);
+    let step = build().with_fixed_output_limit(fixed);
+    let (profile, default) = (step.profile(), build().profile());
+    assert_eq!(
+        profile.output_queues,
+        vec![expected, QueueSpec::FixedByteBounded { limit_bytes: step.job_edge_limit() }]
+    );
+    assert_eq!(
+        (profile.name, profile.kind, profile.sticky, profile.branch_ordering),
+        (default.name, default.kind, default.sticky, default.branch_ordering)
+    );
+}
+
 // ── Range mode ──────────────────────────────────────────────────────────────
 
 use crate::sort::merge_job::{MERGE_SLICE, MergeTicket};

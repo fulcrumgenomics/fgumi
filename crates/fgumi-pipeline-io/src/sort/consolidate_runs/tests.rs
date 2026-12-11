@@ -692,3 +692,25 @@ fn consolidation_keeps_live_runs_under_the_limit_and_preserves_every_record() {
         "absorbed inputs deleted"
     );
 }
+
+/// `with_fixed_output_limit` moves the output queue out of the queue budget;
+/// the default keeps today's budgeted queue, and nothing else in the profile
+/// moves.
+#[rstest]
+#[case::budgeted(false, fgumi_pipeline_core::queues::QueueSpec::ByteBounded { limit_bytes: 4096 })]
+#[case::fixed(true, fgumi_pipeline_core::queues::QueueSpec::FixedByteBounded { limit_bytes: 4096 })]
+fn with_fixed_output_limit_sets_the_output_queues(
+    #[case] fixed: bool,
+    #[case] expected: fgumi_pipeline_core::queues::QueueSpec,
+) {
+    use fgumi_pipeline_core::step::Step;
+    let build = || ConsolidateRuns::new(1024, 4096);
+    let step = build().with_fixed_output_limit(fixed);
+    let (profile, default) = (step.profile(), build().profile());
+    assert_eq!(profile.output_queues, vec![expected]);
+    assert_eq!(
+        (profile.name, profile.kind, profile.sticky, profile.branch_ordering),
+        (default.name, default.kind, default.sticky, default.branch_ordering)
+    );
+    assert_eq!(step.detached_group(), build().detached_group());
+}

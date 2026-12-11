@@ -1323,3 +1323,24 @@ fn planner_runs_serial_when_the_indexes_were_dropped() {
         SortPhase2Event::AllAnnounced { slot_count: 3, memory_chunk_count: 0, .. }
     ));
 }
+
+/// `with_fixed_output_limit` moves all three output queues out of the queue
+/// budget; the default keeps today's budgeted queues, and nothing else in the
+/// profile moves.
+#[rstest::rstest]
+#[case::budgeted(false, fgumi_pipeline_core::queues::QueueSpec::ByteBounded { limit_bytes: 4096 })]
+#[case::fixed(true, fgumi_pipeline_core::queues::QueueSpec::FixedByteBounded { limit_bytes: 4096 })]
+fn with_fixed_output_limit_sets_the_output_queues(
+    #[case] fixed: bool,
+    #[case] expected: fgumi_pipeline_core::queues::QueueSpec,
+) {
+    use fgumi_pipeline_core::step::Step;
+    let supply = SpillSupply::new();
+    let build = || SpillReadPlanner::new(TOTAL, 2, 1, 4096, &supply, SliceBufferPool::new(0));
+    let (profile, default) = (build().with_fixed_output_limit(fixed).profile(), build().profile());
+    assert_eq!(profile.output_queues, vec![expected; 3]);
+    assert_eq!(
+        (profile.name, profile.kind, profile.sticky, profile.branch_ordering),
+        (default.name, default.kind, default.sticky, default.branch_ordering)
+    );
+}
