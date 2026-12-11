@@ -176,6 +176,20 @@ impl CramOutputPolicy {
     /// non-default request warns because CRAM uses its own default codecs.
     #[must_use]
     pub fn new(named: &Path, may_be_mapped: bool, compression_level: u32) -> Self {
+        Self::with_level_flag(named, may_be_mapped, compression_level, "--compression-level")
+    }
+
+    /// [`Self::new`] for an output whose `compression_level` came from
+    /// `level_flag`, which the compression-level warning names instead of
+    /// `--compression-level` (e.g. `--group::compression-level` for
+    /// `runall --group::output`).
+    #[must_use]
+    pub fn with_level_flag(
+        named: &Path,
+        may_be_mapped: bool,
+        compression_level: u32,
+        level_flag: &str,
+    ) -> Self {
         use crate::cram_input::{NO_REFERENCE_HINT, cram_reference, cram_reference_configured};
 
         let reference = cram_reference();
@@ -190,7 +204,7 @@ impl CramOutputPolicy {
         }
         if compression_level != 1 {
             log::warn!(
-                "--compression-level applies to BGZF (BAM) output only; CRAM output {} uses \
+                "{level_flag} applies to BGZF (BAM) output only; CRAM output {} uses \
                  htslib's CRAM codecs at their defaults",
                 named.display()
             );

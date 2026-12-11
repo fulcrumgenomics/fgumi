@@ -831,6 +831,7 @@ fn fused_sort_then_group_chain_exercises_intermediate_add_sort_branch() {
         read_streams: fgumi_bam_io::ReadStreams::Fixed(1),
         verify_crc: true,
         command_line: "fgumi <fused sort+group test>".to_string(),
+        side_outputs: Vec::new(),
     };
 
     build_for(spec)

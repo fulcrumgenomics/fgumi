@@ -390,6 +390,23 @@ where
     }
 }
 
+#[cfg(test)]
+impl<I, T, F, S, FInit> ProcessWithWorkerState<I, T, F, S, FInit>
+where
+    I: Send + HeapSize + 'static,
+    T: Send + HeapSize + Ordered + 'static,
+    F: Fn(&mut S, I) -> io::Result<T> + Send + Sync + 'static,
+    S: Send + HeapSize + 'static,
+    FInit: Fn() -> S + Send + Sync + 'static,
+{
+    /// Run the step's closure on one item, as `try_run` does, without a
+    /// pipeline: lets a unit test compare the step's output directly.
+    pub(crate) fn apply_one(&mut self, item: I) -> io::Result<T> {
+        let state = self.state.get_or_insert_with(|| (self.init)());
+        (self.f)(state, item)
+    }
+}
+
 /// Convenience constructor for [`ProcessWithWorkerState`].
 pub fn process_with_worker_state<I, T, F, S, FInit>(
     name: &'static str,
@@ -444,6 +461,9 @@ where
     name: &'static str,
     limit_bytes_a: u64,
     limit_bytes_b: u64,
+    /// Declare branch B's queue outside the queue budget
+    /// ([`Self::with_fixed_limit_b`]). Default `false`.
+    fixed_limit_b: bool,
     _phantom: PhantomData<fn() -> I>,
 }
 
@@ -472,8 +492,19 @@ where
             name,
             limit_bytes_a,
             limit_bytes_b,
+            fixed_limit_b: false,
             _phantom: PhantomData,
         }
+    }
+
+    /// Whether branch B's queue is [`QueueSpec::FixedByteBounded`]: outside
+    /// the run's queue budget and never rebalanced. Default `false`
+    /// (budgeted, as branch A always is). A stage tee sets it so its side
+    /// branch takes no share of the budget.
+    #[must_use]
+    pub fn with_fixed_limit_b(mut self, fixed: bool) -> Self {
+        self.fixed_limit_b = fixed;
+        self
     }
 }
 
@@ -496,6 +527,7 @@ where
             name: self.name,
             limit_bytes_a: self.limit_bytes_a,
             limit_bytes_b: self.limit_bytes_b,
+            fixed_limit_b: self.fixed_limit_b,
             _phantom: PhantomData,
         }
     }
@@ -520,7 +552,7 @@ where
             sticky: false,
             output_queues: vec![
                 QueueSpec::ByteBounded { limit_bytes: self.limit_bytes_a },
-                QueueSpec::ByteBounded { limit_bytes: self.limit_bytes_b },
+                QueueSpec::byte_bounded(self.limit_bytes_b, self.fixed_limit_b),
             ],
             branch_ordering: vec![BranchOrdering::ByItemOrdinal, BranchOrdering::ByItemOrdinal],
         }
@@ -577,6 +609,24 @@ where
 
     fn new_worker_copy(&self) -> Self {
         self.clone()
+    }
+}
+
+#[cfg(test)]
+impl<I, A, B, S, Init, F> Process2WithWorkerState<I, A, B, S, Init, F>
+where
+    I: Send + HeapSize + 'static,
+    A: Send + HeapSize + Ordered + 'static,
+    B: Send + HeapSize + Ordered + 'static,
+    S: Send + HeapSize + 'static,
+    Init: Fn() -> S + Send + Sync + 'static,
+    F: Fn(&mut S, I) -> io::Result<Process2Output<A, B>> + Send + Sync + 'static,
+{
+    /// Run the step's closure on one item, as `try_run` does, without a
+    /// pipeline: lets a unit test compare the step's outputs directly.
+    pub(crate) fn apply_one(&mut self, item: I) -> io::Result<Process2Output<A, B>> {
+        let state = self.state.get_or_insert_with(|| (self.init)());
+        (self.f)(state, item)
     }
 }
 
@@ -1658,6 +1708,45 @@ mod tests {
             profile.branch_ordering,
             vec![BranchOrdering::ByItemOrdinal, BranchOrdering::ByItemOrdinal]
         );
+    }
+
+    /// `with_fixed_limit_b` moves branch B's queue out of the queue budget and
+    /// leaves branch A as it is; the default keeps both budgeted. The flag
+    /// survives the copy each worker gets.
+    #[rstest::rstest]
+    #[case::default(
+        false,
+        vec![QueueSpec::ByteBounded { limit_bytes: 512 }, QueueSpec::ByteBounded { limit_bytes: 1024 }],
+    )]
+    #[case::fixed_b(
+        true,
+        vec![
+            QueueSpec::ByteBounded { limit_bytes: 512 },
+            QueueSpec::FixedByteBounded { limit_bytes: 1024 },
+        ],
+    )]
+    fn process2_with_worker_state_fixed_limit_b(
+        #[case] fixed_b: bool,
+        #[case] expected: Vec<QueueSpec>,
+    ) {
+        #[derive(Default)]
+        struct WS;
+        impl HeapSize for WS {
+            fn heap_size(&self) -> usize {
+                0
+            }
+        }
+
+        let step = process2_with_worker_state::<Item, Item, Item, WS, _, _>(
+            "fixed-b",
+            512,
+            1024,
+            WS::default,
+            |_state, item| Ok(Process2Output::both(item, Item { ord: 0, v: 0 })),
+        );
+        let step = step.with_fixed_limit_b(fixed_b);
+        assert_eq!(step.profile().output_queues, expected);
+        assert_eq!(step.new_worker_copy().profile().output_queues, expected);
     }
 
     #[test]

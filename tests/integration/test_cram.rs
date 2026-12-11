@@ -1075,6 +1075,154 @@ mod with_cram {
         );
         assert_eq!(assert_cram_records_match(&p("out.cram"), &p("out.bam"), &fa).len(), 6);
     }
+
+    /// A CRAM's header, with every `@PG` command line normalized as
+    /// [`crate::helpers::read_bam_output`] does for a BAM.
+    fn cram_header(path: &Path, reference: &Path) -> sam::Header {
+        use noodles::sam::header::record::value::map::program::tag::COMMAND_LINE;
+        let reader = fgumi_htslib::CramReader::open(path, Some(reference)).unwrap();
+        let mut header: sam::Header = reader.header_text().parse().unwrap();
+        for (_, program) in header.programs_mut().as_mut() {
+            if let Some(command_line) = program.other_fields_mut().get_mut(&COMMAND_LINE) {
+                *command_line = bstr::BString::from("<normalized>");
+            }
+        }
+        header
+    }
+
+    /// A template-coordinate BAM that `runall --start-from sort` can group
+    /// (every mapped read carries `MC`), and its reference.
+    fn group_ready_bam(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let (sam, fa, _) = write_inputs(dir);
+        // group needs `MC` on paired reads; every mapped mate here is `60M`.
+        let text = std::fs::read_to_string(&sam).unwrap();
+        let with_mc: String = text
+            .lines()
+            .map(|line| {
+                let mapped = !line.starts_with('@') && line.split('\t').nth(5) == Some("60M");
+                if mapped { format!("{line}\tMC:Z:60M\n") } else { format!("{line}\n") }
+            })
+            .collect();
+        std::fs::write(&sam, with_mc).unwrap();
+        let sorted = dir.join("sorted.bam");
+        sort(&sam, &sorted, "template-coordinate", &fa);
+        (sorted, fa)
+    }
+
+    /// A `.cram` `--group::output` ignores a BGZF compression level and warns,
+    /// naming the flag the level came from: `--group::compression-level` when
+    /// given, else the run's `--compression-level` it inherits.
+    #[rstest::rstest]
+    #[case::group_level(&["--group::compression-level", "5"], "--group::compression-level applies")]
+    #[case::inherited_run_level(&["--compression-level", "5"], "--compression-level applies")]
+    fn runall_cram_group_output_warns_about_a_compression_level(
+        #[case] level_args: &[&str],
+        #[case] warning: &str,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (sorted, fa) = group_ready_bam(dir.path());
+        let side = dir.path().join("side.cram");
+        let result = fgumi_command()
+            .args(["runall", "--start-from", "sort", "--stop-after", "consensus"])
+            .args(["-i", utf8_path(&sorted), "--ref", utf8_path(&fa)])
+            .args(["-o", utf8_path(&dir.path().join("main.bam"))])
+            .args(["--group::strategy", "adjacency"])
+            .args(["--consensus", "simplex", "--simplex::min-reads", "1"])
+            .args(["--group::output", utf8_path(&side)])
+            .args(level_args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{stderr}");
+        assert!(stderr.contains(warning), "expected `{warning}` in stderr: {stderr}");
+        if warning.starts_with("--compression-level") {
+            assert!(
+                !stderr.contains("--group::compression-level applies"),
+                "an inherited level must name --compression-level: {stderr}"
+            );
+        }
+        assert!(stderr.contains("BGZF (BAM) output only"), "{stderr}");
+    }
+
+    /// `runall --group::output` named `.cram` writes CRAM, with the records
+    /// and header `--stop-after group` writes to CRAM for the same chain, and
+    /// leaves `--output` as it is without the side output: on a sort chain
+    /// (eager header) and on an align chain (the header is resolved at run
+    /// time, from the stand-in aligner, whose `@PG` and `@CO` it must carry).
+    #[rstest::rstest]
+    #[case::sort_start(false)]
+    #[case::align_chain(true)]
+    fn runall_group_output_writes_cram(#[case] align: bool) {
+        use crate::helpers::read_bam_output;
+        use crate::test_runall_command::{write_duplex_umi_fastq, write_unique_reference};
+        use crate::test_runall_group_output::{
+            STAND_IN_ALIGNER, assert_headers_match, has_aligner_pg,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (start, input_args, fa): (&str, Vec<String>, std::path::PathBuf) = if align {
+            let (fa, sequence) = write_unique_reference(dir.path(), 4000);
+            let molecules = [(500usize, "AAAA", "CCCC"), (2000usize, "GGGG", "TTTT")];
+            let (r1, r2) = write_duplex_umi_fastq(dir.path(), &sequence, &molecules);
+            let args = [
+                "--extract::inputs",
+                utf8_path(&r1),
+                utf8_path(&r2),
+                "--extract::read-structures",
+                "4M+T",
+                "4M+T",
+                "--extract::sample",
+                "s1",
+                "--extract::library",
+                "lib1",
+                "--aligner::command",
+                STAND_IN_ALIGNER,
+            ];
+            ("extract", args.iter().map(ToString::to_string).collect(), fa)
+        } else {
+            let (sorted, fa) = group_ready_bam(dir.path());
+            ("sort", vec!["-i".to_string(), utf8_path(&sorted).to_string()], fa)
+        };
+        let side = dir.path().join("side.cram");
+        let expected = dir.path().join("expected.cram");
+        let main = dir.path().join("main.bam");
+        let plain = dir.path().join("plain.bam");
+        // `--ref` is refused unless something consumes it: a CRAM output, or
+        // the aligner.
+        let run = |stop_after: &str, output: &Path, extra: &[&str]| {
+            let wants_ref = align || extra.contains(&"--group::output") || output == expected;
+            let ref_args = if wants_ref { vec!["--ref", utf8_path(&fa)] } else { Vec::new() };
+            let result = fgumi_command()
+                .args(["runall", "--start-from", start, "--stop-after", stop_after])
+                .args(&input_args)
+                .args(ref_args)
+                .args(["-o", utf8_path(output)])
+                .args(["--group::strategy", "adjacency"])
+                .args(extra)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        };
+        let consensus = ["--consensus", "simplex", "--simplex::min-reads", "1"];
+        run("consensus", &main, &[&consensus[..], &["--group::output", utf8_path(&side)]].concat());
+        run("consensus", &plain, &consensus);
+        run("group", &expected, &[]);
+
+        assert_eq!(&std::fs::read(&side).unwrap()[..4], b"CRAM");
+        let expected_records = cram_records(&expected, &fa);
+        assert!(!expected_records.is_empty(), "the grouped CRAM has records");
+        assert_eq!(cram_records(&side, &fa), expected_records);
+        let side_header = cram_header(&side, &fa);
+        assert_headers_match(&side_header, &cram_header(&expected, &fa));
+        if align {
+            assert!(has_aligner_pg(&side_header), "aligner @PG missing from the side CRAM");
+        }
+
+        let (main_header, main_records) = read_bam_output(&main);
+        let (plain_header, plain_records) = read_bam_output(&plain);
+        assert_eq!(main_records, plain_records, "--group::output must not change --output");
+        assert_headers_match(&main_header, &plain_header);
+    }
 }
 
 /// A build without CRAM support fails helpfully rather than publishing BAM

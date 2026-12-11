@@ -39,6 +39,8 @@ pub struct WriteBgzfFile {
     /// this generic sink carries no chain-specific grouping. `None` (the default)
     /// keeps the pool-scheduled writer that every other chain uses.
     detached_group: Option<DetachedGroup>,
+    /// Whether the step claims a sticky worker slot (see [`Self::with_sticky`]).
+    sticky: bool,
 }
 
 /// Lifecycle of the sink's output.
@@ -108,7 +110,10 @@ struct BaiSink {
 /// clip) re-apply its header change on top of the resolved header — which
 /// carries the aligner's runtime `@PG`/`@RG`/`@CO` — instead of discarding that
 /// provenance by writing a build-time header.
-pub type ResolvedHeaderTransform = Box<dyn Fn(Header) -> io::Result<Header> + Send + Sync>;
+///
+/// An `Arc` so a stage tee can snapshot the transform as of its boundary while
+/// the builder keeps (and keeps composing) its own copy for the main sink.
+pub type ResolvedHeaderTransform = Arc<dyn Fn(Header) -> io::Result<Header> + Send + Sync>;
 
 /// A deferred header once `handle` resolves, with `transform` (if any)
 /// re-applied on top of it: `Ok(None)` while it is still pending, `Err` if the
@@ -170,25 +175,68 @@ impl WriteBgzfFile {
     /// ([`Self::with_bai_index`]) is not supported on a deferred sink.
     #[must_use]
     pub fn deferred(path: PathBuf, header: Header, compression_level: u32) -> (Self, DeferredOpen) {
+        Self::deferred_from(path, SinkHeader::Eager(Box::new(header)), compression_level)
+    }
+
+    /// Like [`Self::deferred`], with the header from either source: an
+    /// [`SinkHeader::Eager`] header is written when the file is opened, as
+    /// [`Self::deferred`] does; a [`SinkHeader::Deferred`] one comes from its
+    /// handle at run time (with its transform applied), as
+    /// [`Self::new_with_handle`] does, so opening the returned
+    /// [`DeferredOpen`] creates the file and leaves the header pending until
+    /// the handle resolves.
+    #[must_use]
+    pub fn deferred_from(
+        path: PathBuf,
+        header: SinkHeader,
+        compression_level: u32,
+    ) -> (Self, DeferredOpen) {
         let sink = Self::with_state(SinkState::Unopened);
         let open =
             DeferredOpen { state: Arc::downgrade(&sink.state), path, header, compression_level };
         (sink, open)
     }
 
+    /// Whether the step claims a sticky worker slot. Default `true`: the
+    /// writer is pinned to the last worker and, as the first sticky step in
+    /// chain order, owns its sticky slot. A side-output writer passes `false`
+    /// so it does not take that slot from the main output's writer.
+    #[must_use]
+    pub fn with_sticky(mut self, sticky: bool) -> Self {
+        self.sticky = sticky;
+        self
+    }
+
     fn with_state(state: SinkState) -> Self {
-        Self { state: Arc::new(Mutex::new(state)), name: "WriteBgzfFile", detached_group: None }
+        Self {
+            state: Arc::new(Mutex::new(state)),
+            name: "WriteBgzfFile",
+            detached_group: None,
+            sticky: true,
+        }
     }
 
     /// Open `path` and write the BGZF-compressed BAM header.
     fn open_eager(path: &Path, header: &Header, compression_level: u32) -> io::Result<WriterState> {
+        Self::write_eager_header(Self::create_output(path)?, header, compression_level)
+    }
+
+    /// Open (create or truncate) `path` through [`open_output_writer`], buffered.
+    fn create_output(path: &Path) -> io::Result<BufWriter<Box<dyn OutputSink>>> {
         let sink = open_output_writer(path)
             // `{e:#}` (alternate) so the anyhow source chain — the underlying OS
             // error, e.g. permission denied / ENOENT — survives, not just the
             // generic path-context line.
             .map_err(|e| io::Error::other(format!("open_output_writer: {e:#}")))?;
-        let mut out = BufWriter::with_capacity(256 * 1024, sink);
+        Ok(BufWriter::with_capacity(256 * 1024, sink))
+    }
 
+    /// Write the BGZF-compressed BAM `header` to the freshly created `out`.
+    fn write_eager_header(
+        mut out: BufWriter<Box<dyn OutputSink>>,
+        header: &Header,
+        compression_level: u32,
+    ) -> io::Result<WriterState> {
         let mut header_bytes = Vec::new();
         fgumi_bam_io::write_bam_header(&mut header_bytes, header)
             .map_err(|e| io::Error::other(format!("write_bam_header: {e}")))?;
@@ -295,18 +343,33 @@ impl WriteBgzfFile {
         compression_level: u32,
         transform: Option<ResolvedHeaderTransform>,
     ) -> io::Result<Self> {
-        let sink = open_output_writer(path.as_ref())
-            // `{e:#}` (alternate) so the anyhow source chain — the underlying OS
-            // error, e.g. permission denied / ENOENT — survives, not just the
-            // generic path-context line.
-            .map_err(|e| io::Error::other(format!("open_output_writer: {e:#}")))?;
-        let out = BufWriter::with_capacity(256 * 1024, sink);
-        Ok(Self::with_state(SinkState::Open(WriterState {
+        let state = Self::open_pending(path.as_ref(), handle, compression_level, transform)?;
+        Ok(Self::with_state(SinkState::Open(state)))
+    }
+
+    /// Open `path` and leave the BAM header pending on `handle`.
+    fn open_pending(
+        path: &Path,
+        handle: HeaderHandle,
+        compression_level: u32,
+        transform: Option<ResolvedHeaderTransform>,
+    ) -> io::Result<WriterState> {
+        Ok(Self::pending_state(Self::create_output(path)?, handle, compression_level, transform))
+    }
+
+    /// The writer state for `out` with its header pending on `handle`.
+    fn pending_state(
+        out: BufWriter<Box<dyn OutputSink>>,
+        handle: HeaderHandle,
+        compression_level: u32,
+        transform: Option<ResolvedHeaderTransform>,
+    ) -> WriterState {
+        WriterState {
             out,
             pending_header: Some(PendingHeader { handle, compression_level, transform }),
             coffset: 0,
             bai: None,
-        })))
+        }
     }
 
     fn try_write_pending_header(state: &mut WriterState) -> io::Result<bool> {
@@ -344,12 +407,25 @@ impl WriteBgzfFile {
     }
 }
 
-/// The pending file creation of a sink built by [`WriteBgzfFile::deferred`].
+/// Where a sink's BAM (or CRAM) header comes from. Shared by
+/// [`WriteBgzfFile::deferred_from`] and the CRAM sink (as
+/// `write_cram::CramHeader`).
+pub enum SinkHeader {
+    /// Known when the chain is built; written when the file is opened.
+    Eager(Box<Header>),
+    /// Resolved at run time from `handle` (an aligner contributes
+    /// `@PG`/`@RG`/`@CO`), then `transform`ed if set, as
+    /// [`WriteBgzfFile::new_with_handle`] does.
+    Deferred { handle: HeaderHandle, transform: Option<ResolvedHeaderTransform> },
+}
+
+/// The pending file creation of a sink built by [`WriteBgzfFile::deferred`]
+/// or [`WriteBgzfFile::deferred_from`].
 pub struct DeferredOpen {
     /// Weak so that opening after the sink was dropped creates no file.
     state: Weak<Mutex<SinkState>>,
     path: PathBuf,
-    header: Header,
+    header: SinkHeader,
     compression_level: u32,
 }
 
@@ -360,7 +436,8 @@ impl DeferredOpen {
         &self.path
     }
 
-    /// Create the file and write its BAM header, readying the sink to run.
+    /// Create the file and write its BAM header (or, for a runtime header,
+    /// leave it pending on the handle), readying the sink to run.
     ///
     /// # Errors
     ///
@@ -368,13 +445,35 @@ impl DeferredOpen {
     /// touching the path if the sink has already been dropped (nothing could
     /// ever write to or finish the file).
     pub fn open(self) -> io::Result<()> {
+        self.open_then(|_| {})
+    }
+
+    /// [`Self::open`], calling `on_created` with the path as soon as the file
+    /// is created, before its header is written. A caller that removes the
+    /// files it created when a build fails records the path there, so a
+    /// header write that fails leaves no partial file behind. `on_created` is
+    /// not called when the file cannot be created (or the sink was dropped).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn open_then(self, on_created: impl FnOnce(&Path)) -> io::Result<()> {
         let Some(state) = self.state.upgrade() else {
             return Err(io::Error::other(format!(
                 "cannot open {}: its WriteBgzfFile sink was dropped",
                 self.path.display()
             )));
         };
-        let writer = WriteBgzfFile::open_eager(&self.path, &self.header, self.compression_level)?;
+        let out = WriteBgzfFile::create_output(&self.path)?;
+        on_created(&self.path);
+        let writer = match self.header {
+            SinkHeader::Eager(header) => {
+                WriteBgzfFile::write_eager_header(out, &header, self.compression_level)?
+            }
+            SinkHeader::Deferred { handle, transform } => {
+                WriteBgzfFile::pending_state(out, handle, self.compression_level, transform)
+            }
+        };
         *state.lock() = SinkState::Open(writer);
         Ok(())
     }
@@ -392,7 +491,7 @@ impl Step for WriteBgzfFile {
             // writer. `sticky` is irrelevant for Detached (it never enters a
             // worker's worklist).
             kind: if self.detached_group.is_some() { StepKind::Detached } else { StepKind::Serial },
-            sticky: true,
+            sticky: self.sticky,
             output_queues: vec![],
             branch_ordering: vec![],
         }
@@ -473,7 +572,9 @@ impl Step for WriteBgzfFile {
         }
 
         if ctx.input.is_drained() {
-            if !header_ready {
+            // The header can be published after the probe above and before
+            // this drain observation, so probe again before calling it missing.
+            if !header_ready && !Self::try_write_pending_header(state)? {
                 return Err(io::Error::other(
                     "WriteBgzfFile: input drained before HeaderHandle was resolved",
                 ));
@@ -654,6 +755,35 @@ mod tests {
         assert_eq!(std::fs::read(&deferred_path).unwrap(), std::fs::read(&eager_path).unwrap());
     }
 
+    /// `open_then` reports the file as soon as it is created, before its
+    /// header is written, so a caller can schedule its removal before the
+    /// fallible header write; it reports nothing when the file cannot be
+    /// created, so a caller never removes a file it did not create.
+    #[rstest::rstest]
+    #[case::created("rejects.bam", true)]
+    #[case::missing_parent("missing/rejects.bam", false)]
+    fn deferred_open_then_reports_the_file_before_its_header(
+        #[case] name: &str,
+        #[case] creatable: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        let (sink, open) = WriteBgzfFile::deferred(path.clone(), empty_header(), 1);
+        let mut seen: Option<(PathBuf, u64)> = None;
+        let result = open.open_then(|p| {
+            let len = std::fs::metadata(p).expect("the file exists").len();
+            seen = Some((p.to_path_buf(), len));
+        });
+        assert_eq!(result.is_ok(), creatable, "{result:?}");
+        if creatable {
+            assert_eq!(seen, Some((path.clone(), 0)), "reported empty, before the header");
+            drop(sink);
+            assert!(std::fs::metadata(&path).unwrap().len() > 0, "the header was written");
+        } else {
+            assert_eq!(seen, None, "an uncreated file is not reported");
+        }
+    }
+
     /// Opening a `DeferredOpen` whose sink was already dropped must fail
     /// without creating the file: nothing would ever finish it.
     #[test]
@@ -707,6 +837,176 @@ mod tests {
             .expect_err("an unopened deferred sink must fail the run");
         assert!(format!("{err:#}").contains("before its DeferredOpen was opened"), "{err:#}");
         assert!(!path.exists());
+    }
+
+    /// A deferred sink with a runtime header touches the filesystem only when
+    /// its `DeferredOpen` is opened, like [`WriteBgzfFile::deferred`].
+    #[test]
+    fn deferred_from_runtime_header_creates_nothing_until_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("side.bam");
+        let header = SinkHeader::Deferred { handle: HeaderHandle::new(), transform: None };
+        let (sink, open) = WriteBgzfFile::deferred_from(path.clone(), header, 1);
+        assert_eq!(open.path(), path.as_path());
+        assert!(!path.exists(), "deferred_from() must not create the file");
+        drop(open);
+        assert!(!path.exists(), "dropping an unopened DeferredOpen must not create the file");
+        drop(sink);
+        assert!(!path.exists());
+    }
+
+    /// Opened, the sink waits for the handle and then writes the resolved
+    /// header with the transform applied, followed by the blocks and one EOF.
+    #[test]
+    fn deferred_from_runtime_header_writes_the_resolved_header() {
+        use fgumi_pipeline_core::{
+            Unpushed,
+            builder::{Pipeline, PipelineConfig},
+            held::HeldSlot,
+            outputs::OrderedBytesSingle,
+            queues::QueueSpec,
+            reorder::BranchOrdering,
+        };
+
+        /// Exclusive source emitting one block.
+        struct OneBlock {
+            block: Option<BgzfBlock>,
+            held: HeldSlot<Unpushed<BgzfBlock>>,
+        }
+        impl Step for OneBlock {
+            type Input = ();
+            type Outputs = OrderedBytesSingle<BgzfBlock>;
+            fn profile(&self) -> StepProfile {
+                StepProfile {
+                    name: "OneBlock",
+                    kind: StepKind::Exclusive,
+                    sticky: true,
+                    output_queues: vec![QueueSpec::ByteBounded { limit_bytes: 1 << 20 }],
+                    branch_ordering: vec![BranchOrdering::ByItemOrdinal],
+                }
+            }
+            fn try_run(&mut self, ctx: &mut StepCtx<'_, Self>) -> io::Result<StepOutcome> {
+                if let Some(unpushed) = self.held.take()
+                    && let Err(again) = ctx.outputs.retry(unpushed)
+                {
+                    self.held.put(again);
+                    return Ok(StepOutcome::Progress);
+                }
+                let Some(block) = self.block.take() else {
+                    return Ok(StepOutcome::Finished);
+                };
+                if let Err(unpushed) = ctx.outputs.push(block) {
+                    self.held.put(unpushed);
+                }
+                Ok(StepOutcome::Progress)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("side.bam");
+        let handle = HeaderHandle::new();
+        let transform: ResolvedHeaderTransform = Arc::new(|header: Header| {
+            let mut header = header;
+            header.comments_mut().push("SIDE-TRANSFORM".into());
+            Ok(header)
+        });
+        let header = SinkHeader::Deferred { handle: handle.clone(), transform: Some(transform) };
+        let (sink, open) = WriteBgzfFile::deferred_from(path.clone(), header, 1);
+        open.open().unwrap();
+        assert!(path.exists(), "open() creates the file");
+        assert_eq!(std::fs::read(&path).unwrap().len(), 0, "the header waits for the handle");
+
+        let resolved = Header::builder().add_comment("ALIGNER-PROVENANCE").build();
+        handle.set(resolved.clone()).expect("set");
+
+        // An empty BAM record stream compressed to one BGZF block.
+        let payload = fgumi_bgzf::compress_to_vec(&[], 1).unwrap();
+        let source = OneBlock {
+            block: Some(BgzfBlock {
+                batch_serial: 0,
+                bytes: payload.into(),
+                uncompressed_size: 0,
+                index: None,
+            }),
+            held: HeldSlot::new(),
+        };
+        let builder = Pipeline::builder();
+        builder.chain(source).chain(sink).into_sink_marker();
+        builder
+            .build()
+            .expect("pipeline builds")
+            .run(PipelineConfig { threads: 1, ..Default::default() })
+            .expect("pipeline runs");
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[bytes.len() - 28..], &BGZF_EOF, "the stream ends with one EOF");
+        let mut reader = noodles::bam::io::Reader::new(std::fs::File::open(&path).unwrap());
+        let header = reader.read_header().unwrap();
+        let mut expected = resolved;
+        expected.comments_mut().push("SIDE-TRANSFORM".into());
+        assert_eq!(header.comments(), expected.comments());
+        assert_eq!(header, expected);
+    }
+
+    /// Running a runtime-header deferred sink before its `DeferredOpen` is
+    /// opened is an error, as for [`WriteBgzfFile::deferred`].
+    #[test]
+    fn deferred_from_runtime_header_running_before_open_is_an_error() {
+        use fgumi_pipeline_core::builder::{Pipeline, PipelineConfig};
+        use fgumi_pipeline_core::outputs::OrderedBytesSingle;
+        use fgumi_pipeline_core::queues::QueueSpec;
+        use fgumi_pipeline_core::reorder::BranchOrdering;
+
+        /// Exclusive source that emits nothing.
+        struct EmptySource;
+        impl Step for EmptySource {
+            type Input = ();
+            type Outputs = OrderedBytesSingle<BgzfBlock>;
+            fn profile(&self) -> StepProfile {
+                StepProfile {
+                    name: "EmptySource",
+                    kind: StepKind::Exclusive,
+                    sticky: true,
+                    output_queues: vec![QueueSpec::ByteBounded { limit_bytes: 1 << 20 }],
+                    branch_ordering: vec![BranchOrdering::ByItemOrdinal],
+                }
+            }
+            fn try_run(&mut self, _ctx: &mut StepCtx<'_, Self>) -> io::Result<StepOutcome> {
+                Ok(StepOutcome::Finished)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("side.bam");
+        let handle = HeaderHandle::new();
+        handle.set(empty_header()).expect("set");
+        let header = SinkHeader::Deferred { handle, transform: None };
+        let (sink, _open) = WriteBgzfFile::deferred_from(path.clone(), header, 1);
+        let builder = Pipeline::builder();
+        builder.chain(EmptySource).chain(sink).into_sink_marker();
+        let err = builder
+            .build()
+            .expect("pipeline builds")
+            .run(PipelineConfig { threads: 1, ..Default::default() })
+            .expect_err("an unopened deferred sink must fail the run");
+        assert!(format!("{err:#}").contains("before its DeferredOpen was opened"), "{err:#}");
+        assert!(!path.exists());
+    }
+
+    /// `with_sticky(false)` makes the sink give up its sticky slot; the
+    /// default keeps today's sticky writer.
+    #[rstest::rstest]
+    #[case::default(None, true)]
+    #[case::sticky_true(Some(true), true)]
+    #[case::sticky_false(Some(false), false)]
+    fn with_sticky_false_reports_non_sticky(#[case] sticky: Option<bool>, #[case] expected: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (sink, _open) = WriteBgzfFile::deferred(dir.path().join("side.bam"), empty_header(), 1);
+        let sink = match sticky {
+            Some(sticky) => sink.with_sticky(sticky),
+            None => sink,
+        };
+        assert_eq!(sink.profile().sticky, expected);
     }
 
     /// Positive coverage for the drained-finish branch of `try_run`, driven
@@ -1278,7 +1578,7 @@ mod tests {
         // runtime-resolved (aligner) header — not a build-time header.
         let seen: Arc<StdMutex<Option<Header>>> = Arc::new(StdMutex::new(None));
         let seen_for_closure = Arc::clone(&seen);
-        let transform: ResolvedHeaderTransform = Box::new(move |resolved: Header| {
+        let transform: ResolvedHeaderTransform = Arc::new(move |resolved: Header| {
             *seen_for_closure.lock().unwrap() = Some(resolved.clone());
             Ok(resolved)
         });

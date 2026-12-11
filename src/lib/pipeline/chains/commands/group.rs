@@ -61,6 +61,8 @@ pub(crate) struct GroupFinalizeHook {
     pub(crate) metrics_prefix: Option<std::path::PathBuf>,
     /// Output prefix of the hidden `--assign-census`; `None` when it is off.
     pub(crate) assign_census: Option<std::path::PathBuf>,
+    /// The `--group::output` side output, when the chain writes one.
+    pub(crate) side_output: Option<std::path::PathBuf>,
     pub(crate) timer: OperationTimer,
 }
 
@@ -76,6 +78,7 @@ impl FinalizeHook for GroupFinalizeHook {
             grouping_metrics,
             metrics_prefix,
             assign_census,
+            side_output,
             timer,
         } = *self;
 
@@ -125,6 +128,9 @@ impl FinalizeHook for GroupFinalizeHook {
         timer.log_completion(metrics.accepted_records);
 
         info!("Wrote output to {}", output_path.display());
+        if let Some(path) = &side_output {
+            info!("Grouped reads also written to {}", path.display());
+        }
         info!("group completed successfully");
         info!("Records accepted by group: {}", metrics.accepted_records);
 

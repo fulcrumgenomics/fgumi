@@ -524,6 +524,32 @@ fn build_consensus_metrics_captures(
     })
 }
 
+/// How a side writer (a rejects file, or a stage tee's copy) is wired by
+/// [`ChainBuilder::wire_side_writer`].
+struct SideWriter<'a> {
+    path: &'a std::path::Path,
+    /// Eager for every rejects file; a stage tee's copy takes the aligner's
+    /// runtime header (with the transform pending at its boundary) when an
+    /// aligner runs upstream.
+    header: fgumi_pipeline_io::sink::write_bgzf::SinkHeader,
+    /// BGZF level of this file (CRAM ignores it).
+    compression_level: u32,
+    /// The flag that set `compression_level`, named by the warning a `.cram`
+    /// file gives for a non-default level.
+    #[cfg_attr(not(feature = "cram"), allow(dead_code))]
+    level_flag: &'static str,
+    /// Names the file in the creation error: `creating {description} {path}: {e}`.
+    description: String,
+    /// A stage tee's writer: fixed-limit queues and a non-sticky sink.
+    /// `false` for rejects (today's behaviour).
+    stage_tee: bool,
+}
+
+/// The creation-error description of a stage's rejects file.
+fn rejects_description(label: &str) -> String {
+    format!("{label} rejects BAM")
+}
+
 /// In-progress chain builder. Constructed by
 /// [`crate::pipeline::chains::build_for`] (or by a per-command
 /// builder during Phase 3a).
@@ -728,11 +754,11 @@ pub struct ChainBuilder<'a> {
     /// onto merged reads or on unmapped-only reads) follow them.
     zipper_pg_renames: Arc<crate::commands::zipper::ProgramIdRenames>,
 
-    /// Rejects sinks added mid-build whose files are not created yet, each with
-    /// the stage that owns it. Opened by [`Self::open_deferred_outputs`] as the
-    /// last step of [`Self::build`], so a stage that fails to build creates no
-    /// rejects file.
-    deferred_outputs: Vec<(&'static str, crate::pipeline::steps::sink::write_bgzf::DeferredOpen)>,
+    /// Side-output sinks added mid-build whose files are not created yet, each
+    /// with the stage that owns it. Opened by [`Self::open_deferred_outputs`] as
+    /// the last step of [`Self::build`], so a stage that fails to build creates
+    /// no side output.
+    deferred_outputs: Vec<(String, crate::pipeline::steps::sink::write_bgzf::DeferredOpen)>,
 
     /// When an aligner `HeaderHandle` is pending, this accumulates the header
     /// changes made by later stages that *modify* the header (sort-order rewrite,
@@ -2110,7 +2136,7 @@ impl<'a> ChainBuilder<'a> {
     }
 
     /// Wire the rejects fan-out branch (branch 1) of a 2-output consensus step
-    /// to its writer ([`Self::wire_rejects_writer`]) with the **input** header,
+    /// to its writer ([`Self::wire_side_writer`]) with the **input** header,
     /// in input order — the PR #332 fan-out contract (rejects flow through the ordered
     /// serialize/compress stages, not a mutex side-channel).
     ///
@@ -2129,77 +2155,137 @@ impl<'a> ChainBuilder<'a> {
     ) -> Result<()> {
         let rejects_path = rejects_path
             .ok_or_else(|| anyhow!("rejects path unexpectedly None when track_rejects is set"))?;
-        self.wire_rejects_writer(
-            (consensus_pt.0, BranchIdx(1)),
-            rejects_path,
-            input_header.clone(),
-            label,
-        );
+        let writer = self.rejects_writer(rejects_path, input_header.clone(), label);
+        self.wire_side_writer((consensus_pt.0, BranchIdx(1)), writer);
         Ok(())
     }
 
-    /// Wire a rejects branch to its writer: `BgzfCompress → WriteBgzfFile`
-    /// for a BAM name, created with the other rejects files before the run
-    /// (see [`Self::defer_output`]). With the `cram` feature, a `.cram` name
-    /// gets the CRAM writer chain instead (`CramPack → CramEncode →
-    /// CramWrite`, as `add_cram_sink` wires the primary output), so a
-    /// `.cram` rejects file never holds BAM bytes. Either way the records
-    /// arrive in input order with `header`.
-    fn wire_rejects_writer(
-        &mut self,
-        branch: (StepIdx, BranchIdx),
-        path: &std::path::Path,
+    /// The [`SideWriter`] of a rejects file: the eager `header`, the run's
+    /// compression level, today's budgeted queues and sticky sink, and the
+    /// error text `creating {label} rejects BAM {path}`.
+    fn rejects_writer<'p>(
+        &self,
+        path: &'p std::path::Path,
         header: Header,
-        label: &'static str,
-    ) {
+        label: &str,
+    ) -> SideWriter<'p> {
+        SideWriter {
+            path,
+            header: fgumi_pipeline_io::sink::write_bgzf::SinkHeader::Eager(Box::new(header)),
+            compression_level: self.tuning.compression_level,
+            level_flag: "--compression-level",
+            description: rejects_description(label),
+            stage_tee: false,
+        }
+    }
+
+    /// Wire a side-output branch (rejects, or a stage tee's copy) to its
+    /// writer: `BgzfCompress → WriteBgzfFile` for a BAM name, created with the
+    /// other side outputs at the end of the build (see [`Self::defer_output`]).
+    /// With the `cram` feature, a `.cram` name gets the CRAM writer chain
+    /// instead (`CramPack → CramEncode → CramWrite`, as `add_cram_sink` wires
+    /// the primary output), so a `.cram` side output never holds BAM bytes.
+    /// Either way the records arrive in input order with the writer's header.
+    ///
+    /// A stage tee's writer (`writer.stage_tee`) declares its queues
+    /// [`FixedByteBounded`](crate::pipeline::core::queues::QueueSpec::FixedByteBounded)
+    /// (outside the queue budget, each at `per_step_byte_limit`) and its
+    /// writer non-sticky, so it takes no share of the budget and does not take
+    /// the main output writer's sticky slot.
+    fn wire_side_writer(&mut self, branch: (StepIdx, BranchIdx), writer: SideWriter<'_>) {
         use crate::pipeline::steps::bgzf::compress::BgzfCompress;
         use crate::pipeline::steps::sink::write_bgzf::WriteBgzfFile;
 
         #[cfg(feature = "cram")]
-        if fgumi_bam_io::is_cram_path(path) {
-            self.wire_cram_rejects_writer(branch, path, header);
+        if fgumi_bam_io::is_cram_path(writer.path) {
+            self.wire_cram_side_writer(branch, writer);
             return;
         }
-        let (rejects_write, open) =
-            WriteBgzfFile::deferred(path.to_path_buf(), header, self.tuning.compression_level);
-        self.defer_output(label, open);
-        let compress_tail = self.pipeline.append_step(
-            BgzfCompress::new(
-                self.tuning.compression_level,
-                self.tuning.per_step_byte_limit,
-                false,
-            ),
-            branch,
-        );
-        self.pipeline.append_step(rejects_write, compress_tail);
+        let SideWriter { path, header, compression_level, level_flag: _, description, stage_tee } =
+            writer;
+        let (write, open) =
+            WriteBgzfFile::deferred_from(path.to_path_buf(), header, compression_level);
+        self.defer_output(description, open);
+        let compress = BgzfCompress::new(compression_level, self.tuning.per_step_byte_limit, false)
+            .with_fixed_output_limit(stage_tee);
+        let compress_tail = self.pipeline.append_step(compress, branch);
+        self.pipeline.append_step(write.with_sticky(!stage_tee), compress_tail);
     }
 
-    /// The CRAM arm of [`Self::wire_rejects_writer`]. Like the primary CRAM
+    /// Append a stage tee (`tee_step`, a two-output step) after `tail`: its
+    /// branch 1 goes to a side writer for `side`, its branch 0 is returned as
+    /// the new tail for the next stage.
+    ///
+    /// The side output's header is the one `add_sink` would write if the chain
+    /// stopped here: the aligner's runtime header with the transform pending
+    /// at this boundary when an aligner runs upstream, else the build-time
+    /// header. Both builder fields are cloned, never taken, so the main sink
+    /// still gets them.
+    ///
+    /// The side branch (the tee's branch 1 and the side writer) is outside
+    /// the queue budget, but the tee's branch 0 is an ordinary budgeted edge:
+    /// the main path gains one budgeted queue, so each main-path queue's share
+    /// of `queue_memory_total` is slightly smaller than without the tee.
+    fn wire_stage_tee<S: crate::pipeline::core::step::Step>(
+        &mut self,
+        tee_step: S,
+        tail: (StepIdx, BranchIdx),
+        side: &crate::pipeline::chains::SideOutput,
+    ) -> (StepIdx, BranchIdx) {
+        use fgumi_pipeline_io::sink::write_bgzf::SinkHeader;
+        let tee = self.pipeline.append_step(tee_step, tail);
+        let header = match &self.pending_header_handle {
+            Some(handle) => SinkHeader::Deferred {
+                handle: handle.clone(),
+                transform: self.pending_header_transform.clone(),
+            },
+            None => SinkHeader::Eager(Box::new(self.header.clone())),
+        };
+        let writer = SideWriter {
+            path: &side.path,
+            header,
+            compression_level: side.compression_level,
+            level_flag: side.level_flag,
+            description: format!("{} ({})", side.boundary.output_noun(), side.flag),
+            stage_tee: true,
+        };
+        self.wire_side_writer((tee.0, BranchIdx(1)), writer);
+        (tee.0, BranchIdx(0))
+    }
+
+    /// The CRAM arm of [`Self::wire_side_writer`]. Like the primary CRAM
     /// sink, the file is created when `CramPack` first runs, not at build
     /// time, so it is not in `created_outputs`: a build failure leaves a
-    /// pre-existing file of that name alone, and a failed run leaves the
-    /// file without its EOF container, which readers refuse as truncated.
+    /// pre-existing file of that name alone. A run that fails before the side
+    /// branch drains leaves the file without its EOF container, which readers
+    /// refuse as truncated; `CramWrite` finishes the file when its input
+    /// drains, so a run that fails after that (downstream of the tee) can
+    /// leave a complete file.
     #[cfg(feature = "cram")]
-    fn wire_cram_rejects_writer(
-        &mut self,
-        branch: (StepIdx, BranchIdx),
-        path: &std::path::Path,
-        header: Header,
-    ) {
+    fn wire_cram_side_writer(&mut self, branch: (StepIdx, BranchIdx), writer: SideWriter<'_>) {
         use fgumi_pipeline_io::sink::write_cram::{
             CramEncode, CramHeader, CramPack, CramSetup, CramWrite, FinisherSlot,
         };
         use fgumi_pipeline_io::types::DecompressedBlock;
 
-        let policy = fgumi_bam_io::CramOutputPolicy::new(
+        let SideWriter { path, header, compression_level, level_flag, description: _, stage_tee } =
+            writer;
+        // A runtime header can acquire mapped reads when its aligner runs, as
+        // in `add_cram_sink`.
+        let may_be_mapped = match &header {
+            CramHeader::Eager(header) => !header.reference_sequences().is_empty(),
+            CramHeader::Deferred { .. } => true,
+        };
+        let policy = fgumi_bam_io::CramOutputPolicy::with_level_flag(
             path,
-            !header.reference_sequences().is_empty(),
-            self.tuning.compression_level,
+            may_be_mapped,
+            compression_level,
+            level_flag,
         );
         let setup = CramSetup {
             path: path.to_path_buf(),
             display: path.to_path_buf(),
-            header: CramHeader::Eager(Box::new(header)),
+            header,
             reference: policy.reference,
             no_ref: policy.no_ref,
             file_id: policy.file_id,
@@ -2207,10 +2293,13 @@ impl<'a> ChainBuilder<'a> {
         };
         let finisher: FinisherSlot = Arc::default();
         let limit = self.tuning.per_step_byte_limit;
-        let pack = CramPack::<DecompressedBlock>::new(setup, Arc::clone(&finisher), limit);
+        let pack = CramPack::<DecompressedBlock>::new(setup, Arc::clone(&finisher), limit)
+            .with_fixed_output_limit(stage_tee);
+        let encode = CramEncode::new(limit).with_fixed_output_limit(stage_tee);
+        let write = CramWrite::new(finisher).with_sticky(!stage_tee);
         let tail = self.pipeline.append_step(pack, branch);
-        let tail = self.pipeline.append_step(CramEncode::new(limit), tail);
-        self.pipeline.append_step(CramWrite::new(finisher), tail);
+        let tail = self.pipeline.append_step(encode, tail);
+        self.pipeline.append_step(write, tail);
     }
 
     /// Whether the first stage is a per-record transform that reads no
@@ -2699,38 +2788,43 @@ impl<'a> ChainBuilder<'a> {
         Ok(())
     }
 
-    /// Queue a rejects sink's file creation for [`Self::open_deferred_outputs`].
-    /// `stage` names the stage in the error if the file cannot be created.
+    /// Queue a side-output sink's file creation for [`Self::open_deferred_outputs`].
+    /// `description` names the file in the error if it cannot be created
+    /// (`creating {description} {path}: ...`).
     fn defer_output(
         &mut self,
-        stage: &'static str,
+        description: String,
         open: crate::pipeline::steps::sink::write_bgzf::DeferredOpen,
     ) {
-        self.deferred_outputs.push((stage, open));
+        self.deferred_outputs.push((description, open));
     }
 
-    /// Create every rejects file queued while stages were added, recording
+    /// Create every side output queued while stages were added, recording
     /// each in `created_outputs` so a later failure removes it along with the
     /// main output.
     ///
     /// # Errors
     ///
-    /// Returns the first file that cannot be created, naming its stage and path.
+    /// Returns the first file that cannot be created, naming it by its
+    /// description and path.
     ///
     /// Takes the two fields rather than `&mut self` because [`Self::build`]
     /// calls it after moving `pipeline` out of the builder.
     fn open_deferred_outputs(
-        deferred: &mut Vec<(&'static str, crate::pipeline::steps::sink::write_bgzf::DeferredOpen)>,
+        deferred: &mut Vec<(String, crate::pipeline::steps::sink::write_bgzf::DeferredOpen)>,
         created: &mut CreatedOutputs,
     ) -> Result<()> {
-        for (stage, open) in std::mem::take(deferred) {
+        for (description, open) in std::mem::take(deferred) {
             // Each open creates (truncates) its file: stop at a termination
             // request that arrived during an earlier one.
             crate::termination::check()?;
             let path = open.path().to_path_buf();
-            open.open()
-                .map_err(|e| anyhow!("creating {stage} rejects BAM {}: {e}", path.display()))?;
-            created.record(&path);
+            // Record the file as soon as it exists, before its header is
+            // written, so a failed header write still removes it; a file that
+            // could not be created is never recorded, so a pre-existing one of
+            // that name is left alone.
+            open.open_then(|p| created.record(p))
+                .map_err(|e| anyhow!("creating {description} {}: {e}", path.display()))?;
         }
         Ok(())
     }
@@ -2909,8 +3003,10 @@ impl<'a> ChainBuilder<'a> {
         #[cfg(not(feature = "cram"))]
         ensure!(
             !self.spec.sink.is_cram(),
-            "CRAM output ({}) requires fgumi built with `--features cram`",
-            self.spec.sink.cram_name().unwrap_or(output_path).display()
+            "{}",
+            crate::pipeline::chains::validate::cram_requires_feature(
+                self.spec.sink.cram_name().unwrap_or(output_path)
+            )
         );
 
         // Standalone-sort terminal: the output compressor shares the merge
@@ -3105,8 +3201,8 @@ impl<'a> ChainBuilder<'a> {
         // Runtime: compose onto the pending aligner-header transform chain so it
         // re-runs on the resolved header at sink time.
         if self.pending_header_handle.is_some() {
-            let prev = self.pending_header_transform.take();
-            self.pending_header_transform = Some(Box::new(move |header| match &prev {
+            let prev = self.pending_header_transform.clone();
+            self.pending_header_transform = Some(Arc::new(move |header| match &prev {
                 Some(prev) => transform(prev(header)?),
                 None => transform(header),
             }));
@@ -3582,12 +3678,8 @@ impl<'a> ChainBuilder<'a> {
             // Branch 1 = pre-framed rejects bytes. PR #332 contract: rejects carry
             // the INPUT header verbatim (raw-input records, input order). For
             // correct, `self.header` IS the input header.
-            self.wire_rejects_writer(
-                (pt.0, BranchIdx(1)),
-                rejects_path,
-                self.header.clone(),
-                "correct",
-            );
+            let writer = self.rejects_writer(rejects_path, self.header.clone(), "correct");
+            self.wire_side_writer((pt.0, BranchIdx(1)), writer);
 
             // Branch 0 = kept BamTemplateBatch (needs SerializeBamRecords).
             pt
@@ -5443,6 +5535,17 @@ impl<'a> ChainBuilder<'a> {
         let tail = self.pipeline.append_step(process_step, tail);
         let tail = self.pipeline.append_step(mi_assign_step, tail);
 
+        // `--group::output`: tee the MI-assigned batches to the side writer.
+        // Only an intermediate group carries one (the validator rejects a
+        // side output on a terminal group, whose output is `--output`, and a
+        // second side output at this boundary).
+        let spec: &ChainSpec = self.spec;
+        let side_output = spec
+            .side_outputs
+            .iter()
+            .find(|side| side.boundary == crate::pipeline::chains::SideBoundary::Group);
+        let side_output_path = side_output.map(|side| side.path.clone());
+
         if position == StagePosition::Terminal {
             // Terminal: append SerializeGroups so the chain tail is DecompressedBlock,
             // ready for BgzfCompress → WriteBgzfFile.
@@ -5460,6 +5563,18 @@ impl<'a> ChainBuilder<'a> {
             // Intermediate: leave tail as BatchedProcessedPositionGroups so the
             // next stage (add_simplex / add_duplex / add_codec) can wire
             // TemplatesToMiGroups instead of GroupByMi.
+            let tail = match side_output {
+                Some(side) => {
+                    use crate::pipeline::steps::serialize_processed::build_tee_processed_groups_step;
+                    info!("Writing grouped reads to {} (--group::output)", side.path.display());
+                    let tee = build_tee_processed_groups_step(
+                        self.tuning.per_step_byte_limit,
+                        assign_tag_bytes,
+                    );
+                    self.wire_stage_tee(tee, tail, side)
+                }
+                None => tail,
+            };
             self.current_tail = Some(tail);
             self.chain_tail_kind = ChainTailKind::BatchedProcessedPositionGroups;
         }
@@ -5496,6 +5611,7 @@ impl<'a> ChainBuilder<'a> {
             grouping_metrics: group.grouping_metrics.clone(),
             metrics_prefix: group.metrics_prefix.clone(),
             assign_census: group.assign_census.clone(),
+            side_output: side_output_path,
             timer,
         }));
 
@@ -7379,12 +7495,8 @@ impl<'a> ChainBuilder<'a> {
                 .as_ref()
                 .ok_or_else(|| anyhow!("rejects path missing (build_for dispatch bug)"))?;
             // Branch 1 of process_tail is the rejects output.
-            self.wire_rejects_writer(
-                (process_tail.0, BranchIdx(1)),
-                rejects_path,
-                self.header.clone(),
-                "filter",
-            );
+            let writer = self.rejects_writer(rejects_path, self.header.clone(), "filter");
+            self.wire_side_writer((process_tail.0, BranchIdx(1)), writer);
         }
 
         match position {
@@ -8262,6 +8374,7 @@ mod tests {
             read_streams: fgumi_bam_io::ReadStreams::Fixed(1),
             verify_crc: true,
             command_line: String::new(),
+            side_outputs: Vec::new(),
         }
     }
 
@@ -8324,6 +8437,200 @@ mod tests {
             consensus_metrics_captures: None,
             correct_umi_set: None,
         }
+    }
+
+    /// The rejects files' creation error keeps today's text for every stage
+    /// that writes one: `creating {label} rejects BAM {path}: ...`.
+    #[rstest::rstest]
+    #[case::simplex("simplex", "creating simplex rejects BAM ")]
+    #[case::duplex("duplex", "creating duplex rejects BAM ")]
+    #[case::codec("codec", "creating codec rejects BAM ")]
+    #[case::correct("correct", "creating correct rejects BAM ")]
+    #[case::filter("filter", "creating filter rejects BAM ")]
+    fn rejects_writer_error_text_is_unchanged(#[case] label: &str, #[case] expected_prefix: &str) {
+        use crate::pipeline::steps::sink::write_bgzf::WriteBgzfFile;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").join("rejects.bam");
+        let (_sink, open) = WriteBgzfFile::deferred(path.clone(), Header::default(), 1);
+        let mut deferred = vec![(rejects_description(label), open)];
+        let mut created = CreatedOutputs::default();
+        let err = ChainBuilder::open_deferred_outputs(&mut deferred, &mut created)
+            .expect_err("the directory does not exist");
+        let message = err.to_string();
+        let expected = format!("{expected_prefix}{}: ", path.display());
+        assert!(message.starts_with(&expected), "{message}");
+    }
+
+    /// A rejects branch keeps today's queues and writer: its `BgzfCompress`
+    /// output is budgeted (`ByteBounded`) and its `WriteBgzfFile` is sticky.
+    #[test]
+    fn rejects_writer_declares_budgeted_queues_and_a_sticky_sink() {
+        use crate::commands::simplex::SimplexOptions;
+        use crate::pipeline::core::queues::QueueSpec;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = empty_spec(vec![Stage::Simplex]);
+        spec.command_line = "fgumi simplex".to_string();
+        spec.source = SourceSpec::Bam(template_coordinate_input(tmp.path()));
+        spec.sink = crate::pipeline::chains::SinkSpec::Bam(tmp.path().join("out.bam"));
+        let mut simplex = SimplexOptions::default();
+        simplex.rejects_opts.rejects = Some(tmp.path().join("rejects.bam"));
+        spec.stage_opts.simplex = Some(simplex);
+        let built = crate::pipeline::chains::build_for(spec).expect("chain builds");
+        let profiles = built.pipeline.step_profiles();
+        let compress: Vec<_> = profiles.iter().filter(|p| p.name == "BgzfCompress").collect();
+        let writers: Vec<_> = profiles.iter().filter(|p| p.name == "WriteBgzfFile").collect();
+        assert_eq!(compress.len(), 2, "main and rejects compressors: {profiles:?}");
+        assert_eq!(writers.len(), 2, "main and rejects writers: {profiles:?}");
+        for p in compress {
+            assert!(matches!(p.output_queues.as_slice(), [QueueSpec::ByteBounded { .. }]), "{p:?}");
+        }
+        for p in writers {
+            assert!(p.sticky, "{p:?}");
+        }
+    }
+
+    /// A `group → simplex` chain over a header-only template-coordinate BAM
+    /// in `dir`, with `side` as its `--group::output` and `rejects` as the
+    /// simplex rejects file.
+    fn group_simplex_spec(
+        dir: &std::path::Path,
+        side: Option<std::path::PathBuf>,
+        rejects: Option<std::path::PathBuf>,
+    ) -> ChainSpec {
+        use crate::commands::simplex::SimplexOptions;
+        use crate::pipeline::chains::{SideBoundary, SideOutput};
+        let mut spec = empty_spec(vec![Stage::Group, Stage::Simplex]);
+        spec.command_line = "fgumi runall <group tee test>".to_string();
+        spec.source = SourceSpec::Bam(template_coordinate_input(dir));
+        spec.sink = crate::pipeline::chains::SinkSpec::Bam(dir.join("out.bam"));
+        spec.stage_opts.group = Some(crate::commands::group::GroupOptions::default());
+        let mut simplex = SimplexOptions::default();
+        simplex.rejects_opts.rejects = rejects;
+        spec.stage_opts.simplex = Some(simplex);
+        spec.side_outputs = side
+            .into_iter()
+            .map(|path| SideOutput {
+                boundary: SideBoundary::Group,
+                path,
+                compression_level: 1,
+                flag: "--group::output",
+                level_flag: "--compression-level",
+            })
+            .collect();
+        spec
+    }
+
+    /// The step names of a built chain, in chain order.
+    fn step_names(built: &BuiltPipeline) -> Vec<&'static str> {
+        built.pipeline.step_profiles().iter().map(|p| p.name).collect()
+    }
+
+    /// With no side output the `group → simplex` chain is exactly what it was
+    /// before stage tees existed: no `TeeGroups`, and the same steps.
+    #[test]
+    fn group_tee_is_absent_without_a_side_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let built = crate::pipeline::chains::build_for(group_simplex_spec(tmp.path(), None, None))
+            .expect("chain builds");
+        assert_eq!(step_names(&built), GROUP_SIMPLEX_STEPS);
+    }
+
+    /// Wiring the tee clones the pending aligner header handle and transform;
+    /// both stay on the builder for the main sink (`add_sink`).
+    #[test]
+    fn group_tee_keeps_the_pending_header_for_the_main_sink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = group_simplex_spec(tmp.path(), Some(tmp.path().join("grouped.bam")), None);
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        chain.add_source().unwrap();
+        chain.pending_header_handle = Some(crate::pipeline::core::header::HeaderHandle::new());
+        chain.pending_header_transform = Some(Arc::new(Ok::<Header, std::io::Error>));
+        chain.add_stage(Stage::Group, StagePosition::Intermediate).unwrap();
+        assert!(chain.pending_header_handle.is_some(), "the handle is cloned, not taken");
+        assert!(chain.pending_header_transform.is_some(), "the transform is cloned, not taken");
+        assert_eq!(chain.deferred_outputs.len(), 1, "the side output is queued for creation");
+    }
+
+    /// The side output is created only once the whole chain has built: not by
+    /// `add_group`, and not at all if its creation fails, in which case the
+    /// build fails naming it and leaves neither `--output` nor the rejects
+    /// file behind.
+    #[rstest::rstest]
+    #[case::created(false)]
+    #[case::missing_directory(true)]
+    fn side_output_is_created_only_at_the_end_of_build(#[case] missing_directory: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let side = if missing_directory {
+            tmp.path().join("missing").join("grouped.bam")
+        } else {
+            tmp.path().join("grouped.bam")
+        };
+        let rejects = tmp.path().join("rejects.bam");
+        let spec = group_simplex_spec(tmp.path(), Some(side.clone()), Some(rejects.clone()));
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        chain.add_source().unwrap();
+        chain.add_stage(Stage::Group, StagePosition::Intermediate).unwrap();
+        assert!(!side.exists(), "add_group must not create the side output");
+        chain.add_stage(Stage::Simplex, StagePosition::Terminal).unwrap();
+        chain.add_sink().unwrap();
+        let result = chain.build();
+        if missing_directory {
+            let message = format!("{:#}", result.err().expect("the side output cannot be created"));
+            let expected = format!("creating grouped BAM (--group::output) {}", side.display());
+            assert!(message.starts_with(&expected), "{message}");
+            assert!(!tmp.path().join("out.bam").exists(), "--output is removed");
+            assert!(!rejects.exists(), "the rejects file is removed or never created");
+        } else {
+            drop(result.expect("chain builds"));
+            assert!(side.exists(), "build creates the side output");
+        }
+    }
+
+    /// The side branch's queues are outside the queue budget and its writer is
+    /// not sticky; the tee's main branch is budgeted, so the chain has exactly
+    /// one more budgeted queue than without the side output; and every other
+    /// step declares the same queues and stickiness as in the chain without it.
+    #[test]
+    fn group_tee_side_steps_are_fixed_and_non_sticky() {
+        use crate::pipeline::core::queues::QueueSpec;
+        let tmp = tempfile::tempdir().unwrap();
+        let without =
+            crate::pipeline::chains::build_for(group_simplex_spec(tmp.path(), None, None))
+                .expect("chain builds")
+                .pipeline
+                .step_profiles();
+        let side = tmp.path().join("grouped.bam");
+        let mut with =
+            crate::pipeline::chains::build_for(group_simplex_spec(tmp.path(), Some(side), None))
+                .expect("chain builds")
+                .pipeline
+                .step_profiles();
+        let budgeted = |profiles: &[crate::pipeline::core::step::StepProfile]| {
+            profiles.iter().flat_map(|p| &p.output_queues).filter(|q| q.is_budgeted()).count()
+        };
+        assert_eq!(budgeted(&with), budgeted(&without) + 1, "the tee adds one budgeted edge");
+        let tee = with.iter().position(|p| p.name == "TeeGroups").expect("the tee is wired");
+        let side_steps: Vec<_> = with.drain(tee..tee + 3).collect();
+        assert!(
+            matches!(
+                side_steps[0].output_queues.as_slice(),
+                [QueueSpec::ByteBounded { .. }, QueueSpec::FixedByteBounded { .. }]
+            ),
+            "{:?}",
+            side_steps[0]
+        );
+        assert_eq!(side_steps[1].name, "BgzfCompress");
+        assert!(
+            matches!(side_steps[1].output_queues.as_slice(), [QueueSpec::FixedByteBounded { .. }]),
+            "{:?}",
+            side_steps[1]
+        );
+        assert_eq!(side_steps[2].name, "WriteBgzfFile");
+        assert!(!side_steps[2].sticky, "the side writer must not take the sticky slot");
+        let shape = |profiles: &[crate::pipeline::core::step::StepProfile]| {
+            profiles.iter().map(|p| (p.name, p.sticky, p.output_queues.clone())).collect::<Vec<_>>()
+        };
+        assert_eq!(shape(&with), shape(&without));
     }
 
     /// `realign_reference` shares a FASTA an earlier stage already loaded (a
@@ -8834,6 +9141,34 @@ mod tests {
                 >::new(std::num::NonZeroUsize::new(1000).unwrap()),
             )
             .build();
+        fgumi_bam_io::create_raw_bam_writer(&path, &header, 1, 1).unwrap().finish().unwrap();
+        path
+    }
+
+    /// The steps of the `group → simplex` chain with no side output, captured
+    /// before stage tees existed.
+    const GROUP_SIMPLEX_STEPS: &[&str] = &[
+        "ReadBgzfBlocks",
+        "BgzfDecompress",
+        "FindBamBoundaries",
+        "DecodeRecords",
+        "GroupByPosition",
+        "GroupProcess",
+        "MiAssignGroups",
+        "TemplatesToMiGroups",
+        "SimplexConsensus",
+        "BgzfCompress",
+        "WriteBgzfFile",
+    ];
+
+    /// A header-only, template-coordinate-sorted BAM with one reference in
+    /// `dir` (what a consensus or group chain checks before it builds).
+    fn template_coordinate_input(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("in.tc.bam");
+        let header: Header =
+            "@HD\tVN:1.6\tSO:unsorted\tGO:query\tSS:template-coordinate\n@SQ\tSN:chr1\tLN:1000\n"
+                .parse()
+                .unwrap();
         fgumi_bam_io::create_raw_bam_writer(&path, &header, 1, 1).unwrap().finish().unwrap();
         path
     }

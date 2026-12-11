@@ -658,11 +658,15 @@ impl RejectsOptions {
 ///
 /// File identity is approximated deliberately. Paths are compared as
 /// `(canonicalized parent, file name)`, which catches `out.bam` against
-/// `./out.bam` or `sub/../out.bam` but not two symlinks onto one target, two
-/// hard links, or one name in two cases on a case-insensitive filesystem. A true
-/// `dev`+`ino` comparison needs both files to exist, and by the time they do both
-/// `File::create` calls have already truncated; closing that gap means moving the
-/// check into the writer layer — a follow-up to #715 (item 1) tracked separately.
+/// `./out.bam` or `sub/../out.bam`. Two destinations that already exist (files,
+/// FIFOs, descriptor aliases) are also compared by `dev`+`ino` (see
+/// [`paths_refer_to_same_file`]), which catches a symlink or hard link onto an
+/// existing output. What is still missed is an alias onto a file that does not
+/// exist yet (a dangling symlink, or one name in two cases on a case-insensitive
+/// filesystem): a true `dev`+`ino` comparison needs both files to exist, and by
+/// the time they do both `File::create` calls have already truncated; closing
+/// that gap means moving the check into the writer layer — a follow-up to #715
+/// (item 1) tracked separately.
 ///
 /// The null device is the one exempt destination: it discards every byte, so two
 /// writers on it cannot corrupt each other and `-o /dev/null --rejects /dev/null`
@@ -682,10 +686,11 @@ impl RejectsOptions {
 /// resolve to the same non-null destination.
 pub fn reject_output_collisions(targets: &[(&Path, &str)]) -> anyhow::Result<()> {
     // stdout is a single shared stream, so at most one target may name it —
-    // regardless of spelling (`-`, `/dev/stdout`). Two writers on it would
-    // interleave two headers and two block sequences into one unreadable stream.
+    // regardless of spelling (`-`, `/dev/stdout`, `/dev/./stdout`, `/dev/fd/1`, a
+    // symlink to one of them). Two writers on it would interleave two headers and
+    // two block sequences into one unreadable stream.
     let stdout_flags: Vec<&str> =
-        targets.iter().filter(|(path, _)| is_stdout_path(path)).map(|&(_, flag)| flag).collect();
+        targets.iter().filter(|(path, _)| names_stdout(path)).map(|&(_, flag)| flag).collect();
     if stdout_flags.len() > 1 {
         anyhow::bail!(
             "{} cannot all write to stdout: the streams would interleave into one unreadable \
@@ -700,7 +705,7 @@ pub fn reject_output_collisions(targets: &[(&Path, &str)]) -> anyhow::Result<()>
     // grouped. The first flag to claim an identity wins the error's "prior" slot.
     let mut seen: HashMap<(PathBuf, Option<OsString>), &str> = HashMap::new();
     for &(path, flag) in targets {
-        if is_stdout_path(path) || is_null_device(path) {
+        if names_stdout(path) || is_null_device(path) {
             continue;
         }
         let identity = resolve_output_identity_owned(path);
@@ -714,7 +719,43 @@ pub fn reject_output_collisions(targets: &[(&Path, &str)]) -> anyhow::Result<()>
         }
         seen.insert(identity, flag);
     }
+
+    // Every existing target is compared by `dev`+`ino` too, which catches a
+    // symlink or hard link onto an existing output that the name-based identity
+    // above cannot. That includes FIFOs and descriptor aliases (a symlink to a
+    // FIFO, `/dev/stderr` against `/dev/fd/2`): like a FIFO named twice, they
+    // are one shared stream the two writers would interleave on. Stdout and the
+    // null device are handled above, so they are left out here.
+    let existing: Vec<(&Path, &str)> = targets
+        .iter()
+        .copied()
+        .filter(|(path, _)| {
+            !names_stdout(path) && !is_null_device(path) && std::fs::metadata(path).is_ok()
+        })
+        .collect();
+    for (i, &(path, flag)) in existing.iter().enumerate() {
+        if let Some(&(prior, prior_flag)) =
+            existing[..i].iter().find(|(prior, _)| paths_refer_to_same_file(prior, path))
+        {
+            anyhow::bail!(
+                "{prior_flag} {} and {flag} {} name one file: two outputs on one file would \
+                 overwrite each other byte for byte, or interleave on a shared stream; give one \
+                 a different path",
+                prior.display(),
+                path.display()
+            );
+        }
+    }
     Ok(())
+}
+
+/// Whether `path` names this process's stdout: `-`, or a descriptor alias for
+/// fd 1 however it is spelled or reached (`/dev/stdout`, `/dev/./stdout`,
+/// `//dev/stdout`, `/dev/fd/1`, `/proc/<pid>/fd/1`, or a symlink to one; see
+/// [`fgumi_metrics::writer::kernel_alias_fd`]). `/dev/stderr` and the null device
+/// are not stdout.
+fn names_stdout(path: &Path) -> bool {
+    is_stdout_path(path) || fgumi_metrics::writer::kernel_alias_fd(path) == Some(1)
 }
 
 /// Join flag labels into an English list for an error message: `"--output and
@@ -2861,6 +2902,10 @@ mod tests {
     #[case::a_file_then_stdout("out.bam", "-", false)]
     #[case::both_dev_null("/dev/null", "/dev/null", false)]
     #[case::dev_null_then_a_file("/dev/null", "rejects.bam", false)]
+    #[case::dash_then_dot_segment_stdout("-", "/dev/./stdout", true)]
+    #[case::dash_then_doubled_separator_stdout("-", "//dev/stdout", true)]
+    #[case::dash_then_dev_fd_1("-", "/dev/fd/1", true)]
+    #[case::dash_then_dev_stderr("-", "/dev/stderr", false)]
     fn reject_output_collisions_handles_stdout_and_the_null_device(
         #[case] output: &str,
         #[case] secondary: &str,
@@ -2884,6 +2929,64 @@ mod tests {
             assert!(
                 message.contains("--rejects") && message.contains("stdout"),
                 "the error must name the colliding option and the stream, got: {message}"
+            );
+        }
+    }
+
+    /// A symlink to `/dev/stdout` is stdout too, so it collides with `-o -`.
+    #[cfg(unix)]
+    #[test]
+    fn reject_output_collisions_catches_a_symlink_to_stdout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let link = dir.path().join("rejects.bam");
+        std::os::unix::fs::symlink("/dev/stdout", &link).expect("symlink");
+
+        let result = reject_output_collisions(&[
+            (Path::new("-"), "--output"),
+            (link.as_path(), "--rejects"),
+        ]);
+
+        let message = result.expect_err("a symlink to stdout must collide with `-o -`").to_string();
+        assert!(message.contains("--rejects") && message.contains("stdout"), "got: {message}");
+    }
+
+    /// A symlink or hard link onto an existing output is that output: the two
+    /// writers would overwrite one file. Two distinct existing files, or a link
+    /// onto a different file, are separate destinations.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::symlink_to_the_output("symlink", "out.bam", true)]
+    #[case::hard_link_to_the_output("hard_link", "out.bam", true)]
+    #[case::symlink_to_another_file("symlink", "other.bam", false)]
+    #[case::distinct_existing_file("none", "", false)]
+    fn reject_output_collisions_catches_a_link_to_an_existing_output(
+        #[case] link_kind: &str,
+        #[case] link_target: &str,
+        #[case] collides: bool,
+    ) {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let output = dir.path().join("out.bam");
+        let secondary = dir.path().join("group.bam");
+        std::fs::write(&output, b"").expect("create output");
+        std::fs::write(dir.path().join("other.bam"), b"").expect("create other file");
+        let target = dir.path().join(link_target);
+        match link_kind {
+            "symlink" => std::os::unix::fs::symlink(&target, &secondary).expect("symlink"),
+            "hard_link" => std::fs::hard_link(&target, &secondary).expect("hard link"),
+            _ => std::fs::write(&secondary, b"").expect("create secondary"),
+        }
+
+        let result = reject_output_collisions(&[
+            (output.as_path(), "--output"),
+            (secondary.as_path(), "--group::output"),
+        ]);
+
+        assert_eq!(result.is_err(), collides, "{link_kind} -> {link_target}: got {result:?}");
+        if let Err(error) = result {
+            let message = error.to_string();
+            assert!(
+                message.contains("--output") && message.contains("--group::output"),
+                "the error must name both options, got: {message}"
             );
         }
     }
@@ -2914,6 +3017,7 @@ mod tests {
     #[rstest]
     #[case::one_fifo_named_twice("primary", "primary", true)]
     #[case::two_distinct_fifos("primary", "secondary", false)]
+    #[case::symlink_to_the_fifo("primary", "link", true)]
     fn reject_output_collisions_rejects_a_shared_fifo(
         #[case] output: &str,
         #[case] secondary: &str,
@@ -2923,7 +3027,9 @@ mod tests {
         let output = dir.path().join(output);
         let secondary = dir.path().join(secondary);
         make_fifo(&output);
-        if secondary != output {
+        if secondary.ends_with("link") {
+            std::os::unix::fs::symlink(&output, &secondary).expect("symlink to the FIFO");
+        } else if secondary != output {
             make_fifo(&secondary);
         }
 

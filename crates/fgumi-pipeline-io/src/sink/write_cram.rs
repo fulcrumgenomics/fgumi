@@ -22,14 +22,13 @@ use fgumi_htslib::{CramFinisher, CramWriteOptions, CramWriter, EncodeJob, Encode
 use fgumi_pipeline_core::{
     BranchOrdering, CounterSpec, HeapSize, HeldRetry, HeldSlot, Ordered, OrderedBytesSingle,
     PhaseCap, QueueSpec, StepCapRef, Unpushed, admit_input,
-    header::HeaderHandle,
     step::{Affinity, DetachedGroup, Step, StepCtx, StepKind, StepOutcome, StepProfile},
 };
 use noodles::sam::Header;
 use parking_lot::Mutex;
 
 use crate::output_compress::{CompressInput, OutputBlock, OutputDepth};
-use crate::sink::write_bgzf::{ResolvedHeaderTransform, resolve_deferred_header};
+use crate::sink::write_bgzf::resolve_deferred_header;
 
 /// A container awaiting compression.
 pub struct CramJob {
@@ -70,14 +69,9 @@ impl Ordered for CramEncoded {
     }
 }
 
-/// Where the output header comes from.
-pub enum CramHeader {
-    /// Known when the chain is built.
-    Eager(Box<Header>),
-    /// Resolved at run time (an aligner contributes `@PG`/`@RG`/`@CO`), then
-    /// optionally transformed — the same contract as `WriteBgzfFile`.
-    Deferred { handle: HeaderHandle, transform: Option<ResolvedHeaderTransform> },
-}
+/// Where the output header comes from: the sinks' shared [`SinkHeader`],
+/// under the name the CRAM sink has always used.
+pub use super::write_bgzf::SinkHeader as CramHeader;
 
 /// Everything needed to create the file, consumed when it is opened.
 pub struct CramSetup {
@@ -176,6 +170,9 @@ pub struct CramPack<I: CompressInput = crate::types::DecompressedBlock> {
     finisher: FinisherSlot,
     depth: Option<Arc<OutputDepth>>,
     output_byte_limit: u64,
+    /// Declare the output queue outside the queue budget
+    /// ([`Self::with_fixed_output_limit`]). Default `false`.
+    fixed_output_limit: bool,
     _input: PhantomData<fn(I)>,
 }
 
@@ -196,8 +193,18 @@ impl<I: CompressInput> CramPack<I> {
             finisher,
             depth: None,
             output_byte_limit,
+            fixed_output_limit: false,
             _input: PhantomData,
         }
+    }
+
+    /// Whether the output queue is [`QueueSpec::FixedByteBounded`]: outside
+    /// the run's queue budget and never rebalanced. Default `false`
+    /// (budgeted); `true` only on a stage tee's side writer.
+    #[must_use]
+    pub fn with_fixed_output_limit(mut self, fixed: bool) -> Self {
+        self.fixed_output_limit = fixed;
+        self
     }
 
     /// Count pops in the producer's queue-depth gate (the standalone sort's
@@ -248,7 +255,10 @@ impl<I: CompressInput> Step for CramPack<I> {
             name: "CramPack",
             kind: StepKind::Serial,
             sticky: false,
-            output_queues: vec![QueueSpec::ByteBounded { limit_bytes: self.output_byte_limit }],
+            output_queues: vec![QueueSpec::byte_bounded(
+                self.output_byte_limit,
+                self.fixed_output_limit,
+            )],
             branch_ordering: vec![BranchOrdering::ByItemOrdinal],
         }
     }
@@ -324,6 +334,9 @@ impl<I: CompressInput> Step for CramPack<I> {
 pub struct CramEncode {
     held: HeldSlot<Unpushed<CramEncoded>>,
     output_byte_limit: u64,
+    /// Declare the output queue outside the queue budget
+    /// ([`Self::with_fixed_output_limit`]). Default `false`.
+    fixed_output_limit: bool,
     cap: Option<Arc<PhaseCap>>,
 }
 
@@ -332,6 +345,7 @@ impl Clone for CramEncode {
         Self {
             held: HeldSlot::new(),
             output_byte_limit: self.output_byte_limit,
+            fixed_output_limit: self.fixed_output_limit,
             cap: self.cap.clone(),
         }
     }
@@ -340,7 +354,16 @@ impl Clone for CramEncode {
 impl CramEncode {
     #[must_use]
     pub fn new(output_byte_limit: u64) -> Self {
-        Self { held: HeldSlot::new(), output_byte_limit, cap: None }
+        Self { held: HeldSlot::new(), output_byte_limit, fixed_output_limit: false, cap: None }
+    }
+
+    /// Whether the output queue is [`QueueSpec::FixedByteBounded`]: outside
+    /// the run's queue budget and never rebalanced. Default `false`
+    /// (budgeted); `true` only on a stage tee's side writer.
+    #[must_use]
+    pub fn with_fixed_output_limit(mut self, fixed: bool) -> Self {
+        self.fixed_output_limit = fixed;
+        self
     }
 
     /// Share a phase admission cap (the standalone sort's phase-2 cap), as
@@ -387,7 +410,10 @@ impl Step for CramEncode {
             name: "CramEncode",
             kind: StepKind::Parallel,
             sticky: false,
-            output_queues: vec![QueueSpec::ByteBounded { limit_bytes: self.output_byte_limit }],
+            output_queues: vec![QueueSpec::byte_bounded(
+                self.output_byte_limit,
+                self.fixed_output_limit,
+            )],
             branch_ordering: vec![BranchOrdering::ByItemOrdinal],
         }
     }
@@ -418,6 +444,8 @@ pub struct CramWrite {
     /// When `Some`, the step is `Detached` in this group (its own driver thread,
     /// off the pool), as `WriteBgzfFile::with_detached` does for the BAM sink.
     detached_group: Option<DetachedGroup>,
+    /// Whether the step claims a sticky worker slot (see [`Self::with_sticky`]).
+    sticky: bool,
 }
 
 const CONTAINERS_WRITTEN: usize = 0;
@@ -425,7 +453,16 @@ const CONTAINERS_WRITTEN: usize = 0;
 impl CramWrite {
     #[must_use]
     pub fn new(finisher: FinisherSlot) -> Self {
-        Self { finisher, done: false, detached_group: None }
+        Self { finisher, done: false, detached_group: None, sticky: true }
+    }
+
+    /// Whether the step claims a sticky worker slot. Default `true`, as for
+    /// `WriteBgzfFile`; a side-output writer passes `false` so it does not
+    /// take that slot from the main output's writer.
+    #[must_use]
+    pub fn with_sticky(mut self, sticky: bool) -> Self {
+        self.sticky = sticky;
+        self
     }
 
     /// Run the writer on its own driver thread in `group` instead of as a
@@ -447,7 +484,7 @@ impl Step for CramWrite {
         StepProfile {
             name: "CramWrite",
             kind: if self.detached_group.is_some() { StepKind::Detached } else { StepKind::Serial },
-            sticky: true,
+            sticky: self.sticky,
             output_queues: vec![],
             branch_ordering: vec![],
         }
@@ -494,6 +531,7 @@ impl Step for CramWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fgumi_pipeline_core::header::HeaderHandle;
 
     /// Resolve the header exactly when the consumer observes drain, reproducing
     /// an empty producer finishing between the first header probe and drain.
@@ -605,5 +643,41 @@ mod tests {
         assert_eq!(profile.name, "CramWrite");
         assert_eq!(profile.kind, expected_kind);
         assert_eq!(writer.detached_group(), expected_group);
+    }
+
+    /// A side-output CRAM chain declares its queues outside the queue budget
+    /// and its writer non-sticky; the defaults keep today's budgeted queues
+    /// and sticky writer.
+    #[rstest::rstest]
+    #[case::default(false, QueueSpec::ByteBounded { limit_bytes: 4096 }, true)]
+    #[case::side_output(true, QueueSpec::FixedByteBounded { limit_bytes: 4096 }, false)]
+    fn cram_side_output_options(
+        #[case] side: bool,
+        #[case] expected_queue: QueueSpec,
+        #[case] expected_sticky: bool,
+    ) {
+        let path = PathBuf::from("side.cram");
+        let setup = CramSetup {
+            path: path.clone(),
+            display: path,
+            header: CramHeader::Deferred { handle: HeaderHandle::new(), transform: None },
+            reference: None,
+            no_ref: true,
+            file_id: None,
+            crai: None,
+        };
+        let pack =
+            CramPack::<crate::types::DecompressedBlock>::new(setup, FinisherSlot::default(), 4096);
+        let encode = CramEncode::new(4096);
+        let write = CramWrite::new(FinisherSlot::default());
+        let (pack, encode, write) = (
+            pack.with_fixed_output_limit(side),
+            encode.with_fixed_output_limit(side),
+            write.with_sticky(!side),
+        );
+        assert_eq!(pack.profile().output_queues, vec![expected_queue]);
+        assert_eq!(encode.profile().output_queues, vec![expected_queue]);
+        assert_eq!(encode.new_worker_copy().profile().output_queues, vec![expected_queue]);
+        assert_eq!(write.profile().sticky, expected_sticky);
     }
 }
