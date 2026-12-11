@@ -26,7 +26,7 @@ pub mod options_bag;
 pub use options_bag::StageOptionsBag;
 
 pub mod spec;
-pub use spec::{ChainSpec, SideBoundary, SideOutput, SingleStageContext};
+pub use spec::{ChainSpec, SideBoundary, SideOrder, SideOutput, SingleStageContext};
 
 pub mod validate;
 

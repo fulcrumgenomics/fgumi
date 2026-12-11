@@ -283,6 +283,17 @@ impl<I: CompressInput> Step for CramPack<I> {
         if matches!(self.state, PackState::Sealed) {
             return Ok(StepOutcome::Finished);
         }
+        // Create the file only once a block has arrived or the input has
+        // drained: the runtime polls this step while its input is still empty
+        // (a sort's merge sends nothing until its input is sorted), and a run
+        // that fails before any record reaches the writer must leave an
+        // existing file of that name, and its `.crai`, alone.
+        if matches!(self.state, PackState::Pending(_))
+            && ctx.input.is_empty()
+            && !ctx.input.is_drained()
+        {
+            return Ok(StepOutcome::NoProgress);
+        }
         if self.state.ensure_open()?.is_none() {
             if !ctx.input.is_drained() {
                 return Ok(StepOutcome::NoProgress);
@@ -541,10 +552,20 @@ mod tests {
     use super::*;
     use fgumi_pipeline_core::header::HeaderHandle;
 
-    /// Resolve the header exactly when the consumer observes drain, reproducing
-    /// an empty producer finishing between the first header probe and drain.
+    /// The `is_drained` call on which [`DrainHeader`] publishes the header:
+    /// `CramPack` probes drain once before its first `ensure_open` (the
+    /// create-on-input guard) and again after it fails, so publishing on the
+    /// second call reaches the retry `ensure_open`.
+    const PUBLISH_ON_DRAIN_CALL: usize = 2;
+
+    /// Report drained from the start, but resolve the header only on the
+    /// [`PUBLISH_ON_DRAIN_CALL`]th drain probe, reproducing an empty producer
+    /// finishing between the first header probe and the drain observation.
     struct DrainHeader {
         header: Option<HeaderHandle>,
+        drain_calls: std::sync::atomic::AtomicUsize,
+        /// The drain probe that published the header (`0`: none did).
+        published_on_call: std::sync::atomic::AtomicUsize,
     }
 
     impl fgumi_pipeline_core::step::InputHandle<crate::types::DecompressedBlock> for DrainHeader {
@@ -553,10 +574,13 @@ mod tests {
         }
 
         fn is_drained(&self) -> bool {
-            if let Some(header) = &self.header
+            let call = self.drain_calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            if call >= PUBLISH_ON_DRAIN_CALL
+                && let Some(header) = &self.header
                 && !header.is_set()
             {
                 header.set(Header::default()).unwrap();
+                self.published_on_call.store(call, std::sync::atomic::Ordering::Release);
             }
             true
         }
@@ -566,12 +590,15 @@ mod tests {
         }
     }
 
-    struct DrainProbe {
+    struct DrainProbe<H> {
         pack: CramPack,
-        input: DrainHeader,
+        input: H,
     }
 
-    impl Step for DrainProbe {
+    impl<H> Step for DrainProbe<H>
+    where
+        H: fgumi_pipeline_core::step::InputHandle<crate::types::DecompressedBlock> + 'static,
+    {
         type Input = ();
         type Outputs = OrderedBytesSingle<CramJob>;
 
@@ -613,10 +640,23 @@ mod tests {
         };
         let mut step = DrainProbe {
             pack: CramPack::new(setup, finisher.clone(), 1 << 20),
-            input: DrainHeader { header: resolve.then_some(header) },
+            input: DrainHeader {
+                header: resolve.then(|| header.clone()),
+                drain_calls: std::sync::atomic::AtomicUsize::new(0),
+                published_on_call: std::sync::atomic::AtomicUsize::new(0),
+            },
         };
         let probe = fgumi_pipeline_core::testing::StepProbe::new(&step);
         let outcome = probe.try_run(&mut step);
+        // The probe before the first `ensure_open` left the header
+        // unresolved; it was published only by the drain probe after that
+        // `ensure_open` failed, so only the retry could open the file.
+        assert_eq!(
+            step.input.published_on_call.load(std::sync::atomic::Ordering::Acquire),
+            if resolve { PUBLISH_ON_DRAIN_CALL } else { 0 }
+        );
+        assert!(step.input.drain_calls.load(std::sync::atomic::Ordering::Acquire) >= 2);
+        assert_eq!(header.is_set(), resolve);
         if resolve {
             assert_eq!(outcome.unwrap(), StepOutcome::Progress);
             finisher.lock().take().expect("empty writer sealed").finish().unwrap();
@@ -627,6 +667,66 @@ mod tests {
             assert!(error.to_string().contains("before the output header was resolved"));
             assert!(!path.exists());
         }
+    }
+
+    /// An input that has delivered nothing yet: empty, and drained only once
+    /// the test says so.
+    struct Idle {
+        drained: std::sync::atomic::AtomicBool,
+    }
+
+    impl fgumi_pipeline_core::step::InputHandle<crate::types::DecompressedBlock> for Idle {
+        fn pop(&self) -> Option<crate::types::DecompressedBlock> {
+            None
+        }
+
+        fn is_drained(&self) -> bool {
+            self.drained.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn is_empty(&self) -> bool {
+            true
+        }
+    }
+
+    /// With the header known at build time, `CramPack` does not create (and
+    /// so truncate) the destination while its input is empty and still open:
+    /// a run that fails before any record reaches the writer leaves a file of
+    /// that name, and its `.crai`, alone. Once the input drains, the writer
+    /// creates the (empty) file.
+    #[rstest::rstest]
+    #[case::without_index(false)]
+    #[case::with_index(true)]
+    fn eager_header_waits_for_input_before_creating_the_file(#[case] index: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.cram");
+        let crai = dir.path().join("out.cram.crai");
+        std::fs::write(&path, b"prior cram").unwrap();
+        std::fs::write(&crai, b"prior crai").unwrap();
+        let finisher = FinisherSlot::default();
+        let setup = CramSetup {
+            path: path.clone(),
+            display: path.clone(),
+            header: CramHeader::Eager(Box::default()),
+            reference: None,
+            no_ref: true,
+            file_id: None,
+            crai: index.then(|| crai.clone()),
+        };
+        let mut step = DrainProbe {
+            pack: CramPack::new(setup, finisher.clone(), 1 << 20),
+            input: Idle { drained: std::sync::atomic::AtomicBool::new(false) },
+        };
+        let probe = fgumi_pipeline_core::testing::StepProbe::new(&step);
+        assert_eq!(probe.try_run(&mut step).unwrap(), StepOutcome::NoProgress);
+        assert_eq!(std::fs::read(&path).unwrap(), b"prior cram");
+        assert_eq!(std::fs::read(&crai).unwrap(), b"prior crai");
+
+        step.input.drained.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(probe.try_run(&mut step).unwrap(), StepOutcome::Progress);
+        finisher.lock().take().expect("empty writer sealed").finish().unwrap();
+        let mut reader = fgumi_htslib::CramReader::open(&path, None).unwrap();
+        assert!(reader.next_slice().unwrap().is_none());
     }
 
     /// `CramWrite` is a pool-scheduled `Serial` writer by default; the
