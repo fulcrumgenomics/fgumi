@@ -1364,7 +1364,8 @@ pub struct RunAll {
     /// end-of-file marker. Writing it slows the run: the grouped BAM is the
     /// largest BAM in the run, and it is serialized and compressed on the
     /// same worker pool. Requires a chain with a group stage that is not the
-    /// last stage.
+    /// last stage. With `--group::output-order coordinate` the same records
+    /// are written sorted by coordinate instead (see that flag).
     #[arg(
         long = "group::output",
         value_name = "PATH",
