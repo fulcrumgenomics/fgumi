@@ -69,6 +69,7 @@ mod test_runall_command;
 mod test_runall_consensus_output;
 mod test_runall_explain;
 mod test_runall_group_output;
+mod test_runall_group_output_order;
 mod test_runall_star_preset;
 mod test_sam_input;
 mod test_signal_termination;

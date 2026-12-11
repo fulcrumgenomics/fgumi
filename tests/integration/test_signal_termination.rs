@@ -360,8 +360,15 @@ impl HeldFifo {
         Self { close: Some(close), writer: Some(writer) }
     }
 
-    fn close(&mut self) {
+    /// Tell the writer to close its end, without waiting for it: a writer
+    /// still in `write_all` exits only once the reader reads or closes.
+    fn release(&mut self) {
         self.close.take();
+    }
+
+    /// [`Self::release`], then wait for the writer to exit.
+    fn close(&mut self) {
+        self.release();
         if let Some(writer) = self.writer.take() {
             let _ = writer.join();
         }
@@ -371,7 +378,9 @@ impl HeldFifo {
 impl Drop for HeldFifo {
     fn drop(&mut self) {
         self.close.take();
-        // The writer may still be blocked opening a FIFO nobody read; leave it.
+        // Never join: the writer may still be blocked opening a FIFO nobody
+        // read, or in `write_all` to a reader that stopped (a failed deadline
+        // check unwinds past `close`); leave it.
     }
 }
 
@@ -480,8 +489,11 @@ fn interrupted_sort_cleans_up_and_keeps_the_destination(
 
     fgumi.send(sig, Target::Group);
     fgumi.wait_for_notice();
-    fifo.close();
+    // End the input, as an interrupted upstream would, without joining the
+    // writer: a join inside the deadline window could absorb a slow exit.
+    fifo.release();
     fgumi.assert_dies_by(sig, Duration::from_secs(7));
+    fifo.close();
 
     assert_eq!(files_under(&spill_dir), Vec::<PathBuf>::new(), "spill files left behind");
     assert_eq!(entries_in(&spill_dir), Vec::<String>::new(), "spill directory left behind");
@@ -490,6 +502,72 @@ fn interrupted_sort_cleans_up_and_keeps_the_destination(
     if write_index {
         assert_eq!(std::fs::read(out_dir.join("dest.bam.bai")).expect("read bai"), SENTINEL);
     }
+    assert_reported_as_cancellation(&fgumi.stderr());
+}
+
+/// An interrupted `runall` with a coordinate-sorted, indexed
+/// `--group::output` removes the side sort's spill files, and leaves no index
+/// and a side BAM with no BGZF end-of-file marker.
+///
+/// The chain starts at `group`, so its one sort is the side sort: the input
+/// (template-coordinate sorted, fed whole but for its EOF block, and held
+/// open) streams through group into the side sort, which spills under the
+/// small `--sort::max-memory`; the first spill file is therefore the side
+/// sort's, and the run cannot finish before the signal. Four threads: below
+/// three, a sort's serial steps share the reader's worker (`Affinity::Reader`),
+/// which the held FIFO's read occupies, so the side sort would not run until
+/// the input ended.
+#[test]
+fn interrupted_runall_with_a_coordinate_group_output_leaves_no_index() {
+    let sig = Sig::Term;
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = tmp.path();
+    let families = crate::test_sort_wiring_parity::many_families_bam(dir, 20_000);
+    let sorted = dir.join("tc.bam");
+    let status = fgumi()
+        .args(["sort", "-i", p(&families), "-o", p(&sorted), "--order", "template-coordinate"])
+        .stderr(Stdio::null())
+        .status()
+        .expect("run fgumi sort");
+    assert!(status.success(), "template-coordinate sort of the fixture");
+    let bam = std::fs::read(&sorted).expect("read fixture");
+    let fifo_path = dir.join("input.fifo");
+    let mut fifo = HeldFifo::new(&fifo_path, bam);
+    let spill_dir = dir.join("spill");
+    std::fs::create_dir_all(&spill_dir).expect("mkdir");
+    let side = dir.join("g.bam");
+
+    let mut command = fgumi();
+    command
+        .args(["runall", "--start-from", "group", "--stop-after", "consensus"])
+        .args(["--consensus", "simplex", "--simplex::min-reads", "1"])
+        .args(["--group::strategy", "adjacency"])
+        .args(["-i", p(&fifo_path), "-o", p(&dir.join("out.bam"))])
+        .args(["--sort::tmp-dir", p(&spill_dir), "--sort::max-memory", "64K", "--threads", "4"])
+        .args(["--group::output", p(&side), "--group::output-order", "coordinate"])
+        .arg("--group::write-index");
+    let mut fgumi = Fgumi::spawn(command, dir);
+    fgumi.wait_until(Duration::from_secs(30), "a side-sort spill file", |_| {
+        !files_under(&spill_dir).is_empty()
+    });
+    assert!(side.exists(), "the side BAM is created when the run starts");
+
+    fgumi.send(sig, Target::Group);
+    fgumi.wait_for_notice();
+    // End the input, as an interrupted upstream would, without joining the
+    // writer: a join inside the deadline window could absorb a slow exit.
+    fifo.release();
+    fgumi.assert_dies_by(sig, Duration::from_secs(7));
+    fifo.close();
+
+    assert_eq!(files_under(&spill_dir), Vec::<PathBuf>::new(), "spill files left behind");
+    assert_eq!(entries_in(&spill_dir), Vec::<String>::new(), "spill directory left behind");
+    assert!(side.exists(), "the incomplete side BAM is left for inspection");
+    assert!(!dir.join("g.bam.bai").exists(), "an index of an incomplete side output");
+    assert!(
+        !crate::helpers::assertions::ends_with_bgzf_eof(&side),
+        "the incomplete side output ends with a BGZF EOF marker"
+    );
     assert_reported_as_cancellation(&fgumi.stderr());
 }
 
@@ -527,8 +605,11 @@ fn interrupted_merge_cleans_up_and_keeps_the_destination(#[values(Sig::Int, Sig:
 
     fgumi.send(sig, Target::Group);
     fgumi.wait_for_notice();
-    fifo.close();
+    // End the input, as an interrupted upstream would, without joining the
+    // writer: a join inside the deadline window could absorb a slow exit.
+    fifo.release();
     fgumi.assert_dies_by(sig, Duration::from_secs(7));
+    fifo.close();
 
     assert_eq!(entries_in(&out_dir), before, "staged output left behind");
     assert_eq!(std::fs::read(&output).expect("read dest"), SENTINEL);
