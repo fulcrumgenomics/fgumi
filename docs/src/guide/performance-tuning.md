@@ -417,6 +417,8 @@ The spill supply then reports, in this order (the budget line is logged when the
 
 When the input is read positionally -- a seekable BGZF file at a `--read-streams` other than `1` -- the sort summary also logs `Byte fetch (input):` the input's read requests (count, request size p50 / p90 / min, reads in flight) and the read-stream count: `4 (fixed)` for a pinned count, `1 (auto)` for a ratchet that never rose, or the ratchet's history (`1 -> 2 (fill 8) -> 4 (fill 16); starved 31% -> 28%`: each step, the fill it happened at, and the share of each window the device starved the framer).
 
+In a `fgumi runall` chain with a coordinate-sorted grouped BAM (`--group::output-order coordinate`, see [Running Pipelines](running-pipelines.md#a-coordinate-sorted-grouped-bam)), the sorts share `--sort::max-memory`: each later sort logs a `Sort run limit (<sort>): L bytes (upstream holds H of M)` line whenever the run size it reads changes, and the chain logs one `Max temp files:` line with each sort's share of the open-file limit.
+
 Only when the sort spills nothing *and* fits in a single in-memory chunk does no k-way merge run; there it instead prints one `Sort fast-path diag: ...` line noting the single-chunk in-memory fast path was taken. Off by default; it is instrumentation for performance work, read from a log with a `grep`.
 
 ### Scheduler Strategy (legacy, inert)
