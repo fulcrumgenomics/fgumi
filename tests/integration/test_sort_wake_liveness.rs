@@ -138,6 +138,77 @@ fn sort_group_chain_completes_under_long_timers_at_t2() {
     );
 }
 
+/// `[Sort, Group, Simplex]` with a coordinate-sorted, indexed group side
+/// output (a second sort fed by the tee, sharing the drivers and the memory
+/// gate with the first) completes at t2 with every worker and driver on a 30 s
+/// park timer under the 10 s watchdog, and writes what the normal-timer run
+/// writes: every wake the side sort waits on has a source other than a timer.
+/// The main merge is the default (range when eligible); forcing a serial merge
+/// needs `FGUMI_SORT_SERIAL_MERGE` in the environment, which an in-process
+/// test cannot set without `unsafe`, so the serial case runs as a subprocess
+/// in `test_runall_group_output_order`.
+#[test]
+fn sort_group_side_sort_completes_under_long_timers_at_t2() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("in.bam");
+    write_bam(
+        &input,
+        &create_minimal_header("chr1", 1_000_000),
+        &uniquely_named_records(N_RECORDS),
+    );
+    let run = |tag: &'static str, slow: bool| {
+        let output = dir.path().join(format!("{tag}.bam"));
+        let side = dir.path().join(format!("{tag}.group.bam"));
+        let (i, o, s) = (input.clone(), output.clone(), side.clone());
+        let (label, timeout) = if slow {
+            ("wedged: a side-sort wake has only a timer", WATCHDOG)
+        } else {
+            ("normal-timer side-sort run", Duration::from_mins(1))
+        };
+        run_with_timeout(label, timeout, move || run_side_sort_chain_at_t2(&i, &o, &s, slow));
+        (output, side)
+    };
+    let (normal, normal_side) = run("normal", false);
+    let (slow, slow_side) = run("slow", true);
+    for (slow, normal) in [(slow, normal), (slow_side, normal_side)] {
+        assert!(
+            decompressed_records_without_pg(&slow) == decompressed_records_without_pg(&normal),
+            "slow-timer output {} differs from normal-timer output {}",
+            slow.display(),
+            normal.display()
+        );
+    }
+    assert!(dir.path().join("slow.group.bam.bai").exists(), "the side output is indexed");
+}
+
+/// [`run_chain_at_t2`]'s template-coordinate `[Sort, Group, Simplex]` chain,
+/// with a coordinate-sorted, indexed group side output at `side`.
+fn run_side_sort_chain_at_t2(input: &Path, output: &Path, side: &Path, slow: bool) {
+    let mut sort = sort_options(None, None);
+    sort.order = SortOrderArg::TemplateCoordinate;
+    sort.max_memory = MemoryLimit::Fixed(BUDGET);
+    sort.memory_per_thread = false;
+    let mut chain = spec(vec![Stage::Sort, Stage::Group, Stage::Simplex], input, output, 2, sort);
+    chain.stage_opts.simplex = Some(fgumi_lib::commands::simplex::SimplexOptions::default());
+    chain.side_outputs = vec![fgumi_lib::pipeline::chains::SideOutput {
+        boundary: fgumi_lib::pipeline::chains::SideBoundary::Group,
+        path: side.to_path_buf(),
+        compression_level: 1,
+        flag: "--group::output",
+        level_flag: "--compression-level",
+        order: fgumi_lib::pipeline::chains::SideOrder::Coordinate,
+        write_index: true,
+    }];
+    let mut built = build_for(chain).expect("builds");
+    if slow {
+        built.config.test_backoff = vec![
+            TestBackoff { target: TestBackoffTarget::AllWorkers, us: PARK_TIMER_US },
+            TestBackoff { target: TestBackoffTarget::AllDrivers, us: PARK_TIMER_US },
+        ];
+    }
+    built.run().expect("runs");
+}
+
 /// The chain `fgumi sort`/`runall` would build for `stages`, in-process (so
 /// `test_backoff` can be set): 2 threads, a [`BUDGET`] total sort budget, the
 /// given sort order and `--read-streams` policy; `slow` puts every worker and
