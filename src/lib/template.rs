@@ -1230,6 +1230,76 @@ fn compute_insert_size_raw(rec1: &[u8], rec2: &[u8]) -> i32 {
     compute_insert_size_from_ends(insert_size_end(rec1), insert_size_end(rec2))
 }
 
+/// Where a same-queryname record group splits if it is bwa's mid-pair split:
+/// no record is flagged paired and there are exactly two primaries, in which
+/// case the second read's records start at the second primary. `None` for any
+/// other group.
+pub(crate) fn mid_pair_split_point(records: &[fgumi_raw_bam::RawRecord]) -> Option<usize> {
+    use fgumi_raw_bam::flags::{PAIRED, SECONDARY, SUPPLEMENTARY};
+    if records.iter().any(|r| r.flags() & PAIRED != 0) {
+        return None;
+    }
+    let mut primaries =
+        records.iter().enumerate().filter(|(_, r)| r.flags() & (SECONDARY | SUPPLEMENTARY) == 0);
+    let (first, second) = (primaries.next(), primaries.next());
+    match (first, second, primaries.next()) {
+        (Some(_), Some((split_at, _)), None) => Some(split_at),
+        _ => None,
+    }
+}
+
+/// The reference sequence names of a header, indexed by reference sequence id.
+pub(crate) fn contig_names(header: &noodles::sam::Header) -> std::sync::Arc<[Vec<u8>]> {
+    header.reference_sequences().keys().map(|name| name.to_vec()).collect()
+}
+
+/// Splits a same-queryname record group into its two reads if it is bwa's mid-pair split (see
+/// [`mid_pair_split_point`]), else returns it unchanged. A secondary or supplementary record goes
+/// with the primary that one of its `SA` entries points to, or with the primary before it when
+/// its `SA` tag points to neither or to both. Reference sequence ids index `contigs`.
+pub(crate) fn split_mid_pair(
+    mut records: Vec<RawRecord>,
+    contigs: &[Vec<u8>],
+) -> std::result::Result<(Vec<RawRecord>, Vec<RawRecord>), Vec<RawRecord>> {
+    let Some(split_at) = mid_pair_split_point(&records) else {
+        return Err(records);
+    };
+    if records.len() == 2 {
+        let second = records.split_off(1);
+        return Ok((records, second));
+    }
+    let is_primary = |r: &RawRecord| !r.is_secondary() && !r.is_supplementary();
+    let alignment = |r: &RawRecord| {
+        let contig = usize::try_from(r.ref_id()).ok().and_then(|id| contigs.get(id));
+        let mut key = contig.cloned().unwrap_or_default();
+        let strand = if r.is_reverse() { '-' } else { '+' };
+        key.extend(format!(",{},{strand},{},", r.pos() + 1, r.cigar_to_string()).bytes());
+        key
+    };
+    let first_at = records.iter().position(is_primary).unwrap_or(0);
+    let primaries = [alignment(&records[first_at]), alignment(&records[split_at])];
+    let (mut first, mut second) = (Vec::new(), Vec::new());
+    for (i, record) in records.into_iter().enumerate() {
+        let mut points_to = [false; 2];
+        if !is_primary(&record)
+            && let Some(sa) = record.tags().find_string(SamTag::SA)
+        {
+            for entry in sa.split(|&b| b == b';') {
+                for (points, primary) in points_to.iter_mut().zip(&primaries) {
+                    *points |= entry.starts_with(primary);
+                }
+            }
+        }
+        let goes_second = match points_to {
+            [false, true] => true,
+            [true, false] => false,
+            _ => i >= split_at,
+        };
+        if goes_second { second.push(record) } else { first.push(record) }
+    }
+    Ok((first, second))
+}
+
 // ============================================================================
 // TemplateIterator
 // ============================================================================
@@ -1252,6 +1322,11 @@ where
     pending: Option<RawRecord>,
     /// Whether the underlying reader has been exhausted
     exhausted: bool,
+    /// With the input's contig names, a group that [`mid_pair_split_point`] splits is yielded as
+    /// two templates.
+    split_mid_pairs: Option<std::sync::Arc<[Vec<u8>]>>,
+    /// The records of the second read of a split group, yielded next.
+    queued: Option<Vec<RawRecord>>,
 }
 
 impl<R: std::io::Read> TemplateIterator<R> {
@@ -1260,7 +1335,22 @@ impl<R: std::io::Read> TemplateIterator<R> {
     /// The reader must already have had its header consumed (e.g., via
     /// [`fgumi_bam_io::create_raw_bam_reader`]).
     pub fn new(reader: fgumi_raw_bam::RawBamReader<R>) -> Self {
-        TemplateIterator { reader, pending: None, exhausted: false }
+        TemplateIterator {
+            reader,
+            pending: None,
+            exhausted: false,
+            split_mid_pairs: None,
+            queued: None,
+        }
+    }
+
+    /// Yields a pair that an aligner split into two unpaired reads with the pair's name (bwa
+    /// `mem -p` at a chunk boundary) as two single-read templates rather than failing on it.
+    /// The input's reference sequence ids index `contigs`.
+    #[must_use]
+    pub fn splitting_mid_pairs(mut self, contigs: std::sync::Arc<[Vec<u8>]>) -> Self {
+        self.split_mid_pairs = Some(contigs);
+        self
     }
 }
 
@@ -1268,6 +1358,9 @@ impl<R: std::io::Read> Iterator for TemplateIterator<R> {
     type Item = Result<Template>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(records) = self.queued.take() {
+            return Some(Template::from_records(records));
+        }
         if self.exhausted && self.pending.is_none() {
             return None;
         }
@@ -1313,6 +1406,15 @@ impl<R: std::io::Read> Iterator for TemplateIterator<R> {
             return None;
         }
 
+        if let Some(contigs) = &self.split_mid_pairs {
+            match split_mid_pair(batch, contigs) {
+                Ok((first, second)) => {
+                    self.queued = Some(second);
+                    batch = first;
+                }
+                Err(unsplit) => batch = unsplit,
+            }
+        }
         Some(Template::from_records(batch))
     }
 }
@@ -1408,6 +1510,90 @@ mod tests {
             "reserved spare Vec capacity must be retained ({} < 8)",
             template.records.capacity(),
         );
+    }
+
+    /// A record of a split pair: unpaired, at `pos` (1-based) on `ref_id` with a 100M alignment.
+    fn split_pair_raw(flags: u16, ref_id: i32, pos: i32, reverse: bool, sa: &str) -> RawRecord {
+        use fgumi_raw_bam::testutil::encode_op;
+        let mut b = RawSamBuilder::new();
+        let strand = if reverse { raw_flags::REVERSE } else { 0 };
+        b.read_name(b"q")
+            .sequence(&[b'A'; 100])
+            .qualities(&[30u8; 100])
+            .flags(flags | strand)
+            .ref_id(ref_id)
+            .pos(pos - 1)
+            .mapq(60)
+            .cigar_ops(&[encode_op(0, 100)]);
+        if !sa.is_empty() {
+            b.add_string_tag(SamTag::SA, sa.as_bytes());
+        }
+        b.build()
+    }
+
+    /// Returns the positions (1-based) of the records of each read of a split pair.
+    fn split_positions(records: Vec<RawRecord>) -> (Vec<i32>, Vec<i32>) {
+        let contigs = [b"chr1".to_vec(), b"chr2".to_vec(), b"chr3".to_vec()];
+        let (first, second) = split_mid_pair(records, &contigs).expect("a split pair");
+        let positions = |reads: Vec<RawRecord>| reads.iter().map(|r| r.pos() + 1).collect();
+        (positions(first), positions(second))
+    }
+
+    /// A supplementary goes with the primary that a later `SA` entry points to.
+    #[test]
+    fn split_mid_pair_searches_every_sa_entry() {
+        let supplementary = raw_flags::SUPPLEMENTARY;
+        let records = vec![
+            split_pair_raw(0, 0, 101, false, ""),
+            split_pair_raw(
+                supplementary,
+                0,
+                9001,
+                false,
+                "chr1,7001,+,100M,60,0;chr1,5001,-,100M,60,0;",
+            ),
+            split_pair_raw(0, 0, 5001, true, ""),
+        ];
+        assert_eq!(split_positions(records), (vec![101], vec![9001, 5001]));
+    }
+
+    /// A supplementary goes with the primary on the contig its `SA` entry points to, even when the
+    /// other primary has the same position, strand and CIGAR on another contig.
+    #[test]
+    fn split_mid_pair_compares_the_contig() {
+        let supplementary = raw_flags::SUPPLEMENTARY;
+        let records = vec![
+            split_pair_raw(0, 0, 101, false, ""),
+            split_pair_raw(0, 1, 101, false, ""),
+            split_pair_raw(supplementary, 2, 9001, false, "chr1,101,+,100M,60,0;"),
+        ];
+        let (first, second) = split_positions(records);
+        assert_eq!((first, second.len()), (vec![101, 9001], 1));
+    }
+
+    /// A supplementary whose `SA` tag matches both primaries, which are the same alignment, goes
+    /// with the primary before it.
+    #[test]
+    fn split_mid_pair_keeps_record_order_when_sa_matches_both_primaries() {
+        let supplementary = raw_flags::SUPPLEMENTARY;
+        let records = vec![
+            split_pair_raw(0, 0, 101, false, ""),
+            split_pair_raw(supplementary, 2, 9001, false, "chr1,101,+,100M,60,0;"),
+            split_pair_raw(0, 0, 101, false, ""),
+        ];
+        assert_eq!(split_positions(records), (vec![101, 9001], vec![101]));
+    }
+
+    /// A supplementary whose `SA` tag points to neither primary goes with the primary before it.
+    #[test]
+    fn split_mid_pair_keeps_record_order_when_sa_matches_no_primary() {
+        let supplementary = raw_flags::SUPPLEMENTARY;
+        let records = vec![
+            split_pair_raw(0, 0, 101, false, ""),
+            split_pair_raw(0, 0, 5001, true, ""),
+            split_pair_raw(supplementary, 0, 9001, false, "chr1,7001,+,100M,60,0;"),
+        ];
+        assert_eq!(split_positions(records), (vec![101], vec![5001, 9001]));
     }
 
     /// Create a simple test raw record with given name and flags.

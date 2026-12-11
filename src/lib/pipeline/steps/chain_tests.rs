@@ -1092,6 +1092,7 @@ fn zipper_split_matches_zippermergestep_bytes(
         pg_renames: Arc::default(),
         missing_count: Arc::new(AtomicU64::new(0)),
         records_emitted: Arc::new(AtomicU64::new(0)),
+        split_pairs: Arc::new(AtomicU64::new(0)),
         target_batch_count: BATCH,
         output_byte_limit: 16 * 1024,
     };
@@ -1264,6 +1265,7 @@ fn zipper_split_cfg(
         pg_renames: Arc::default(),
         missing_count: Arc::new(AtomicU64::new(0)),
         records_emitted: Arc::new(AtomicU64::new(0)),
+        split_pairs: Arc::new(AtomicU64::new(0)),
         target_batch_count,
         output_byte_limit,
     }

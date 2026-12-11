@@ -1706,20 +1706,37 @@ impl<'a> ChainBuilder<'a> {
                 let unmapped_tail = self.append_queryname_grouper(unmapped_decoded);
 
                 // Mapped preamble: BAM, CRAM or SAM.
-                let mapped_decoded = match InputFront::of(mapped) {
+                let (mapped_decoded, mapped_contigs) = match InputFront::of(mapped) {
                     InputFront::Records(front, header) => {
-                        self.build_bam_decode_preamble(front, header, group_key_config, queryname)
+                        let contigs = crate::template::contig_names(&header);
+                        let decoded = self.build_bam_decode_preamble(
+                            front,
+                            header,
+                            group_key_config,
+                            queryname,
+                        );
+                        (decoded, contigs)
                     }
-                    InputFront::Sam(rdr, hdr) => self.build_sam_parse_preamble(
-                        rdr.into_inner(),
-                        hdr,
-                        group_key_config,
-                        queryname,
-                        None,
-                    ),
+                    InputFront::Sam(rdr, hdr) => {
+                        let contigs = crate::template::contig_names(&hdr);
+                        let decoded = self.build_sam_parse_preamble(
+                            rdr.into_inner(),
+                            hdr,
+                            group_key_config,
+                            queryname,
+                            None,
+                        );
+                        (decoded, contigs)
+                    }
                 };
                 self.chain_tail_kind = closed_tail;
-                let mapped_tail = self.append_queryname_grouper(mapped_decoded);
+                let mapped_tail = self.pipeline.append_step(
+                    crate::pipeline::steps::group::assemble::AssembleTemplates::new(
+                        self.tuning.per_step_byte_limit,
+                    )
+                    .splitting_mid_pairs(mapped_contigs),
+                    mapped_decoded,
+                );
 
                 // Store both tails. current_tail = unmapped; paired_tail = mapped.
                 // add_zipper will consume both via PipelineBuilder::append_step2.
@@ -4249,6 +4266,7 @@ impl<'a> ChainBuilder<'a> {
 
         let missing_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let records_emitted = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let split_pairs = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
         let merge_cfg = build_zipper_merge_config(ZipperMergeCaptures {
             zipper_opts: zipper_opts.clone(),
@@ -4256,6 +4274,7 @@ impl<'a> ChainBuilder<'a> {
             tuning: floored_tuning,
             missing_count: Arc::clone(&missing_count),
             records_emitted: Arc::clone(&records_emitted),
+            split_pairs: Arc::clone(&split_pairs),
         })?;
 
         // Split zipper-merge: a Serial ZipperZipStep pairs the unmapped/mapped
@@ -4306,6 +4325,7 @@ impl<'a> ChainBuilder<'a> {
         self.finalize.push(Box::new(ZipperFinalizeHook {
             missing_count,
             records_emitted,
+            split_pairs,
             exclude_missing_reads: zipper_opts.exclude_missing_reads,
             timer,
         }));

@@ -100,7 +100,9 @@ use crate::pipeline::steps::align::{
     validate_sq_consistency,
 };
 use crate::pipeline::steps::types::BamTemplateBatch;
-use crate::template::Template;
+#[cfg(test)]
+use crate::template::mid_pair_split_point;
+use crate::template::{Template, contig_names, split_mid_pair};
 
 /// Number of aligner stderr lines retained for failure diagnostics.
 const ALIGNER_STDERR_RING_SIZE: usize = 50;
@@ -937,7 +939,7 @@ fn reader_loop_inner(
         let bgzf = bam_reader.into_inner();
         let stream = TemplateStream::Bam(BamTemplateStream::new(
             fgumi_raw_bam::RawBamReader::new(bgzf),
-            cfg.accept_mid_pair_split,
+            cfg.accept_mid_pair_split.then(|| contig_names(&aligner_header)),
         ));
         (stream, aligner_header)
     } else {
@@ -950,7 +952,7 @@ fn reader_loop_inner(
         let stream = TemplateStream::Sam(SamTemplateStream::new(
             sam_reader,
             header_arc,
-            cfg.accept_mid_pair_split,
+            cfg.accept_mid_pair_split.then(|| contig_names(&aligner_header)),
         ));
         (stream, aligner_header)
     };
@@ -1277,24 +1279,6 @@ impl AlignedGroup {
     }
 }
 
-/// Where a same-queryname record group splits if it is bwa's mid-pair split:
-/// no record is flagged paired and there are exactly two primaries, in which
-/// case the second read's records start at the second primary. `None` for any
-/// other group.
-fn mid_pair_split_point(records: &[fgumi_raw_bam::RawRecord]) -> Option<usize> {
-    use fgumi_raw_bam::flags::{PAIRED, SECONDARY, SUPPLEMENTARY};
-    if records.iter().any(|r| r.flags() & PAIRED != 0) {
-        return None;
-    }
-    let mut primaries =
-        records.iter().enumerate().filter(|(_, r)| r.flags() & (SECONDARY | SUPPLEMENTARY) == 0);
-    let (first, second) = (primaries.next(), primaries.next());
-    match (first, second, primaries.next()) {
-        (Some(_), Some((split_at, _)), None) => Some(split_at),
-        _ => None,
-    }
-}
-
 /// Group consecutive same-queryname records from `read` into one [`AlignedGroup`].
 ///
 /// Shared by [`BamTemplateStream`] and [`SamTemplateStream`]: only the
@@ -1302,12 +1286,12 @@ fn mid_pair_split_point(records: &[fgumi_raw_bam::RawRecord]) -> Option<usize> {
 /// so it is injected as the `read` closure. `peeked` carries the first record of
 /// the *next* template (read one past this template's boundary) across calls,
 /// and `name_buf` is a reusable queryname buffer. A group is returned as
-/// [`AlignedGroup::MidPairSplit`] only when `accept_mid_pair_split` is set.
+/// [`AlignedGroup::MidPairSplit`] only when `mid_pair_contigs` holds the aligner's contig names.
 /// Returns `Ok(None)` at end of stream.
 fn assemble_next_template(
     peeked: &mut Option<fgumi_raw_bam::RawRecord>,
     name_buf: &mut Vec<u8>,
-    accept_mid_pair_split: bool,
+    mid_pair_contigs: Option<&[Vec<u8>]>,
     mut read: impl FnMut() -> io::Result<Option<fgumi_raw_bam::RawRecord>>,
 ) -> io::Result<Option<AlignedGroup>> {
     let mut records: Vec<fgumi_raw_bam::RawRecord> = Vec::with_capacity(2);
@@ -1343,14 +1327,16 @@ fn assemble_next_template(
             ))
         })
     };
-    // Without `accept_mid_pair_split`, a two-unpaired-primary group falls
+    // Without `mid_pair_contigs`, a two-unpaired-primary group falls
     // through to `build`, whose "multiple primaries" error is the loud failure
     // an aligner that never pairs (a free-form `--aligner::command`) needs.
-    if let Some(split_at) = mid_pair_split_point(&records).filter(|_| accept_mid_pair_split) {
-        let second = records.split_off(split_at);
-        return Ok(Some(AlignedGroup::MidPairSplit(build(records)?, build(second)?)));
+    let Some(contigs) = mid_pair_contigs else {
+        return Ok(Some(AlignedGroup::Template(build(records)?)));
+    };
+    match split_mid_pair(records, contigs) {
+        Ok((first, second)) => Ok(Some(AlignedGroup::MidPairSplit(build(first)?, build(second)?))),
+        Err(records) => Ok(Some(AlignedGroup::Template(build(records)?))),
     }
-    Ok(Some(AlignedGroup::Template(build(records)?)))
 }
 
 struct BamTemplateStream {
@@ -1361,18 +1347,18 @@ struct BamTemplateStream {
     /// `next_template` call; avoids ~one `Vec<u8>` allocation
     /// per template (~40 bytes typical) on hot loops.
     name_buf: Vec<u8>,
-    /// See [`SubprocessConfig::accept_mid_pair_split`].
-    accept_mid_pair_split: bool,
+    /// The aligner's contig names when [`SubprocessConfig::accept_mid_pair_split`] is set.
+    mid_pair_contigs: Option<std::sync::Arc<[Vec<u8>]>>,
 }
 
 impl BamTemplateStream {
-    fn new(reader: AlignerBamReader, accept_mid_pair_split: bool) -> Self {
+    fn new(reader: AlignerBamReader, mid_pair_contigs: Option<std::sync::Arc<[Vec<u8>]>>) -> Self {
         Self {
             reader,
             scratch: fgumi_raw_bam::RawRecord::new(),
             peeked: None,
             name_buf: Vec::with_capacity(64),
-            accept_mid_pair_split,
+            mid_pair_contigs,
         }
     }
 
@@ -1384,7 +1370,7 @@ impl BamTemplateStream {
         assemble_next_template(
             &mut self.peeked,
             &mut self.name_buf,
-            self.accept_mid_pair_split,
+            self.mid_pair_contigs.as_deref(),
             || {
                 let n = self.reader.read_record(&mut self.scratch)?;
                 Ok(if n == 0 {
@@ -1421,19 +1407,23 @@ struct SamTemplateStream {
     /// template's last record.
     peeked: Option<fgumi_raw_bam::RawRecord>,
     name_buf: Vec<u8>,
-    /// See [`SubprocessConfig::accept_mid_pair_split`].
-    accept_mid_pair_split: bool,
+    /// The aligner's contig names when [`SubprocessConfig::accept_mid_pair_split`] is set.
+    mid_pair_contigs: Option<Arc<[Vec<u8>]>>,
 }
 
 impl SamTemplateStream {
-    fn new(reader: AlignerSamReader, header: Arc<Header>, accept_mid_pair_split: bool) -> Self {
+    fn new(
+        reader: AlignerSamReader,
+        header: Arc<Header>,
+        mid_pair_contigs: Option<Arc<[Vec<u8>]>>,
+    ) -> Self {
         Self {
             reader,
             header,
             scratch: noodles::sam::alignment::RecordBuf::default(),
             peeked: None,
             name_buf: Vec::with_capacity(64),
-            accept_mid_pair_split,
+            mid_pair_contigs,
         }
     }
 
@@ -1467,7 +1457,7 @@ impl SamTemplateStream {
         assemble_next_template(
             &mut self.peeked,
             &mut self.name_buf,
-            self.accept_mid_pair_split,
+            self.mid_pair_contigs.as_deref(),
             || {
                 let n = self.reader.read_record_buf(&self.header, &mut self.scratch)?;
                 if n == 0 {
@@ -4166,7 +4156,7 @@ mod tests {
         let mut it = recs.into_iter();
         let mut peeked: Option<fgumi_raw_bam::RawRecord> = None;
         let mut name_buf: Vec<u8> = Vec::new();
-        let group = assemble_next_template(&mut peeked, &mut name_buf, true, || Ok(it.next()))
+        let group = assemble_next_template(&mut peeked, &mut name_buf, Some(&[]), || Ok(it.next()))
             .expect("group ok")
             .expect("group present");
         assert_eq!(group.name(), b"pe10");
@@ -4207,7 +4197,7 @@ mod tests {
         let mut it = recs.into_iter();
         let mut peeked: Option<fgumi_raw_bam::RawRecord> = None;
         let mut name_buf: Vec<u8> = Vec::new();
-        let Err(err) = assemble_next_template(&mut peeked, &mut name_buf, false, || Ok(it.next()))
+        let Err(err) = assemble_next_template(&mut peeked, &mut name_buf, None, || Ok(it.next()))
         else {
             panic!("two unpaired primaries must error when the split is not accepted");
         };
@@ -4275,14 +4265,14 @@ mod tests {
         let mut peeked: Option<fgumi_raw_bam::RawRecord> = None;
         let mut name_buf: Vec<u8> = Vec::new();
 
-        let t1 = assemble_next_template(&mut peeked, &mut name_buf, true, || Ok(it.next()))
+        let t1 = assemble_next_template(&mut peeked, &mut name_buf, Some(&[]), || Ok(it.next()))
             .expect("t1 ok")
             .expect("t1 present");
         let AlignedGroup::Template(t1) = t1 else { panic!("t1 is not a mid-pair split") };
         assert_eq!(t1.name(), b"readA");
         assert_eq!(t1.read_count(), 2, "readA's R1+R2 group into one template");
 
-        let t2 = assemble_next_template(&mut peeked, &mut name_buf, true, || Ok(it.next()))
+        let t2 = assemble_next_template(&mut peeked, &mut name_buf, Some(&[]), || Ok(it.next()))
             .expect("t2 ok")
             .expect("t2 present");
         let AlignedGroup::Template(t2) = t2 else { panic!("t2 is not a mid-pair split") };
@@ -4290,7 +4280,7 @@ mod tests {
         assert_eq!(t2.read_count(), 1, "readB is a solo template");
 
         assert!(
-            assemble_next_template(&mut peeked, &mut name_buf, true, || Ok(it.next()))
+            assemble_next_template(&mut peeked, &mut name_buf, Some(&[]), || Ok(it.next()))
                 .expect("t3 ok")
                 .is_none(),
             "stream is exhausted after the last template"

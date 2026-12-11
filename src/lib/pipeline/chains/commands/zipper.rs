@@ -30,14 +30,22 @@ use crate::pipeline::steps::tuning::BamPipelineTuning;
 pub(crate) struct ZipperFinalizeHook {
     pub(crate) missing_count: Arc<AtomicU64>,
     pub(crate) records_emitted: Arc<AtomicU64>,
+    pub(crate) split_pairs: Arc<AtomicU64>,
     pub(crate) exclude_missing_reads: bool,
     pub(crate) timer: OperationTimer,
 }
 
 impl FinalizeHook for ZipperFinalizeHook {
     fn finalize(self: Box<Self>) -> Result<()> {
-        let ZipperFinalizeHook { missing_count, records_emitted, exclude_missing_reads, timer } =
-            *self;
+        let ZipperFinalizeHook {
+            missing_count,
+            records_emitted,
+            split_pairs,
+            exclude_missing_reads,
+            timer,
+        } = *self;
+
+        crate::commands::zipper::warn_split_pairs(split_pairs.load(Ordering::Relaxed));
 
         let missing = missing_count.load(Ordering::Relaxed);
         if exclude_missing_reads && missing > 0 {
@@ -61,6 +69,7 @@ pub(crate) struct ZipperMergeCaptures {
     pub(crate) tuning: BamPipelineTuning,
     pub(crate) missing_count: Arc<AtomicU64>,
     pub(crate) records_emitted: Arc<AtomicU64>,
+    pub(crate) split_pairs: Arc<AtomicU64>,
 }
 
 /// Build the [`ZipperMergeConfig`] from the supplied captures.
@@ -73,8 +82,14 @@ pub(crate) struct ZipperMergeCaptures {
 pub(crate) fn build_zipper_merge_config(
     caps: ZipperMergeCaptures,
 ) -> Result<merge_step::ZipperMergeConfig> {
-    let ZipperMergeCaptures { zipper_opts, pg_renames, tuning, missing_count, records_emitted } =
-        caps;
+    let ZipperMergeCaptures {
+        zipper_opts,
+        pg_renames,
+        tuning,
+        missing_count,
+        records_emitted,
+        split_pairs,
+    } = caps;
 
     let ZipperMergeRules { tag_info, skip_tc_tags, keep_aligner_qc_fail } =
         zipper_opts.merge_rules()?;
@@ -87,6 +102,7 @@ pub(crate) fn build_zipper_merge_config(
         pg_renames,
         missing_count,
         records_emitted,
+        split_pairs,
         target_batch_count: tuning.template_batch_size,
         output_byte_limit: tuning.per_step_byte_limit,
     };
