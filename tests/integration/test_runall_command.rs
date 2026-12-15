@@ -654,11 +654,9 @@ fn sort_to_simplex_matches_staged_chain() {
 /// the same position (mirrors real CODEC sequencing, where R1/R2 read
 /// opposite strands of the same short fragment), sharing an `RX` UMI so the
 /// `Group` stage — not a pre-set `MI` — assigns the molecule id. Mirrors
-/// `test_runall_chain_transitions.rs`'s `create_codec_umi_pair` (this file's
-/// own copy: the two integration-test binaries share fixtures only through
-/// the `helpers` module, and this one is specific to the CLI-parity shape
-/// here).
-fn create_codec_umi_pair(
+/// `test_runall_chain_transitions.rs`'s `create_codec_umi_pair`; this copy is
+/// also the CODEC fixture of `test_runall_consensus_output.rs`.
+pub(crate) fn create_codec_umi_pair(
     name: &str,
     seq: &[u8],
     qual: &[u8],

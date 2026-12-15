@@ -481,10 +481,9 @@ pub(crate) fn validate_side_output_stage(
     boundary: crate::pipeline::chains::SideBoundary,
     stages: &[Stage],
 ) -> Result<()> {
-    let stage = boundary.stage();
-    let stage_name = format!("{stage:?}").to_lowercase();
+    let stage_name = boundary.stage_name();
     let noun = boundary.output_noun();
-    match stages.iter().position(|s| *s == stage) {
+    match stages.iter().position(|s| boundary.is_output_of(*s)) {
         None => bail!(
             "{flag}: the derived chain has no {stage_name} stage, so no {noun} can be written"
         ),
@@ -503,7 +502,8 @@ pub fn validate_cross_stage_constraints(spec: &ChainSpec) -> Result<()> {
     use crate::commands::sort::SortOrderArg;
     use crate::pipeline::chains::SourceSpec;
 
-    // Rule 0: a side output (`runall --group::output`) needs its boundary's
+    // Rule 0: a side output (`runall --group::output`, `--consensus::output`)
+    // needs its boundary's
     // stage in the chain, followed by at least one more stage — otherwise the
     // tee would never be wired (no stage) or would duplicate `--output` (last
     // stage). `runall` rejects both up front; this guards every other caller.
@@ -764,7 +764,7 @@ fn validate_index_sink(spec: &ChainSpec) -> Result<()> {
 
 /// The files a chain writes besides its primary sink, each labelled for
 /// errors: every rejects branch its stage options declare (`--rejects`), and
-/// every side output (its own flag, e.g. `--group::output`).
+/// every side output (its own flag: `--group::output`, `--consensus::output`).
 ///
 /// [`validate_cross_stage_constraints`] checks the no-`cram` `.cram` refusal,
 /// the derived index sidecar (see [`reject_index_sidecar_collisions`]) and the
@@ -942,23 +942,65 @@ mod tests {
 
     /// A side output needs its boundary's stage in the chain, followed by at
     /// least one more stage.
+    #[cfg(feature = "consensus")]
     #[rstest::rstest]
-    #[case::no_group_stage(vec![Stage::Simplex], Some("no group stage"))]
-    #[case::group_is_last(vec![Stage::Sort, Stage::Group], Some("is the last stage"))]
-    #[case::group_then_simplex(vec![Stage::Group, Stage::Simplex], None)]
+    #[case::no_group_stage(group_side_output, vec![Stage::Simplex], Some("no group stage"))]
+    #[case::group_is_last(group_side_output, vec![Stage::Sort, Stage::Group], Some("is the last stage"))]
+    #[case::group_then_simplex(group_side_output, vec![Stage::Group, Stage::Simplex], None)]
+    #[case::no_consensus_stage(
+        consensus_side_output,
+        vec![Stage::Sort, Stage::Group],
+        Some("no consensus stage, so no unfiltered consensus BAM can be written")
+    )]
+    #[case::filter_only(
+        consensus_side_output,
+        vec![Stage::Filter],
+        Some("no consensus stage, so no unfiltered consensus BAM can be written")
+    )]
+    #[case::simplex_is_last(
+        consensus_side_output,
+        vec![Stage::Group, Stage::Simplex],
+        Some("consensus is the last stage of this chain; the unfiltered consensus BAM is --output")
+    )]
+    #[case::duplex_is_last(
+        consensus_side_output,
+        vec![Stage::Group, Stage::Duplex],
+        Some("consensus is the last stage of this chain; the unfiltered consensus BAM is --output")
+    )]
+    #[case::codec_is_last(
+        consensus_side_output,
+        vec![Stage::Group, Stage::Codec],
+        Some("consensus is the last stage of this chain; the unfiltered consensus BAM is --output")
+    )]
+    #[case::consensus_then_filter(
+        consensus_side_output,
+        vec![Stage::Group, Stage::Simplex, Stage::Filter],
+        None
+    )]
+    #[case::consensus_then_realign(
+        consensus_side_output,
+        vec![Stage::Group, Stage::Simplex, Stage::Realign, Stage::Sort],
+        None
+    )]
     fn side_output_needs_a_following_stage(
+        #[case] side_output: fn(&str) -> crate::pipeline::chains::SideOutput,
         #[case] stages: Vec<Stage>,
         #[case] expected_error: Option<&str>,
     ) {
+        let side = side_output("side.bam");
         let mut spec = empty_spec(stages);
         spec.stage_opts.group = Some(crate::commands::group::GroupOptions::default());
         spec.stage_opts.sort = Some(sort_opts_with_order(SortOrderArg::TemplateCoordinate));
-        spec.side_outputs = vec![group_side_output("grouped.bam")];
+        spec.stage_opts.simplex = Some(crate::commands::simplex::SimplexOptions::default());
+        spec.stage_opts.duplex = Some(crate::commands::duplex::DuplexOptions::default());
+        spec.stage_opts.codec = Some(crate::commands::codec::CodecOptions::default());
+        spec.stage_opts.filter = Some(crate::commands::filter::FilterOptions::default());
+        spec.side_outputs = vec![side.clone()];
         let result = validate_cross_stage_constraints(&spec);
         match expected_error {
             Some(expected) => {
                 let message = result.expect_err("the side output is dead").to_string();
-                assert!(message.contains("--group::output"), "{message}");
+                assert!(message.contains(side.flag), "{message}");
                 assert!(message.contains(expected), "{message}");
             }
             None => result.expect("the side output is live"),
@@ -976,6 +1018,29 @@ mod tests {
         }
     }
 
+    /// A `--consensus::output`-style side output at `path`.
+    fn consensus_side_output(path: &str) -> crate::pipeline::chains::SideOutput {
+        crate::pipeline::chains::SideOutput {
+            boundary: crate::pipeline::chains::SideBoundary::Consensus,
+            path: PathBuf::from(path),
+            compression_level: 1,
+            flag: "--consensus::output",
+            level_flag: "--compression-level",
+        }
+    }
+
+    /// A `group → simplex → filter` spec writing `out.bam`, with
+    /// `side_outputs`: both boundaries are live.
+    #[cfg(feature = "consensus")]
+    fn group_simplex_filter_spec(
+        side_outputs: Vec<crate::pipeline::chains::SideOutput>,
+    ) -> ChainSpec {
+        let mut spec = group_simplex_spec(side_outputs);
+        spec.stages.push(Stage::Filter);
+        spec.stage_opts.filter = Some(crate::commands::filter::FilterOptions::default());
+        spec
+    }
+
     /// A `group → simplex` spec writing `out.bam`, with `side_outputs`.
     #[cfg(feature = "consensus")]
     fn group_simplex_spec(side_outputs: Vec<crate::pipeline::chains::SideOutput>) -> ChainSpec {
@@ -991,35 +1056,56 @@ mod tests {
     /// same boundary is refused rather than silently dropped.
     #[cfg(feature = "consensus")]
     #[rstest]
-    #[case::one(&["a.bam"], None)]
+    #[case::one(&[(group_side_output as SideFn, "a.bam")], None)]
     #[case::two_at_one_boundary(
-        &["a.bam", "b.bam"],
+        &[(group_side_output as SideFn, "a.bam"), (group_side_output as SideFn, "b.bam")],
         Some("--group::output and --group::output: only one grouped BAM can be written per chain")
     )]
-    fn side_outputs_are_one_per_boundary(#[case] paths: &[&str], #[case] expected: Option<&str>) {
-        let spec = group_simplex_spec(paths.iter().map(|p| group_side_output(p)).collect());
+    #[case::group_and_consensus(
+        &[(group_side_output as SideFn, "a.bam"), (consensus_side_output as SideFn, "b.bam")],
+        None
+    )]
+    #[case::two_consensus(
+        &[(consensus_side_output as SideFn, "a.bam"), (consensus_side_output as SideFn, "b.bam")],
+        Some(
+            "--consensus::output and --consensus::output: only one unfiltered consensus BAM can \
+             be written per chain"
+        )
+    )]
+    fn side_outputs_are_one_per_boundary(
+        #[case] sides: &[(SideFn, &str)],
+        #[case] expected: Option<&str>,
+    ) {
+        let spec = group_simplex_filter_spec(sides.iter().map(|(side, path)| side(path)).collect());
         let result = validate_cross_stage_constraints(&spec);
         match expected {
             Some(want) => assert_eq!(result.unwrap_err().to_string(), want),
-            None => result.expect("one side output is accepted"),
+            None => result.expect("one side output per boundary is accepted"),
         }
     }
+
+    /// A side-output constructor ([`group_side_output`], [`consensus_side_output`]).
+    type SideFn = fn(&str) -> crate::pipeline::chains::SideOutput;
 
     /// The telemetry guard sees side outputs: a side output on a derived
     /// telemetry path is refused, naming its flag.
     #[cfg(feature = "consensus")]
-    #[test]
-    fn side_output_collides_with_telemetry() {
+    #[rstest]
+    #[case::group(group_side_output)]
+    #[case::consensus(consensus_side_output)]
+    fn side_output_collides_with_telemetry(#[case] side_output: SideFn) {
         let dir = tempfile::tempdir().unwrap();
         let stem = dir.path().join("tele");
-        let mut spec = group_simplex_spec(Vec::new());
+        let mut spec = group_simplex_filter_spec(Vec::new());
         spec.sink = SinkSpec::Bam(dir.path().join("out.bam"));
         spec.scheduler.pipeline_telemetry_out = Some(stem.clone());
         let tele =
             spec.scheduler.telemetry_config().expect("telemetry on").ticks_paths()[0].clone();
-        spec.side_outputs = vec![group_side_output(tele.to_str().unwrap())];
+        let side = side_output(tele.to_str().unwrap());
+        let flag = side.flag;
+        spec.side_outputs = vec![side];
         let message = validate_cross_stage_constraints(&spec).unwrap_err().to_string();
-        assert!(message.contains("--group::output"), "{message}");
+        assert!(message.contains(flag), "{message}");
         assert!(message.contains("--pipeline-telemetry-out"), "{message}");
     }
 
@@ -1064,15 +1150,23 @@ mod tests {
     #[cfg(all(feature = "consensus", not(feature = "cram")))]
     #[rstest]
     #[case::cram(
+        group_side_output,
         "grouped.cram",
         Some("CRAM output (grouped.cram) requires fgumi built with `--features cram`")
     )]
-    #[case::bam("grouped.bam", None)]
+    #[case::bam(group_side_output, "grouped.bam", None)]
+    #[case::consensus_cram(
+        consensus_side_output,
+        "consensus.cram",
+        Some("CRAM output (consensus.cram) requires fgumi built with `--features cram`")
+    )]
+    #[case::consensus_bam(consensus_side_output, "consensus.bam", None)]
     fn cross_stage_rejects_cram_side_output_without_feature(
+        #[case] side_output: SideFn,
         #[case] side: &str,
         #[case] expected: Option<&str>,
     ) {
-        let spec = group_simplex_spec(vec![group_side_output(side)]);
+        let spec = group_simplex_filter_spec(vec![side_output(side)]);
         let result = validate_cross_stage_constraints(&spec);
         match expected {
             Some(want) => assert_eq!(result.unwrap_err().to_string(), want),
@@ -1974,6 +2068,7 @@ mod tests {
     #[rstest]
     #[case::rejects_branch("--rejects")]
     #[case::side_output("--group::output")]
+    #[case::consensus_side_output("--consensus::output")]
     fn sidecar_helper_rejects_collision_with_another_output(#[case] flag: &str) {
         use std::path::Path;
         let output = Path::new("out.bam");
