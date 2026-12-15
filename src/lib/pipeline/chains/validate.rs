@@ -462,6 +462,39 @@ fn validate_metrics_slots_exclusive(spec: &ChainSpec) -> Result<()> {
     Ok(())
 }
 
+/// The error for a `.cram` output in a build without the `cram` feature.
+#[cfg(not(feature = "cram"))]
+pub(crate) fn cram_requires_feature(path: &std::path::Path) -> String {
+    format!("CRAM output ({}) requires fgumi built with `--features cram`", path.display())
+}
+
+/// A side output at `boundary` needs the boundary's stage in `stages`,
+/// followed by at least one more stage: with no such stage nothing would be
+/// written, and when it is the last stage its output is `--output` itself.
+/// `flag` names the option in the error.
+///
+/// # Errors
+///
+/// Returns an error naming `flag` when the stage is absent or last.
+pub(crate) fn validate_side_output_stage(
+    flag: &str,
+    boundary: crate::pipeline::chains::SideBoundary,
+    stages: &[Stage],
+) -> Result<()> {
+    let stage = boundary.stage();
+    let stage_name = format!("{stage:?}").to_lowercase();
+    let noun = boundary.output_noun();
+    match stages.iter().position(|s| *s == stage) {
+        None => bail!(
+            "{flag}: the derived chain has no {stage_name} stage, so no {noun} can be written"
+        ),
+        Some(i) if i + 1 == stages.len() => {
+            bail!("{flag}: {stage_name} is the last stage of this chain; the {noun} is --output")
+        }
+        Some(_) => Ok(()),
+    }
+}
+
 /// # Errors
 ///
 /// Returns an error on the first violated constraint.
@@ -469,6 +502,23 @@ pub fn validate_cross_stage_constraints(spec: &ChainSpec) -> Result<()> {
     use crate::assigner::Strategy;
     use crate::commands::sort::SortOrderArg;
     use crate::pipeline::chains::SourceSpec;
+
+    // Rule 0: a side output (`runall --group::output`) needs its boundary's
+    // stage in the chain, followed by at least one more stage — otherwise the
+    // tee would never be wired (no stage) or would duplicate `--output` (last
+    // stage). `runall` rejects both up front; this guards every other caller.
+    // Only one side output per boundary: the builder wires one tee there.
+    for (i, side) in spec.side_outputs.iter().enumerate() {
+        validate_side_output_stage(side.flag, side.boundary, &spec.stages)?;
+        if let Some(prior) = spec.side_outputs[..i].iter().find(|o| o.boundary == side.boundary) {
+            bail!(
+                "{} and {}: only one {} can be written per chain",
+                prior.flag,
+                side.flag,
+                side.boundary.output_noun()
+            );
+        }
+    }
 
     // Rule 1: Zipper requires a PairedBams source.
     if spec.stages.contains(&Stage::Zipper) {
@@ -581,16 +631,17 @@ pub fn validate_cross_stage_constraints(spec: &ChainSpec) -> Result<()> {
     // before any `File::create` truncates a file), preserves the
     // check-then-truncate discipline; the `add_sink` guards remain as defense in
     // depth. This affects `Correct → Sort` and `Correct → Align → Sort`.
-    // A `.cram` rejects branch is an alignment output too: refuse it here,
-    // before the source opens (which can block on stdin), rather than letting
-    // the stage queue a BGZF writer for it.
+    // A `.cram` rejects branch or side output is an alignment output too:
+    // refuse it here, before the source opens (which can block on stdin),
+    // rather than letting the stage queue a BGZF writer for it.
     #[cfg(not(feature = "cram"))]
-    if let Some(name) = spec
-        .sink
-        .cram_name()
-        .or_else(|| spec_rejects_paths(spec).into_iter().find(|p| fgumi_bam_io::is_cram_path(p)))
-    {
-        bail!("CRAM output ({}) requires fgumi built with `--features cram`", name.display());
+    if let Some(name) = spec.sink.cram_name().or_else(|| {
+        spec_side_write_targets(spec)
+            .into_iter()
+            .map(|(path, _)| path)
+            .find(|path| fgumi_bam_io::is_cram_path(path))
+    }) {
+        bail!("{}", cram_requires_feature(name));
     }
     validate_index_sink(spec)?;
 
@@ -649,14 +700,16 @@ pub fn validate_cross_stage_constraints(spec: &ChainSpec) -> Result<()> {
         }
     }
 
-    // Rule 7: a thread-telemetry file (`<stem>.ticks.*.tsv`, enabled by
-    // `--pipeline-telemetry-out` or its env var) must not collide with the
-    // primary output, a rejects branch, or the derived `.bai` sidecar. The six
-    // telemetry paths are *derived* from the stem, so — like the sidecar in
-    // Rule 3's `BamWithIndex` block — the command-layer output-collision check
-    // never saw them; two `File::create` calls on one path would clobber each
-    // other. Checked here, before any writer opens.
-    reject_telemetry_collisions(spec)?;
+    // Rule 7: no two files the chain writes may be one destination: the
+    // primary output, a rejects branch, a side output (e.g. `--group::output`),
+    // the derived `.bai` sidecar and, when enabled by
+    // `--pipeline-telemetry-out` or its env var, the thread-telemetry files
+    // (`<stem>.ticks.*.tsv`). The command layer checks the paths its CLI
+    // passed, but a direct chain caller has no such guard, and the sidecar
+    // and telemetry paths are *derived*, so the command layer never saw them;
+    // two `File::create` calls on one path would clobber each other. Checked
+    // here unconditionally, before any writer opens.
+    reject_write_target_collisions(spec)?;
 
     Ok(())
 }
@@ -695,27 +748,30 @@ fn validate_index_sink(spec: &ChainSpec) -> Result<()> {
         }
 
         // The derived `.bai` / `.crai` sidecar must not collide with the primary
-        // output or any rejects branch. The sidecar path is *derived*
+        // output, any rejects branch, or a side output (e.g. `--group::output`).
+        // The sidecar path is *derived*
         // (`SinkSpec::index`), so the command-layer output-collision
         // check never saw it: two sinks aimed at one path would otherwise
         // clobber each other byte for byte.
         reject_index_sidecar_collisions(
             output,
             (&sidecar, kind.sidecar_label()),
-            &spec_rejects_paths(spec),
+            &spec_side_write_targets(spec),
         )?;
     }
     Ok(())
 }
 
-/// The rejects/secondary output paths a chain's stage options declare.
+/// The files a chain writes besides its primary sink, each labelled for
+/// errors: every rejects branch its stage options declare (`--rejects`), and
+/// every side output (its own flag, e.g. `--group::output`).
 ///
-/// These are the writable files a chain produces besides its primary sink;
-/// [`validate_cross_stage_constraints`] checks the derived index sidecar
-/// against them (see [`reject_index_sidecar_collisions`]). Only stages that
-/// actually emit a rejects branch carry one — the consensus stages are
-/// `consensus`-gated, matching their `StageOptionsBag` slots.
-fn spec_rejects_paths(spec: &ChainSpec) -> Vec<&std::path::Path> {
+/// [`validate_cross_stage_constraints`] checks the no-`cram` `.cram` refusal,
+/// the derived index sidecar (see [`reject_index_sidecar_collisions`]) and the
+/// telemetry files against them. Only stages that actually emit a rejects
+/// branch carry one — the consensus stages are `consensus`-gated, matching
+/// their `StageOptionsBag` slots.
+fn spec_side_write_targets(spec: &ChainSpec) -> Vec<(&std::path::Path, &str)> {
     let mut paths: Vec<&std::path::Path> = Vec::new();
     let opts = &spec.stage_opts;
     if let Some(correct) = &opts.correct
@@ -746,13 +802,16 @@ fn spec_rejects_paths(spec: &ChainSpec) -> Vec<&std::path::Path> {
             paths.push(rejects.as_path());
         }
     }
-    paths
+    let mut targets: Vec<(&std::path::Path, &str)> =
+        paths.into_iter().map(|path| (path, "--rejects")).collect();
+    targets.extend(spec.side_outputs.iter().map(|side| (side.path.as_path(), side.flag)));
+    targets
 }
 
 /// Reject a collision between the inline-index sidecar (`.bai` or `.crai`,
 /// with its label from
 /// [`IndexKind::sidecar_label`](crate::pipeline::chains::sink_spec::IndexKind::sidecar_label)) and any other file
-/// the chain writes (the primary output or a rejects branch).
+/// the chain writes (the primary output, a rejects branch or a side output).
 ///
 /// The sidecar path is *derived*
 /// ([`SinkSpec::index`](crate::pipeline::chains::SinkSpec::index)), so the
@@ -764,35 +823,34 @@ fn spec_rejects_paths(spec: &ChainSpec) -> Vec<&std::path::Path> {
 fn reject_index_sidecar_collisions(
     output_path: &std::path::Path,
     (sidecar, sidecar_label): (&std::path::Path, &str),
-    rejects_paths: &[&std::path::Path],
+    other_targets: &[(&std::path::Path, &str)],
 ) -> Result<()> {
     let mut targets: Vec<(&std::path::Path, &str)> =
         vec![(output_path, "--output"), (sidecar, sidecar_label)];
-    targets.extend(rejects_paths.iter().map(|p| (*p, "--rejects")));
+    targets.extend_from_slice(other_targets);
     crate::commands::common::reject_output_collisions(&targets)
 }
 
-/// Reject a collision between any thread-telemetry TSV (`<stem>.ticks.*.tsv`)
-/// and the chain's other on-disk outputs — the primary sink, any rejects
-/// branch, and (for an indexed sink) the derived `.bai` / `.crai` sidecar.
+/// Reject a collision between any two files the chain writes — the primary
+/// sink (every FASTQ output included), any rejects branch or side output, (for
+/// an indexed sink) the derived `.bai` / `.crai` sidecar, and any
+/// thread-telemetry TSV (`<stem>.ticks.*.tsv`).
 ///
-/// The telemetry stem is resolved from `--pipeline-telemetry-out` / its env var
+/// A direct chain caller (not a CLI command) gets no command-layer
+/// [`reject_output_collisions`](crate::commands::common::reject_output_collisions)
+/// check, so this runs whatever the sink, index or telemetry settings. The
+/// telemetry stem is resolved from `--pipeline-telemetry-out` / its env var
 /// exactly as the real telemetry setup resolves it, and the six file paths are
-/// *derived* from that stem. So the command-layer
-/// [`reject_output_collisions`](crate::commands::common::reject_output_collisions),
-/// which only sees CLI-passed paths, never inspects them — the same blind spot
-/// the `.bai` sidecar has. Two `File::create` calls (the BAM/rejects/FASTQ sink
-/// and `TelemetryWriters::open`) aimed at one path would truncate and corrupt
-/// each other. Telemetry-off is
-/// the zero-cost path: no config resolved, no check.
-fn reject_telemetry_collisions(spec: &ChainSpec) -> Result<()> {
+/// *derived* from that stem, so even a CLI command never inspects them — the
+/// same blind spot the `.bai` sidecar has. Two `File::create` calls (the
+/// BAM/rejects/FASTQ sink, a side output, or `TelemetryWriters::open`) aimed at
+/// one path would truncate and corrupt each other.
+fn reject_write_target_collisions(spec: &ChainSpec) -> Result<()> {
     use crate::pipeline::chains::SinkSpec;
 
-    let Some(cfg) = spec.scheduler.telemetry_config() else {
-        return Ok(());
-    };
     // Owned locals the borrowed `targets` slice points into.
-    let tele_paths = cfg.ticks_paths();
+    let tele_paths =
+        spec.scheduler.telemetry_config().map(|cfg| cfg.ticks_paths()).unwrap_or_default();
     let tele_labels: Vec<String> = crate::pipeline::core::runtime::telemetry::TICKS_SUFFIXES
         .iter()
         .map(|suffix| format!("--pipeline-telemetry-out (.ticks.{suffix}.tsv)"))
@@ -811,14 +869,18 @@ fn reject_telemetry_collisions(spec: &ChainSpec) -> Result<()> {
     }
     if let SinkSpec::FastqPaired { out2, out0, .. } = &spec.sink {
         targets.push((out2.as_path(), "--output (read 2)"));
-        if let Some(out0) = out0 {
-            targets.push((out0.as_path(), "--output (read 0)"));
+        // With no `out0` the builder routes "other" (single-end / ambiguous)
+        // reads to stdout, so register that implicit target: an `out1` (or
+        // `out2`) of `-` would otherwise share stdout with it unnoticed.
+        match out0 {
+            Some(out0) => targets.push((out0.as_path(), "--output (read 0)")),
+            None => targets.push((std::path::Path::new("-"), "--output (read 0, default: stdout)")),
         }
     }
     if let Some((kind, sidecar)) = &index {
         targets.push((sidecar.as_path(), kind.sidecar_label()));
     }
-    targets.extend(spec_rejects_paths(spec).into_iter().map(|p| (p, "--rejects")));
+    targets.extend(spec_side_write_targets(spec));
     for (path, label) in tele_paths.iter().zip(tele_labels.iter()) {
         targets.push((path.as_path(), label.as_str()));
     }
@@ -874,6 +936,147 @@ mod tests {
             read_streams: fgumi_bam_io::ReadStreams::Fixed(1),
             verify_crc: true,
             command_line: String::new(),
+            side_outputs: Vec::new(),
+        }
+    }
+
+    /// A side output needs its boundary's stage in the chain, followed by at
+    /// least one more stage.
+    #[rstest::rstest]
+    #[case::no_group_stage(vec![Stage::Simplex], Some("no group stage"))]
+    #[case::group_is_last(vec![Stage::Sort, Stage::Group], Some("is the last stage"))]
+    #[case::group_then_simplex(vec![Stage::Group, Stage::Simplex], None)]
+    fn side_output_needs_a_following_stage(
+        #[case] stages: Vec<Stage>,
+        #[case] expected_error: Option<&str>,
+    ) {
+        let mut spec = empty_spec(stages);
+        spec.stage_opts.group = Some(crate::commands::group::GroupOptions::default());
+        spec.stage_opts.sort = Some(sort_opts_with_order(SortOrderArg::TemplateCoordinate));
+        spec.side_outputs = vec![group_side_output("grouped.bam")];
+        let result = validate_cross_stage_constraints(&spec);
+        match expected_error {
+            Some(expected) => {
+                let message = result.expect_err("the side output is dead").to_string();
+                assert!(message.contains("--group::output"), "{message}");
+                assert!(message.contains(expected), "{message}");
+            }
+            None => result.expect("the side output is live"),
+        }
+    }
+
+    /// A `--group::output`-style side output at `path`.
+    fn group_side_output(path: &str) -> crate::pipeline::chains::SideOutput {
+        crate::pipeline::chains::SideOutput {
+            boundary: crate::pipeline::chains::SideBoundary::Group,
+            path: PathBuf::from(path),
+            compression_level: 1,
+            flag: "--group::output",
+            level_flag: "--compression-level",
+        }
+    }
+
+    /// A `group → simplex` spec writing `out.bam`, with `side_outputs`.
+    #[cfg(feature = "consensus")]
+    fn group_simplex_spec(side_outputs: Vec<crate::pipeline::chains::SideOutput>) -> ChainSpec {
+        let mut spec = empty_spec(vec![Stage::Group, Stage::Simplex]);
+        spec.sink = SinkSpec::Bam(PathBuf::from("out.bam"));
+        spec.stage_opts.group = Some(crate::commands::group::GroupOptions::default());
+        spec.stage_opts.simplex = Some(crate::commands::simplex::SimplexOptions::default());
+        spec.side_outputs = side_outputs;
+        spec
+    }
+
+    /// The builder wires one tee per boundary, so a second side output at the
+    /// same boundary is refused rather than silently dropped.
+    #[cfg(feature = "consensus")]
+    #[rstest]
+    #[case::one(&["a.bam"], None)]
+    #[case::two_at_one_boundary(
+        &["a.bam", "b.bam"],
+        Some("--group::output and --group::output: only one grouped BAM can be written per chain")
+    )]
+    fn side_outputs_are_one_per_boundary(#[case] paths: &[&str], #[case] expected: Option<&str>) {
+        let spec = group_simplex_spec(paths.iter().map(|p| group_side_output(p)).collect());
+        let result = validate_cross_stage_constraints(&spec);
+        match expected {
+            Some(want) => assert_eq!(result.unwrap_err().to_string(), want),
+            None => result.expect("one side output is accepted"),
+        }
+    }
+
+    /// The telemetry guard sees side outputs: a side output on a derived
+    /// telemetry path is refused, naming its flag.
+    #[cfg(feature = "consensus")]
+    #[test]
+    fn side_output_collides_with_telemetry() {
+        let dir = tempfile::tempdir().unwrap();
+        let stem = dir.path().join("tele");
+        let mut spec = group_simplex_spec(Vec::new());
+        spec.sink = SinkSpec::Bam(dir.path().join("out.bam"));
+        spec.scheduler.pipeline_telemetry_out = Some(stem.clone());
+        let tele =
+            spec.scheduler.telemetry_config().expect("telemetry on").ticks_paths()[0].clone();
+        spec.side_outputs = vec![group_side_output(tele.to_str().unwrap())];
+        let message = validate_cross_stage_constraints(&spec).unwrap_err().to_string();
+        assert!(message.contains("--group::output"), "{message}");
+        assert!(message.contains("--pipeline-telemetry-out"), "{message}");
+    }
+
+    /// With no index and no telemetry, a side output on the primary output or
+    /// on a rejects branch is still refused: a direct chain caller has no
+    /// command-layer collision check, and the two writers would clobber one
+    /// file.
+    #[cfg(feature = "consensus")]
+    #[rstest]
+    #[case::primary_output("out.bam", "--output")]
+    #[case::dot_spelled_primary_output("./out.bam", "--output")]
+    #[case::rejects_branch("rejects.bam", "--rejects")]
+    #[case::distinct("grouped.bam", "")]
+    fn side_output_collides_with_another_output(#[case] side: &str, #[case] other_flag: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = group_simplex_spec(Vec::new());
+        spec.sink = SinkSpec::Bam(dir.path().join("out.bam"));
+        let mut simplex = crate::commands::simplex::SimplexOptions::default();
+        simplex.rejects_opts.rejects = Some(dir.path().join("rejects.bam"));
+        spec.stage_opts.simplex = Some(simplex);
+        spec.scheduler.pipeline_telemetry_out = None;
+        if std::env::var_os("FGUMI_PIPELINE_TELEMETRY_OUT").is_some() {
+            // The env var would turn telemetry on and add its paths to the
+            // collision set, so this case would no longer test what it claims.
+            return;
+        }
+        assert!(spec.scheduler.telemetry_config().is_none(), "telemetry off");
+        spec.side_outputs = vec![group_side_output(dir.path().join(side).to_str().unwrap())];
+        assert!(spec.sink.index().is_none(), "no index sidecar");
+        let result = validate_cross_stage_constraints(&spec);
+        if other_flag.is_empty() {
+            result.expect("a distinct side output is accepted");
+        } else {
+            let message = result.expect_err("the side output collides").to_string();
+            assert!(message.contains("--group::output"), "{message}");
+            assert!(message.contains(other_flag), "{message}");
+        }
+    }
+
+    /// Without the `cram` feature a `.cram` side output is refused like a
+    /// `.cram` rejects file; a `.bam` one is not.
+    #[cfg(all(feature = "consensus", not(feature = "cram")))]
+    #[rstest]
+    #[case::cram(
+        "grouped.cram",
+        Some("CRAM output (grouped.cram) requires fgumi built with `--features cram`")
+    )]
+    #[case::bam("grouped.bam", None)]
+    fn cross_stage_rejects_cram_side_output_without_feature(
+        #[case] side: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let spec = group_simplex_spec(vec![group_side_output(side)]);
+        let result = validate_cross_stage_constraints(&spec);
+        match expected {
+            Some(want) => assert_eq!(result.unwrap_err().to_string(), want),
+            None => result.expect("a BAM side output needs no `cram` feature"),
         }
     }
 
@@ -1617,6 +1820,31 @@ mod tests {
             .expect("FastqPaired + terminal Stage::Fastq must be valid");
     }
 
+    /// With no `out0` the "other" reads go to stdout, so an `out1` of `-`
+    /// collides with that implicit stdout stream; an `out1` file does not.
+    #[rstest]
+    #[case::out1_stdout("-", true)]
+    #[case::out1_file("r1.fq", false)]
+    fn cross_stage_fastq_paired_default_out0_claims_stdout(
+        #[case] out1: &str,
+        #[case] collides: bool,
+    ) {
+        let mut spec = empty_spec(vec![Stage::Fastq]);
+        spec.sink = SinkSpec::FastqPaired {
+            out1: PathBuf::from(out1),
+            out2: PathBuf::from("r2.fq"),
+            out0: None,
+        };
+        let result = validate_cross_stage_constraints(&spec);
+        if collides {
+            let message = result.expect_err("out1 `-` collides with the default out0").to_string();
+            assert!(message.contains("stdout"), "{message}");
+            assert!(message.contains("--output (read 0, default: stdout)"), "{message}");
+        } else {
+            result.expect("an out1 file beside the default stdout out0 is accepted");
+        }
+    }
+
     #[test]
     fn cross_stage_fastq_paired_rejected_on_non_fastq_terminal() {
         // Sort -> Group (Group is terminal, not Fastq).
@@ -1741,22 +1969,25 @@ mod tests {
     // --- Rule 3b: inline-index sidecar collision ---
 
     /// The `reject_index_sidecar_collisions` helper: a sidecar colliding with a
-    /// rejects branch is rejected, and the error names both flags.
-    #[test]
-    fn sidecar_helper_rejects_collision_with_a_rejects_branch() {
+    /// rejects branch or a side output is rejected, and the error names both
+    /// flags.
+    #[rstest]
+    #[case::rejects_branch("--rejects")]
+    #[case::side_output("--group::output")]
+    fn sidecar_helper_rejects_collision_with_another_output(#[case] flag: &str) {
         use std::path::Path;
         let output = Path::new("out.bam");
         let bai = Path::new("out.bam.bai");
-        let rejects = [Path::new("out.bam.bai")];
+        let others = [(Path::new("out.bam.bai"), flag)];
         let err = super::reject_index_sidecar_collisions(
             output,
             (bai, "--write-index (.bai sidecar)"),
-            &rejects,
+            &others,
         )
-        .expect_err("sidecar/rejects collision must be rejected");
+        .expect_err("a sidecar collision must be rejected");
         let msg = err.to_string();
         assert!(
-            msg.contains("--write-index") && msg.contains("--rejects"),
+            msg.contains("--write-index") && msg.contains(flag),
             "error must name both colliding flags, got: {msg}"
         );
     }
@@ -1794,7 +2025,7 @@ mod tests {
             super::reject_index_sidecar_collisions(
                 output,
                 (bai, "--write-index (.bai sidecar)"),
-                &[Path::new("rejects.bam")]
+                &[(Path::new("rejects.bam"), "--rejects")]
             )
             .is_ok(),
             "a distinct rejects path must not collide with the sidecar"

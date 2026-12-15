@@ -51,6 +51,9 @@ pub struct BgzfCompress<I: CompressInput = DecompressedBlock> {
     compressor: OutputCompressor,
     held: HeldSlot<Unpushed<BgzfBlock>>,
     output_byte_limit: u64,
+    /// Declare the output queue outside the queue budget
+    /// ([`Self::with_fixed_output_limit`]). Default `false`.
+    fixed_output_limit: bool,
     /// Admission cap on how many pool workers compress at once. `None`
     /// (uncapped) by default. `ChainBuilder::add_sink` sets the standalone
     /// sort's phase-2 cap (`--merge-threads`) on its terminal, and
@@ -83,10 +86,20 @@ impl<I: CompressInput> BgzfCompress<I> {
             compressor: OutputCompressor::new(compression_level, index_bam),
             held: HeldSlot::new(),
             output_byte_limit,
+            fixed_output_limit: false,
             cap: None,
             depth: None,
             _input: PhantomData,
         }
+    }
+
+    /// Whether the output queue is [`QueueSpec::FixedByteBounded`]: outside
+    /// the run's queue budget and never rebalanced. Default `false`
+    /// (budgeted); `true` only on a stage tee's side writer.
+    #[must_use]
+    pub fn with_fixed_output_limit(mut self, fixed: bool) -> Self {
+        self.fixed_output_limit = fixed;
+        self
     }
 
     /// Share a phase admission cap with the other pool steps of that phase.
@@ -170,6 +183,7 @@ impl<I: CompressInput> Clone for BgzfCompress<I> {
             compressor: self.compressor.clone(),
             held: HeldSlot::new(),
             output_byte_limit: self.output_byte_limit,
+            fixed_output_limit: self.fixed_output_limit,
             cap: self.cap.clone(),
             depth: self.depth.clone(),
             _input: PhantomData,
@@ -186,7 +200,10 @@ impl<I: CompressInput> Step for BgzfCompress<I> {
             name: "BgzfCompress",
             kind: StepKind::Parallel,
             sticky: false,
-            output_queues: vec![QueueSpec::ByteBounded { limit_bytes: self.output_byte_limit }],
+            output_queues: vec![QueueSpec::byte_bounded(
+                self.output_byte_limit,
+                self.fixed_output_limit,
+            )],
             branch_ordering: vec![BranchOrdering::ByItemOrdinal],
         }
     }
@@ -272,6 +289,21 @@ mod tests {
         assert_eq!(p.kind, StepKind::Parallel);
         assert_eq!(p.branch_ordering, vec![BranchOrdering::ByItemOrdinal]);
         assert_eq!(s.counters()[PASSED_THROUGH].name, "passed_through");
+    }
+
+    /// `with_fixed_output_limit` moves the output queue out of the queue
+    /// budget; the default keeps today's budgeted queue. The flag survives the
+    /// copy each worker gets.
+    #[rstest::rstest]
+    #[case::default(false, QueueSpec::ByteBounded { limit_bytes: 4096 })]
+    #[case::fixed(true, QueueSpec::FixedByteBounded { limit_bytes: 4096 })]
+    fn with_fixed_output_limit_sets_the_output_queue(
+        #[case] fixed: bool,
+        #[case] expected: QueueSpec,
+    ) {
+        let step = BgzfCompress::new(1, 4096, false).with_fixed_output_limit(fixed);
+        assert_eq!(step.profile().output_queues, vec![expected]);
+        assert_eq!(step.new_worker_copy().profile().output_queues, vec![expected]);
     }
 
     // Compression itself (byte identity with a fresh compressor, the

@@ -84,6 +84,7 @@ pub fn sort_bam(config: &SortConfig) -> Result<SortStats> {
         read_streams: fgumi_bam_io::ReadStreams::Auto,
         verify_crc: true,
         command_line: "fgumi_lib::sort::sort_bam".to_string(),
+        side_outputs: Vec::new(),
     };
     let built = build_for(spec)?;
     let slot = built.sort_stats_slot.clone();

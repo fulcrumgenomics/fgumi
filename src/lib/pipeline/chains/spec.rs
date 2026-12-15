@@ -5,6 +5,50 @@ use crate::commands::common::{
 };
 use crate::pipeline::chains::{SinkSpec, SourceSpec, Stage, StageOptionsBag};
 use fgumi_bam_io::ReadStreams;
+use std::path::PathBuf;
+
+/// A stage boundary an intermediate BAM can be written at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideBoundary {
+    /// After the group stage: grouped, MI-tagged reads.
+    Group,
+}
+
+impl SideBoundary {
+    /// The stage whose output this boundary is.
+    #[must_use]
+    pub fn stage(self) -> Stage {
+        match self {
+            Self::Group => Stage::Group,
+        }
+    }
+
+    /// What the file written at this boundary holds, for messages.
+    #[must_use]
+    pub fn output_noun(self) -> &'static str {
+        match self {
+            Self::Group => "grouped BAM",
+        }
+    }
+}
+
+/// One opt-in intermediate output: a copy of the reads at a stage boundary,
+/// written while they stream on to the next stage (`runall --group::output`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SideOutput {
+    /// Where in the chain the reads are copied.
+    pub boundary: SideBoundary,
+    /// The file to write (`.cram` writes CRAM, with the `cram` feature).
+    pub path: PathBuf,
+    /// BGZF level for this file. A `.cram` file ignores it (CRAM uses
+    /// htslib's codec defaults) and warns when it is not the default.
+    pub compression_level: u32,
+    /// The flag that asked for it, for messages (e.g. `--group::output`).
+    pub flag: &'static str,
+    /// The flag that set `compression_level` (e.g. `--group::compression-level`,
+    /// or `--compression-level` when it is inherited), named by the CRAM warning.
+    pub level_flag: &'static str,
+}
 
 /// Declarative chain specification. Both standalone commands and
 /// `runall` construct one of these and pass it to
@@ -66,6 +110,10 @@ pub struct ChainSpec {
     pub verify_crc: bool,
     /// For `@PG` line injection into the output header.
     pub command_line: String,
+    /// Opt-in intermediate outputs, each written at its stage boundary while
+    /// the reads stream on: at most one per boundary (the validator rejects a
+    /// second). Empty for every caller but `runall`.
+    pub side_outputs: Vec<SideOutput>,
 }
 
 /// The CLI option blocks every BAM-in/BAM-out single-stage command carries.
@@ -113,6 +161,7 @@ impl ChainSpec {
             read_streams: ReadStreams::Fixed(1),
             verify_crc: ctx.io.effective_check_crc(),
             command_line: ctx.command_line.to_string(),
+            side_outputs: Vec::new(),
         }
     }
 
@@ -144,6 +193,7 @@ impl ChainSpec {
             read_streams: ReadStreams::Fixed(1),
             verify_crc: ctx.io.effective_check_crc(),
             command_line: ctx.command_line.to_string(),
+            side_outputs: Vec::new(),
         }
     }
 

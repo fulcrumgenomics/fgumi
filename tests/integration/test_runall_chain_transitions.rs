@@ -66,6 +66,7 @@ fn base_chain_spec(
         read_streams: fgumi_bam_io::ReadStreams::Fixed(1),
         verify_crc: false,
         command_line: "test".into(),
+        side_outputs: Vec::new(),
     }
 }
 
@@ -154,6 +155,7 @@ fn extract_to_correct_chain_builds_and_runs() {
         read_streams: fgumi_bam_io::ReadStreams::Fixed(1),
         verify_crc: false,
         command_line: "test".into(),
+        side_outputs: Vec::new(),
     };
 
     build_for(spec).expect("build").run().expect("run without panic");

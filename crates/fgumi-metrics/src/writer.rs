@@ -180,10 +180,17 @@ fn is_non_regular_file(path: &Path) -> bool {
 /// `/dev/fd/N` and `/proc/<pid>/fd/N` — which must be opened, never renamed over, even when
 /// they currently resolve to a regular file.
 ///
+/// The path is compared by its components, so `/dev/./stdout` and `//dev/stdout` match
+/// too. This looks at the name only; [`routes_through_kernel_path`] also follows symlinks
+/// and resolves the parent directory.
+///
 /// Other paths under `/dev` or `/proc` are not matched: a regular file there (e.g. on the
 /// `/dev/shm` tmpfs) is replaced atomically like any other, and a real device or FIFO is
-/// already written in place via [`is_non_regular_file`].
-fn is_kernel_special_path(path: &Path) -> bool {
+/// already written in place via `is_non_regular_file`.
+#[must_use]
+pub fn is_kernel_special_path(path: &Path) -> bool {
+    // `components()` drops `.` segments and repeated separators.
+    let path: std::path::PathBuf = path.components().collect();
     let is_fd_dir = |dir: &Path| {
         dir == Path::new("/dev/fd")
             || (dir.starts_with("/proc") && dir.file_name().is_some_and(|name| name == "fd"))
@@ -193,17 +200,60 @@ fn is_kernel_special_path(path: &Path) -> bool {
 }
 
 /// True when `path`, or any hop of the symlink chain starting at it, is a kernel special
-/// path (see [`is_kernel_special_path`]). The walk is bounded like [`resolve_symlink`]'s.
-fn routes_through_kernel_path(path: &Path) -> bool {
+/// path (see [`is_kernel_special_path`]), either as written or with its parent directory
+/// canonicalized (which resolves `..` and symlinked directories, e.g. `/dev/fd/../stdout`
+/// or `<dir>/link/stdout` with `link -> /dev`). The file itself is never canonicalized:
+/// `/dev/stdout` resolves to whatever fd 1 is (a tty, a pipe, a regular file), which is no
+/// longer recognizable as a descriptor alias. The walk is bounded like
+/// `resolve_symlink`'s.
+#[must_use]
+pub fn routes_through_kernel_path(path: &Path) -> bool {
+    find_on_kernel_path(path, |p| is_kernel_special_path(p).then_some(())).is_some()
+}
+
+/// The descriptor number a kernel descriptor alias names: 0, 1 and 2 for `/dev/stdin`,
+/// `/dev/stdout` and `/dev/stderr`, and `N` for `/dev/fd/N` and `/proc/<pid>/fd/N`.
+/// `None` for anything else, including a `/dev/fd/` entry whose name is not a number.
+///
+/// The path is reached the same way as [`routes_through_kernel_path`]: as written with
+/// `.` and doubled separators dropped, with its parent directory canonicalized, and at
+/// every hop of a symlink chain starting at it. So `/dev/./stdout`, `//dev/stdout` and a
+/// symlink to `/dev/stdout` all yield `Some(1)`. The `<pid>` of a `/proc` alias is not
+/// checked against this process.
+#[must_use]
+pub fn kernel_alias_fd(path: &Path) -> Option<u32> {
+    find_on_kernel_path(path, |p| {
+        let p: std::path::PathBuf = p.components().collect();
+        match p.to_str() {
+            Some("/dev/stdin") => return Some(0),
+            Some("/dev/stdout") => return Some(1),
+            Some("/dev/stderr") => return Some(2),
+            _ => {}
+        }
+        if is_kernel_special_path(&p) { p.file_name()?.to_str()?.parse().ok() } else { None }
+    })
+}
+
+/// The first `Some` that `probe` returns for `path` or a hop of the symlink chain starting
+/// at it, each tried as written and with its parent directory canonicalized. The file
+/// itself is never canonicalized (see [`routes_through_kernel_path`]). The walk is bounded
+/// like [`resolve_symlink`]'s.
+fn find_on_kernel_path<T>(path: &Path, probe: impl Fn(&Path) -> Option<T>) -> Option<T> {
+    let with_canonical_parent = |p: &Path| {
+        let parent = p.parent().filter(|d| !d.as_os_str().is_empty())?;
+        Some(std::fs::canonicalize(parent).ok()?.join(p.file_name()?))
+    };
     let mut current = path.to_path_buf();
     for _ in 0..MAX_SYMLINK_HOPS {
-        if is_kernel_special_path(&current) {
-            return true;
+        if let Some(found) =
+            probe(&current).or_else(|| with_canonical_parent(&current).and_then(|p| probe(&p)))
+        {
+            return Some(found);
         }
-        let Ok(next) = std::fs::read_link(&current) else { return false };
+        let next = std::fs::read_link(&current).ok()?;
         current = current.parent().unwrap_or(Path::new(".")).join(next);
     }
-    false
+    None
 }
 
 /// Resolves a symlinked `path` to the file it points at, so the atomic rename replaces
@@ -572,8 +622,74 @@ mod tests {
     #[case::proc_status("/proc/self/status", false)]
     #[case::fd_outside_proc("/tmp/fd/3", false)]
     #[case::relative("metrics.txt", false)]
+    #[case::dot_segment("/dev/./stdout", true)]
+    #[case::double_slash("//dev/stdout", true)]
+    #[case::dot_segment_fd("/dev/fd/./1", true)]
     fn test_is_kernel_special_path(#[case] path: &str, #[case] expected: bool) {
         assert_eq!(is_kernel_special_path(Path::new(path)), expected);
+    }
+
+    /// The symlink walk recognizes a descriptor alias behind a symlink (to the file, or
+    /// to its directory) or past `..`; a symlink to an ordinary file is not one.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::link_to_stdout("/dev/stdout", "link", true)]
+    #[case::link_to_dev_dir("/dev", "link/stdout", true)]
+    #[case::dot_dot_through_link("/dev", "sub/../link/stdout", true)]
+    #[case::link_to_file("plain.txt", "link", false)]
+    #[case::plain_file("", "plain.txt", false)]
+    fn test_routes_through_kernel_path(
+        #[case] link_target: &str,
+        #[case] path: &str,
+        #[case] expected: bool,
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("plain.txt"), "")?;
+        fs::create_dir(dir.path().join("sub"))?;
+        if !link_target.is_empty() {
+            let target = if link_target.starts_with('/') {
+                std::path::PathBuf::from(link_target)
+            } else {
+                dir.path().join(link_target)
+            };
+            std::os::unix::fs::symlink(target, dir.path().join("link"))?;
+        }
+        let path = if path.starts_with('/') {
+            std::path::PathBuf::from(path)
+        } else {
+            dir.path().join(path)
+        };
+        assert_eq!(routes_through_kernel_path(&path), expected, "{}", path.display());
+        Ok(())
+    }
+
+    /// A descriptor alias yields its descriptor number however it is spelled; other
+    /// paths, and a `/dev/fd/` entry that is not a number, yield none.
+    #[rstest]
+    #[case::dev_stdin("/dev/stdin", Some(0))]
+    #[case::dev_stdout("/dev/stdout", Some(1))]
+    #[case::dev_stderr("/dev/stderr", Some(2))]
+    #[case::dot_segment("/dev/./stdout", Some(1))]
+    #[case::doubled_separator("//dev/stdout", Some(1))]
+    #[case::dev_fd("/dev/fd/1", Some(1))]
+    #[case::proc_fd("/proc/self/fd/7", Some(7))]
+    #[case::dev_fd_not_a_number("/dev/fd/x", None)]
+    #[case::dev_null("/dev/null", None)]
+    #[case::plain_file("out.bam", None)]
+    #[case::dash("-", None)]
+    fn test_kernel_alias_fd(#[case] path: &str, #[case] expected: Option<u32>) {
+        assert_eq!(kernel_alias_fd(Path::new(path)), expected, "{path}");
+    }
+
+    /// A symlink to `/dev/stdout` names descriptor 1.
+    #[cfg(unix)]
+    #[test]
+    fn test_kernel_alias_fd_follows_a_symlink() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("/dev/stdout", &link)?;
+        assert_eq!(kernel_alias_fd(&link), Some(1));
+        Ok(())
     }
 
     /// A regular file under `/dev/shm` is replaced atomically like any other regular file:

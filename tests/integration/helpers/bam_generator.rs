@@ -152,6 +152,55 @@ fn duplex_read_pair(
     ref_start: i32,
     is_b_strand: bool,
 ) -> (RawRecord, RawRecord) {
+    duplex_read_pair_with(
+        name,
+        umi,
+        sequence,
+        quality,
+        ref_start,
+        is_b_strand,
+        0,
+        &[(SamTag::MI, mi.as_bytes())],
+    )
+}
+
+/// [`duplex_read_pair`] before grouping: no `MI`, but a proper pair carrying
+/// `MC` (each mate is a full-length match), as `fgumi group` requires of its
+/// input.
+pub fn ungrouped_duplex_read_pair(
+    name: &str,
+    umi: &str,
+    sequence: &str,
+    quality: u8,
+    ref_start: i32,
+    is_b_strand: bool,
+) -> (RawRecord, RawRecord) {
+    let mate_cigar = format!("{}M", sequence.len());
+    duplex_read_pair_with(
+        name,
+        umi,
+        sequence,
+        quality,
+        ref_start,
+        is_b_strand,
+        flags::PROPER_PAIR,
+        &[(SamTag::MC, mate_cigar.as_bytes())],
+    )
+}
+
+/// The pair [`duplex_read_pair`] describes, with `extra_flags` on both mates
+/// and `tags` added to both after `RX`.
+#[allow(clippy::too_many_arguments)]
+fn duplex_read_pair_with(
+    name: &str,
+    umi: &str,
+    sequence: &str,
+    quality: u8,
+    ref_start: i32,
+    is_b_strand: bool,
+    extra_flags: u16,
+    tags: &[(SamTag, &[u8])],
+) -> (RawRecord, RawRecord) {
     let seq = sequence.as_bytes();
     let read_len = seq.len();
     let cigar_op = u32::try_from(read_len).expect("read_len fits u32") << 4;
@@ -179,6 +228,7 @@ fn duplex_read_pair(
             .qualities(&vec![quality; read_len])
             .flags(
                 flags::PAIRED
+                    | extra_flags
                     | segment
                     | if rev { flags::REVERSE } else { 0 }
                     | if mate_rev { flags::MATE_REVERSE } else { 0 },
@@ -190,8 +240,10 @@ fn duplex_read_pair(
             .mate_ref_id(0)
             .mate_pos(mate_pos - 1)
             .template_length(if first { tlen } else { -tlen })
-            .add_string_tag(SamTag::RX, umi.as_bytes())
-            .add_string_tag(SamTag::MI, mi.as_bytes());
+            .add_string_tag(SamTag::RX, umi.as_bytes());
+        for (tag, value) in tags {
+            b.add_string_tag(*tag, value);
+        }
         b.build()
     };
 

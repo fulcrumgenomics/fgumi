@@ -118,6 +118,7 @@ fn bam_with_index_produces_inline_sidecar_not_reread() {
         read_streams: fgumi_bam_io::ReadStreams::Fixed(1),
         verify_crc: true,
         command_line: "fgumi sort --write-index".to_string(),
+        side_outputs: Vec::new(),
     };
 
     build_for(spec)
@@ -348,6 +349,7 @@ fn bam_with_index_spec(
         read_streams: fgumi_bam_io::ReadStreams::Fixed(1),
         verify_crc: true,
         command_line: "fgumi sort --write-index".to_string(),
+        side_outputs: Vec::new(),
     }
 }
 

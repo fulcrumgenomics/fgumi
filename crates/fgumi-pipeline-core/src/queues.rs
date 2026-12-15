@@ -212,6 +212,17 @@ impl QueueSpec {
     pub const fn is_budgeted(self) -> bool {
         !matches!(self, Self::FixedByteBounded { .. })
     }
+
+    /// A byte-bounded queue of `limit_bytes`: [`Self::FixedByteBounded`]
+    /// (outside the queue budget) when `fixed`, else [`Self::ByteBounded`].
+    #[must_use]
+    pub const fn byte_bounded(limit_bytes: u64, fixed: bool) -> Self {
+        if fixed {
+            Self::FixedByteBounded { limit_bytes }
+        } else {
+            Self::ByteBounded { limit_bytes }
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

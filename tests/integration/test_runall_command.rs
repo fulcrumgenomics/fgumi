@@ -57,17 +57,40 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    Command::new(env!("CARGO_BIN_EXE_fgumi")).args(args).output().expect("failed to spawn fgumi")
+    fgumi_with_env(args, &[])
 }
 
-/// Runs `fgumi` with `args`, panicking with `context` and the captured
-/// stderr if it exits non-zero.
-fn run_ok<I, S>(args: I, context: &str) -> Output
+/// [`fgumi`] with the extra environment `envs`.
+pub(crate) fn fgumi_with_env<I, S>(args: I, envs: &[(&str, &str)]) -> Output
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let output = fgumi(args);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fgumi"));
+    command.args(args);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().expect("failed to spawn fgumi")
+}
+
+/// Runs `fgumi` with `args`, panicking with `context` and the captured
+/// stderr if it exits non-zero.
+pub(crate) fn run_ok<I, S>(args: I, context: &str) -> Output
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    run_ok_with_env(args, &[], context)
+}
+
+/// [`run_ok`] with the extra environment `envs`.
+pub(crate) fn run_ok_with_env<I, S>(args: I, envs: &[(&str, &str)], context: &str) -> Output
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let output = fgumi_with_env(args, envs);
     assert!(
         output.status.success(),
         "{context} failed (status {:?}): stderr={}",
@@ -234,7 +257,7 @@ fn pseudo_random_sequence(n: usize, seed: u64) -> String {
 /// and the sequence itself (so callers can slice out a substring to use as a
 /// read that maps uniquely, unlike a substring of `create_test_reference`'s
 /// periodic sequence).
-fn write_unique_reference(dir: &Path, len: usize) -> (PathBuf, String) {
+pub(crate) fn write_unique_reference(dir: &Path, len: usize) -> (PathBuf, String) {
     let sequence = pseudo_random_sequence(len, 0x5eed_1234_5678_9abc);
     let ref_path = dir.join("unique_ref.fa");
     let mut fasta = std::fs::File::create(&ref_path).expect("create unique reference fasta");
@@ -272,7 +295,7 @@ fn write_unique_reference(dir: &Path, len: usize) -> (PathBuf, String) {
 /// `bam_generator::create_duplex_grouped_family`'s `strand_reads` helper uses
 /// for pre-tagged fixtures — this builds the FASTQ-level equivalent from
 /// scratch so a real `extract` + aligner run derives the same shape.
-fn write_duplex_umi_fastq(
+pub(crate) fn write_duplex_umi_fastq(
     dir: &Path,
     sequence: &str,
     molecules: &[(usize, &str, &str)],

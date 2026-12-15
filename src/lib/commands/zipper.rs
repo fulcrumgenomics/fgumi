@@ -1235,6 +1235,7 @@ impl Zipper {
             // regular-file inputs, so this resolves to "verify".
             verify_crc: resolve_check_crc(false, false, &self.input),
             command_line: command_line.to_string(),
+            side_outputs: Vec::new(),
         }
     }
 

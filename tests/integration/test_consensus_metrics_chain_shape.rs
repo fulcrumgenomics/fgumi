@@ -88,6 +88,7 @@ fn simplex_chain_dag(metrics: Option<std::path::PathBuf>) -> String {
         read_streams: fgumi_bam_io::ReadStreams::Fixed(1),
         verify_crc: true,
         command_line: "fgumi simplex".to_string(),
+        side_outputs: Vec::new(),
     };
 
     build_for(spec).expect("build_for should accept a standalone Simplex chain").pipeline.dag()

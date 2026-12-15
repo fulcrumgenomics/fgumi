@@ -1274,6 +1274,16 @@ impl Pipeline {
             .collect()
     }
 
+    /// Each step's declared profile, in `StepIdx` (chain) order. Test support:
+    /// lets a chain-level test check the queues and stickiness a chain
+    /// declares, which [`Self::dag`] does not render in full.
+    #[cfg(any(test, feature = "test-utils"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn step_profiles(&self) -> Vec<super::step::StepProfile> {
+        self.steps.iter().map(|s| s.profile()).collect()
+    }
+
     /// Like [`Self::dag`] for an explicit thread count — wake targets depend on
     /// it (`Affinity::Writer` is worker `n−1`; `Pool` resolves to `Worker(0)`
     /// at one thread). `[gated]` is rendered only for byte-bounded edges, and
