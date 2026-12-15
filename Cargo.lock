@@ -271,9 +271,9 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
 name = "bwa-mem3-rs"
-version = "0.6.1"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2db44f6cd3252a50f0fcf10fc907f01677aea23a889b6b5075a7ea610ac9a0b"
+checksum = "97271b9d00df6ae69437d150dfaa19246be29deee25a4ea02f532d50a8cfb3bf"
 dependencies = [
  "bwa-mem3-sys",
  "libc",
@@ -282,9 +282,9 @@ dependencies = [
 
 [[package]]
 name = "bwa-mem3-sys"
-version = "0.6.1"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2fdea774dd93f4c7ff583adcdfe427d639e0a56a51e1219fb524823841a3e7c2"
+checksum = "28124c672175ada0e808f27394c08f28f415f81e3a0b33e353d91e6f12721e73"
 dependencies = [
  "cc",
  "libc",
@@ -2615,7 +2615,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys",

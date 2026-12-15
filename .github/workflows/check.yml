@@ -339,7 +339,7 @@ jobs:
       - name: Build reference bwa-mem3 from upstream at the vendored COMMIT
         # Byte-parity is only defined against the exact bwa-mem3 the crate
         # vendors. This SHA is the full 40-hex of the vendored v0.18.0 release
-        # (`e0903cb9`), fixed by the `bwa-mem3-rs` 0.6.1 Cargo pin (its
+        # (`e0903cb9`), fixed by the `bwa-mem3-rs` 0.6.3 Cargo pin (its
         # bwa-mem3-sys/vendor/COMMIT). If the Cargo pin is bumped, update this to
         # match; the check below fails fast on a mismatch rather than letting it
         # surface as spurious parity divergence. The fetch is tagless
