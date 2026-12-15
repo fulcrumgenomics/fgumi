@@ -711,7 +711,7 @@ jobs:
 
   sort-correctness:
     runs-on: ubuntu-latest
-    # A stalled apt mirror on the "Install samtools" step has hung this job for
+    # A stalled package mirror on the samtools install step has hung this job for
     # 30+ minutes (up to GitHub's 6-hour default). Cap it so an infrastructure
     # stall fails fast and is obvious, instead of masquerading as a slow job.
     timeout-minutes: 20
@@ -733,47 +733,44 @@ jobs:
         uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: nextest
-      - name: Install samtools
+      - name: Install samtools (bioconda)
         # The sort-correctness suites (tests/integration/test_sort_correctness.rs,
         # test_async_reader.rs, test_sort_write_index.rs) need the `samtools` binary to
         # build BAM fixtures, count records, and query the fgumi-written .bai index.
         # Sort ordering itself is verified by `fgumi sort --verify` (fgumi's own order
-        # checker), not by diffing against `samtools sort` — this job gates internal
-        # sort-correctness, not samtools output parity. These tests are `#[ignore]`d
-        # because they need samtools; without this job they never run in CI, so
-        # sort-correctness was ungated. samtools is taken from the runner's apt repo —
-        # the tests never parse samtools' record order, so they do not depend on a
-        # specific samtools patch version.
+        # checker). These tests are `#[ignore]`d because they need samtools; without
+        # this job they never run in CI, so sort-correctness was ungated.
         #
-        # Bound each apt call and retry: a stalled Azure apt mirror otherwise
-        # hangs `apt-get` indefinitely (observed 40+ min), and with the job
-        # timeout above that would waste the whole budget on one bad mirror.
-        # Acquire::Retries + a per-request timeout make a stuck mirror error out
-        # quickly, and the outer loop retries the transient failure. DEBIAN_
-        # FRONTEND=noninteractive guards against any post-install config prompt.
-        env:
-          DEBIAN_FRONTEND: noninteractive
+        # One suite does depend on samtools' own order:
+        # test_molecular_coordinates.rs::molecular_hard_clips_accept_samtools_order
+        # checks that fgumi accepts `samtools sort --template-coordinate` output, whose
+        # soft-clip-only 5' endpoints need samtools 1.23.2+, and skips on anything
+        # older. The runner's apt samtools (1.22.1 when this was written) is too old, so
+        # samtools is pinned from bioconda instead.
+        uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
+        with:
+          environment-name: sort-correctness
+          create-args: samtools=1.25
+          condarc: |
+            channels:
+              - conda-forge
+              - bioconda
+            channel_priority: strict
+      - name: Put samtools on PATH
+        run: echo "$MAMBA_ROOT_PREFIX/envs/sort-correctness/bin" >> "$GITHUB_PATH"
+      - name: Verify samtools version
+        # The samtools-gated suites early-return when `samtools --version` fails, and
+        # the template-coordinate interoperability test skips below 1.23.2, so either
+        # condition would let this job pass without running them. Fail loudly instead.
         run: |
           set -euo pipefail
-          apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          for attempt in 1 2 3; do
-            if sudo apt-get update "${apt_opts[@]}" \
-              && sudo apt-get install -y "${apt_opts[@]}" samtools; then
-              exit 0
-            fi
-            if [ "${attempt}" -lt 3 ]; then
-              echo "apt attempt ${attempt} failed; retrying in 15s" >&2
-              sleep 15
-            fi
-          done
-          echo "apt failed after 3 attempts" >&2
-          exit 1
-      - name: Verify samtools is on PATH
-        # The samtools-gated suites early-return when `samtools_available()`
-        # (which shells out to `samtools --version`) is false, so a missing binary
-        # would let this job pass without running any of them. Fail loudly instead:
-        # this asserts the exact predicate the tests gate on.
-        run: samtools --version
+          version="$(samtools --version | awk 'NR == 1 { print $2 }')"
+          echo "samtools ${version}"
+          lowest="$(printf '%s\n' 1.23.2 "${version}" | sort -V | head -n1)"
+          if [ "${lowest}" != "1.23.2" ]; then
+            echo "samtools ${version} is older than 1.23.2" >&2
+            exit 1
+          fi
       - name: Run samtools-gated sort-correctness tests
         run: cargo ci-test-samtools
 
