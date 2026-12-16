@@ -2986,7 +2986,9 @@ impl<'a> ChainBuilder<'a> {
     /// indexing enabled and attaches
     /// [`WriteBgzfFile::with_bai_index`](crate::pipeline::steps::sink::write_bgzf::WriteBgzfFile::with_bai_index)
     /// to the sink, so the `.bai` sidecar is produced as the BAM is written
-    /// rather than by a post-pipeline re-read.
+    /// rather than by a post-pipeline re-read. Asked for before the writer's
+    /// file is created, the index also has an earlier run's `.bai` removed
+    /// when that file is created, before the BAM is truncated.
     ///
     /// # Errors
     ///
@@ -3272,7 +3274,9 @@ impl<'a> ChainBuilder<'a> {
         let write_step = if let Some((_, bai_path)) = index {
             // The derived `.bai` sidecar's collision with the BAM or a rejects
             // branch is rejected up front by `validate_cross_stage_constraints`
-            // (before any sink opens and truncates a file), not here.
+            // (before any sink opens and truncates a file), not here. Asked
+            // for before `open_wired_outputs` opens the file, the index has the
+            // sink remove an earlier run's `.bai` before it truncates the BAM.
             write_step.with_bai_index(bai_path, num_refs)
         } else {
             write_step
