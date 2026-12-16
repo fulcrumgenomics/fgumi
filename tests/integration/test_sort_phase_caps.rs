@@ -17,9 +17,13 @@ use fgumi_raw_bam::{RawRecord, SamBuilder, flags};
 use rstest::rstest;
 use tempfile::TempDir;
 
-use crate::helpers::bam_generator::{create_minimal_header, create_test_reference, write_bam};
+use crate::helpers::bam_generator::{create_minimal_header, write_bam};
 use crate::helpers::chain_spec::{sort_options, spec, spec_with};
 use crate::helpers::cutover::decompressed_records_without_pg;
+use crate::helpers::zipper::zipper_inputs;
+
+/// Reads in the zipper rows' input: enough to build and run `zipper → sort`.
+const ZIPPER_READS: usize = 4;
 
 /// `n` records (whole FR pairs) in reverse order of every sort key: template
 /// names count down (unsorted for queryname), positions count down (unsorted
@@ -201,8 +205,10 @@ fn standalone_sort_steps_of_one_phase_share_one_counter() {
 
 /// A fused chain's sort is intermediate: its spill steps are still capped, but
 /// the terminal `BgzfCompress` compresses the *group* output and must stay
-/// uncapped — `detached_writer` is false, so `add_sink` never receives a cap,
-/// and an uncapped step shows no `cap=` token at all.
+/// uncapped — only the standalone sort's own writer is capped (its
+/// `WriterPlacement::phase_cap`, set when `SortSettings::io_detached`), so
+/// `add_sink` builds this one without a cap, and an uncapped step shows no
+/// `cap=` token at all.
 #[test]
 fn runall_shaped_chain_leaves_terminal_compress_uncapped() {
     let dir = TempDir::new().expect("tempdir");
@@ -225,53 +231,6 @@ fn runall_shaped_chain_leaves_terminal_compress_uncapped() {
     assert_eq!(cap_of(&dag, "BgzfCompress"), None, "{dag}");
 }
 
-/// Matched unmapped + mapped BAMs and a reference for a zipper start: four
-/// templates, enough to build and run `zipper → sort`.
-struct ZipperInputs {
-    unmapped: PathBuf,
-    mapped: PathBuf,
-    reference: PathBuf,
-}
-
-fn zipper_inputs(dir: &Path) -> ZipperInputs {
-    let unmapped = dir.join("unmapped.bam");
-    let mapped = dir.join("mapped.bam");
-    let reference = create_test_reference(dir);
-    let names = ["read1", "read2", "read3", "read4"];
-    let unmapped_records: Vec<RawRecord> = names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let mut b = SamBuilder::new();
-            b.read_name(name.as_bytes())
-                .sequence(b"ACGTACGT")
-                .qualities(&[30; 8])
-                .flags(flags::UNMAPPED)
-                .add_string_tag(SamTag::RX, format!("AACC{i}").as_bytes());
-            b.build()
-        })
-        .collect();
-    write_bam(&unmapped, &noodles::sam::Header::default(), &unmapped_records);
-    let mapped_records: Vec<RawRecord> = names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let mut b = SamBuilder::new();
-            b.read_name(name.as_bytes())
-                .ref_id(0)
-                .pos(i32::try_from(400 - 50 * i).expect("pos fits i32"))
-                .mapq(60)
-                .flags(0)
-                .cigar_ops(&[8u32 << 4])
-                .sequence(b"ACGTACGT")
-                .qualities(&[30; 8]);
-            b.build()
-        })
-        .collect();
-    write_bam(&mapped, &create_minimal_header("chr1", 10_000), &mapped_records);
-    ZipperInputs { unmapped, mapped, reference }
-}
-
 /// Zipper raises the pool to at least 4 workers, so an explicit sort cap
 /// follows that pool, not the raw `--threads`: `--sort::sort-threads 4` with
 /// `--threads 2` is honoured, not clamped. Unset, no step is capped. The
@@ -287,7 +246,7 @@ fn zipper_floor_widens_the_sort_caps(
     #[case] phase1: Option<&str>,
 ) {
     let dir = TempDir::new().expect("tempdir");
-    let inputs = zipper_inputs(dir.path());
+    let inputs = zipper_inputs(dir.path(), ZIPPER_READS);
     let output = dir.path().join("out.bam");
     let mut sort = sort_options(sort_threads, None);
     sort.order = SortOrderArg::TemplateCoordinate;
@@ -343,7 +302,7 @@ fn runall_zipper_sort_caps_follow_the_pool_without_a_false_warning(
     #[case] budget_threads: usize,
 ) {
     let dir = TempDir::new().expect("tempdir");
-    let inputs = zipper_inputs(dir.path());
+    let inputs = zipper_inputs(dir.path(), ZIPPER_READS);
     let output = dir.path().join("out.bam");
     let result = Command::new(env!("CARGO_BIN_EXE_fgumi"))
         .env("RUST_LOG", "debug")

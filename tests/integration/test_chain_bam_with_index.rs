@@ -324,8 +324,9 @@ fn sort_options(max_memory: MemoryLimit, tmp_dirs: Vec<PathBuf>) -> SortOptions 
 
 /// A `[Stage::Sort]`-terminal `SinkSpec::BamWithIndex` chain spec — the exact
 /// shape `SinkSpec::BamWithIndex` requires (`validate.rs` Rule 3) and the only
-/// shape from which `ChainBuilder::add_sort` sets `detached_writer = true`
-/// (`is_standalone_sort`, i.e. `stages == [Stage::Sort]`). See
+/// shape for which `ChainBuilder::add_sort` sets `SortSettings::io_detached`,
+/// placing the sort's writer on its I/O driver (`WriterPlacement::detached`;
+/// `is_standalone_sort`, i.e. `stages == [Stage::Sort]`). See
 /// [`arena_bam_with_index_detached_writer_is_deterministic_and_correct`]'s doc
 /// comment for why that ties every chain-direct `BamWithIndex` test to the
 /// Detached writer.
@@ -599,23 +600,24 @@ fn arena_bam_with_index_multi_block_and_straddle() {
 /// chain-direct test, so this asserts the achievable subset instead of
 /// faking the comparison — per the ruling's explicit fallback.**
 ///
-/// `ChainBuilder::detached_writer` (private,
-/// `src/lib/pipeline/chains/builder.rs`) is set to `true` only when
+/// `SortSettings::io_detached` (private,
+/// `src/lib/pipeline/chains/builder.rs`), which `wire_sort_sink` passes to its
+/// writer as `WriterPlacement::detached`, is `true` only when
 /// `self.spec.is_sort_terminal()` — i.e. `spec.stages == [Stage::Sort]`
 /// exactly — and the Sort stage sits at the chain's terminal position
 /// (`add_sort`, guarded by `is_standalone_sort`). `SinkSpec::BamWithIndex`
 /// only requires `stages.last() == Some(Stage::Sort)` (`validate.rs` Rule 3),
 /// which is *weaker* than `is_sort_terminal()` — so in principle a
 /// `BamWithIndex` chain with a leading non-Sort stage (e.g.
-/// `[Stage::Correct, Stage::Sort]`) would leave `detached_writer` at its
-/// default `false` (Serial). But inserting a real upstream stage changes what
+/// `[Stage::Correct, Stage::Sort]`) would leave `io_detached` `false`
+/// (Serial). But inserting a real upstream stage changes what
 /// is being compared: `Correct` (or any other stage) decodes and rewrites
 /// every record before Sort ever sees it, so a byte-identity check between
 /// that chain's output and a plain `[Stage::Sort]` chain's output would be
 /// confounded by the upstream stage's own re-encoding, not isolate the
 /// writer-threading variable Task 7 asks about. No `Stage` is a verified
 /// byte-preserving no-op, and inventing a test-only production seam to flip
-/// `detached_writer` directly from outside `builder.rs` was out of scope for
+/// `io_detached` directly from outside `builder.rs` was out of scope for
 /// a correctness-gate task (see `task-7-report.md` for the full reasoning).
 ///
 /// What IS asserted here: every `SinkSpec::BamWithIndex` chain built

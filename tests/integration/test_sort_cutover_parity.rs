@@ -202,7 +202,7 @@ fn record_identities(bam_path: &Path) -> Vec<String> {
 /// reference sequences (so coordinate sort has real (ref, pos) work to do)
 /// and two read groups on two libraries (so template-coordinate's
 /// library-lookup lane is exercised, not just its fallback).
-fn diverse_header() -> noodles::sam::Header {
+pub(crate) fn diverse_header() -> noodles::sam::Header {
     use bstr::BString;
     use noodles::sam::header::record::value::map::header::tag::Tag as HeaderTag;
     use noodles::sam::header::record::value::map::read_group::tag as rg_tag;
@@ -248,7 +248,7 @@ fn diverse_header() -> noodles::sam::Header {
 /// comparators were swapped. Positions descend as the pair index increases
 /// (mirroring `test_sort_correctness.rs`'s generator) so the input is
 /// deliberately unsorted for every order under test, not just coordinate.
-fn diverse_unsorted_records(num_pairs: usize) -> Vec<RawRecord> {
+pub(crate) fn diverse_unsorted_records(num_pairs: usize) -> Vec<RawRecord> {
     let seq = b"ACGTACGTAC";
     let read_len = u32::try_from(seq.len()).expect("seq len fits u32");
     let cigar_op = read_len << 4; // 10M

@@ -55,8 +55,9 @@ pub struct BgzfCompress<I: CompressInput = DecompressedBlock> {
     /// ([`Self::with_fixed_output_limit`]). Default `false`.
     fixed_output_limit: bool,
     /// Admission cap on how many pool workers compress at once. `None`
-    /// (uncapped) by default. `ChainBuilder::add_sink` sets the standalone
-    /// sort's phase-2 cap (`--merge-threads`) on its terminal, and
+    /// (uncapped) by default. The standalone sort's sort sink
+    /// (`ChainBuilder::wire_sort_sink`) sets its phase-2 cap
+    /// (`--merge-threads`) on its own output compressor, and
     /// `build_merge` caps `fgumi merge`'s terminal at `--threads` so the
     /// merge's extra pool workers only read and decompress; every other
     /// chain's output compressor is untouched.
@@ -115,6 +116,13 @@ impl<I: CompressInput> BgzfCompress<I> {
     pub fn with_output_depth(mut self, depth: Option<Arc<OutputDepth>>) -> Self {
         self.depth = depth;
         self
+    }
+
+    /// The output-depth gate this step counts its pops in (test support:
+    /// wiring checks compare it by pointer with the producer's).
+    #[cfg(test)]
+    pub(crate) fn output_depth_for_test(&self) -> Option<&Arc<OutputDepth>> {
+        self.depth.as_ref()
     }
 
     /// One `try_run` with the phase cap moved out of `self` (see `try_run`).

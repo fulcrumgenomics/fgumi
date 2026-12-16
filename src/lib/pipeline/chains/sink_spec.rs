@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 /// **Note for programmatic callers constructing a `ChainSpec` directly:**
 /// `Bam` is the default — picking it on a sort-terminal chain produces
 /// a coordinate-sorted BAM with **no** companion `.bai`. If you want a
-/// sidecar BAI, use `BamWithIndex`; the chain builder's `add_sink` attaches an
+/// sidecar BAI, use `BamWithIndex`; the chain builder's terminal sort attaches an
 /// inline indexer directly to the output sink, which builds the `.bai`
 /// alongside the BAM as it writes (no post-pipeline re-read) and emits
 /// `<output>.bam.bai`. There is no "auto-index" inference from sort
@@ -222,5 +222,32 @@ impl SinkSpec {
             "SinkSpec::output_path called on a SinkSpec::None sink; only the metrics stage \
              uses a None sink and it never writes an output file",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fgumi_pipeline_io::sort::OutputCompression;
+
+    /// A terminal sort's merge compresses a BAM output's blocks at the given
+    /// level, with the `.bai` manifests when the sink is indexed, and leaves a
+    /// CRAM output's blocks raw.
+    #[rstest::rstest]
+    #[case::bam(SinkSpec::Bam("out.bam".into()), Some(OutputCompression { level: 5, index_bam: false }))]
+    #[case::bam_with_index(
+        SinkSpec::BamWithIndex("out.bam".into()),
+        Some(OutputCompression { level: 5, index_bam: true })
+    )]
+    #[case::cram(SinkSpec::Cram { path: "out.cram".into(), name: "out.cram".into() }, None)]
+    #[case::cram_with_index(
+        SinkSpec::CramWithIndex { path: "out.cram".into(), name: "out.cram".into() },
+        None
+    )]
+    fn merge_output_compression_follows_the_sink(
+        #[case] sink: SinkSpec,
+        #[case] want: Option<OutputCompression>,
+    ) {
+        assert_eq!(sink.merge_output_compression(5), want);
     }
 }
