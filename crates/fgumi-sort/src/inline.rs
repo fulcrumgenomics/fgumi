@@ -1733,7 +1733,6 @@ fn max_non_sentinel_key(refs: &[RecordRef]) -> u64 {
 /// *mapped* key (~5–6 bytes) instead of the full 8 even when unmapped reads are
 /// present. A key strictly between `max_key` and `u64::MAX` would under-size the
 /// byte count and mis-order records — debug builds assert against this.
-#[allow(clippy::uninit_vec, unsafe_code)]
 pub fn radix_sort_record_refs_with_max(refs: &mut [RecordRef], max_key: u64) {
     let n = refs.len();
     if n < RADIX_THRESHOLD {
@@ -1757,7 +1756,6 @@ pub fn radix_sort_record_refs_with_max(refs: &mut [RecordRef], max_key: u64) {
 /// built (see [`radix_sort_record_refs`], which builds it while deriving the
 /// bound). Reusing it keeps the fused bound derivation free of an extra
 /// traversal; passing `None` just counts byte 0 here as every later pass does.
-#[allow(clippy::uninit_vec, unsafe_code)]
 fn radix_sort_sized(
     refs: &mut [RecordRef],
     bytes_needed: usize,
@@ -1767,33 +1765,24 @@ fn radix_sort_sized(
     debug_assert!(n >= RADIX_THRESHOLD, "callers handle short slices with insertion sort");
     debug_assert!(bytes_needed >= 1, "a zero-width sort would leave zero keys behind sentinels");
 
-    // Allocate auxiliary buffer
-    let mut aux: Vec<RecordRef> = Vec::with_capacity(n);
-    // SAFETY: `aux` is written exactly once per radix pass (the scatter loop
-    // below) before any element is read; `RecordRef` is `Copy`/`Pod`, so leaving
-    // it uninitialized until the first scatter is sound. See CLAUDE.md
-    // "Approved hot-path unsafe".
-    unsafe {
-        aux.set_len(n);
-    }
+    // Scratch buffer for the ping-pong passes. It is filled rather than left
+    // uninitialized: a `Vec` whose length covers unwritten `RecordRef`s, or a
+    // slice over them, is undefined behaviour even though every pass writes each
+    // slot before reading it. The fill is one sequential write of `n` refs.
+    let mut aux: Vec<RecordRef> = vec![RecordRef::new(0, 0, 0); n];
 
-    // SAFETY: `src`/`dst` always point at the disjoint, properly-aligned
-    // `[RecordRef]` storage of `refs`/`aux` (same length `n`); each pass writes
-    // every `dst` slot exactly once (the scatter loop) before that buffer is read
-    // as `src` on the next pass. See CLAUDE.md "Approved hot-path unsafe".
-    let mut src = std::ptr::from_mut::<[RecordRef]>(refs);
-    let mut dst = std::ptr::from_mut::<[RecordRef]>(aux.as_mut_slice());
+    // `src` and `dst` are disjoint borrows of `refs` and `aux` (both length `n`),
+    // swapped after each pass.
+    let mut src: &mut [RecordRef] = refs;
+    let mut dst: &mut [RecordRef] = &mut aux;
     let mut precomputed = first_counts.copied();
 
     // LSD radix sort - byte by byte from least significant
     for byte_idx in 0..bytes_needed {
-        let src_slice = unsafe { &*src };
-        let dst_slice = unsafe { &mut *dst };
-
         // Count occurrences of each byte value, unless the caller already did.
         let mut counts = precomputed.take().unwrap_or_else(|| {
             let mut counts = [0usize; 256];
-            for r in src_slice {
+            for r in src.iter() {
                 let byte = ((r.sort_key >> (byte_idx * 8)) & 0xFF) as usize;
                 counts[byte] += 1;
             }
@@ -1809,21 +1798,20 @@ fn radix_sort_sized(
         }
 
         // Scatter elements to destination (stable - preserves order within buckets)
-        for r in src_slice {
+        for r in src.iter() {
             let byte = ((r.sort_key >> (byte_idx * 8)) & 0xFF) as usize;
             let dest_idx = counts[byte];
             counts[byte] += 1;
-            dst_slice[dest_idx] = *r;
+            dst[dest_idx] = *r;
         }
 
         // Swap src and dst
         std::mem::swap(&mut src, &mut dst);
     }
 
-    // If odd number of passes, copy back to original buffer
+    // An odd number of passes leaves the sorted order in `aux`.
     if bytes_needed % 2 == 1 {
-        let src_slice = unsafe { &*src };
-        refs.copy_from_slice(src_slice);
+        refs.copy_from_slice(&aux);
     }
 }
 
@@ -1975,7 +1963,6 @@ fn insertion_sort_refs(refs: &mut [RecordRef]) {
 ///
 /// This avoids full O(n) passes for fields 2–5 when most records are already
 /// resolved by the primary field alone.
-#[allow(clippy::uninit_vec, unsafe_code)]
 pub fn radix_sort_template_refs<K: TemplateLaneKey>(refs: &mut [TemplateRecordRef<K>]) {
     let n = refs.len();
     if n < RADIX_THRESHOLD {
@@ -1983,16 +1970,12 @@ pub fn radix_sort_template_refs<K: TemplateLaneKey>(refs: &mut [TemplateRecordRe
         return;
     }
 
-    // Allocate auxiliary buffer (reused across phases).
-    let mut aux: Vec<TemplateRecordRef<K>> = Vec::with_capacity(n);
-    // SAFETY: `aux` is written exactly once per radix pass (the scatter loop in
-    // `radix_sort_template_field`) before any element is read; `TemplateRecordRef<K>`
-    // is `Copy`/`Pod`, so leaving it uninitialized until the first scatter is sound.
-    // (Unchanged invariant from the non-generic version — see CLAUDE.md
-    // "Approved hot-path unsafe".)
-    unsafe {
-        aux.set_len(n);
-    }
+    // Scratch buffer, reused across phases. It is filled rather than left
+    // uninitialized: a `Vec` whose length covers unwritten refs, or a slice over
+    // them, is undefined behaviour even though every radix pass writes each slot
+    // before reading it. The fill is one sequential write of `n` refs.
+    let placeholder = TemplateRecordRef { key: K::default(), offset: 0, len: 0, padding: 0 };
+    let mut aux: Vec<TemplateRecordRef<K>> = vec![placeholder; n];
 
     // Phase 1: Radix sort by primary field. The lane accessor is a `fn(&K) -> u64`
     // pointer (non-capturing closure coercion), keeping the field-getter type fixed
@@ -2056,8 +2039,8 @@ fn sub_sort_runs<K: TemplateLaneKey>(
     }
 }
 
-/// Radix sort a single u64 field of `TemplateRecordRef` using raw pointers.
-#[allow(clippy::uninit_vec, unsafe_code)]
+/// Radix sort a single u64 field of `TemplateRecordRef`, ping-ponging between
+/// `refs` and `aux` (same length).
 fn radix_sort_template_field<K: TemplateLaneKey>(
     refs: &mut [TemplateRecordRef<K>],
     aux: &mut [TemplateRecordRef<K>],
@@ -2066,22 +2049,17 @@ fn radix_sort_template_field<K: TemplateLaneKey>(
 ) {
     let n = refs.len();
 
-    // Use raw pointers to avoid borrow checker issues with swapping.
-    // SAFETY: `src`/`dst` always point at the disjoint, properly-aligned
-    // `[TemplateRecordRef<K>]` storage of `refs`/`aux` (same length `n`); each
-    // pass writes every `dst` slot exactly once (the scatter loop) before that
-    // buffer is read as `src` on the next pass. Unchanged invariant from the
-    // non-generic version — see CLAUDE.md "Approved hot-path unsafe".
-    let mut src = std::ptr::from_mut::<[TemplateRecordRef<K>]>(refs);
-    let mut dst = std::ptr::from_mut::<[TemplateRecordRef<K>]>(aux);
+    debug_assert_eq!(aux.len(), n, "the scratch slice must match the refs being sorted");
+
+    // `src` and `dst` are disjoint borrows of `refs` and `aux`, swapped after
+    // each pass.
+    let mut src: &mut [TemplateRecordRef<K>] = refs;
+    let mut dst: &mut [TemplateRecordRef<K>] = aux;
 
     for byte_idx in 0..bytes_needed {
-        let src_slice = unsafe { &*src };
-        let dst_slice = unsafe { &mut *dst };
-
         // Count occurrences of each byte value
         let mut counts = [0usize; 256];
-        for r in src_slice {
+        for r in src.iter() {
             let byte = ((get_field(&r.key) >> (byte_idx * 8)) & 0xFF) as usize;
             counts[byte] += 1;
         }
@@ -2095,21 +2073,20 @@ fn radix_sort_template_field<K: TemplateLaneKey>(
         }
 
         // Scatter elements to destination
-        for item in src_slice.iter().take(n) {
+        for item in src.iter() {
             let byte = ((get_field(&item.key) >> (byte_idx * 8)) & 0xFF) as usize;
             let dest_idx = counts[byte];
             counts[byte] += 1;
-            dst_slice[dest_idx] = *item;
+            dst[dest_idx] = *item;
         }
 
         // Swap src and dst
         std::mem::swap(&mut src, &mut dst);
     }
 
-    // If odd number of passes, copy back to original buffer
+    // An odd number of passes leaves the sorted order in `aux`.
     if bytes_needed % 2 == 1 {
-        let src_slice = unsafe { &*src };
-        refs.copy_from_slice(src_slice);
+        refs.copy_from_slice(aux);
     }
 }
 
@@ -2311,6 +2288,102 @@ fn insertion_sort_template_refs<K: TemplateLaneKey>(refs: &mut [TemplateRecordRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deterministic xorshift stream for the radix scratch-buffer tests.
+    fn xorshift_keys(n: usize, seed: u64) -> Vec<u64> {
+        let mut x = seed | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            })
+            .collect()
+    }
+
+    /// The coordinate radix sorts are stable sorts by `sort_key` on both sides of
+    /// `RADIX_THRESHOLD`, for odd and even pass counts (an odd count copies the
+    /// scratch buffer back) and with unmapped `u64::MAX` sentinels mixed in. Small
+    /// enough to run under Miri; with `-Zmiri-recursive-validation` it rejects a
+    /// scratch buffer exposed as a slice before it is initialized.
+    #[rstest::rstest]
+    #[case::empty(0, 0xFFFF, None)]
+    #[case::one(1, 0xFFFF, None)]
+    #[case::below_radix_threshold(RADIX_THRESHOLD - 1, 0xFFFF, None)]
+    #[case::at_radix_threshold_one_pass(RADIX_THRESHOLD, 0x7F, Some(1))]
+    #[case::at_radix_threshold_two_passes(RADIX_THRESHOLD, 0x7FFF, Some(2))]
+    #[case::above_radix_threshold_three_passes(RADIX_THRESHOLD + 1, 0x7F_FFFF, Some(3))]
+    #[case::wide_keys_eight_passes(600, u64::MAX >> 1, Some(8))]
+    fn radix_scratch_record_refs_sort_stably(
+        #[case] n: usize,
+        #[case] key_mask: u64,
+        #[case] radix_passes: Option<usize>,
+    ) {
+        let refs: Vec<RecordRef> = xorshift_keys(n, 0x5EED)
+            .into_iter()
+            .enumerate()
+            .map(|(i, x)| {
+                let key = if i % 7 == 3 { u64::MAX } else { x & key_mask };
+                RecordRef::new(key, i as u64, 0)
+            })
+            .collect();
+        let passes = (n >= RADIX_THRESHOLD).then(|| bytes_needed_for(max_non_sentinel_key(&refs)));
+        assert_eq!(passes, radix_passes, "the case does not run the radix passes its label names");
+        let mut expected = refs.clone();
+        expected.sort_by_key(|r| r.sort_key);
+        let expected: Vec<(u64, u64)> = expected.iter().map(|r| (r.sort_key, r.offset)).collect();
+
+        let mut derived = refs.clone();
+        radix_sort_record_refs(&mut derived);
+        let derived: Vec<(u64, u64)> = derived.iter().map(|r| (r.sort_key, r.offset)).collect();
+        assert_eq!(derived, expected, "radix_sort_record_refs is not a stable sort");
+
+        let mut with_max = refs.clone();
+        radix_sort_record_refs_with_max(&mut with_max, max_non_sentinel_key(&refs));
+        let with_max: Vec<(u64, u64)> = with_max.iter().map(|r| (r.sort_key, r.offset)).collect();
+        assert_eq!(with_max, expected, "radix_sort_record_refs_with_max is not a stable sort");
+    }
+
+    /// The template radix sort is a stable sort by key on both sides of
+    /// `RADIX_THRESHOLD`, including equal-primary (and then equal-secondary)
+    /// runs longer than `SUB_SORT_INSERTION_THRESHOLD`, which radix-sort the
+    /// later lanes through sub-slices of the shared scratch buffer, and a single
+    /// primary value, which skips the primary pass. Small enough to run under
+    /// Miri (see `radix_scratch_record_refs_sort_stably`).
+    #[rstest::rstest]
+    #[case::empty(0, 1_000)]
+    #[case::one(1, 1_000)]
+    #[case::below_radix_threshold(RADIX_THRESHOLD - 1, 1_000)]
+    #[case::at_radix_threshold(RADIX_THRESHOLD, 1_000)]
+    #[case::above_radix_threshold(RADIX_THRESHOLD + 1, 1_000)]
+    #[case::long_equal_primary_runs(600, 3)]
+    #[case::single_primary(300, 1)]
+    fn radix_scratch_template_refs_sort_stably(#[case] n: usize, #[case] primaries: u64) {
+        let refs: Vec<TemplateRecordRef<TemplateKey24>> = xorshift_keys(n, 0x00C0_FFEE)
+            .into_iter()
+            .enumerate()
+            .map(|(i, x)| TemplateRecordRef {
+                key: TemplateKey24 {
+                    primary: x % primaries,
+                    secondary: (x >> 16) % 2,
+                    name_hash_upper: x >> 24,
+                },
+                offset: i as u64,
+                len: 0,
+                padding: 0,
+            })
+            .collect();
+        let mut expected = refs.clone();
+        expected.sort_by_key(|r| r.key);
+        let expected: Vec<(TemplateKey24, u64)> =
+            expected.iter().map(|r| (r.key, r.offset)).collect();
+
+        let mut got = refs;
+        radix_sort_template_refs(&mut got);
+        let got: Vec<(TemplateKey24, u64)> = got.iter().map(|r| (r.key, r.offset)).collect();
+        assert_eq!(got, expected, "radix_sort_template_refs is not a stable sort");
+    }
 
     #[test]
     fn test_packed_coord_key_ordering() {
