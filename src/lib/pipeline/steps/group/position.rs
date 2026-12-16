@@ -170,9 +170,9 @@ pub struct GroupByPosition {
     accumulator: Vec<RawPositionGroup>,
     /// Held output slot when downstream rejected the most recent push.
     held: HeldSlot<Unpushed<BatchedRawPositionGroups>>,
-    /// Set once the final-flush path has called the (non-idempotent)
-    /// `grouper.finish()`; guards against a second call across the
-    /// multi-pass completion drain.
+    /// Set once the final-flush path has drained `grouper.finish()` (called
+    /// until it returns `None`); guards against running that drain loop
+    /// again across the multi-pass completion drain.
     finalized: bool,
     target_batch_count: usize,
     output_byte_limit: u64,
@@ -348,15 +348,15 @@ impl GroupByPosition {
         }
 
         // 5. No input this call. If upstream is drained, flush the inner
-        // grouper's final partial group once (guarded by `finalized` —
-        // `grouper.finish()` is not idempotent), emit any leftover groups as
+        // grouper's final groups once (guarded by `finalized`; `grouper.finish()`
+        // returns them one per call, then `None`), emit any leftover groups as
         // a final batch, and report `Finished` once nothing remains. `held` is
         // empty here (step 1 returned `Contention` otherwise); `emit_batch`
         // parks a bounced final push in `held` for step 1 to retry next pass.
         if ctx.input.is_drained() {
             if !self.finalized {
                 self.finalized = true;
-                if let Some(final_group) = self.grouper.finish()? {
+                while let Some(final_group) = self.grouper.finish()? {
                     self.accumulator.push(final_group);
                 }
             }

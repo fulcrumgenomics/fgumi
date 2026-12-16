@@ -757,6 +757,14 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
     };
 
     let key = match mate_pos_result {
+        // The unmapped read of a half-mapped pair (its mate mapped) is keyed `single` at its
+        // mate's unclipped 5' end, as that mate is keyed, so the template makes one position group
+        // at its mapped end whichever of its two records comes first, as `fgumi sort` keys it.
+        // Without `MC` it falls to the single-end key below, and `RecordPositionGrouper` gives
+        // it its mate's key when the mate follows it.
+        Some(mp) if (flg & fgumi_raw_bam::flags::UNMAPPED) != 0 => {
+            GroupKey::single(raw_mate_ref_id, mp, mate_strand, library_idx, cell_hash, name_hash)
+        }
         Some(mp) => GroupKey::paired(
             own_ref_id,
             own_pos,
@@ -779,7 +787,7 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
 /// Groups a stream of in-order [`DecodedRecord`]s into completed groups.
 ///
 /// Implementors maintain partial groups across `add_records` calls and emit
-/// completed ones; `finish` flushes any trailing partial group at EOF. Used
+/// completed ones; `finish` flushes the groups still held at EOF. Used
 /// by the pipeline's Group step and the standalone grouping commands.
 pub trait Grouper: Send {
     /// The type of group produced by this grouper.
@@ -800,9 +808,13 @@ pub trait Grouper: Send {
     /// Returns an I/O error if grouping logic encounters invalid data.
     fn add_records(&mut self, records: Vec<DecodedRecord>) -> io::Result<Vec<Self::Group>>;
 
-    /// Signal that no more input will arrive (EOF).
+    /// Signal that no more input will arrive (EOF), and return the groups still held, one per
+    /// call.
     ///
-    /// Returns any remaining partial group.
+    /// Call it until it returns `Ok(None)`: a grouper may hold several groups at the end of the
+    /// input (`RecordPositionGrouper` holds the groups behind a read waiting for its mate), and a
+    /// single call leaves all but one of them behind. Once it has returned `Ok(None)`, it keeps
+    /// returning `Ok(None)`.
     ///
     /// # Errors
     ///
@@ -1450,5 +1462,98 @@ mod tests {
             "raw_bytes_mut resets the cache to the uncached sentinel",
         );
         assert!(decoded.cached_umi().is_none(), "cached_umi returns None after mutation");
+    }
+
+    // ========================================================================
+    // compute_group_key_from_raw: half-mapped templates keyed at their mapped end
+    // ========================================================================
+
+    /// The mapped and the unmapped primary of a half-mapped pair named `half`, its mapped read
+    /// R1 or R2 (`r1_mapped`), with `cigar` at 0-based 500 on `reverse`, and its unmapped read
+    /// placed with it, carrying `MC` if `mc` and the "first" `tc` (as `fgumi zipper` stamps it)
+    /// on both if `first`.
+    fn half_mapped_pair(
+        r1_mapped: bool,
+        reverse: bool,
+        cigar: &[u32],
+        mc: Option<&str>,
+        first: bool,
+    ) -> [fgumi_raw_bam::RawRecord; 2] {
+        let (mapped_segment, unmapped_segment) = if r1_mapped {
+            (flags::FIRST_SEGMENT, flags::LAST_SEGMENT)
+        } else {
+            (flags::LAST_SEGMENT, flags::FIRST_SEGMENT)
+        };
+        let strand = if reverse { flags::REVERSE } else { 0 };
+        let mate_strand = if reverse { flags::MATE_REVERSE } else { 0 };
+        let five_prime = if reverse { 510 } else { 501 };
+        let build = |flag: u16, cigar: &[u32], mc: Option<&str>| {
+            let mut b = SamBuilder::new();
+            b.read_name(b"half").flags(flag).ref_id(0).pos(500).mate_ref_id(0).mate_pos(500);
+            b.cigar_ops(cigar).sequence(&[b'A'; 10]).qualities(&[30; 10]);
+            b.add_string_tag(SamTag::RG, b"A");
+            if let Some(mc) = mc {
+                b.add_string_tag(SamTag::MC, mc.as_bytes());
+            }
+            if first {
+                b.add_array_i32(SamTag::TC, &[0, five_prime, i32::from(reverse), -1, 0, 0]);
+            }
+            b.build()
+        };
+        [
+            build(flags::PAIRED | mapped_segment | flags::MATE_UNMAPPED | strand, cigar, None),
+            build(flags::PAIRED | unmapped_segment | flags::UNMAPPED | mate_strand, &[], mc),
+        ]
+    }
+
+    /// The unmapped read of a half-mapped pair with `MC` is keyed `single` at its mate's
+    /// unclipped 5' end, the key its mapped mate has, whichever read is mapped, on either strand,
+    /// clipped or not, stamped with the "first" `tc` or not: so the template makes one position
+    /// group at its mapped end (`five_prime`, 1-based) whichever of its records comes first.
+    #[rstest]
+    #[case::r1_forward(true, false, false, false, 501)]
+    #[case::r2_reverse(false, true, false, false, 510)]
+    #[case::r1_reverse(true, true, false, false, 510)]
+    #[case::r2_forward(false, false, false, false, 501)]
+    #[case::r1_forward_clipped(true, false, true, false, 499)]
+    #[case::r2_reverse_clipped(false, true, true, false, 511)]
+    #[case::r1_forward_first(true, false, false, true, 501)]
+    #[case::r2_reverse_first(false, true, false, true, 510)]
+    fn unmapped_read_of_a_half_mapped_pair_is_keyed_at_its_mates_end(
+        #[case] r1_mapped: bool,
+        #[case] reverse: bool,
+        #[case] clipped: bool,
+        #[case] first: bool,
+        #[case] five_prime: i32,
+    ) {
+        let (cigar, mc): (Vec<u32>, &str) = if clipped {
+            (vec![(2 << 4) | 4, cigar_m(8), (3 << 4) | 4], "2S8M3S")
+        } else {
+            (vec![cigar_m(10)], "10M")
+        };
+        let [mapped, unmapped] = half_mapped_pair(r1_mapped, reverse, &cigar, Some(mc), first);
+        let lib = LibraryIndex::default();
+        let mapped_key = compute_group_key_from_raw(mapped.as_ref(), &lib, None);
+        let unmapped_key = compute_group_key_from_raw(unmapped.as_ref(), &lib, None);
+        let expected =
+            GroupKey::single(0, five_prime, u8::from(reverse), 0, 0, mapped_key.name_hash);
+        assert_eq!((mapped_key, unmapped_key), (expected, expected));
+    }
+
+    /// Without `MC` the unmapped read of a half-mapped pair cannot know its mate's 5' end: it
+    /// keeps the single-end key of its own placement (position 0, as an unmapped read has no
+    /// unclipped 5' end), and `RecordPositionGrouper` gives it its mate's key when the mate
+    /// follows it.
+    #[rstest]
+    fn unmapped_read_of_a_half_mapped_pair_without_mc_keeps_its_own_key(
+        #[values(false, true)] r1_mapped: bool,
+        #[values(false, true)] reverse: bool,
+    ) {
+        let [_, unmapped] = half_mapped_pair(r1_mapped, reverse, &[cigar_m(10)], None, false);
+        let key = compute_group_key_from_raw(unmapped.as_ref(), &LibraryIndex::default(), None);
+        assert_eq!(
+            key,
+            GroupKey::single(0, 0, 0, 0, 0, LibraryIndex::hash_name(Some(b"half".as_ref())))
+        );
     }
 }
