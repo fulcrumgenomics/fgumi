@@ -2983,9 +2983,9 @@ impl<'a> ChainBuilder<'a> {
     /// the chain build's post-stage termination check has passed. FASTQ and
     /// no-output sinks have their own
     /// paths. For `SinkSpec::BamWithIndex`, also builds `BgzfCompress` with inline
-    /// indexing enabled and attaches
-    /// [`WriteBgzfFile::with_bai_index`](crate::pipeline::steps::sink::write_bgzf::WriteBgzfFile::with_bai_index)
-    /// to the sink, so the `.bai` sidecar is produced as the BAM is written
+    /// indexing enabled and requests
+    /// [`WriteBgzfFile::with_bai_index_from_header`](crate::pipeline::steps::sink::write_bgzf::WriteBgzfFile::with_bai_index_from_header)
+    /// on the sink, so the `.bai` sidecar is produced as the BAM is written
     /// rather than by a post-pipeline re-read.
     ///
     /// # Errors
@@ -3038,23 +3038,26 @@ impl<'a> ChainBuilder<'a> {
     /// Create (truncate) the BAM file of every output writer wired so far
     /// (`wire_output_writer`), in wiring order, writing each eager header (and
     /// starting each inline `.bai` after it), and record each in
-    /// `created_outputs` as soon as it is created, so a later build failure
-    /// (its own header write included) removes it.
+    /// `created_outputs` as soon as it exists, before its header is written,
+    /// so a later build failure, or an open that fails after creating the file
+    /// (a header write, or an inline index whose sidecar turns out to be the
+    /// file), removes it.
     ///
     /// # Errors
     ///
     /// A termination request pending before a file is created (that file and
     /// every later one stay untouched), or the first file that cannot be
-    /// created or whose header cannot be written, prefixed with the
-    /// constructor that used to open it (`WriteBgzfFile::new`, or
-    /// `WriteBgzfFile::new_with_handle` for a runtime header).
+    /// created, whose header cannot be written, or whose inline index is
+    /// refused at the open, prefixed with the constructor that used to open it
+    /// (`WriteBgzfFile::new`, or `WriteBgzfFile::new_with_handle` for a
+    /// runtime header).
     fn open_wired_outputs(&mut self) -> Result<()> {
         for UnopenedOutput { open, constructor } in std::mem::take(&mut self.unopened_outputs) {
             // Each open creates (truncates) its file: stop at a termination
             // request that arrived during an earlier one.
             crate::termination::check()?;
             // Record the file as soon as it exists, before its header is
-            // written, so a failed header write still removes it.
+            // written, so a failed open still removes it.
             let created = &mut self.created_outputs;
             open.open_then(|p| created.record(p)).map_err(|e| anyhow!("{constructor}: {e}"))?;
         }
@@ -3139,7 +3142,7 @@ impl<'a> ChainBuilder<'a> {
 
         // `SinkSpec::BamWithIndex` selects the inline BAI indexer: `BgzfCompress`
         // emits a `BamIndexManifest` alongside each block it produces, and
-        // `WriteBgzfFile::with_bai_index` joins those manifests against its own
+        // `WriteBgzfFile::with_bai_index_from_header` joins those manifests against its own
         // cumulative compressed offset as it writes, building the `.bai`
         // in-band rather than re-reading the finished BAM afterward.
         let index = dest.index.clone();
@@ -3154,7 +3157,7 @@ impl<'a> ChainBuilder<'a> {
                 matches!(dest.header, OutputHeader::Eager(_)),
                 "inline {index_kind} indexing requires a resolved (non-deferred) header"
             );
-            // The inline BAI indexer (`WriteBgzfFile::with_bai_index`) position-bins
+            // The inline BAI indexer (`WriteBgzfFile::with_bai_index_from_header`) position-bins
             // records purely by arrival order and does not itself verify sort order
             // — see that method's doc. Coordinate-only is already enforced above us:
             // `validate_cross_stage_constraints` (Rule 3) rejects a non-coordinate
@@ -3250,14 +3253,11 @@ impl<'a> ChainBuilder<'a> {
         // (`open_wired_outputs`), after the chain build's last termination
         // check, so a terminal sort that wires its writer mid-build leaves an
         // existing output alone until then.
-        let (header, num_refs, constructor) = match dest.header {
+        let (header, constructor) = match dest.header {
             OutputHeader::Pending { handle, transform } => {
-                (SinkHeader::Deferred { handle, transform }, 0, "WriteBgzfFile::new_with_handle")
+                (SinkHeader::Deferred { handle, transform }, "WriteBgzfFile::new_with_handle")
             }
-            OutputHeader::Eager(header) => {
-                let num_refs = header.reference_sequences().len();
-                (SinkHeader::Eager(header), num_refs, "WriteBgzfFile::new")
-            }
+            OutputHeader::Eager(header) => (SinkHeader::Eager(header), "WriteBgzfFile::new"),
         };
         let (write_step, open) = WriteBgzfFile::deferred_from(dest.path.clone(), header, level);
         self.unopened_outputs.push(UnopenedOutput { open, constructor });
@@ -3266,14 +3266,20 @@ impl<'a> ChainBuilder<'a> {
             format!("level={level} bai={} detached={}", index.is_some(), placement.detached)
         });
         // `want_index` is only ever true on the eager-header branch above (the
-        // `ensure!` on an eager `dest.header` guarantees it), so
-        // `with_bai_index`'s eager-header requirement always holds here and
-        // `num_refs` is that header's.
+        // `ensure!` on an eager `dest.header` guarantees it). The sink is not
+        // created yet, so the index is requested on it
+        // (`with_bai_index_from_header`, counting the eager header's
+        // references) and attached when `add_sink` opens it, its offsets
+        // starting after the header written then.
         let write_step = if let Some((_, bai_path)) = index {
             // The derived `.bai` sidecar's collision with the BAM or a rejects
             // branch is rejected up front by `validate_cross_stage_constraints`
-            // (before any sink opens and truncates a file), not here.
-            write_step.with_bai_index(bai_path, num_refs)
+            // (before any sink opens and truncates a file), not here. Its
+            // collision with an input is refused here, before the request.
+            self.reject_index_naming_an_input(&bai_path)?;
+            write_step
+                .with_bai_index_from_header(bai_path)
+                .map_err(|e| anyhow!("WriteBgzfFile::with_bai_index_from_header: {e}"))?
         } else {
             write_step
         };
@@ -3289,6 +3295,48 @@ impl<'a> ChainBuilder<'a> {
             write_step
         };
         Ok(self.pipeline.append_step(write_step, tail))
+    }
+
+    /// Refuse an index `sidecar` that is one of the files the chain reads
+    /// (by device and inode, so a hard link or symlink is caught): an indexed
+    /// sink removes an old sidecar when it opens, which must never be a file
+    /// the chain reads. A direct chain caller has no command-layer check.
+    fn reject_index_naming_an_input(&self, sidecar: &std::path::Path) -> Result<()> {
+        crate::commands::common::reject_writes_aliasing_inputs(
+            &Self::read_paths(self.spec),
+            &[(sidecar, "the .bai index")],
+        )
+    }
+
+    /// Every file the chain reads, labelled for an error: the source's
+    /// inputs, and each file a stage option names for reading (the correct
+    /// stage's UMI lists, the references and the metrics intervals).
+    fn read_paths(spec: &ChainSpec) -> Vec<(&std::path::Path, &'static str)> {
+        let opts = &spec.stage_opts;
+        let mut paths: Vec<(&std::path::Path, &'static str)> =
+            spec.source.input_paths().into_iter().map(|path| (path, "the chain input")).collect();
+        if let Some(correct) = opts.correct.as_ref() {
+            paths.extend(correct.umi_files.iter().map(|path| (path.as_path(), "the UMI list")));
+        }
+        let references = [
+            opts.aligner.as_ref().map(|o| o.reference.as_path()),
+            opts.realign.as_ref().map(|o| o.align.reference.as_path()),
+            opts.filter.as_ref().and_then(|o| o.reference.as_deref()),
+            opts.clip.as_ref().map(|o| o.reference.as_path()),
+        ];
+        paths.extend(references.into_iter().flatten().map(|path| (path, "the reference")));
+        #[cfg(feature = "consensus")]
+        {
+            let intervals = [
+                opts.simplex.as_ref().and_then(|o| o.intervals.as_deref()),
+                opts.duplex.as_ref().and_then(|o| o.intervals.as_deref()),
+                opts.codec.as_ref().and_then(|o| o.intervals.as_deref()),
+                opts.simplex_metrics.as_ref().and_then(|o| o.intervals.as_deref()),
+                opts.duplex_metrics.as_ref().and_then(|o| o.intervals.as_deref()),
+            ];
+            paths.extend(intervals.into_iter().flatten().map(|path| (path, "the intervals file")));
+        }
+        paths
     }
 
     /// Route the FASTQ byte tail to a single (interleaved) raw writer.
@@ -4871,7 +4919,7 @@ impl<'a> ChainBuilder<'a> {
             //
             // A `SinkSpec::BamWithIndex` request needs no finalize hook here:
             // the sort sink wires the inline BAI indexer directly onto the
-            // `WriteBgzfFile` sink (`with_bai_index`), so the `.bai` is
+            // `WriteBgzfFile` sink (`with_bai_index_from_header`), so the `.bai` is
             // produced as part of the sink's own drained-finish, not by a
             // post-pipeline re-read step queued from this branch.
             if let Some(slot) = stats_slot {
@@ -9291,6 +9339,207 @@ mod tests {
         assert!(message.starts_with(&expected), "{message}");
     }
 
+    /// What the build leaves at an indexed deferred output's BAM path.
+    #[derive(Clone, Copy, Debug)]
+    enum SideBam {
+        /// The earlier run's file, untouched.
+        Sentinel,
+        /// Removed by the failed build's cleanup.
+        Absent,
+        /// The header only (the sink never ran).
+        HeaderOnly,
+        /// Still the FIFO the test made.
+        Fifo,
+    }
+
+    /// What the build leaves at that output's sidecar path.
+    #[derive(Clone, Copy, Debug)]
+    enum SideBai {
+        Sentinel,
+        Absent,
+    }
+
+    /// What happens to the build after it queues the indexed output.
+    #[derive(Clone, Copy, Debug)]
+    enum IndexedOutputCase {
+        TerminationPending,
+        OpenedThenBuildFails,
+        OpenedAndKept,
+        RefusedTarget,
+        SecondOutputFails,
+    }
+
+    /// How the build's open of its deferred outputs ends.
+    #[derive(Clone, Copy, Debug)]
+    enum OpenResult {
+        Ok,
+        Cancelled,
+        /// The whole error text, with `{path}` the indexed output's path.
+        Refused(&'static str),
+        /// An error whose text starts with the second output's description and path.
+        SecondFails,
+    }
+
+    /// Resets the thread's test termination request on drop, so a failing
+    /// assertion cannot leak it into another test on this thread.
+    struct ResetTestRequest;
+    impl Drop for ResetTestRequest {
+        fn drop(&mut self) {
+            crate::termination::set_test_request_on_this_thread(false);
+        }
+    }
+
+    /// An indexed deferred output (`deferred_from` + `with_bai_index_from_header`)
+    /// follows the build's creation rules: nothing is created or removed while a
+    /// termination request is pending; a failed build removes the BAM it created
+    /// and leaves no sidecar; a kept build keeps the BAM, with the old sidecar
+    /// gone; a refused target is left as it was and reported with its
+    /// description.
+    #[rstest::rstest]
+    #[case::termination_pending(
+        IndexedOutputCase::TerminationPending,
+        OpenResult::Cancelled,
+        SideBam::Sentinel,
+        SideBai::Sentinel
+    )]
+    #[case::opened_then_build_fails(
+        IndexedOutputCase::OpenedThenBuildFails,
+        OpenResult::Ok,
+        SideBam::Absent,
+        SideBai::Absent
+    )]
+    #[case::opened_and_kept(
+        IndexedOutputCase::OpenedAndKept,
+        OpenResult::Ok,
+        SideBam::HeaderOnly,
+        SideBai::Absent
+    )]
+    #[case::refused_target(
+        IndexedOutputCase::RefusedTarget,
+        OpenResult::Refused(
+            "creating grouped BAM (--group::output) {path}: an inline BAI index needs a regular \
+             file, but {path} is not one"
+        ),
+        SideBam::Fifo,
+        SideBai::Sentinel
+    )]
+    #[case::second_output_fails(
+        IndexedOutputCase::SecondOutputFails,
+        OpenResult::SecondFails,
+        SideBam::Absent,
+        SideBai::Absent
+    )]
+    fn indexed_deferred_output_follows_the_builds_creation_rules(
+        #[case] case: IndexedOutputCase,
+        #[case] result: OpenResult,
+        #[case] side_bam: SideBam,
+        #[case] side_bai: SideBai,
+    ) {
+        use fgumi_pipeline_io::sink::write_bgzf::{SinkHeader, WriteBgzfFile};
+        const BAM_SENTINEL: &[u8] = b"an earlier run's BAM";
+        const BAI_SENTINEL: &[u8] = b"an earlier run's index";
+        const DESCRIPTION: &str = "grouped BAM (--group::output)";
+        const SECOND: &str = "consensus BAM (--consensus::output)";
+
+        let dir = tempfile::tempdir().unwrap();
+        let bam = dir.path().join("side.bam");
+        let bai = dir.path().join("side.bam.bai");
+        std::fs::write(&bai, BAI_SENTINEL).unwrap();
+        if !matches!(case, IndexedOutputCase::RefusedTarget) {
+            std::fs::write(&bam, BAM_SENTINEL).unwrap();
+        }
+        let header = SinkHeader::Eager(Box::default());
+        let (sink, open) = WriteBgzfFile::deferred_from(bam.clone(), header, 1);
+        let sink = sink.with_bai_index_from_header(bai.clone()).expect("the request is accepted");
+        if matches!(case, IndexedOutputCase::RefusedTarget) {
+            // A FIFO is refused at the request; one that appears after it is
+            // refused by the build's open, which re-checks the target.
+            let status = std::process::Command::new("mkfifo").arg(&bam).status().unwrap();
+            assert!(status.success(), "mkfifo");
+        }
+        let mut deferred = vec![(DESCRIPTION.to_string(), open)];
+        let second = dir.path().join("missing").join("consensus.bam");
+        let second_sink = matches!(case, IndexedOutputCase::SecondOutputFails).then(|| {
+            let (sink, open) = WriteBgzfFile::deferred(second.clone(), Header::default(), 1);
+            deferred.push((SECOND.to_string(), open));
+            sink
+        });
+
+        // The opens run on a worker thread that owns both sinks, under a
+        // deadline: were the FIFO re-check to regress, the open would block
+        // waiting for a reader (holding the sink's state lock, which its
+        // `Drop` takes), and the test must fail rather than hang.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pending = matches!(case, IndexedOutputCase::TerminationPending);
+        std::thread::spawn(move || {
+            let mut created = CreatedOutputs::default();
+            let outcome = {
+                let _reset = ResetTestRequest;
+                if pending {
+                    crate::termination::set_test_request_on_this_thread(true);
+                }
+                ChainBuilder::open_deferred_outputs(&mut deferred, &mut created)
+            };
+            let _ = tx.send((outcome, created, sink, second_sink));
+        });
+        let (outcome, mut created, sink, _second_sink) =
+            match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                Ok(opened) => opened,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("{case:?}: the opens' worker panicked")
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // Release the blocked open with a reader, on its own
+                    // thread (it could block too, were the worker stuck
+                    // elsewhere).
+                    let fifo = bam.clone();
+                    std::thread::spawn(move || drop(std::fs::File::open(fifo)));
+                    panic!("{case:?}: the open blocked on {} instead of refusing it", bam.display())
+                }
+            };
+        match (result, &outcome) {
+            (OpenResult::Ok, Ok(())) => {}
+            (OpenResult::Cancelled, Err(e)) => {
+                assert!(crate::termination::is_cancellation(e), "{case:?}: {e:?}");
+            }
+            (OpenResult::Refused(template), Err(e)) => {
+                let expected = template.replace("{path}", &bam.display().to_string());
+                assert_eq!(e.to_string(), expected, "{case:?}");
+            }
+            (OpenResult::SecondFails, Err(e)) => {
+                let prefix = format!("creating {SECOND} {}: ", second.display());
+                assert!(e.to_string().starts_with(&prefix), "{case:?}: {e}");
+            }
+            (expected, got) => panic!("{case:?}: expected {expected:?}, got {got:?}"),
+        }
+        if matches!(case, IndexedOutputCase::OpenedAndKept) {
+            created.keep();
+        }
+        drop(created);
+        drop(sink);
+
+        match side_bam {
+            SideBam::Sentinel => assert_eq!(std::fs::read(&bam).unwrap(), BAM_SENTINEL),
+            SideBam::Absent => assert!(!bam.exists(), "{case:?}: the BAM was removed"),
+            SideBam::HeaderOnly => {
+                let bytes = std::fs::read(&bam).unwrap();
+                let eof = fgumi_bgzf::BGZF_EOF;
+                assert!(!bytes.ends_with(&eof), "{case:?}: no EOF on an unrun sink");
+                let mut reader = noodles::bam::io::Reader::new(std::fs::File::open(&bam).unwrap());
+                assert_eq!(reader.read_header().unwrap(), Header::default(), "{case:?}");
+            }
+            SideBam::Fifo => {
+                use std::os::unix::fs::FileTypeExt as _;
+                let kind = std::fs::symlink_metadata(&bam).unwrap().file_type();
+                assert!(kind.is_fifo(), "{case:?}: still a FIFO");
+            }
+        }
+        match side_bai {
+            SideBai::Sentinel => assert_eq!(std::fs::read(&bai).unwrap(), BAI_SENTINEL),
+            SideBai::Absent => assert!(!bai.exists(), "{case:?}: no sidecar"),
+        }
+    }
+
     /// A rejects branch keeps today's queues and writer: its `BgzfCompress`
     /// output is budgeted (`ByteBounded`) and its `WriteBgzfFile` is sticky.
     #[test]
@@ -11726,6 +11975,202 @@ mod tests {
         } else {
             assert!(!bai.exists(), "no index was requested");
         }
+    }
+
+    /// A derived `.bai` that is the chain's input (named so, or a hard link
+    /// to it) is refused before the index is requested, so the build never
+    /// removes the input as a stale sidecar.
+    #[rstest::rstest]
+    #[case::named_as_the_sidecar("out.bam.bai", false)]
+    #[case::hard_linked_as_the_sidecar("in.bam", true)]
+    fn derived_bai_naming_the_input_is_refused(#[case] input_name: &str, #[case] link: bool) {
+        use crate::commands::sort::SortOrderArg;
+        let tmp = tempfile::tempdir().unwrap();
+        let (header, records) = fgumi_pipeline_io::sort::testing::tie_heavy_records(30, 7);
+        let input = tmp.path().join(input_name);
+        let mut writer = fgumi_bam_io::create_raw_bam_writer(&input, &header, 1, 1).unwrap();
+        for record in &records {
+            writer.write_raw_record(record.as_ref()).unwrap();
+        }
+        writer.finish().unwrap();
+        let before = std::fs::read(&input).unwrap();
+        let out = tmp.path().join("out.bam");
+        let bai = fgumi_bam_io::bai_sidecar_path(&out);
+        if link {
+            std::fs::hard_link(&input, &bai).unwrap();
+        }
+        let mut spec = sort_chain_spec(tmp.path(), input.clone(), vec![Stage::Sort]);
+        spec.stage_opts.sort.as_mut().unwrap().order = SortOrderArg::Coordinate;
+        spec.sink = SinkSpec::BamWithIndex(out);
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        let built = (|| -> Result<()> {
+            chain.add_source()?;
+            chain.add_stage(Stage::Sort, StagePosition::Terminal)?;
+            chain.add_sink()
+        })();
+        let err = built.expect_err("the index is the input").to_string();
+        let expected = format!(
+            "the .bai index '{}' is the same file as the chain input '{}'; choose a different path",
+            bai.display(),
+            input.display()
+        );
+        assert_eq!(err, expected);
+        assert_eq!(std::fs::read(&input).unwrap(), before, "the input is untouched");
+        assert!(bai.exists(), "the input's name at the sidecar path is not removed");
+    }
+
+    /// A derived `.bai` that is a UMI list the correct stage reads (named so,
+    /// or a hard link to it) is refused before the index is requested, so the
+    /// build never removes the list as a stale sidecar.
+    #[rstest::rstest]
+    #[case::named_as_the_sidecar("out.bam.bai", false)]
+    #[case::hard_linked_as_the_sidecar("umis.txt", true)]
+    fn derived_bai_naming_a_umi_list_is_refused(#[case] list_name: &str, #[case] link: bool) {
+        use crate::commands::sort::SortOrderArg;
+        let tmp = tempfile::tempdir().unwrap();
+        let (header, records) = fgumi_pipeline_io::sort::testing::tie_heavy_records(30, 7);
+        let input = tmp.path().join("in.bam");
+        let mut writer = fgumi_bam_io::create_raw_bam_writer(&input, &header, 1, 1).unwrap();
+        for record in &records {
+            writer.write_raw_record(record.as_ref()).unwrap();
+        }
+        writer.finish().unwrap();
+        let umis = tmp.path().join(list_name);
+        std::fs::write(&umis, b"AAAAAA\nCCCCCC\n").unwrap();
+        let before = std::fs::read(&umis).unwrap();
+        let out = tmp.path().join("out.bam");
+        let bai = fgumi_bam_io::bai_sidecar_path(&out);
+        if link {
+            std::fs::hard_link(&umis, &bai).unwrap();
+        }
+        let mut spec = sort_chain_spec(tmp.path(), input, vec![Stage::Correct, Stage::Sort]);
+        spec.stage_opts.sort.as_mut().unwrap().order = SortOrderArg::Coordinate;
+        spec.stage_opts.correct = Some(crate::commands::correct::CorrectOptions {
+            umis: Vec::new(),
+            umi_files: vec![umis.clone()],
+            ..correct_opts()
+        });
+        spec.sink = SinkSpec::BamWithIndex(out);
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        let built = (|| -> Result<()> {
+            chain.add_source()?;
+            chain.add_stage(Stage::Correct, StagePosition::Intermediate)?;
+            chain.add_stage(Stage::Sort, StagePosition::Terminal)?;
+            chain.add_sink()
+        })();
+        let err = built.expect_err("the index is the UMI list").to_string();
+        let expected = format!(
+            "the .bai index '{}' is the same file as the UMI list '{}'; choose a different path",
+            bai.display(),
+            umis.display()
+        );
+        assert_eq!(err, expected);
+        assert_eq!(std::fs::read(&umis).unwrap(), before, "the UMI list is untouched");
+        assert!(bai.exists(), "the UMI list's name at the sidecar path is not removed");
+    }
+
+    /// Fills one stage option that names a file the chain reads.
+    type SetReadPath = fn(&mut crate::pipeline::chains::StageOptionsBag, std::path::PathBuf);
+
+    /// Each file a stage option names for reading is among the chain's read
+    /// paths, after the source's inputs, with the label its errors show.
+    #[rstest::rstest]
+    #[case::umi_list(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.correct = Some(crate::commands::correct::CorrectOptions {
+            umi_files: vec![p],
+            ..correct_opts()
+        }),
+        "the UMI list"
+    )]
+    #[case::align_reference(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.aligner = Some(crate::pipeline::chains::options_bag::AlignOptions {
+            aligner: crate::aligner::AlignerOptions::default(),
+            reference: p,
+            aligner_bin: None,
+        }),
+        "the reference"
+    )]
+    #[case::realign_reference(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.realign = Some(crate::commands::realign::RealignOptions {
+            align: crate::pipeline::chains::options_bag::AlignOptions {
+                aligner: crate::aligner::AlignerOptions::default(),
+                reference: p,
+                aligner_bin: None,
+            },
+            xa_max_hits: None,
+            xa_max_hits_option: "--xa-max-hits",
+            in_memory_reference: false,
+            keep_aligner_qc_fail: false,
+        }),
+        "the reference"
+    )]
+    #[case::filter_reference(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.filter = Some(crate::commands::filter::FilterOptions {
+            reference: Some(p),
+            ..Default::default()
+        }),
+        "the reference"
+    )]
+    #[case::clip_reference(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| {
+            let reference = p.to_str().unwrap().to_string();
+            o.clip = Some(
+                <crate::commands::clip::Clip as clap::Parser>::try_parse_from([
+                    "clip", "-i", "in.bam", "-o", "out.bam", "-r", reference.as_str(),
+                ])
+                .unwrap(),
+            );
+        },
+        "the reference"
+    )]
+    #[cfg_attr(feature = "consensus", case::simplex_intervals(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.simplex = Some(crate::commands::simplex::SimplexOptions {
+            intervals: Some(p),
+            ..Default::default()
+        }),
+        "the intervals file"
+    ))]
+    #[cfg_attr(feature = "consensus", case::duplex_intervals(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.duplex = Some(crate::commands::duplex::DuplexOptions {
+            intervals: Some(p),
+            ..Default::default()
+        }),
+        "the intervals file"
+    ))]
+    #[cfg_attr(feature = "consensus", case::codec_intervals(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.codec = Some(crate::commands::codec::CodecOptions {
+            intervals: Some(p),
+            ..Default::default()
+        }),
+        "the intervals file"
+    ))]
+    #[cfg_attr(feature = "consensus", case::simplex_metrics_intervals(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.simplex_metrics = Some(crate::commands::simplex_metrics::SimplexMetricsOptions {
+            output: "metrics".into(),
+            min_reads: 1,
+            intervals: Some(p),
+        }),
+        "the intervals file"
+    ))]
+    #[cfg_attr(feature = "consensus", case::duplex_metrics_intervals(
+        |o: &mut crate::pipeline::chains::StageOptionsBag, p: std::path::PathBuf| o.duplex_metrics = Some(crate::commands::duplex_metrics::DuplexMetricsOptions {
+            output: "metrics".into(),
+            min_ab_reads: 1,
+            min_ba_reads: 1,
+            duplex_umi_counts: false,
+            intervals: Some(p),
+        }),
+        "the intervals file"
+    ))]
+    fn stage_option_files_are_read_paths(#[case] set: SetReadPath, #[case] label: &str) {
+        let mut spec = empty_spec(vec![]);
+        spec.source = SourceSpec::Bam("in.bam".into());
+        let file = std::path::PathBuf::from("read_by_a_stage");
+        set(&mut spec.stage_opts, file.clone());
+        assert_eq!(
+            ChainBuilder::read_paths(&spec),
+            vec![(std::path::Path::new("in.bam"), "the chain input"), (file.as_path(), label)]
+        );
     }
 
     /// The records of the coordinate-sorted BAM at `bam`, found through its

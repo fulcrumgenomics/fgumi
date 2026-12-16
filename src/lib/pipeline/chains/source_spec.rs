@@ -65,6 +65,22 @@ pub type RecordStreamHandle = std::sync::Arc<
 >;
 
 impl SourceSpec {
+    /// The files the chain reads: every input path and, for a zipper source,
+    /// its reference. A record stream reads none.
+    #[must_use]
+    pub fn input_paths(&self) -> Vec<&std::path::Path> {
+        match self {
+            Self::Bam(path) | Self::Sam(path) | Self::InterleavedFastq { path, .. } => {
+                vec![path.as_path()]
+            }
+            Self::PairedBams { unmapped, mapped, reference } => {
+                vec![unmapped.as_path(), mapped.as_path(), reference.as_path()]
+            }
+            Self::Fastqs { paths, .. } => paths.iter().map(PathBuf::as_path).collect(),
+            Self::RecordStream { .. } => Vec::new(),
+        }
+    }
+
     /// Constructs a [`SourceSpec::Fastqs`] source, enforcing that `paths`
     /// and `read_structures` are positional pairs of equal length.
     ///
