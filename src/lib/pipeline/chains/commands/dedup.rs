@@ -14,21 +14,21 @@ use ahash::AHashMap;
 use anyhow::{Result, bail};
 
 use crate::commands::dedup::{
-    BatchedProcessedDedupGroups, CollectedDedupMetrics, DedupCounts, DedupPassthrough,
+    BatchedProcessedDedupGroups, CollectedDedupMetrics, DedupCounts, DedupSettings,
     DuplicationLadderRecorder, ProcessedDedupGroup, process_position_group, write_dedup_metrics,
     write_duplication_ladder, write_family_size_histogram,
 };
+use crate::half_mapped::HalfMappedMode;
 use crate::logging::OperationTimer;
 use crate::per_thread_accumulator::PerThreadAccumulator;
 use crate::pipeline::chains::FinalizeHook;
+use crate::pipeline::steps::dedup_join::DedupJoinCounts;
 use crate::pipeline::steps::group::position::BatchedRawPositionGroups;
 use crate::pipeline::steps::process::{
     MiAssign, ProcessOrdered, ProcessWithWorkerState, mi_assign, process_ordered,
     process_with_worker_state,
 };
 use crate::pipeline::steps::types::DecompressedBlock;
-use crate::sam::SamTag;
-use crate::template_filter::TemplateFilterConfig;
 use fgumi_bam_io::LibraryIndex;
 use fgumi_raw_bam::RawRecordView;
 
@@ -101,6 +101,11 @@ pub(crate) struct DedupFinalizeHook {
     /// On a fused align chain, resolve the library index and sample from the
     /// same completed header used to decode the per-record library IDs.
     pub(crate) runtime_header: Option<RuntimeHeader>,
+    /// What the half-mapped join reports at the end, if it is on.
+    pub(crate) half_mapped: Option<Arc<parking_lot::Mutex<DedupJoinCounts>>>,
+    /// Set when the run warned about input that mixes stamped and unstamped half-mapped
+    /// templates, so the end-of-run count of unstamped ones refers to that warning.
+    pub(crate) mixed_half_mapped_warned: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) timer: OperationTimer,
 }
 
@@ -133,6 +138,8 @@ impl FinalizeHook for DedupFinalizeHook {
             library_index,
             sample,
             runtime_header,
+            half_mapped,
+            mixed_half_mapped_warned,
             timer,
         } = *self;
         let library_index = match runtime_header.as_ref().and_then(|h| h.handle.try_get()) {
@@ -218,6 +225,9 @@ impl FinalizeHook for DedupFinalizeHook {
         // helper, so the two paths cannot drift).
         crate::commands::dedup::log_filtered_templates(&final_counts.filter_counts);
         crate::commands::dedup::log_passthrough_templates(&final_counts);
+        if let Some(counts) = &half_mapped {
+            counts.lock().log(mixed_half_mapped_warned.load(std::sync::atomic::Ordering::Relaxed));
+        }
 
         timer.log_completion(final_counts.total_reads);
 
@@ -238,23 +248,16 @@ impl FinalizeHook for DedupFinalizeHook {
 
 /// Build the `DedupProcess` step: parallel, `ByItemOrdinal`, processes each
 /// position group through [`process_position_group`] and accumulates per-thread
-/// metrics.
+/// metrics, except those of groups whose half-mapped templates the half-mapped join
+/// may still mark (`ProcessedDedupGroup::counts_deferred`), which `MiAssignDedup`
+/// accumulates.
 ///
 /// `pub(crate)` — consumed only by `ChainBuilder::add_dedup`.
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn build_process_step(
     limit_bytes: u64,
-    filter_config: TemplateFilterConfig,
-    effective_strategy: crate::assigner::Strategy,
-    effective_edits: u32,
-    index_threshold: fgumi_umi::IndexThreshold,
-    raw_tag: SamTag,
-    min_umi_length: Option<usize>,
-    no_umi: bool,
-    passthrough: DedupPassthrough,
+    settings: DedupSettings,
+    half_mapped: HalfMappedMode,
     accumulators: Arc<PerThreadAccumulator<CollectedDedupMetrics>>,
-    // The run's one `--threads`-sized pool, shared by every batch's assigner.
-    assigner_pool: fgumi_umi::AssignerPool,
 ) -> ProcessOrdered<
     BatchedRawPositionGroups,
     BatchedProcessedDedupGroups,
@@ -269,34 +272,17 @@ pub(crate) fn build_process_step(
         move |item: BatchedRawPositionGroups| -> std::io::Result<BatchedProcessedDedupGroups> {
             let BatchedRawPositionGroups { batch_serial, groups } = item;
             let mut processed_batch: Vec<ProcessedDedupGroup> = Vec::with_capacity(groups.len());
-            let assigner = effective_strategy.new_assigner_with_pool(
-                effective_edits,
-                index_threshold,
-                assigner_pool.clone(),
-            );
+            let assigner = settings.new_assigner();
             for group in groups {
                 assigner.reset();
-                let processed = process_position_group(
-                    group,
-                    &filter_config,
-                    assigner.as_ref(),
-                    raw_tag,
-                    min_umi_length,
-                    no_umi,
-                    passthrough,
-                )?;
-                accumulators.with_slot(|acc| {
-                    // A position group is always single-library, so its counts
-                    // belong entirely to `processed.library_idx`.
-                    acc.dedup_counts_by_library
-                        .entry(processed.library_idx)
-                        .or_default()
-                        .merge(&processed.dedup_counts);
-                    for (size, count) in &processed.family_sizes {
-                        *acc.family_sizes.entry(*size).or_insert(0) += count;
+                for processed in
+                    process_position_group(group, &settings, assigner.as_ref(), half_mapped)?
+                {
+                    if !processed.counts_deferred {
+                        accumulators.with_slot(|acc| acc.record(&processed));
                     }
-                });
-                processed_batch.push(processed);
+                    processed_batch.push(processed);
+                }
             }
             Ok(BatchedProcessedDedupGroups { batch_serial, groups: processed_batch })
         },
@@ -304,7 +290,8 @@ pub(crate) fn build_process_step(
 }
 
 /// Build the `MiAssignDedup` step: serial, `ByItemOrdinal`, assigns
-/// monotonically increasing MI offsets to each batch.
+/// monotonically increasing MI offsets to each batch, and accumulates the metrics
+/// `DedupProcess` deferred to the half-mapped join.
 ///
 /// When `ladder_recorder` is `Some`, this step also records the
 /// `--duplication-ladder` — per position group, in this
@@ -318,6 +305,7 @@ pub(crate) fn build_process_step(
 #[allow(clippy::type_complexity)]
 pub(crate) fn build_mi_assign_step(
     limit_bytes: u64,
+    accumulators: Arc<PerThreadAccumulator<CollectedDedupMetrics>>,
     ladder_recorder: Option<Arc<parking_lot::Mutex<DuplicationLadderRecorder>>>,
 ) -> MiAssign<
     BatchedProcessedDedupGroups,
@@ -332,6 +320,9 @@ pub(crate) fn build_mi_assign_step(
         limit_bytes,
         move |next_mi: &mut u64, mut item: BatchedProcessedDedupGroups| {
             assign_mi_offsets(next_mi, &mut item)?;
+            for processed in item.groups.iter().filter(|group| group.counts_deferred) {
+                accumulators.with_slot(|acc| acc.record(processed));
+            }
             if let Some(recorder) = &ladder_recorder {
                 let mut guard = recorder.lock();
                 for processed in &item.groups {
@@ -518,6 +509,8 @@ mod tests {
             library_idx: 0,
             input_record_count: 0,
             distinct_mi_count,
+            group_key: fgumi_bam_io::GroupKey::default(),
+            counts_deferred: false,
         }
     }
 

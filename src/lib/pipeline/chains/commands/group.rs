@@ -30,6 +30,7 @@ use crate::pipeline::steps::group::position::{
     BatchedPendingPositionGroups, BatchedProcessedPositionGroups, BatchedRawPositionGroups,
 };
 use crate::pipeline::steps::group::processor::GroupProcessor;
+use crate::pipeline::steps::half_mapped_join::{JoinCommand, warn_late};
 use crate::pipeline::steps::process::{
     MiAssign, ProcessOrdered, ProcessWithWorkerState, mi_assign, process_ordered,
 };
@@ -152,9 +153,8 @@ impl FinalizeHook for GroupFinalizeHook {
 }
 
 /// Logs what became of the half-mapped templates under the half-mapped join, and warns once for
-/// each cause of those not joined because they came late: lone mates, and unstamped templates
-/// (see [`unstamped_input_warning`]; `mixed` when the input also has stamped ones and the run
-/// warned about that), each with its own count.
+/// each cause of those not joined because they came late ([`warn_late`]; `mixed` when the input
+/// also has stamped ones and the run warned about that).
 fn log_half_mapped_counts(counts: &JoinCounts, mixed: bool) {
     log::info!(
         "Half-mapped templates: {} seen, {} joined at a lower end, {} joined at an upper end, \
@@ -168,40 +168,7 @@ fn log_half_mapped_counts(counts: &JoinCounts, mixed: bool) {
         counts.late,
         counts.joined_cross,
     );
-    let lone = counts.late_lone;
-    if lone > 0 {
-        log::warn!(
-            "{lone} half-mapped templates came too late to be joined (column half_mapped_late): \
-             lone mates, whose other primary read is missing, are never joined"
-        );
-    }
-    let unstamped = counts.late - lone;
-    if unstamped > 0 {
-        log::warn!("{}", unstamped_input_warning("group", unstamped, mixed));
-    }
-}
-
-/// The one warning `command` (`group`, the only command that joins) gives for `late` half-mapped
-/// templates that are not lone mates: they carry no stamp, so they were processed as with
-/// `--no-half-mapped-join`. When the input is `mixed` (the run already warned that it mixes stamped
-/// and unstamped half-mapped templates, with the causes and the remedy), it gives the count and
-/// refers to that warning.
-pub(crate) fn unstamped_input_warning(command: &str, late: u64, mixed: bool) -> String {
-    if mixed {
-        return format!(
-            "{late} half-mapped templates were not joined (column half_mapped_late): they are the \
-             unstamped ones \
-             of the input that mixes stamped and unstamped half-mapped templates (see the \
-             warning above), so '{command}' processed them as with --no-half-mapped-join"
-        );
-    }
-    format!(
-        "{late} half-mapped templates were not joined (column half_mapped_late): they are not \
-         stamped (no tc form from 'fgumi zipper' on them, as in output of 'fgumi zipper \
-         --no-half-mapped-join' or '--skip-tc-tags', an older fgumi, or another tool), so \
-         '{command}' processed them as with --no-half-mapped-join. To join them, re-run \
-         'fgumi zipper' (without those options), then 'fgumi sort --order template-coordinate'"
-    )
+    warn_late(JoinCommand::Group, counts, mixed);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -423,35 +390,6 @@ mod tests {
     use crate::grouper::ProcessedPositionGroup;
     use crate::template::Template;
     use fgumi_umi::MoleculeId;
-    use rstest::rstest;
-
-    /// The end-of-run warning for unstamped half-mapped templates gives the count (and `group`'s
-    /// column) and, unless the run already warned that the input mixes stamping, the causes and
-    /// the fix; after that warning it refers to it instead of repeating them.
-    #[rstest]
-    #[case::group(
-        "group",
-        false,
-        "3 half-mapped templates were not joined (column half_mapped_late): they are not stamped \
-         (no tc form from 'fgumi zipper' on them, as in output of 'fgumi zipper \
-         --no-half-mapped-join' or '--skip-tc-tags', an older fgumi, or another tool), so 'group' \
-         processed them as with --no-half-mapped-join. To join them, re-run 'fgumi zipper' \
-         (without those options), then 'fgumi sort --order template-coordinate'"
-    )]
-    #[case::group_mixed(
-        "group",
-        true,
-        "3 half-mapped templates were not joined (column half_mapped_late): they are the \
-         unstamped ones of the input that mixes stamped and unstamped half-mapped templates (see \
-         the warning above), so 'group' processed them as with --no-half-mapped-join"
-    )]
-    fn unstamped_input_warning_text(
-        #[case] command: &str,
-        #[case] mixed: bool,
-        #[case] expected: &str,
-    ) {
-        assert_eq!(unstamped_input_warning(command, 3, mixed), expected);
-    }
 
     /// Build a [`ProcessedPositionGroup`] carrying `distinct_mi_count` and the
     /// given local-id templates (each as a `MoleculeId::Single`).

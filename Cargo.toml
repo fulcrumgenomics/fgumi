@@ -256,9 +256,9 @@ aligner-bwa-mem3 = ["dep:bwa-mem3-rs", "mimalloc/override"]
 # detected by content on every input; outputs named `*.cram` are written as
 # CRAM. Decoding and encoding run on fgumi's threads, not htslib's pool.
 cram = ["fgumi-bam-io/cram", "fgumi-pipeline-io/cram", "dep:fgumi-htslib"]
-# Test-only feature (not part of the supported public API). Its former gated
-# helper (the legacy multi-thread engine's `run_bam_pipeline_with_grouper`) was
-# removed in R6/C6; retained as the self dev-dependency's feature hook. Enabled
+# Test-only feature (not part of the supported public API). It gates
+# `fgumi_lib::test_hooks`, which tests/btree_entry_bound.rs uses (it needs a
+# test binary of its own for a counting global allocator). Enabled
 # automatically for `cargo test` via the self dev-dependency below; never
 # enabled for a normal build.
 test-utils = ["fgumi-pipeline-core/test-utils"]
@@ -268,6 +268,8 @@ test-utils = ["fgumi-pipeline-core/test-utils"]
 # test targets, which link the library as an external crate. Test-only, so it
 # never affects `cargo build`.
 fgumi = { path = ".", features = ["test-utils"] }
+# A counting global allocator for tests/btree_entry_bound.rs, in its own test binary.
+dhat = { workspace = true }
 rstest = { workspace = true }
 proptest = { workspace = true }
 serde_json = { workspace = true }

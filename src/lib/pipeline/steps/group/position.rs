@@ -59,6 +59,7 @@ use crate::pipeline::core::reorder::BranchOrdering;
 use crate::pipeline::core::step::{CounterSpec, Step, StepCtx, StepKind, StepOutcome, StepProfile};
 use crate::pipeline::steps::group::join::CarriedStamp;
 use crate::pipeline::steps::group::processor::FilteredPositionGroup;
+use crate::pipeline::steps::half_mapped_join::JoinCommand;
 use crate::pipeline::steps::types::DecodedRecordBatch;
 use fgumi_bam_io::Grouper;
 use fgumi_bam_io::MemoryEstimate;
@@ -264,10 +265,10 @@ impl GroupByPosition {
     #[must_use]
     pub(crate) fn warning_on_mixed_stamping(
         mut self,
-        command: &'static str,
+        command: JoinCommand,
         half_mapped_warned: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
-        self.grouper.warn_mixed_stamping(command, half_mapped_warned);
+        self.grouper.warn_mixed_stamping(command.name(), half_mapped_warned);
         self
     }
 

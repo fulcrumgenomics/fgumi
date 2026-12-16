@@ -622,11 +622,12 @@ pub fn extract_template_key_inline(
     // cannot achieve. Falls through to the position-based computation when absent.
     // A half-mapped primary (paired, exactly one of the pair unmapped) may carry the "first" form
     // of `tc`, when `fgumi zipper` stamped it (its default), so the pair sorts at the head of its
-    // contig, the "carried" form, or the "joined" or one-primary form a group join writes, so the
-    // pair sorts with its molecule. A primary of a pair on two contigs may carry the "cross-first"
-    // or "carried" form. Any other `tc` on a primary is ignored, so a primary keys from its own
-    // fields unless it carries one of these forms. Only those primaries and secondary/supplementary
-    // records pay the aux lookup; same-contig and unpaired primaries never do.
+    // contig, the "carried" form, or the "joined" or one-primary form a group or dedup join writes,
+    // so the pair sorts with its molecule. A primary of a pair on two contigs may carry the
+    // "cross-first" or "carried" form. Any other `tc` on a primary is ignored, so a primary keys
+    // from its own fields unless it carries one of these forms. Only those primaries and
+    // secondary/supplementary records pay the aux lookup; same-contig and unpaired primaries never
+    // do.
     let stamped_kind = StampedKind::of_primary(flag, tid, mate_tid);
     let is_half_mapped_primary = stamped_kind == Some(StampedKind::HalfMapped);
     let is_cross_contig_primary = stamped_kind == Some(StampedKind::Cross);
@@ -864,8 +865,8 @@ pub struct MixedStamping {
 impl MixedStamping {
     /// The whole warning `fgumi {command}` logs for this mix: what the stream mixes, naming the
     /// two reads, where the unstamped templates sort and that they are not joined, and the causes
-    /// and the remedy. `joins` says whether `command` is one that joins (`group`); one that does
-    /// not (`merge`) names `group`, which would join them.
+    /// and the remedy. `joins` says whether `command` is one that joins (`group` or `dedup`); one
+    /// that does not (`merge`) names `group` and `dedup`, which would join them.
     #[must_use]
     pub fn warning(&self, command: &str, joins: bool) -> String {
         format!(
@@ -876,8 +877,11 @@ impl MixedStamping {
              zipper --no-half-mapped-join' or '--skip-tc-tags', an older fgumi or another tool, \
              run 'fgumi zipper' without those options before sorting to stamp them; a tool that \
              unmaps reads after zipper, such as 'fgumi clip', also leaves templates unstamped",
-            not_joined =
-                if joins { "they are not joined" } else { "'fgumi group' does not join them" },
+            not_joined = if joins {
+                "they are not joined"
+            } else {
+                "'fgumi group' and 'fgumi dedup' do not join them"
+            },
             noun = self.kind.noun(),
             stamped = String::from_utf8_lossy(&self.stamped),
             unstamped = String::from_utf8_lossy(&self.unstamped),
@@ -3291,21 +3295,21 @@ mod mixed_stamping_tests {
 
     /// The warning names the command, the kind, which read is stamped and which is not, where
     /// the unstamped templates sort, that they are not joined (a command that does not join names
-    /// the one that does, a joining command says so of itself), and the causes and the remedy.
+    /// the ones that do, a joining command says so of itself), and the causes and the remedy.
     #[rstest]
     #[case::half_mapped(
         StampedKind::HalfMapped,
         "merge",
         false,
         "half-mapped templates",
-        "'fgumi group' does not join them"
+        "'fgumi group' and 'fgumi dedup' do not join them"
     )]
     #[case::cross(
         StampedKind::Cross,
         "merge",
         false,
         "pairs across contigs",
-        "'fgumi group' does not join them"
+        "'fgumi group' and 'fgumi dedup' do not join them"
     )]
     #[case::group(
         StampedKind::HalfMapped,
@@ -3314,6 +3318,7 @@ mod mixed_stamping_tests {
         "half-mapped templates",
         "they are not joined"
     )]
+    #[case::dedup(StampedKind::Cross, "dedup", true, "pairs across contigs", "they are not joined")]
     fn mixed_stamping_warning(
         #[case] kind: StampedKind,
         #[case] command: &str,

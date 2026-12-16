@@ -48,6 +48,7 @@ use crate::pipeline::core::builder::PipelineBuilder;
 use crate::pipeline::core::item::HeapSize;
 use crate::pipeline::core::topology::{BranchIdx, StepIdx};
 use crate::pipeline::refill::RefillHint;
+use crate::pipeline::steps::half_mapped_join::JoinCommand;
 use crate::pipeline::steps::tuning::BamPipelineTuning;
 
 /// The order of the sort after `Realign` (`runall --realign`'s trailing sort),
@@ -3974,17 +3975,16 @@ impl<'a> ChainBuilder<'a> {
     /// `Align` stage): the bag's, or the defaults when it has none. Unless
     /// `--zipper::no-half-mapped-join` or `--zipper::skip-tc-tags` turns it off, the merge stamps
     /// half-mapped templates "first", so the chain's own sort places them ahead of their contig's
-    /// full pairs and `add_group` joins them. Without the stamping, the chain's group joins none
-    /// of them. A group stage that opts out of the join (`--group::no-half-mapped-join`) turns the
-    /// stamping off too, as `--zipper::no-half-mapped-join` does.
+    /// full pairs and `add_group` / `add_dedup` join them. Without the stamping, the chain's group
+    /// or dedup stage joins none of them. A group or dedup stage that opts out of the join
+    /// (`--group::no-half-mapped-join`, `--dedup::no-half-mapped-join`) turns the stamping off
+    /// too, as `--zipper::no-half-mapped-join` does.
     fn chain_zipper_options(&self) -> crate::commands::zipper::ZipperOptions {
+        use crate::half_mapped::HalfMappedMode::Separate;
         let mut opts = self.spec.stage_opts.zipper.clone().unwrap_or_default();
-        if self
-            .spec
-            .stage_opts
-            .group
-            .as_ref()
-            .is_some_and(|g| g.half_mapped_mode() == crate::half_mapped::HalfMappedMode::Separate)
+        let stage_opts = &self.spec.stage_opts;
+        if stage_opts.group.as_ref().is_some_and(|g| g.half_mapped_mode() == Separate)
+            || stage_opts.dedup.as_ref().is_some_and(|d| d.half_mapped_mode() == Separate)
         {
             opts.no_half_mapped_join = true;
         }
@@ -6074,8 +6074,10 @@ impl<'a> ChainBuilder<'a> {
         let mut group_by_position = GroupByPosition::new(self.tuning.per_step_byte_limit)
             .with_cross_placement_boundaries(join);
         if join {
-            group_by_position = group_by_position
-                .warning_on_mixed_stamping("group", Arc::clone(&mixed_half_mapped_warned));
+            group_by_position = group_by_position.warning_on_mixed_stamping(
+                JoinCommand::Group,
+                Arc::clone(&mixed_half_mapped_warned),
+            );
         }
         if group.verify {
             group_by_position = match &self.pending_header_handle {
@@ -8291,6 +8293,7 @@ impl<'a> ChainBuilder<'a> {
         use crate::pipeline::chains::commands::dedup::{
             DedupFinalizeHook, build_mi_assign_step, build_process_step, build_serialize_step,
         };
+        use crate::pipeline::steps::dedup_join::{DedupJoin, DedupJoinCounts, DedupJoiner};
         use crate::pipeline::steps::group::position::GroupByPosition;
         use crate::sam::SamTag;
         use crate::sam::is_template_coordinate_sorted;
@@ -8399,22 +8402,36 @@ impl<'a> ChainBuilder<'a> {
 
         let assigner_pool = stage_assigner_pool(num_threads);
 
-        // ── Step factories (see chains::commands::dedup) ──────────────────
-        let process_step = build_process_step(
-            self.tuning.per_step_byte_limit,
+        // The half-mapped join (unless `--no-half-mapped-join`): a serial join step holds the
+        // half-mapped templates `fgumi zipper` stamped "first" (its default) until the pairs of
+        // their contig have passed, deciding per record from `tc`; unstamped ones are left where
+        // they are, as `--no-half-mapped-join` leaves them. It keeps a quarter of `--max-memory`
+        // and the queues the rest (see `half_mapped_budgets`), spilling to disk past its share.
+        let half_mapped_mode = dedup.half_mapped_mode();
+        let join = half_mapped_mode == crate::half_mapped::HalfMappedMode::Join;
+        // What deduplicates each position group, and what the join deduplicates lone mates and
+        // fragments again with.
+        let dedup_settings = crate::commands::dedup::DedupSettings {
             filter_config,
-            effective_strategy,
-            effective_edits,
-            dedup.index_threshold,
+            strategy: effective_strategy,
+            edits: effective_edits,
+            index_threshold: dedup.index_threshold,
+            assigner_pool,
             raw_tag,
-            dedup.min_umi_length,
-            dedup.no_umi,
-            crate::commands::dedup::DedupPassthrough {
+            min_umi_length: dedup.min_umi_length,
+            no_umi: dedup.no_umi,
+            passthrough: crate::commands::dedup::DedupPassthrough {
                 include_unmapped: dedup.include_unmapped,
                 include_invalid_umis: dedup.include_invalid_umis,
             },
+        };
+
+        // ── Step factories (see chains::commands::dedup) ──────────────────
+        let process_step = build_process_step(
+            self.tuning.per_step_byte_limit,
+            dedup_settings.clone(),
+            half_mapped_mode,
             accumulators_for_process,
-            assigner_pool,
         );
         // Duplication ladder recorder (`--duplication-ladder`).
         // `Some` only when the flag is set; shared (via `Arc`) between the serial
@@ -8426,8 +8443,11 @@ impl<'a> ChainBuilder<'a> {
                 crate::commands::dedup::DuplicationLadderRecorder::new(dedup.ladder_interval),
             ))
         });
-        let mi_assign_step =
-            build_mi_assign_step(self.tuning.per_step_byte_limit, ladder_recorder.clone());
+        let mi_assign_step = build_mi_assign_step(
+            self.tuning.per_step_byte_limit,
+            Arc::clone(&accumulators),
+            ladder_recorder.clone(),
+        );
         let serialize_step = build_serialize_step(
             self.tuning.per_step_byte_limit,
             dedup.remove_duplicates,
@@ -8437,9 +8457,18 @@ impl<'a> ChainBuilder<'a> {
 
         // Wire the dedup-specific steps. With --verify, the position grouper
         // strictly checks template-coordinate order as records stream through the
-        // serial step.
+        // serial step. When it joins, it warns on input that mixes stamped and unstamped
+        // half-mapped templates or pairs across contigs (without the join nothing is marked as a
+        // copy, so the mix changes nothing).
+        let mixed_half_mapped_warned = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut group_by_position =
             GroupByPosition::with_secondary_supplementary(self.tuning.per_step_byte_limit);
+        if join {
+            group_by_position = group_by_position.warning_on_mixed_stamping(
+                JoinCommand::Dedup,
+                Arc::clone(&mixed_half_mapped_warned),
+            );
+        }
         if dedup.verify {
             group_by_position = match &self.pending_header_handle {
                 Some(header) => group_by_position.verifying_runtime(header.clone()),
@@ -8448,6 +8477,25 @@ impl<'a> ChainBuilder<'a> {
         }
         let tail = self.pipeline.append_step(group_by_position, tail);
         let tail = self.pipeline.append_step(process_step, tail);
+        let (tail, half_mapped_report) = if join {
+            let budgets =
+                half_mapped_budgets(self.spec.queue_memory.calculate_memory_limit(num_threads)?);
+            self.half_mapped_queue_budget = Some(budgets.queues);
+            let budget = usize::try_from(budgets.join).unwrap_or(usize::MAX);
+            let counts = Arc::new(parking_lot::Mutex::new(DedupJoinCounts::default()));
+            let joiner = DedupJoiner::new(
+                budget,
+                &self.header,
+                self.half_mapped_spill_dir(),
+                dedup_settings,
+            );
+            let join_step =
+                DedupJoin::new(joiner, Arc::clone(&counts), self.tuning.per_step_byte_limit);
+            let tail = self.pipeline.append_step(join_step, tail);
+            (tail, Some(counts))
+        } else {
+            (tail, None)
+        };
         let tail = self.pipeline.append_step(mi_assign_step, tail);
         let tail = self.pipeline.append_step(serialize_step, tail);
         self.current_tail = Some(tail);
@@ -8481,6 +8529,8 @@ impl<'a> ChainBuilder<'a> {
                     sample_override: dedup.sample.clone(),
                 }
             }),
+            half_mapped: half_mapped_report,
+            mixed_half_mapped_warned,
             timer,
         }));
 
@@ -10831,10 +10881,12 @@ mod tests {
     }
 
     /// A built `[stage]` chain's queue budget: the whole resolved `--max-memory` unless the
-    /// half-mapped join holds a quarter of it.
+    /// half-mapped join (group or dedup) holds a quarter of it.
     #[rstest::rstest]
     #[case::group_opts_out(Stage::Group, false, 1 << 30)]
     #[case::group_join(Stage::Group, true, (1 << 30) - (1 << 28))]
+    #[case::dedup_opts_out(Stage::Dedup, false, 1 << 30)]
+    #[case::dedup_join(Stage::Dedup, true, (1 << 30) - (1 << 28))]
     fn half_mapped_join_takes_its_share_out_of_the_queue_budget(
         #[case] stage: Stage,
         #[case] join: bool,
@@ -10870,14 +10922,16 @@ mod tests {
     }
 
     /// A spec over `stages` whose group stage (if listed) joins half-mapped templates iff `join`
-    /// (else has `--no-half-mapped-join`), whose zipper options have `--skip-tc-tags` iff
-    /// `skip_tc`, and whose sort sorts by `order`.
+    /// (else has `--no-half-mapped-join`), whose dedup stage (if listed) marks half-mapped copies
+    /// iff `join` (else has `--no-half-mapped-join`), whose zipper options have `--skip-tc-tags`
+    /// iff `skip_tc`, and whose sort sorts by `order`.
     fn half_mapped_spec(
         stages: &[Stage],
         join: bool,
         skip_tc: bool,
         order: SortOrderArg,
     ) -> ChainSpec {
+        use clap::Parser as _;
         let mut spec = empty_spec(stages.to_vec());
         spec.stage_opts.zipper = Some(crate::commands::zipper::ZipperOptions {
             skip_tc_tags: skip_tc,
@@ -10891,12 +10945,22 @@ mod tests {
                 ..Default::default()
             });
         }
+        if stages.contains(&Stage::Dedup) {
+            let mut dedup = crate::commands::dedup::MarkDuplicates::try_parse_from([
+                "dedup", "-i", "in.bam", "-o", "out.bam",
+            ])
+            .unwrap()
+            .opts;
+            dedup.no_half_mapped_join = !join;
+            spec.stage_opts.dedup = Some(dedup);
+        }
         spec
     }
 
     /// A chain's zipper merge (a `Zipper` stage or a fused `Align`'s) stamps half-mapped templates
     /// "first" by default, unless `--zipper::skip-tc-tags`, `--zipper::no-half-mapped-join` or
-    /// `--group::no-half-mapped-join` turns the stamping off. A chain without a group stage stamps.
+    /// `--group::no-half-mapped-join` or `--dedup::no-half-mapped-join` turns the stamping off. A
+    /// chain without a group or dedup stage stamps.
     #[rstest::rstest]
     #[case::align_group_join(&[Stage::Align, Stage::Sort, Stage::Group], true, false, false, true)]
     #[case::zipper_group_join(
@@ -10907,6 +10971,11 @@ mod tests {
     )]
     #[case::zipper_group_opts_out(
         &[Stage::Zipper, Stage::Sort, Stage::Group], false, false, false, false,
+    )]
+    #[case::align_dedup_join(&[Stage::Align, Stage::Sort, Stage::Dedup], true, false, false, true)]
+    #[case::dedup_opts_out(&[Stage::Zipper, Stage::Sort, Stage::Dedup], false, false, false, false)]
+    #[case::align_dedup_opts_out(
+        &[Stage::Align, Stage::Sort, Stage::Dedup], false, false, false, false,
     )]
     #[case::no_group_stage(&[Stage::Zipper, Stage::Sort], true, false, false, true)]
     #[case::skip_tc_tags(&[Stage::Align, Stage::Sort, Stage::Group], true, true, false, false)]

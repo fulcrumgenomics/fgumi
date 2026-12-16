@@ -630,8 +630,8 @@ impl RecordPositionGrouper {
     /// which `fgumi clip` unmapped a read of a pair, or stamped files merged with unstamped ones)
     /// is processed as usual: each record is joined or not by its own `tc`, so the unstamped
     /// templates are processed as with `--no-half-mapped-join`, apart from stamped copies of the
-    /// same template. `group` turns it on when it joins (passing `"group"`, the only command that
-    /// does); with `--no-half-mapped-join` nothing is joined, so there is nothing to warn about.
+    /// same template. `group` and `dedup` turn it on when they join, each passing its own name;
+    /// with `--no-half-mapped-join` nothing is joined, so there is nothing to warn about.
     pub(crate) fn warn_mixed_stamping(
         &mut self,
         command: &'static str,

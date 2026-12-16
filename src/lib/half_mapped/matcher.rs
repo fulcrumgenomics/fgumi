@@ -6,8 +6,8 @@
 //! the closer under `--strategy paired` is the one closer in the segment of the end, then in the
 //! whole UMI; under any other strategy it is the one closer in the whole UMI, since only `paired`
 //! says the segments are those read with R1 and R2 ([`Distance`]).
-//! [`EndUmis`] holds the distinct UMIs at one end and finds those that match a UMI; `group`'s join
-//! finds its matches through it.
+//! [`EndUmis`] holds the distinct UMIs at one end and finds those that match a UMI; the joins of
+//! `group` and `dedup` find their matches through it.
 //!
 //! An end with many UMIs is indexed, so that a lookup compares only the UMIs that can match. With
 //! `k` edits, each UMI is cut into `k + 1` pieces: two UMIs within `k` edits differ in at most `k`
