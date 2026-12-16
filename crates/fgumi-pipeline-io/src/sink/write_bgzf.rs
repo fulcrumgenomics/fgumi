@@ -323,9 +323,13 @@ impl WriteBgzfFile {
     /// earlier run's BAM is left without its index: never beside an index
     /// that may not describe it.
     ///
+    /// A `header` a BAI cannot address (a reference longer than 2^29 bp) is
+    /// refused before anything is removed or created, rather than when the
+    /// first record past 2^29 reaches the indexer mid-run.
+    ///
     /// A deferred sink ([`Self::deferred`]) given an index by
     /// [`Self::with_bai_index`] before its [`DeferredOpen`] opens gets the same
-    /// removal and checks when it opens.
+    /// header check, removal and checks when it opens.
     ///
     /// Only an eager header takes an index: a deferred-header writer
     /// ([`Self::new_with_handle`], or [`Self::deferred_from`] with a
@@ -357,8 +361,10 @@ impl WriteBgzfFile {
     ///
     /// # Errors
     ///
-    /// `path` is stdout (an index needs a file) or a CRAM name, `path` would
-    /// write into `sidecar_path` or resolve through it, or cannot be resolved,
+    /// A reference in `header` is longer than a BAI can address (wrapping
+    /// [`fgumi_bam_io::BaiReferenceTooLong`]; checked first), `path` is stdout
+    /// (an index needs a file) or a CRAM name, `path` would write into
+    /// `sidecar_path` or resolve through it, or cannot be resolved,
     /// `sidecar_path` cannot be removed (the error names it), or as
     /// [`Self::new`].
     pub fn new_with_bai_index<P: AsRef<Path>>(
@@ -368,7 +374,9 @@ impl WriteBgzfFile {
         sidecar_path: PathBuf,
         num_refs: usize,
     ) -> io::Result<Self> {
-        let out = Self::create_indexed_output(path.as_ref(), &sidecar_path)?;
+        let path = path.as_ref();
+        fgumi_bam_io::ensure_bai_addressable(header, path).map_err(io::Error::other)?;
+        let out = Self::create_indexed_output(path, &sidecar_path)?;
         let mut state = Self::write_eager_header(out, header, compression_level)?;
         state.bai = Some(BaiSink::new(sidecar_path, num_refs));
         Ok(Self::with_state(SinkState::Open(state)))
@@ -416,6 +424,12 @@ impl WriteBgzfFile {
     /// that fails or is interrupted first leaves that index beside a BAM it
     /// does not describe. Prefer [`Self::new_with_bai_index`] or asking before
     /// the open.
+    ///
+    /// Nor does an already-open sink check the header: a reference longer
+    /// than a BAI can address (2^29 bp) fails only when the first record past
+    /// 2^29 is indexed, mid-run, leaving a truncated BAM.
+    /// [`Self::new_with_bai_index`], and a [`DeferredOpen`] whose sink asked
+    /// before it opened, refuse such a header before anything is written.
     ///
     /// # Panics
     ///
@@ -607,6 +621,11 @@ impl DeferredOpen {
         // Refuse a request made before the open without touching the path.
         if runtime_header && requested.is_some() {
             return Err(refuse_index());
+        }
+        // A BAI cannot address a reference past 2^29 bp: refuse before a stale
+        // sidecar is removed or the file created.
+        if let (Some(_), SinkHeader::Eager(header)) = (&requested, &self.header) {
+            fgumi_bam_io::ensure_bai_addressable(header, &self.path).map_err(io::Error::other)?;
         }
         // An index requested before the open has an earlier run's sidecar
         // removed before the file is created or truncated.
@@ -1054,6 +1073,73 @@ mod tests {
 
     fn empty_header() -> Header {
         Header::default()
+    }
+
+    /// A header with one `@SQ` (`chr1`, `chr2`, ...) per length in `lengths`.
+    fn header_with_reference_lengths(lengths: &[usize]) -> Header {
+        use noodles::sam::header::record::value::{Map, map::ReferenceSequence};
+        use std::num::NonZeroUsize;
+
+        let mut header = Header::default();
+        for (i, &length) in lengths.iter().enumerate() {
+            header.reference_sequences_mut().insert(
+                format!("chr{}", i + 1).into(),
+                Map::<ReferenceSequence>::new(NonZeroUsize::new(length).unwrap()),
+            );
+        }
+        header
+    }
+
+    /// An indexed sink refuses a header with a reference a BAI cannot address
+    /// (longer than 2^29 bp), with the shared message, before it removes an
+    /// earlier run's sidecar or creates the BAM; 2^29 bp itself is accepted.
+    /// A deferred sink asking for the index before it opens is refused the
+    /// same way when it opens.
+    #[rstest::rstest]
+    #[case::bai_limit(&[1000, 1 << 29], false)]
+    #[case::requires_csi(&[1000, (1 << 29) + 1], true)]
+    fn new_with_bai_index_refuses_references_past_bai_limit(
+        #[case] lengths: &[usize],
+        #[case] expect_error: bool,
+        #[values(false, true)] deferred: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.bam");
+        let sidecar = fgumi_bam_io::bai_sidecar_path(&path);
+        std::fs::write(&path, b"previous bam").unwrap();
+        std::fs::write(&sidecar, b"previous index").unwrap();
+        let header = header_with_reference_lengths(lengths);
+
+        let opened = if deferred {
+            let (sink, open) = WriteBgzfFile::deferred(path.clone(), header, 1);
+            let sink = sink.with_bai_index(sidecar.clone(), lengths.len());
+            open.open().map(|()| sink)
+        } else {
+            WriteBgzfFile::new_with_bai_index(&path, &header, 1, sidecar.clone(), lengths.len())
+        };
+        match opened {
+            Ok(_) => {
+                assert!(!expect_error, "{lengths:?} must be refused");
+                assert!(!sidecar.exists(), "an accepted sink removes the stale index");
+            }
+            Err(e) => {
+                assert!(expect_error, "{lengths:?} must be accepted: {e}");
+                assert_eq!(
+                    e.to_string(),
+                    format!(
+                        "Cannot write a BAI for {}: a reference sequence is longer than 2^29 bp; \
+                         it needs a CSI index, which fgumi does not write \
+                         (write the output without an index, then run `samtools index -c`)",
+                        path.display()
+                    )
+                );
+                let inner =
+                    e.get_ref().and_then(|e| e.downcast_ref::<fgumi_bam_io::BaiReferenceTooLong>());
+                assert!(inner.is_some(), "the typed refusal must be recoverable: {e:?}");
+                assert_eq!(std::fs::read(&path).unwrap(), b"previous bam", "BAM untouched");
+                assert_eq!(std::fs::read(&sidecar).unwrap(), b"previous index", "index untouched");
+            }
+        }
     }
 
     fn probe_state(probe: &CloseProbe, bai: Option<BaiSink>) -> WriterState {
