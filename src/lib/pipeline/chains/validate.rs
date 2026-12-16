@@ -643,6 +643,70 @@ pub(crate) fn validate_side_output_stage(
     }
 }
 
+/// Refuse a `.cram` output, rejects branch or side output in a build without
+/// the `cram` feature, naming the first.
+#[cfg(not(feature = "cram"))]
+fn reject_cram_outputs(spec: &ChainSpec) -> Result<()> {
+    let side_targets = spec_side_write_targets(spec);
+    if let Some(name) = spec.sink.cram_name().or_else(|| {
+        side_targets
+            .iter()
+            .map(|(path, _)| path.as_ref())
+            .find(|path| fgumi_bam_io::is_cram_path(path))
+    }) {
+        bail!("{}", cram_requires_feature(name));
+    }
+    Ok(())
+}
+
+/// The order and index rules of one side output (`--group::output-order`,
+/// `--group::write-index`; part of Rule 0 of
+/// [`validate_cross_stage_constraints`]): only the grouped BAM can be
+/// coordinate-sorted (the consensus reads are unmapped), and that side sort
+/// reads the bag's sort options; an index needs coordinate order and a real
+/// file.
+fn validate_side_output_order(
+    spec: &ChainSpec,
+    side: &crate::pipeline::chains::SideOutput,
+) -> Result<()> {
+    use crate::pipeline::chains::{SideBoundary, SideOrder};
+
+    if side.order == SideOrder::Coordinate {
+        if side.boundary != SideBoundary::Group {
+            bail!(
+                "{}: the {} cannot be coordinate-sorted: its reads are unmapped",
+                side.flag,
+                side.boundary.output_noun()
+            );
+        }
+        if spec.stage_opts.sort.is_none() {
+            bail!(
+                "{} with --group::output-order coordinate: the side sort needs sort options \
+                 (--sort::*), and the chain has none",
+                side.flag
+            );
+        }
+    }
+    if side.write_index {
+        if side.order != SideOrder::Coordinate {
+            bail!(
+                "--group::write-index requires --group::output-order coordinate: an index \
+                 needs coordinate-sorted records"
+            );
+        }
+        if side.path == std::path::Path::new("/dev/null")
+            || crate::commands::common::is_null_device(&side.path)
+        {
+            bail!(
+                "--group::write-index cannot index {} ({}): it is the null device",
+                side.path.display(),
+                side.flag
+            );
+        }
+    }
+    Ok(())
+}
+
 /// # Errors
 ///
 /// Returns an error on the first violated constraint.
@@ -657,6 +721,7 @@ pub fn validate_cross_stage_constraints(spec: &ChainSpec) -> Result<()> {
     // tee would never be wired (no stage) or would duplicate `--output` (last
     // stage). `runall` rejects both up front; this guards every other caller.
     // Only one side output per boundary: the builder wires one tee there.
+    // Then its order and index (`validate_side_output_order`).
     for (i, side) in spec.side_outputs.iter().enumerate() {
         validate_side_output_stage(side.flag, side.boundary, &spec.stages)?;
         if let Some(prior) = spec.side_outputs[..i].iter().find(|o| o.boundary == side.boundary) {
@@ -667,6 +732,7 @@ pub fn validate_cross_stage_constraints(spec: &ChainSpec) -> Result<()> {
                 side.boundary.output_noun()
             );
         }
+        validate_side_output_order(spec, side)?;
     }
 
     // Rule 1: Zipper requires a PairedBams source.
@@ -787,14 +853,7 @@ pub fn validate_cross_stage_constraints(spec: &ChainSpec) -> Result<()> {
     // refuse it here, before the source opens (which can block on stdin),
     // rather than letting the stage queue a BGZF writer for it.
     #[cfg(not(feature = "cram"))]
-    if let Some(name) = spec.sink.cram_name().or_else(|| {
-        spec_side_write_targets(spec)
-            .into_iter()
-            .map(|(path, _)| path)
-            .find(|path| fgumi_bam_io::is_cram_path(path))
-    }) {
-        bail!("{}", cram_requires_feature(name));
-    }
+    reject_cram_outputs(spec)?;
     validate_index_sink(spec)?;
 
     // Rule 4: `Stage::Extract` requires a FASTQ source — `SourceSpec::Fastqs`
@@ -906,25 +965,28 @@ fn validate_index_sink(spec: &ChainSpec) -> Result<()> {
         // (`SinkSpec::index`), so the command-layer output-collision
         // check never saw it: two sinks aimed at one path would otherwise
         // clobber each other byte for byte.
-        reject_index_sidecar_collisions(
-            output,
-            (&sidecar, kind.sidecar_label()),
-            &spec_side_write_targets(spec),
-        )?;
+        let side_targets = spec_side_write_targets(spec);
+        let side_targets: Vec<(&std::path::Path, &str)> =
+            side_targets.iter().map(|(path, label)| (path.as_ref(), *label)).collect();
+        reject_index_sidecar_collisions(output, (&sidecar, kind.sidecar_label()), &side_targets)?;
     }
     Ok(())
 }
 
 /// The files a chain writes besides its primary sink, each labelled for
-/// errors: every rejects branch its stage options declare (`--rejects`), and
-/// every side output (its own flag: `--group::output`, `--consensus::output`).
+/// errors: every rejects branch its stage options declare (`--rejects`),
+/// every side output (its own flag: `--group::output`, `--consensus::output`)
+/// and a side output's index sidecar (`--group::write-index (.bai sidecar)`).
 ///
 /// [`validate_cross_stage_constraints`] checks the no-`cram` `.cram` refusal,
 /// the derived index sidecar (see [`reject_index_sidecar_collisions`]) and the
 /// telemetry files against them. Only stages that actually emit a rejects
 /// branch carry one — the consensus stages are `consensus`-gated, matching
 /// their `StageOptionsBag` slots.
-fn spec_side_write_targets(spec: &ChainSpec) -> Vec<(&std::path::Path, &str)> {
+fn spec_side_write_targets(
+    spec: &ChainSpec,
+) -> Vec<(std::borrow::Cow<'_, std::path::Path>, &'static str)> {
+    use std::borrow::Cow;
     let mut paths: Vec<&std::path::Path> = Vec::new();
     let opts = &spec.stage_opts;
     if let Some(correct) = &opts.correct
@@ -955,9 +1017,14 @@ fn spec_side_write_targets(spec: &ChainSpec) -> Vec<(&std::path::Path, &str)> {
             paths.push(rejects.as_path());
         }
     }
-    let mut targets: Vec<(&std::path::Path, &str)> =
-        paths.into_iter().map(|path| (path, "--rejects")).collect();
-    targets.extend(spec.side_outputs.iter().map(|side| (side.path.as_path(), side.flag)));
+    let mut targets: Vec<(Cow<'_, std::path::Path>, &'static str)> =
+        paths.into_iter().map(|path| (Cow::Borrowed(path), "--rejects")).collect();
+    targets.extend(
+        spec.side_outputs.iter().map(|side| (Cow::Borrowed(side.path.as_path()), side.flag)),
+    );
+    targets.extend(spec.side_outputs.iter().filter_map(|side| {
+        side.index().map(|(_, sidecar)| (Cow::Owned(sidecar), side.index_label()))
+    }));
     targets
 }
 
@@ -1009,6 +1076,7 @@ fn reject_write_target_collisions(spec: &ChainSpec) -> Result<()> {
         .map(|suffix| format!("--pipeline-telemetry-out (.ticks.{suffix}.tsv)"))
         .collect();
     let index = spec.sink.index();
+    let side_targets = spec_side_write_targets(spec);
 
     // The chain's non-telemetry write targets. `reject_output_collisions`
     // itself skips stdout / null-device targets, so they need no pre-filter
@@ -1033,7 +1101,7 @@ fn reject_write_target_collisions(spec: &ChainSpec) -> Result<()> {
     if let Some((kind, sidecar)) = &index {
         targets.push((sidecar.as_path(), kind.sidecar_label()));
     }
-    targets.extend(spec_side_write_targets(spec));
+    targets.extend(side_targets.iter().map(|(path, label)| (path.as_ref(), *label)));
     for (path, label) in tele_paths.iter().zip(tele_labels.iter()) {
         targets.push((path.as_path(), label.as_str()));
     }
@@ -1044,7 +1112,7 @@ fn reject_write_target_collisions(spec: &ChainSpec) -> Result<()> {
 mod tests {
     use super::*;
     use crate::commands::sort::{SortOptions, SortOrderArg};
-    use crate::pipeline::chains::{SinkSpec, SourceSpec};
+    use crate::pipeline::chains::{SideOrder, SinkSpec, SourceSpec};
     use rstest::rstest;
     use std::path::PathBuf;
 
@@ -1168,6 +1236,8 @@ mod tests {
             compression_level: 1,
             flag: "--group::output",
             level_flag: "--compression-level",
+            order: crate::pipeline::chains::SideOrder::AsProduced,
+            write_index: false,
         }
     }
 
@@ -1179,6 +1249,8 @@ mod tests {
             compression_level: 1,
             flag: "--consensus::output",
             level_flag: "--compression-level",
+            order: crate::pipeline::chains::SideOrder::AsProduced,
+            write_index: false,
         }
     }
 
@@ -1239,6 +1311,123 @@ mod tests {
 
     /// A side-output constructor ([`group_side_output`], [`consensus_side_output`]).
     type SideFn = fn(&str) -> crate::pipeline::chains::SideOutput;
+
+    /// One case of [`side_output_order_and_index_rules`]: the group and
+    /// consensus side outputs (path, order, index), `--output`, a rejects
+    /// file, and whether the bag has sort options.
+    struct OrderIndexCase {
+        group: Option<(&'static str, SideOrder, bool)>,
+        consensus: Option<(&'static str, SideOrder)>,
+        output: &'static str,
+        rejects: Option<&'static str>,
+        sort_slot: bool,
+    }
+
+    /// A grouped BAM `g.bam` in `order`, indexed when `index`, beside
+    /// `out.bam`, with sort options in the bag.
+    fn order_index_case(order: SideOrder, index: bool) -> OrderIndexCase {
+        OrderIndexCase {
+            group: Some(("g.bam", order, index)),
+            consensus: None,
+            output: "out.bam",
+            rejects: None,
+            sort_slot: true,
+        }
+    }
+
+    /// The rules of `--group::output-order` and `--group::write-index`: an
+    /// index needs coordinate order and a real file; only the grouped BAM can
+    /// be coordinate-sorted; the side sort needs the bag's sort options; and
+    /// the derived sidecar collides like any other write target.
+    #[cfg(feature = "consensus")]
+    #[rstest]
+    #[case::coordinate_group(order_index_case(SideOrder::Coordinate, false), &[])]
+    #[case::coordinate_group_indexed(order_index_case(SideOrder::Coordinate, true), &[])]
+    #[case::index_without_coordinate(
+        order_index_case(SideOrder::AsProduced, true),
+        &["--group::write-index", "--group::output-order coordinate"]
+    )]
+    #[case::coordinate_consensus(
+        OrderIndexCase {
+            group: None,
+            consensus: Some(("c.bam", SideOrder::Coordinate)),
+            ..order_index_case(SideOrder::AsProduced, false)
+        },
+        &["--consensus::output", "unmapped"]
+    )]
+    #[case::null_device_indexed(
+        OrderIndexCase {
+            group: Some(("/dev/null", SideOrder::Coordinate, true)),
+            ..order_index_case(SideOrder::Coordinate, true)
+        },
+        &["--group::write-index", "null device"]
+    )]
+    #[case::null_device_unindexed(
+        OrderIndexCase {
+            group: Some(("/dev/null", SideOrder::Coordinate, false)),
+            ..order_index_case(SideOrder::Coordinate, false)
+        },
+        &[]
+    )]
+    #[case::sidecar_is_the_output(
+        OrderIndexCase { output: "g.bam.bai", ..order_index_case(SideOrder::Coordinate, true) },
+        &["--output", "--group::write-index (.bai sidecar)"]
+    )]
+    #[case::sidecar_is_a_rejects_file(
+        OrderIndexCase {
+            rejects: Some("g.bam.bai"),
+            ..order_index_case(SideOrder::Coordinate, true)
+        },
+        &["--rejects", "--group::write-index (.bai sidecar)"]
+    )]
+    #[case::sidecar_is_the_other_side_output(
+        OrderIndexCase {
+            consensus: Some(("g.bam.bai", SideOrder::AsProduced)),
+            ..order_index_case(SideOrder::Coordinate, true)
+        },
+        &["--consensus::output", "--group::write-index (.bai sidecar)"]
+    )]
+    #[case::coordinate_without_a_sort_slot(
+        OrderIndexCase { sort_slot: false, ..order_index_case(SideOrder::Coordinate, false) },
+        &["--group::output-order coordinate", "sort options"]
+    )]
+    fn side_output_order_and_index_rules(#[case] case: OrderIndexCase, #[case] expected: &[&str]) {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| {
+            if name.starts_with('/') { PathBuf::from(name) } else { dir.path().join(name) }
+        };
+        let mut sides = Vec::new();
+        if let Some((path, order, write_index)) = case.group {
+            let mut side = group_side_output(at(path).to_str().unwrap());
+            side.order = order;
+            side.write_index = write_index;
+            sides.push(side);
+        }
+        if let Some((path, order)) = case.consensus {
+            let mut side = consensus_side_output(at(path).to_str().unwrap());
+            side.order = order;
+            sides.push(side);
+        }
+        let mut spec = group_simplex_filter_spec(sides);
+        spec.sink = SinkSpec::Bam(at(case.output));
+        if let Some(rejects) = case.rejects {
+            let mut simplex = crate::commands::simplex::SimplexOptions::default();
+            simplex.rejects_opts.rejects = Some(at(rejects));
+            spec.stage_opts.simplex = Some(simplex);
+        }
+        spec.stage_opts.sort =
+            case.sort_slot.then(|| sort_opts_with_order(SortOrderArg::TemplateCoordinate));
+        spec.scheduler.pipeline_telemetry_out = None;
+        let result = validate_cross_stage_constraints(&spec);
+        if expected.is_empty() {
+            result.expect("accepted");
+        } else {
+            let message = result.expect_err("refused").to_string();
+            for want in expected {
+                assert!(message.contains(want), "{want:?} not in {message:?}");
+            }
+        }
+    }
 
     /// The telemetry guard sees side outputs: a side output on a derived
     /// telemetry path is refused, naming its flag.

@@ -440,3 +440,24 @@ fn a_file_short_read_still_fails_closed() {
     let err = pread_one(Arc::new(f), 0, 64, false).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 }
+
+/// `with_fixed_output_limit` moves the output queue out of the queue budget;
+/// the default keeps today's budgeted queue, nothing else in the profile
+/// moves, and every worker copy carries the flag.
+#[rstest]
+#[case::budgeted(false, QueueSpec::ByteBounded { limit_bytes: 4096 })]
+#[case::fixed(true, QueueSpec::FixedByteBounded { limit_bytes: 4096 })]
+fn with_fixed_output_limit_sets_the_output_queues(
+    #[case] fixed: bool,
+    #[case] expected: QueueSpec,
+) {
+    let build = || PreadSlices::spill(SliceBufferPool::new(0), 4096);
+    let step = build().with_fixed_output_limit(fixed);
+    let (profile, default) = (step.profile(), build().profile());
+    assert_eq!(profile.output_queues, vec![expected]);
+    assert_eq!(
+        (profile.name, profile.kind, profile.sticky, profile.branch_ordering),
+        (default.name, default.kind, default.sticky, default.branch_ordering)
+    );
+    assert_eq!(step.new_worker_copy().profile().output_queues, vec![expected]);
+}
