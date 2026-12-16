@@ -207,7 +207,7 @@ nix = { workspace = true }
 # and its `MemOpts::apply_meth_defaults` returns the `Result` that the in-process
 # `build_opts` propagates.
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
-bwa-mem3-rs = { version = "0.6.1", optional = true }
+bwa-mem3-rs = { version = "0.6.3", optional = true }
 
 [features]
 default = ["consensus"]
