@@ -121,6 +121,7 @@ fn bench_template_key(c: &mut Criterion) {
                         &lookup,
                         None,
                         &hasher,
+                        fgumi_raw_bam::ClippingPolicy::SoftOnly,
                     );
                     black_box(&key);
                 }
@@ -150,8 +151,13 @@ fn bench_extract_batch(c: &mut Criterion) {
         frames.extend_from_slice(&u32::try_from(r.len()).unwrap().to_le_bytes());
         frames.extend_from_slice(r);
     }
-    let ctx =
-        TemplateKeySeed::from_header(&header(), None, KeyTypesSpec::Auto).provision(&records[0]);
+    let ctx = TemplateKeySeed::from_header(
+        &header(),
+        None,
+        KeyTypesSpec::Auto,
+        fgumi_raw_bam::ClippingPolicy::SoftOnly,
+    )
+    .provision(&records[0]);
     let make = || {
         let mut buf = SegmentedBuf::with_capacity(0, frames.len() + 64);
         buf.extend_from_slice(&frames);

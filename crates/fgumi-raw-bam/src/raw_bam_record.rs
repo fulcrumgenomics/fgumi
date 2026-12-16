@@ -470,8 +470,8 @@ impl RawRecord {
     /// Return the 1-based unclipped 5′ position.
     #[inline]
     #[must_use]
-    pub fn unclipped_5prime_1based(&self) -> i32 {
-        RawRecordView::new(&self.0).unclipped_5prime_1based()
+    pub fn unclipped_5prime_1based(&self, policy: crate::ClippingPolicy) -> i32 {
+        RawRecordView::new(&self.0).unclipped_5prime_1based(policy)
     }
 
     /// Convert this record's CIGAR to a human-readable string.

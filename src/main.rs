@@ -646,11 +646,15 @@ mod tests {
         for flag in bool_flags() {
             let long = long_of(&flag).to_string();
             let command = resolve_command(&flag.command).mut_args(|arg| arg.required(false));
-            let matches = command
-                .try_get_matches_from(["probe", &format!("--{long}")])
-                .unwrap_or_else(|error| {
-                    panic!("`{} --{long}` (no value) failed to parse: {error}", flag.command)
-                });
+            let mut args = vec!["probe".to_string(), format!("--{long}")];
+            // Merge's inputs are conditionally required even after required(false).
+            // Satisfy that parse-only requirement without changing the real command.
+            if flag.command.split_whitespace().last() == Some("merge") {
+                args.extend(["--input-list".to_string(), "probe-inputs.txt".to_string()]);
+            }
+            let matches = command.try_get_matches_from(args).unwrap_or_else(|error| {
+                panic!("`{} --{long}` (no value) failed to parse: {error}", flag.command)
+            });
             assert_eq!(
                 matches.get_one::<bool>(&flag.id),
                 Some(&true),

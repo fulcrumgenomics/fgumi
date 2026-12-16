@@ -271,6 +271,7 @@ pub(crate) fn select_primary(
     reference: &impl ReferenceProvider,
     header: &Header,
     scoring: &BwaScoring,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 ) -> Result<SelectOutcome> {
     let mut outcome =
         SelectOutcome { ends: [Selection::Absent; 2], malformed_xa: 0, skipped_xa_hits: 0 };
@@ -321,7 +322,7 @@ pub(crate) fn select_primary(
             merged.fix_secondary_mate_info();
             set_proper_pair(merged, before);
         }
-        merged.add_template_coordinate_tags();
+        merged.add_template_coordinate_tags(clipping_policy);
     }
 
     for record in &mut merged.records {
@@ -1577,9 +1578,15 @@ mod tests {
     ) {
         let input = build_template(&r1, r2.as_ref(), proper_in);
         let mut merged = input.clone();
-        let got = select_primary(&mut merged, &fx.reference, &fx.header, &BwaScoring::default())
-            .expect("select_primary")
-            .ends;
+        let got = select_primary(
+            &mut merged,
+            &fx.reference,
+            &fx.header,
+            &BwaScoring::default(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("select_primary")
+        .ends;
         assert_eq!(got, expected);
 
         // `rw` is gone from every record, whatever the outcome.
@@ -1695,8 +1702,14 @@ mod tests {
         fgumi_raw_bam::update_string_tag(record, SamTag::XR, ct);
         fgumi_raw_bam::update_string_tag(record, SamTag::YD, b"f");
         fgumi_raw_bam::append_raw_tag(record, SamTag::PA, b'f', &1.0f32.to_le_bytes());
-        let got = select_primary(&mut template, &fx.reference, &fx.header, &BwaScoring::default())
-            .expect("select_primary");
+        let got = select_primary(
+            &mut template,
+            &fx.reference,
+            &fx.header,
+            &BwaScoring::default(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("select_primary");
         assert_eq!(got.ends[0], expected);
         let out = template.r1().expect("r1");
         for tag in [SamTag::XG, SamTag::XM, SamTag::YD, SamTag::PA] {
@@ -1738,10 +1751,16 @@ mod tests {
     /// at the other end's current primary as its mate, and its `tc` is
     /// recomputed from the moved primaries.
     #[rstest]
-    fn swap_drops_split_pieces_and_repoints_the_rest(fx: Fixture) {
+    #[case::soft(false, [0, 101, 0, 0, 180, 1])]
+    #[case::hard(true, [0, 101, 0, 0, 185, 1])]
+    fn swap_drops_split_pieces_and_repoints_the_rest(
+        fx: Fixture,
+        #[case] hard: bool,
+        #[case] expected_tc: [i32; 6],
+    ) {
         let r1 = end(Some((1, 51, false, "20M")), 0, 20, Some("chr1,+101,20M,0;"), Some(RW1))
             .with_supplementary();
-        let r2 = end(Some((0, 161, true, "20M")), 0, 20, None, Some(RW2)).with_supplementary();
+        let r2 = end(Some((0, 161, true, "20M5H")), 0, 20, None, Some(RW2)).with_supplementary();
         let mut records = build_template(&r1, Some(&r2), false).into_records();
         records.extend([
             secondary(Seg::R1, true),
@@ -1749,12 +1768,19 @@ mod tests {
             secondary(Seg::R2, true),
         ]);
         let mut template = Template::from_records(records).expect("template");
-        template.add_template_coordinate_tags();
+        template
+            .add_template_coordinate_tags(crate::commands::common::molecular_clipping_policy(hard));
         let stale_tc = fgumi_raw_bam::find_array_tag(aux(&template.records[2]), SamTag::TC)
             .map(|a| a.data.to_vec());
 
-        let got = select_primary(&mut template, &fx.reference, &fx.header, &BwaScoring::default())
-            .expect("select_primary");
+        let got = select_primary(
+            &mut template,
+            &fx.reference,
+            &fx.header,
+            &BwaScoring::default(),
+            crate::commands::common::molecular_clipping_policy(hard),
+        )
+        .expect("select_primary");
         assert_eq!(got.ends, [Selection::Swapped, Selection::Kept]);
 
         // R1 keeps only its SA-less secondary; R2 keeps its supplementary and its
@@ -1781,8 +1807,6 @@ mod tests {
 
         let (r1_i, r2_i) = (template.r1.expect("r1").0, template.r2.expect("r2").0);
         let pos_of = |i: usize| RawRecordView::new(&template.records[i]).pos();
-        let mut fresh = template.clone();
-        fresh.add_template_coordinate_tags();
         for (i, record) in template.records.iter().enumerate() {
             let view = RawRecordView::new(record);
             if view.flags() & (SECONDARY | SUPPLEMENTARY) == 0 {
@@ -1792,10 +1816,14 @@ mod tests {
             assert_eq!(view.mate_pos(), pos_of(mate), "record {i}: mate pos");
             let tc =
                 fgumi_raw_bam::find_array_tag(aux(record), SamTag::TC).map(|a| a.data.to_vec());
-            let want = fgumi_raw_bam::find_array_tag(aux(&fresh.records[i]), SamTag::TC)
-                .map(|a| a.data.to_vec());
-            assert!(tc.is_some(), "record {i}: tc");
-            assert_eq!(tc, want, "record {i}: tc from the moved primaries");
+            let values =
+                fgumi_raw_bam::TemplateCoordinateTag::from_record_aux(aux(record), view.flags())
+                    .map(|tag| tag.to_values());
+            assert_eq!(
+                values,
+                Some(expected_tc),
+                "record {i}: literal tc from the moved primaries"
+            );
             assert_ne!(tc, stale_tc, "record {i}: tc must not describe the old R1");
         }
     }
@@ -1810,8 +1838,14 @@ mod tests {
     fn promoted_as_and_tag_types(fx: Fixture, #[case] xa: &'static str, #[case] expected_as: i64) {
         let r1 = end(Some((1, 51, false, "20M")), 0, 150, Some(xa), Some(RW1));
         let mut template = build_template(&r1, None, false);
-        let got = select_primary(&mut template, &fx.reference, &fx.header, &BwaScoring::default())
-            .expect("select_primary");
+        let got = select_primary(
+            &mut template,
+            &fx.reference,
+            &fx.header,
+            &BwaScoring::default(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("select_primary");
         assert_eq!(got.ends[0], Selection::Swapped);
         let out = template.r1().expect("r1");
         assert_eq!(fgumi_raw_bam::find_int_tag(aux(out), SamTag::AS), Some(expected_as));
@@ -1857,8 +1891,14 @@ mod tests {
             r1 = r1.with_mismatch(at);
         }
         let mut template = build_template(&r1, None, false);
-        let got = select_primary(&mut template, &fx.reference, &fx.header, &scoring)
-            .expect("select_primary");
+        let got = select_primary(
+            &mut template,
+            &fx.reference,
+            &fx.header,
+            &scoring,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("select_primary");
         assert_eq!(got.ends[0], Selection::Swapped);
         let out = template.r1().expect("r1");
         assert_eq!(fgumi_raw_bam::find_string_tag(aux(out), SamTag::MD), Some(md.as_bytes()), "MD");
@@ -1885,8 +1925,14 @@ mod tests {
         let mut template =
             Template::from_records(build_records(&r2, Seg::R2, false)).expect("template");
         template.set_lone_mate_info();
-        let got = select_primary(&mut template, &fx.reference, &fx.header, &BwaScoring::default())
-            .expect("select_primary");
+        let got = select_primary(
+            &mut template,
+            &fx.reference,
+            &fx.header,
+            &BwaScoring::default(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("select_primary");
         assert_eq!(got.ends, [Selection::Absent, Selection::Swapped]);
         let out = template.r2().expect("lone R2");
         let view = RawRecordView::new(out);
@@ -1906,8 +1952,14 @@ mod tests {
     fn select_primary_rejects_malformed_rw(fx: Fixture) {
         let r1 = end(Some((0, 101, false, "20M")), 0, 20, None, Some("chr1:130-91:+"));
         let mut template = build_template(&r1, None, false);
-        let err = select_primary(&mut template, &fx.reference, &fx.header, &BwaScoring::default())
-            .expect_err("malformed rw");
+        let err = select_primary(
+            &mut template,
+            &fx.reference,
+            &fx.header,
+            &BwaScoring::default(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect_err("malformed rw");
         assert!(format!("{err:#}").contains("invalid rw tag on read q1"), "{err:#}");
     }
 
@@ -1949,8 +2001,14 @@ mod tests {
         let r1 = end(Some((1, 51, false, "20M")), 0, 20, Some(xa), Some(RW1));
         let r2 = end(Some((0, 161, true, "20M")), 0, 20, None, Some(RW2));
         let mut merged = build_template(&r1, Some(&r2), false);
-        let got = select_primary(&mut merged, &fx.reference, &fx.header, &BwaScoring::default())
-            .expect("select_primary");
+        let got = select_primary(
+            &mut merged,
+            &fx.reference,
+            &fx.header,
+            &BwaScoring::default(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("select_primary");
         assert_eq!(
             got,
             SelectOutcome { ends: [expected, Selection::Kept], malformed_xa, skipped_xa_hits }
@@ -1997,8 +2055,14 @@ mod tests {
                 xb.as_bytes(),
             );
         }
-        let got = select_primary(&mut merged, &fx.reference, &fx.header, &BwaScoring::default())
-            .expect("select_primary");
+        let got = select_primary(
+            &mut merged,
+            &fx.reference,
+            &fx.header,
+            &BwaScoring::default(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("select_primary");
         assert_eq!(got.ends, [Selection::Swapped, Selection::Kept]);
         let r1 = merged.r1().expect("r1");
         assert_eq!(rec_of(r1).0, "chr1,101,+,20M", "promoted hit");
@@ -2500,9 +2564,15 @@ mod tests {
         records.extend(r2.records(Seg::R2, proper_in));
         let mut merged = Template::from_records(records).expect("template");
         merged.fix_mate_info().expect("fix_mate_info");
-        merged.add_template_coordinate_tags();
-        let got = select_primary(&mut merged, &fx.reference, &fx.header, &BwaScoring::default())
-            .expect("select_primary");
+        merged.add_template_coordinate_tags(fgumi_raw_bam::ClippingPolicy::SoftOnly);
+        let got = select_primary(
+            &mut merged,
+            &fx.reference,
+            &fx.header,
+            &BwaScoring::default(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("select_primary");
         assert_eq!(got.ends, expected);
 
         for (first, exp) in [(true, exp_r1), (false, exp_r2)] {
@@ -2563,9 +2633,15 @@ mod tests {
         .with_mismatch(5);
         let r2 = end(Some((0, 161, true, "20M")), 0, 20, None, Some(RW2));
         let mut merged = build_template(&r1, Some(&r2), false);
-        let got = select_primary(&mut merged, &reference, &header, &BwaScoring::default())
-            .expect("select_primary")
-            .ends;
+        let got = select_primary(
+            &mut merged,
+            &reference,
+            &header,
+            &BwaScoring::default(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("select_primary")
+        .ends;
         assert_eq!(got, [Selection::Swapped, Selection::Kept]);
         let promoted = merged.r1().expect("r1");
         assert_eq!(
@@ -2589,8 +2665,14 @@ mod tests {
         records.extend(plain_r2().records(Seg::R2, false));
         let mut merged = Template::from_records(records).expect("template");
         merged.fix_mate_info().expect("fix_mate_info");
-        let got = select_primary(&mut merged, &fx.reference, &fx.header, &BwaScoring::default())
-            .expect("select_primary");
+        let got = select_primary(
+            &mut merged,
+            &fx.reference,
+            &fx.header,
+            &BwaScoring::default(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("select_primary");
         assert_eq!(got.ends, [Selection::Swapped, Selection::Kept]);
         let r1 = merged.r1().expect("r1");
         assert_eq!(rec_of(r1).0, "chr1,103,+,20M", "promoted XA hit");
@@ -2624,8 +2706,14 @@ mod tests {
         };
         let mut merged =
             Template::from_records(r1.records(Seg::Fragment, false)).expect("template");
-        let got = select_primary(&mut merged, &fx.reference, &fx.header, &BwaScoring::default())
-            .expect("select_primary");
+        let got = select_primary(
+            &mut merged,
+            &fx.reference,
+            &fx.header,
+            &BwaScoring::default(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("select_primary");
         assert_eq!(
             got,
             SelectOutcome { ends: [expected, Selection::Absent], malformed_xa, skipped_xa_hits: 0 }
@@ -2665,8 +2753,14 @@ mod tests {
         records.extend(plain_r2().records(Seg::R2, false));
         let mut merged = Template::from_records(records).expect("template");
         merged.fix_mate_info().expect("fix_mate_info");
-        let got = select_primary(&mut merged, &fx.reference, &fx.header, &BwaScoring::default())
-            .expect("select_primary");
+        let got = select_primary(
+            &mut merged,
+            &fx.reference,
+            &fx.header,
+            &BwaScoring::default(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("select_primary");
         assert_eq!(got.ends, [Selection::SwappedSupplementary, Selection::Kept]);
 
         let qc_fail = |record: &RawRecord| record.flags() & fgumi_raw_bam::flags::QC_FAIL != 0;
@@ -2713,8 +2807,14 @@ mod tests {
         records.extend(plain_r2().records(Seg::R2, false));
         let mut merged = Template::from_records(records).expect("template");
         merged.fix_mate_info().expect("fix_mate_info");
-        let got = select_primary(&mut merged, &fx.reference, &fx.header, &BwaScoring::default())
-            .expect("select_primary");
+        let got = select_primary(
+            &mut merged,
+            &fx.reference,
+            &fx.header,
+            &BwaScoring::default(),
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("select_primary");
         assert_eq!(got.ends, [Selection::SwappedSupplementary, Selection::Kept]);
 
         let string = |record: &RawRecord, tag| {

@@ -356,6 +356,7 @@ impl TemplateBuffer {
         lib_lookup: &LibraryLookup,
         cell_tag: Option<SamTag>,
         cb_hasher: &ahash::RandomState,
+        clipping_policy: fgumi_raw_bam::ClippingPolicy,
     ) -> Vec<(TemplateKey, RawRecord)> {
         use rayon::prelude::*;
         with_template_buffer!(self, b => b
@@ -363,7 +364,7 @@ impl TemplateBuffer {
             .par_iter()
             .map(|r| {
                 let bam_bytes = b.get_record(r);
-                let full = extract_template_key_inline(bam_bytes, lib_lookup, cell_tag, cb_hasher);
+                let full = extract_template_key_inline(bam_bytes, lib_lookup, cell_tag, cb_hasher, clipping_policy);
                 (full, RawRecord::from(bam_bytes.to_vec()))
             })
             .collect::<Vec<_>>())
@@ -381,9 +382,10 @@ impl TemplateBuffer {
         lib_lookup: &LibraryLookup,
         cell_tag: Option<SamTag>,
         cb_hasher: &ahash::RandomState,
+        clipping_policy: fgumi_raw_bam::ClippingPolicy,
     ) -> InMemoryChunk<TemplateKey> {
         with_template_buffer!(self, b => b.drain_into_full_key_chunk(|body| {
-            extract_template_key_inline(body, lib_lookup, cell_tag, cb_hasher)
+            extract_template_key_inline(body, lib_lookup, cell_tag, cb_hasher, clipping_policy)
         }))
     }
 }
@@ -439,6 +441,7 @@ pub struct TemplateChunkSorter {
     cell_tag: Option<SamTag>,
     /// `--key-types` spec; selects which optional lanes may be dropped.
     key_types: KeyTypesSpec,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
     total_records: u64,
 }
 
@@ -456,7 +459,7 @@ impl TemplateChunkSorter {
     ///
     /// Returns an error if the rayon sort pool cannot be built.
     pub fn new(memory_limit: usize, seed: TemplateKeySeed, sort_threads: usize) -> Result<Self> {
-        let (lib_lookup, cell_tag, cb_hasher, key_types) = seed.into_parts();
+        let (lib_lookup, cell_tag, cb_hasher, key_types, clipping_policy) = seed.into_parts();
         let ref_bytes = std::mem::size_of::<crate::inline::TemplateRecordRef<TemplateKey40>>();
         let data_bytes_per_record =
             crate::inline::TEMPLATE_HEADER_SIZE + EST_BAM_BYTES_PER_TEMPLATE_RECORD;
@@ -472,6 +475,7 @@ impl TemplateChunkSorter {
             cb_hasher,
             cell_tag,
             key_types,
+            clipping_policy,
         ))
     }
 
@@ -488,6 +492,7 @@ impl TemplateChunkSorter {
         cb_hasher: ahash::RandomState,
         cell_tag: Option<SamTag>,
         key_types: KeyTypesSpec,
+        clipping_policy: fgumi_raw_bam::ClippingPolicy,
     ) -> Self {
         Self {
             state: None,
@@ -499,6 +504,7 @@ impl TemplateChunkSorter {
             cb_hasher,
             cell_tag,
             key_types,
+            clipping_policy,
             total_records: 0,
         }
     }
@@ -529,6 +535,7 @@ impl TemplateChunkSorter {
             &self.lib_lookup,
             self.cell_tag,
             &self.cb_hasher,
+            self.clipping_policy,
         );
 
         let memory_usage = if let Some(state) = self.state.as_mut() {
@@ -580,9 +587,10 @@ impl TemplateChunkSorter {
         let lib_lookup = &self.lib_lookup;
         let cell_tag = self.cell_tag;
         let cb_hasher = &self.cb_hasher;
-        let chunk = self
-            .rayon_pool
-            .install(|| state.buffer.drain_into_full_key_chunk(lib_lookup, cell_tag, cb_hasher));
+        let clipping_policy = self.clipping_policy;
+        let chunk = self.rayon_pool.install(|| {
+            state.buffer.drain_into_full_key_chunk(lib_lookup, cell_tag, cb_hasher, clipping_policy)
+        });
         force_mi_collect();
         chunk
     }
@@ -606,9 +614,10 @@ impl TemplateChunkSorter {
         let lib_lookup = &self.lib_lookup;
         let cell_tag = self.cell_tag;
         let cb_hasher = &self.cb_hasher;
-        let chunk = self
-            .rayon_pool
-            .install(|| buffer_ref.materialize_full(lib_lookup, cell_tag, cb_hasher));
+        let clipping_policy = self.clipping_policy;
+        let chunk = self.rayon_pool.install(|| {
+            buffer_ref.materialize_full(lib_lookup, cell_tag, cb_hasher, clipping_policy)
+        });
         state.buffer.clear();
         force_mi_collect();
         chunk
@@ -851,7 +860,12 @@ mod tests {
         }
 
         // `--key-types none` drops all optional lanes incl. tertiary/MI.
-        let seed = TemplateKeySeed::from_header(&Header::default(), None, KeyTypesSpec::None);
+        let seed = TemplateKeySeed::from_header(
+            &Header::default(),
+            None,
+            KeyTypesSpec::None,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
         let mut sorter = TemplateChunkSorter::new(256 * 1024 * 1024, seed, 1)
             .expect("build template chunk sorter");
 
@@ -874,7 +888,12 @@ mod tests {
         use crate::template_key::KeyTypesSpec;
         let mut sorter = TemplateChunkSorter::new(
             256 * 1024 * 1024,
-            TemplateKeySeed::from_header(&Header::default(), None, KeyTypesSpec::None),
+            TemplateKeySeed::from_header(
+                &Header::default(),
+                None,
+                KeyTypesSpec::None,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            ),
             1,
         )
         .expect("build template chunk sorter");
@@ -895,7 +914,12 @@ mod tests {
         use crate::template_key::KeyTypesSpec;
         let mut sorter = TemplateChunkSorter::new(
             256 * 1024 * 1024,
-            TemplateKeySeed::from_header(&Header::default(), None, KeyTypesSpec::None),
+            TemplateKeySeed::from_header(
+                &Header::default(),
+                None,
+                KeyTypesSpec::None,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            ),
             1,
         )
         .expect("build");
@@ -917,7 +941,12 @@ mod tests {
         use crate::template_key::KeyTypesSpec;
         let mut sorter = TemplateChunkSorter::new(
             256 * 1024 * 1024,
-            TemplateKeySeed::from_header(&Header::default(), None, KeyTypesSpec::Auto),
+            TemplateKeySeed::from_header(
+                &Header::default(),
+                None,
+                KeyTypesSpec::Auto,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            ),
             2,
         )
         .expect("build template chunk sorter");
@@ -969,7 +998,12 @@ mod tests {
         let sort_with = |key_types: KeyTypesSpec| -> (usize, Vec<Vec<u8>>) {
             let mut sorter = TemplateChunkSorter::new(
                 256 * 1024 * 1024,
-                TemplateKeySeed::from_header(&Header::default(), None, key_types),
+                TemplateKeySeed::from_header(
+                    &Header::default(),
+                    None,
+                    key_types,
+                    fgumi_raw_bam::ClippingPolicy::SoftOnly,
+                ),
                 2,
             )
             .expect("build template chunk sorter");
@@ -1022,7 +1056,12 @@ mod tests {
         let build = |key_types: KeyTypesSpec| {
             TemplateChunkSorter::new(
                 256 * 1024 * 1024,
-                TemplateKeySeed::from_header(&Header::default(), None, key_types),
+                TemplateKeySeed::from_header(
+                    &Header::default(),
+                    None,
+                    key_types,
+                    fgumi_raw_bam::ClippingPolicy::SoftOnly,
+                ),
                 2,
             )
             .expect("build template chunk sorter")
@@ -1084,7 +1123,12 @@ mod tests {
             // ---- Owned oracle ----
             let mut owned = TemplateChunkSorter::new(
                 256 * 1024 * 1024,
-                TemplateKeySeed::from_header(&Header::default(), None, key_types),
+                TemplateKeySeed::from_header(
+                    &Header::default(),
+                    None,
+                    key_types,
+                    fgumi_raw_bam::ClippingPolicy::SoftOnly,
+                ),
                 2,
             )
             .expect("build owned template sorter");
@@ -1096,8 +1140,12 @@ mod tests {
             // ---- Arena accumulator (bodies resident in a shared arena) ----
             let mut arena = SegmentedBuf::with_capacity(0, 1 << 20);
             arena.reserve_full_capacity();
-            let mut acc =
-                TemplateArenaAccumulator::from_header(&Header::default(), None, key_types);
+            let mut acc = TemplateArenaAccumulator::from_header(
+                &Header::default(),
+                None,
+                key_types,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            );
             for r in &records {
                 // SAFETY: each slot is fully written (copy_from_slice) before any read.
                 let off = unsafe { arena.grow_uninit(r.len()) };
@@ -1131,7 +1179,12 @@ mod tests {
         use crate::template_key::KeyTypesSpec;
         let mut sorter = TemplateChunkSorter::new(
             256 * 1024 * 1024,
-            TemplateKeySeed::from_header(&Header::default(), None, KeyTypesSpec::Auto),
+            TemplateKeySeed::from_header(
+                &Header::default(),
+                None,
+                KeyTypesSpec::Auto,
+                fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            ),
             1,
         )
         .expect("build template chunk sorter");
@@ -1157,6 +1210,7 @@ mod tests {
             &Header::default(),
             None,
             crate::template_key::KeyTypesSpec::Auto,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
         );
         let mut sorter = TemplateChunkSorter::new(1 << 20, seed, 1).expect("build");
         let err = sorter.push(&[0u8; 10]).expect_err("a 10-byte record must be rejected");

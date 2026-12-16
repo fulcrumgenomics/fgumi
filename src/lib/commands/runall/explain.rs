@@ -332,7 +332,7 @@ fn classify(arg: &clap::Arg) -> Option<ArgRole> {
         }
         "pipeline-trace-out" | "pipeline-telemetry-out" => ArgRole::RunallOnly(TRACE_OUT_NOTE),
         "rejects" | "stats" | "read-name-prefix" | "read-group-id" | "methylation-mode" | "ref"
-        | "aligner-bin" => ArgRole::PlanDriven,
+        | "aligner-bin" | "include-hard-clips" => ArgRole::PlanDriven,
         "async-reader" => ArgRole::TopLevel { on: tools_having(long) },
         _ if SCHEDULER_LONGS.contains(long) => ArgRole::TopLevel { on: tools_having(long) },
         _ if long.starts_with("aligner::") => ArgRole::Aligner,
@@ -890,6 +890,8 @@ fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
                     if let Some(reference) = &cx.run.reference {
                         b.set_path("reference", reference);
                     }
+                    let zipper = cx.plan.spec.stage_opts.zipper.as_ref();
+                    set_hard_clips(b, zipper.is_some_and(|z| z.include_hard_clips));
                     Ok(())
                 },
             ),
@@ -921,6 +923,13 @@ fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
                     own_level,
                     |cx, b| {
                         b.set_str("order", order);
+                        // The sort after realign is by coordinate, which takes no
+                        // clipping policy (the chain builder clears it there).
+                        let sort = cx.plan.spec.stage_opts.sort.as_ref();
+                        set_hard_clips(
+                            b,
+                            !seen_realign && sort.is_some_and(|s| s.include_hard_clips),
+                        );
                         // A fused sort cannot size itself (`auto`): runall uses
                         // the standalone default instead.
                         let typed_auto =
@@ -959,6 +968,7 @@ fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
                     {
                         b.set_path("metrics", prefix);
                     }
+                    set_hard_clips(b, group.is_some_and(|g| g.include_hard_clips));
                     Ok(())
                 },
             ),
@@ -1013,6 +1023,8 @@ fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
                         if let Some(bin) = &cx.run.aligner_bin {
                             b.set_path("aligner-bin", bin);
                         }
+                        let realign = cx.plan.spec.stage_opts.realign.as_ref();
+                        set_hard_clips(b, realign.is_some_and(|r| r.include_hard_clips));
                         if !cx.plan.realign_input_is_duplex
                             && let Some(mode) = cx.top_value("methylation-mode")
                         {
@@ -1042,6 +1054,7 @@ fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
                     {
                         b.set_path("family-size-histogram", histogram);
                     }
+                    set_hard_clips(b, dedup.is_some_and(|d| d.include_hard_clips));
                     Ok(())
                 },
             ),
@@ -1089,6 +1102,13 @@ fn stage_label(stage: Stage, block: &Block) -> String {
 /// A block with one `fgumi` command: `--input` (when the tool reads one),
 /// `--output`, then what `extra` adds, the typed per-stage flags, and the
 /// top-level flags.
+/// Adds `--include-hard-clips` when the plan gave the stage that policy.
+fn set_hard_clips(builder: &mut CommandBuilder, include_hard_clips: bool) {
+    if include_hard_clips {
+        builder.set("include-hard-clips", &[]);
+    }
+}
+
 fn simple_block(
     cx: &mut Context<'_>,
     title: &str,
@@ -1357,6 +1377,15 @@ fn header_notes(cx: &Context<'_>, blocks: &[Block]) -> Result<Vec<String>> {
         notes.push(format!("--{long}: {note}"));
     }
     for TopArg { long, on, plan_driven, .. } in &cx.typed.top {
+        if *plan_driven && long == "include-hard-clips" && hard_clip_metrics_need_note(cx) {
+            notes.push(
+                "--include-hard-clips: the consensus commands below take the metrics' \
+                 coordinate policy from their input header and have no such option, so input \
+                 that declares no policy is measured with soft-only coordinates"
+                    .to_string(),
+            );
+            continue;
+        }
         if *plan_driven {
             if !plan_driven_flag_is_used(cx, long, blocks) {
                 notes.push(format!("--{long} is ignored: no stage of this chain takes it"));
@@ -1445,6 +1474,30 @@ fn header_notes(cx: &Context<'_>, blocks: &[Block]) -> Result<Vec<String>> {
     Ok(notes)
 }
 
+/// Whether `--include-hard-clips` reaches consensus metrics that the standalone
+/// commands cannot reproduce: a consensus stage whose input this chain does not
+/// group (so no hard-clip `SS` declaration precedes it).
+fn hard_clip_metrics_need_note(cx: &Context<'_>) -> bool {
+    let stages = &cx.plan.spec.stages;
+    #[cfg(feature = "consensus")]
+    let consensus_metrics = [
+        (
+            Stage::Simplex,
+            cx.plan.spec.stage_opts.simplex.as_ref().is_some_and(|o| o.metrics.is_some()),
+        ),
+        (
+            Stage::Duplex,
+            cx.plan.spec.stage_opts.duplex.as_ref().is_some_and(|o| o.metrics.is_some()),
+        ),
+        (Stage::Codec, cx.plan.spec.stage_opts.codec.as_ref().is_some_and(|o| o.metrics.is_some())),
+    ]
+    .iter()
+    .any(|&(stage, metrics)| metrics && stages.contains(&stage));
+    #[cfg(not(feature = "consensus"))]
+    let consensus_metrics = false;
+    consensus_metrics && !stages.contains(&Stage::Group)
+}
+
 /// Whether a stage of the chain takes the plan-driven flag `--<long>`.
 /// `--ref` and `--methylation-mode` always are: the run rejects either where
 /// no stage takes it (see `RunAll::plan`).
@@ -1454,6 +1507,12 @@ fn plan_driven_flag_is_used(cx: &Context<'_>, long: &str, blocks: &[Block]) -> b
         "ref" | "methylation-mode" => true,
         "aligner-bin" => stages.contains(&Stage::Align) || stages.contains(&Stage::Realign),
         "read-name-prefix" | "read-group-id" => stages.iter().any(|stage| stage.is_consensus()),
+        // Printed bare on the stages the plan gave the policy to; consensus
+        // inline metrics read it from their input header instead.
+        "include-hard-clips" => blocks.iter().flat_map(|b| &b.pipeline).any(|command| {
+            matches!(command, ShellCommand::Fgumi { options, .. }
+                if options.iter().any(|(f, _)| f == "--include-hard-clips"))
+        }),
         // `--rejects` and `--stats`: printed by the stages the plan gave them to.
         _ => {
             let flag = format!("--{long}");
@@ -1862,6 +1921,16 @@ mod tests {
     /// name: checked against the standalone parsers above.
     const PLAN_DRIVEN_PLACEMENT: &[(&str, &[(Tool, &str)])] = &[
         (
+            "include-hard-clips",
+            &[
+                (Tool::Zipper, "include-hard-clips"),
+                (Tool::Sort, "include-hard-clips"),
+                (Tool::Group, "include-hard-clips"),
+                (Tool::Realign, "include-hard-clips"),
+                (Tool::Dedup, "include-hard-clips"),
+            ],
+        ),
+        (
             "rejects",
             &[
                 (Tool::Correct, "rejects"),
@@ -2005,6 +2074,7 @@ mod tests {
     #[case::methylation_mode("methylation-mode", ArgRole::PlanDriven)]
     #[case::reference("ref", ArgRole::PlanDriven)]
     #[case::aligner_bin("aligner-bin", ArgRole::PlanDriven)]
+    #[case::include_hard_clips("include-hard-clips", ArgRole::PlanDriven)]
     #[case::aligner_preset("aligner::preset", ArgRole::Aligner)]
     #[case::realign_xa("realign::xa-max-hits", ArgRole::Stage { tool: Tool::Realign, long: "xa-max-hits".to_string() })]
     #[case::group_strategy("group::strategy", ArgRole::Stage { tool: Tool::Group, long: "strategy".to_string() })]
@@ -2186,6 +2256,38 @@ mod tests {
                 "--output", "out.realign.bam", "--ref", "ref.fa", "--aligner::preset", "bwa-mem3"]]),
             ("sort (coordinate)", vec![vec!["sort", "--input", "out.realign.bam",
                 "--output", "out.bam", "--order", "coordinate", "--tmp-dir", "tmp"]]),
+        ]
+    )]
+    #[case::hard_clips_reach_each_molecular_stage(
+        vec!["--start-from", "sort", "--stop-after", "consensus", "--consensus", "simplex",
+            "-i", "in.bam", "-o", "out.bam", "--group::strategy", "adjacency",
+            "--simplex::min-reads", "1", "--realign", "--aligner::preset", "bwa-mem3",
+            "--ref", "ref.fa", "--include-hard-clips"],
+        vec![
+            ("sort", vec![vec!["sort", "--input", "in.bam", "--output", "out.sort.bam",
+                "--order", "template-coordinate", "--include-hard-clips"]]),
+            ("group", vec![vec!["group", "--input", "out.sort.bam", "--output", "out.group.bam",
+                "--realign-window", "true", "--include-hard-clips", "--strategy", "adjacency"]]),
+            ("consensus (simplex)", vec![vec!["simplex", "--input", "out.group.bam",
+                "--output", "out.consensus.bam", "--min-reads", "1"]]),
+            ("realign", vec![vec!["realign", "--input", "out.consensus.bam",
+                "--output", "out.realign.bam", "--ref", "ref.fa", "--aligner::preset", "bwa-mem3",
+                "--include-hard-clips"]]),
+            // A coordinate sort takes no clipping policy.
+            ("sort (coordinate)", vec![vec!["sort", "--input", "out.realign.bam",
+                "--output", "out.bam", "--order", "coordinate"]]),
+        ]
+    )]
+    #[case::hard_clips_reach_zipper_and_dedup(
+        vec!["--start-from", "zipper", "--stop-after", "dedup", "-i", "in.bam",
+            "--unmapped", "u.bam", "--ref", "ref.fa", "-o", "out.bam", "--include-hard-clips"],
+        vec![
+            ("zipper", vec![vec!["zipper", "--input", "in.bam", "--unmapped", "u.bam",
+                "--reference", "ref.fa", "--include-hard-clips", "--output", "out.zipper.bam"]]),
+            ("sort", vec![vec!["sort", "--input", "out.zipper.bam", "--output", "out.sort.bam",
+                "--order", "template-coordinate", "--include-hard-clips"]]),
+            ("dedup", vec![vec!["dedup", "--input", "out.sort.bam", "--output", "out.bam",
+                "--include-hard-clips"]]),
         ]
     )]
     #[case::fused_auto_memory(
@@ -2614,6 +2716,15 @@ mod tests {
             "--aligner::index", "star", "--aligner::chunk-size", "1000"]]),
         vec!["--aligner::chunk-size tunes how runall feeds the aligner and has no standalone form"],
         vec![crate::aligner::STAR_EXPLAIN_NOTE]
+    )]
+    #[case::hard_clips_metrics_without_group(
+        vec!["--start-from", "consensus", "--stop-after", "consensus", "--consensus", "simplex",
+            "-i", "in.bam", "-o", "out.bam", "--simplex::min-reads", "1", "--all-metrics", "m",
+            "--include-hard-clips"],
+        vec!["--include-hard-clips: the consensus commands below take the metrics' coordinate \
+              policy from their input header and have no such option, so input that declares \
+              no policy is measured with soft-only coordinates"],
+        vec![]
     )]
     #[case::null_device_side_output(
         chain(&[SIMPLEX_FROM_GROUP, &["--stop-after", "consensus", "--group::output",

@@ -844,11 +844,11 @@ impl RawSortKey for TemplateKey {
     ///
     /// Always panics. `TemplateKey` extraction requires a [`LibraryLookup`](crate::LibraryLookup)
     /// context not available through the `RawSortKey` trait interface. All
-    /// callers must use `extract_template_key_inline()` instead.
+    /// callers must use `extract_template_key_inline(, fgumi_raw_bam::ClippingPolicy::SoftOnly)` instead.
     fn extract(_bam: &[u8], _ctx: &SortContext) -> Self {
         unreachable!(
             "TemplateKey::extract() should not be called directly. \
-             Use extract_template_key_inline() with LibraryLookup instead."
+             Use extract_template_key_inline(, fgumi_raw_bam::ClippingPolicy::SoftOnly) with LibraryLookup instead."
         )
     }
 

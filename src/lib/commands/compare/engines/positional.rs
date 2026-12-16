@@ -34,7 +34,7 @@ use super::super::record_key::record_keys_match;
 use super::content::{ContentPredicate, content_diffs};
 use super::decompression_threads_per_input;
 use super::header::{compare_headers, fold_header_diffs};
-use super::sort_verify::OrderCheck;
+use super::sort_verify::{OrderCheck, require_consistent_clipping_policy};
 
 /// Outcome of a [`positional_compare`] run.
 #[derive(Debug, Default, Clone)]
@@ -104,8 +104,9 @@ impl PositionalOutcome {
 ///
 /// # Errors
 ///
-/// Returns an error if either BAM file cannot be opened, or if a read error
-/// occurs while streaming either file.
+/// Returns an error if either BAM file cannot be opened, if a read error
+/// occurs while streaming either file, or if `verify_order` is template-coordinate
+/// and the two inputs declare conflicting clipping policies.
 pub fn positional_compare(
     bam1: &Path,
     bam2: &Path,
@@ -124,6 +125,11 @@ pub fn positional_compare(
     let per_input = decompression_threads_per_input(threads);
     let (rx1, header1) = start_raw_batch_reader(bam1.to_path_buf(), per_input, batch_size)?;
     let (rx2, header2) = start_raw_batch_reader(bam2.to_path_buf(), per_input, batch_size)?;
+
+    // Template-coordinate order is only checkable under one clipping policy.
+    if let Some(order) = verify_order {
+        require_consistent_clipping_policy(order, &header1, &header2)?;
+    }
 
     // Sort-order verification rides along with this pass rather than costing a
     // dedicated traversal of each input beforehand. Every record this function

@@ -284,6 +284,7 @@ pub(crate) fn resolve_realign_aligner(
 
 /// What [`build_select_primary_step`] needs, shared by every worker.
 pub(crate) struct SelectPrimaryCaptures {
+    pub(crate) clipping_policy: fgumi_raw_bam::ClippingPolicy,
     /// The reference the promoted alignments are scored against.
     pub(crate) reference: ReferenceSource,
     /// The output header: names the contigs records refer to by id.
@@ -305,11 +306,13 @@ pub(crate) fn build_select_primary_step(
     impl Fn(BamTemplateBatch) -> io::Result<BamTemplateBatch> + Send + Sync + 'static,
 > {
     process_ordered("RealignSelectPrimary", limit_bytes, move |batch: BamTemplateBatch| {
-        let SelectPrimaryCaptures { reference, header, scoring, counts } = &captures;
+        let SelectPrimaryCaptures { reference, header, scoring, counts, clipping_policy } =
+            &captures;
         let (serial, mut templates) = batch.into_parts();
         let mut outcomes = Vec::with_capacity(templates.len());
         for template in &mut templates {
-            let selected = select_primary(template, reference, header, scoring).map_err(|e| {
+            let selected = select_primary(template, reference, header, scoring, *clipping_policy)
+                .map_err(|e| {
                 io::Error::other(format!(
                     "realign: selecting the primary of '{}': {e:#}",
                     String::from_utf8_lossy(template.name()),
@@ -457,6 +460,7 @@ mod tests {
         xa_max_hits: Option<crate::commands::realign::XaMaxHits>,
     ) -> RealignOptions {
         RealignOptions {
+            include_hard_clips: false,
             align: crate::pipeline::chains::options_bag::AlignOptions {
                 aligner,
                 reference: reference.to_path_buf(),
@@ -645,7 +649,14 @@ mod tests {
         .expect("template");
         let tag_info =
             TagInfo::new(vec![], vec!["Consensus".to_string()], vec!["Consensus".to_string()]);
-        merge_raw(&unmapped, &mut mapped, &tag_info, false).expect("merge");
+        merge_raw(
+            &unmapped,
+            &mut mapped,
+            &tag_info,
+            false,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
+        .expect("merge");
         let windows: Vec<Option<String>> = mapped
             .records
             .iter()

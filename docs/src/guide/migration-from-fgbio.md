@@ -153,11 +153,9 @@ consensus stage.
 
 ### Deduplication Without UMIs
 
-`fgumi dedup --no-umi` groups templates by coordinate, with neither UMI nor strand-of-origin
-sub-partitioning, matching Picard `MarkDuplicates` rather than fgbio's `GroupReadsByUmi`. It is
-not coordinate-*only*: the grouping key also carries the read group's library and, for
-cell-barcoded input, the `CB` tag, so duplicates are still never called across libraries or
-across cells. `--no-umi` removes the UMI and strand-of-origin splits, nothing else.
+`fgumi dedup --no-umi` groups templates by coordinate, with neither UMI nor strand-of-origin sub-partitioning. Unlike Picard `MarkDuplicates`, fgumi ignores hard clips by default, using the same soft-only endpoint definition as its UMI grouping path. Pass `--include-hard-clips` to select Picard's and dupblaster's hard-inclusive endpoint definition, and use the same flag when sorting and producing `tc` tags. This changes endpoint calculation, not every aspect of duplicate detection or representative selection.
+
+It is not coordinate-*only*: the grouping key also carries the read group's library and, for cell-barcoded input, the `CB` tag, so duplicates are still never called across libraries or across cells. `--no-umi` removes the UMI and strand-of-origin splits, nothing else.
 
 Dropping the strand-of-origin split is deliberate. A standard library prep ligates the same
 asymmetric Y-adapter to both ends of a double-stranded fragment, and read 1 is primed from the P5
@@ -166,10 +164,7 @@ end, so a *single* input fragment yields both an F1R2 and an F2R1 read pair at t
 molecules — sub-partitioning on it while marking duplicates keeps two reads per input fragment and
 double-counts it.
 
-Validated against Picard `MarkDuplicates` 3.4.0 on a 15.8M-primary-read duplex panel: fgumi's
-marked count equals Picard's expectation exactly, with per-template flag agreement
-of 99.9%. The residual is a representative tie-break — fgumi keeps the first template in
-template-coordinate order, Picard the earliest `read1IndexInFile` — and is symmetric.
+The previous hard-inclusive implementation was validated against Picard `MarkDuplicates` 3.4.0 on a 15.8M-primary-read duplex panel: fgumi's marked count equaled Picard's expectation exactly, with per-template flag agreement of 99.9%. The residual was a representative tie-break — fgumi kept the first template in template-coordinate order, Picard the earliest `read1IndexInFile` — and was symmetric. That benchmark does not establish Picard equivalence for the new soft-only default; hard-clipped inputs can produce different duplicate families.
 
 `fgumi group --no-umi` **does** still split by strand of origin, because consensus calling is a
 positional pileup that requires every read 1 in a molecule to be the same physical strand from the

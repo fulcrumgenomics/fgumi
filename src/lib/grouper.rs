@@ -397,6 +397,7 @@ struct OrderVerifier {
     /// Read name of the previous record, reused across calls (cleared + refilled,
     /// so no per-record allocation) to name both records in a violation error.
     prev_name: Vec<u8>,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
 }
 
 impl OrderVerifier {
@@ -410,6 +411,8 @@ impl OrderVerifier {
             cb_hasher: cb_hasher(),
             prev_key: None,
             prev_name: Vec::new(),
+            clipping_policy: fgumi_sam::template_coordinate_clipping_policy(header)
+                .unwrap_or_default(),
         }
     }
 
@@ -425,6 +428,7 @@ impl OrderVerifier {
             &self.lib_lookup,
             Some(Self::CELL_TAG),
             &self.cb_hasher,
+            self.clipping_policy,
         );
         let name = fgumi_raw_bam::RawRecordView::new(bam).read_name();
         if let Some(prev) = self.prev_key.as_ref()
@@ -1484,7 +1488,13 @@ mod tests {
         lib: &LibraryLookup,
         hasher: &ahash::RandomState,
     ) -> TemplateKey {
-        extract_template_key_inline(rec.record(), lib, Some(fgumi_raw_bam::SamTag::CB), hasher)
+        extract_template_key_inline(
+            rec.record(),
+            lib,
+            Some(fgumi_raw_bam::SamTag::CB),
+            hasher,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        )
     }
 
     proptest::proptest! {
@@ -1921,7 +1931,12 @@ mod tests {
         use fgumi_bam_io::compute_group_key_from_raw;
 
         let raw = build_raw(flags, pos, mc, name, false);
-        let key = compute_group_key_from_raw(&raw, &LibraryIndex::default(), None);
+        let key = compute_group_key_from_raw(
+            &raw,
+            &LibraryIndex::default(),
+            None,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
         DecodedRecord::from_raw_bytes(raw, key)
     }
 
@@ -1957,7 +1972,12 @@ mod tests {
         use fgumi_bam_io::compute_group_key_from_raw;
 
         let raw = build_raw(flags, 99, mc, b"read1", prepend_non_z_mc);
-        let key = compute_group_key_from_raw(&raw, &LibraryIndex::default(), None);
+        let key = compute_group_key_from_raw(
+            &raw,
+            &LibraryIndex::default(),
+            None,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         assert_eq!(
             fgumi_raw_bam::find_mc_tag_in_record(&raw).is_some(),

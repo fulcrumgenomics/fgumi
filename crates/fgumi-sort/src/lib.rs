@@ -128,7 +128,11 @@ pub struct SortStats {
 /// Panics only if constructing the default `@HD` map fails, which cannot happen for
 /// the hard-coded default built here.
 #[must_use]
-pub fn create_output_header(sort_order: keys::SortOrder, header: &Header) -> Header {
+pub fn create_output_header(
+    sort_order: keys::SortOrder,
+    header: &Header,
+    clipping_policy: fgumi_raw_bam::ClippingPolicy,
+) -> Header {
     let mut builder = Header::builder();
 
     // Copy reference sequences
@@ -178,9 +182,13 @@ pub fn create_output_header(sort_order: keys::SortOrder, header: &Header) -> Hea
         keys::SortOrder::TemplateCoordinate => {
             hd.other_fields_mut().insert(header_tag::SORT_ORDER, BString::from("unsorted"));
             hd.other_fields_mut().insert(header_tag::GROUP_ORDER, BString::from("query"));
-            if let Some(ss) = sort_order.header_ss_tag() {
-                hd.other_fields_mut().insert(header_tag::SUBSORT_ORDER, BString::from(ss));
-            }
+            let ss = match clipping_policy {
+                fgumi_raw_bam::ClippingPolicy::SoftOnly => "unsorted:template-coordinate",
+                fgumi_raw_bam::ClippingPolicy::SoftAndHard => {
+                    "unsorted:template-coordinate:hard-clips"
+                }
+            };
+            hd.other_fields_mut().insert(header_tag::SUBSORT_ORDER, BString::from(ss));
         }
     }
 
@@ -281,6 +289,53 @@ pub fn format_thread_counts(sort_threads: usize, merge_threads: usize) -> String
 
 #[cfg(test)]
 mod tests {
+    #[rstest::rstest]
+    #[case::soft(fgumi_raw_bam::ClippingPolicy::SoftOnly, "unsorted:template-coordinate")]
+    #[case::hard(
+        fgumi_raw_bam::ClippingPolicy::SoftAndHard,
+        "unsorted:template-coordinate:hard-clips"
+    )]
+    fn clipping_policy_is_recorded_in_template_sort_header(
+        #[case] policy: fgumi_raw_bam::ClippingPolicy,
+        #[case] expected: &str,
+    ) {
+        let output = super::create_output_header(
+            super::SortOrder::TemplateCoordinate,
+            &noodles::sam::Header::default(),
+            policy,
+        );
+        let actual = output
+            .header()
+            .unwrap()
+            .other_fields()
+            .get(&noodles::sam::header::record::value::map::header::tag::SUBSORT_ORDER)
+            .map(ToString::to_string);
+        assert_eq!(
+            (actual.as_deref(), fgumi_sam::template_coordinate_clipping_policy(&output)),
+            (Some(expected), Some(policy))
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::coordinate(super::SortOrder::Coordinate)]
+    #[case::queryname(super::SortOrder::Queryname(super::QuerynameComparator::Natural))]
+    #[case::template(super::SortOrder::TemplateCoordinate)]
+    fn sort_header_preserves_tc_provenance(
+        #[case] order: super::SortOrder,
+        #[values(
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+            fgumi_raw_bam::ClippingPolicy::SoftAndHard
+        )]
+        policy: fgumi_raw_bam::ClippingPolicy,
+    ) {
+        let header = fgumi_sam::header_with_template_coordinate_tag_policy(
+            &noodles::sam::Header::default(),
+            policy,
+        );
+        let output = super::create_output_header(order, &header, policy);
+        assert_eq!(fgumi_sam::template_coordinate_tag_clipping_policy(&output), Some(policy));
+    }
+
     use super::*;
 
     #[test]
@@ -299,7 +354,11 @@ mod tests {
         );
         let header = Header::builder().set_header(hd).build();
 
-        let output = create_output_header(keys::SortOrder::Coordinate, &header);
+        let output = create_output_header(
+            keys::SortOrder::Coordinate,
+            &header,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         let hd = output.header().expect("should have @HD");
         assert_eq!(
@@ -322,7 +381,11 @@ mod tests {
         let header = Header::builder().set_header(hd).build();
 
         // Re-sort as coordinate — GO and SS should be removed.
-        let output = create_output_header(keys::SortOrder::Coordinate, &header);
+        let output = create_output_header(
+            keys::SortOrder::Coordinate,
+            &header,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         let hd = output.header().expect("should have @HD");
         let so = hd.other_fields().get(b"SO").expect("should have SO");
@@ -336,7 +399,11 @@ mod tests {
         // Header with no @HD line at all.
         let header = Header::builder().build();
 
-        let output = create_output_header(keys::SortOrder::Coordinate, &header);
+        let output = create_output_header(
+            keys::SortOrder::Coordinate,
+            &header,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
 
         let hd = output.header().expect("should have @HD");
         let so = hd.other_fields().get(b"SO").expect("should have SO");
@@ -356,6 +423,7 @@ mod tests {
         let out = create_output_header(
             keys::SortOrder::Queryname(keys::QuerynameComparator::Natural),
             &empty,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
         );
         let hd = out.header().expect("@HD");
         assert_eq!(
@@ -365,7 +433,11 @@ mod tests {
         assert_eq!(ss_of(hd), b"queryname:natural");
 
         // template-coordinate -> SO:unsorted, GO:query, SS:unsorted:template-coordinate
-        let out = create_output_header(keys::SortOrder::TemplateCoordinate, &empty);
+        let out = create_output_header(
+            keys::SortOrder::TemplateCoordinate,
+            &empty,
+            fgumi_raw_bam::ClippingPolicy::SoftOnly,
+        );
         let hd = out.header().expect("@HD");
         assert_eq!(
             <_ as AsRef<[u8]>>::as_ref(hd.other_fields().get(b"SO").expect("SO")),

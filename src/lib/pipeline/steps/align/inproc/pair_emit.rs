@@ -691,6 +691,7 @@ mod tests {
         let work: PairWork<QcFailFakeEngine> =
             PairWork { id, layout, unmapped, lease, ranges, pestat, ids };
         let merge = Arc::new(MergeConfig {
+            clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
             tag_info: Arc::new(TagInfo::new(vec![], vec![], vec![])),
             skip_tc_tags: false,
             keep_aligner_qc_fail,
@@ -986,6 +987,7 @@ mod tests {
     /// A merge configuration with no tag rules, the one the chain builder uses.
     fn test_merge_config() -> Arc<MergeConfig> {
         Arc::new(MergeConfig {
+            clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
             tag_info: Arc::new(TagInfo::new(vec![], vec![], vec![])),
             skip_tc_tags: false,
             keep_aligner_qc_fail: false,

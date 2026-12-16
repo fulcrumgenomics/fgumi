@@ -885,9 +885,11 @@ impl Template {
     /// Sets the `tc` (template-coordinate) tag of every secondary and
     /// supplementary record from the template's primaries, replacing any it
     /// carries, so a template-coordinate sort keeps them with their primaries.
-    /// Does nothing without a secondary or supplementary record, or when both
-    /// primaries are unself.
-    pub(crate) fn add_template_coordinate_tags(&mut self) {
+    /// Positions use the same clipping policy as the downstream template-coordinate sort.
+    /// Does nothing without a secondary or supplementary record. Without a mapped
+    /// primary there is no coordinate to stamp, so any `tc` those records carry is
+    /// removed rather than left under a policy the output header no longer declares.
+    pub(crate) fn add_template_coordinate_tags(&mut self, policy: fgumi_raw_bam::ClippingPolicy) {
         let rr = &self.records;
 
         // Fast path: check if there are any secondary/supplementary reads
@@ -908,7 +910,7 @@ impl Template {
                 return None;
             }
             let ref_id = fgumi_raw_bam::ref_id(r);
-            let pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(r);
+            let pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(r, policy);
             let is_reverse = (f & fgumi_raw_bam::flags::REVERSE) != 0;
             Some((ref_id, pos, is_reverse))
         });
@@ -921,19 +923,30 @@ impl Template {
                 return None;
             }
             let ref_id = fgumi_raw_bam::ref_id(r);
-            let pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(r);
+            let pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(r, policy);
             let is_reverse = (f & fgumi_raw_bam::flags::REVERSE) != 0;
             Some((ref_id, pos, is_reverse))
         });
 
         let tc = match (r1_info, r2_info) {
-            (Some(r1), Some(r2)) => TemplateCoordinateTag::from_primaries(r1, r2),
+            (Some(r1), Some(r2)) => Some(TemplateCoordinateTag::from_primaries(r1, r2)),
             (Some(primary), None) | (None, Some(primary)) => {
-                TemplateCoordinateTag::one_primary(primary)
+                Some(TemplateCoordinateTag::one_primary(primary))
             }
-            (None, None) => return,
+            (None, None) => None,
         };
         let tc_tag = SamTag::TC;
+        let Some(tc) = tc else {
+            for record in &mut self.records {
+                let f = RawRecordView::new(record.as_ref()).flags();
+                if (f & fgumi_raw_bam::flags::SECONDARY) != 0
+                    || (f & fgumi_raw_bam::flags::SUPPLEMENTARY) != 0
+                {
+                    fgumi_raw_bam::remove_tag(record.as_mut_vec(), tc_tag);
+                }
+            }
+            return;
+        };
         let tc_values = tc.to_values();
 
         for record in &mut self.records {
@@ -1341,6 +1354,124 @@ mod tests {
     use super::*;
     use fgumi_raw_bam::{RawRecord, SamBuilder as RawSamBuilder, flags as raw_flags};
     use rstest::rstest;
+
+    #[rstest]
+    #[case::soft_forward_hard(false, false, false, [0, 100, 0, 1, 200, 0])]
+    #[case::soft_forward_mixed(false, true, false, [0, 95, 0, 1, 195, 0])]
+    #[case::soft_reverse_hard(true, false, false, [0, 149, 1, 1, 249, 1])]
+    #[case::soft_reverse_mixed(true, true, false, [0, 154, 1, 1, 254, 1])]
+    #[case::hard_forward_hard(false, false, true, [0, 90, 0, 1, 190, 0])]
+    #[case::hard_forward_mixed(false, true, true, [0, 85, 0, 1, 185, 0])]
+    #[case::hard_reverse_hard(true, false, true, [0, 159, 1, 1, 259, 1])]
+    #[case::hard_reverse_mixed(true, true, true, [0, 164, 1, 1, 264, 1])]
+    fn molecular_hard_clips_template_coordinate_tag_matches_read_info(
+        #[case] reverse: bool,
+        #[case] soft_clip: bool,
+        #[case] hard: bool,
+        #[case] expected: [i32; 6],
+        #[values(raw_flags::SECONDARY, raw_flags::SUPPLEMENTARY)] extra_flags: u16,
+    ) {
+        use crate::read_info::{LibraryLookup, ReadInfo};
+        use fgumi_raw_bam::testutil::encode_op;
+        use noodles::sam::alignment::record::data::field::Tag;
+
+        let mut cigar = vec![encode_op(5, 10)];
+        if soft_clip {
+            cigar.push(encode_op(4, 5));
+        }
+        cigar.push(encode_op(0, 50));
+        if reverse {
+            cigar.reverse();
+        }
+        let build = |ref_id, pos, flags| {
+            let mut builder = RawSamBuilder::new();
+            builder
+                .read_name(b"pair")
+                .flags(flags | if reverse { raw_flags::REVERSE } else { 0 })
+                .ref_id(ref_id)
+                .pos(pos)
+                .cigar_ops(&cigar)
+                .sequence(&vec![b'A'; if soft_clip { 55 } else { 50 }]);
+            builder.build()
+        };
+        let mut template = Template::from_records(vec![
+            build(0, 99, raw_flags::PAIRED | raw_flags::FIRST_SEGMENT),
+            build(1, 199, raw_flags::PAIRED | raw_flags::LAST_SEGMENT),
+            build(2, 999, raw_flags::PAIRED | raw_flags::FIRST_SEGMENT | extra_flags),
+        ])
+        .expect("template builds");
+        template
+            .add_template_coordinate_tags(crate::commands::common::molecular_clipping_policy(hard));
+        let extra = template
+            .records()
+            .iter()
+            .find(|record| record.flags() & extra_flags != 0)
+            .expect("extra alignment");
+        let stored =
+            fgumi_raw_bam::read_tc_template_coordinate(fgumi_raw_bam::aux_data_slice(extra))
+                .expect("tc tag");
+        assert_eq!(stored, expected, "stored tc values, before canonicalization");
+        let tc = TemplateCoordinateTag::from_aux_data(fgumi_raw_bam::aux_data_slice(extra))
+            .expect("tc tag");
+        let info = ReadInfo::from(
+            &template,
+            Tag::CELL_BARCODE_ID,
+            &LibraryLookup::default(),
+            crate::commands::common::molecular_clipping_policy(hard),
+        )
+        .expect("read info");
+        assert_eq!((tc.pos1, tc.pos2), (info.start1, info.start2));
+    }
+
+    /// Without a mapped primary, a regenerated output carries no stale `tc`.
+    #[rstest]
+    #[case::supplementary_only(&[raw_flags::SUPPLEMENTARY])]
+    #[case::unmapped_primaries(&[raw_flags::UNMAPPED, raw_flags::SUPPLEMENTARY])]
+    fn primary_less_template_drops_stale_template_coordinate_tag(
+        #[case] flag_sets: &[u16],
+        #[values(false, true)] hard: bool,
+    ) {
+        use fgumi_raw_bam::testutil::encode_op;
+
+        let records = flag_sets
+            .iter()
+            .map(|&extra| {
+                let mut builder = RawSamBuilder::new();
+                builder
+                    .read_name(b"pair")
+                    .flags(raw_flags::PAIRED | raw_flags::FIRST_SEGMENT | extra)
+                    .ref_id(0)
+                    .pos(99)
+                    .cigar_ops(&[encode_op(5, 10), encode_op(0, 50)])
+                    .sequence(&[b'A'; 50]);
+                builder.add_array_i32(SamTag::TC, &[0, 90, 0, 0, 190, 1]);
+                builder.build()
+            })
+            .collect();
+        let mut template = Template::from_records(records).expect("template builds");
+        template
+            .add_template_coordinate_tags(crate::commands::common::molecular_clipping_policy(hard));
+        for record in template.records() {
+            let carrier = record.flags() & (raw_flags::SECONDARY | raw_flags::SUPPLEMENTARY) != 0;
+            let aux = fgumi_raw_bam::aux_data_slice(record);
+            if carrier {
+                assert_eq!(
+                    fgumi_raw_bam::find_tag_type(aux, SamTag::TC),
+                    None,
+                    "stale tc on flags {:#x}",
+                    record.flags()
+                );
+            } else {
+                // The primary keeps its tag unchanged.
+                assert_eq!(
+                    fgumi_raw_bam::read_tc_template_coordinate(aux),
+                    Some([0, 90, 0, 0, 190, 1]),
+                    "flags {:#x}",
+                    record.flags()
+                );
+            }
+        }
+    }
 
     // SAM flag constants
     const FLAG_PAIRED: u16 = 0x1;

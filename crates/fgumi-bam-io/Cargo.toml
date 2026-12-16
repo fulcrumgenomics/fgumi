@@ -47,6 +47,7 @@ test-utils = []
 nix = { workspace = true }
 
 [dev-dependencies]
+fgumi-raw-bam = { workspace = true, features = ["noodles", "test-utils"] }
 fgumi-tag = { workspace = true }
 rstest = { workspace = true }
 proptest = { workspace = true }

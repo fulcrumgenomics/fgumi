@@ -37,6 +37,7 @@ use crate::umi::TagInfo;
 /// One `Arc` clone is shared by every per-worker copy of the step; the cost is
 /// negligible compared to the data flowing through.
 pub(crate) struct MergeConfig {
+    pub(crate) clipping_policy: fgumi_raw_bam::ClippingPolicy,
     /// Tag-merge rules (remove / reverse / revcomp) plumbed to `merge_raw`.
     pub(crate) tag_info: Arc<TagInfo>,
 
@@ -194,6 +195,7 @@ pub(crate) fn merge_zipper_batch(
             cfg.skip_tc_tags,
             cfg.keep_aligner_qc_fail,
             &mut aux_scratch,
+            cfg.clipping_policy,
         )
         .map_err(|e| io::Error::other(format!("align-and-merge: {e:#}")))?;
         if let Some(first) = placeholder {
@@ -271,6 +273,7 @@ mod tests {
 
     fn make_test_cfg() -> MergeConfig {
         MergeConfig {
+            clipping_policy: fgumi_raw_bam::ClippingPolicy::SoftOnly,
             tag_info: Arc::new(TagInfo::new(vec![], vec![], vec![])),
             skip_tc_tags: true,
             keep_aligner_qc_fail: false,
