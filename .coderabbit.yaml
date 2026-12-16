@@ -243,8 +243,8 @@ reviews:
     - path: "crates/fgumi-sort/**/*.rs"
       instructions: >-
         This is the sort engine, including approved `unsafe` hot paths (LSD radix
-        sort with `Vec::set_len` + raw-pointer ping-pong in `inline.rs` and
-        `radix.rs`, and the natural-order queryname comparator via
+        sort with `Vec::set_len` + raw-pointer ping-pong in `inline.rs`, the heap
+        helpers in `radix.rs`, and the natural-order queryname comparator via
         `RawQuerynameKey::cmp` in `keys.rs`). For every `unsafe` block require a
         `// SAFETY:` comment whose invariant actually holds (buffer written
         exactly once before read; pointers disjoint and properly aligned; read
