@@ -522,7 +522,8 @@ impl SpillReadPlanner {
             MergeMode::Serial(SerialReason::SlotNotIndexed { file_id }) => {
                 log::debug!(
                     "range merge disabled: spill slot {file_id} has no run index (BGZF spills, a \
-                     queryname sort, or an index dropped by the phase-1 policy)"
+                     queryname sort, an index dropped by the phase-1 policy, or a gated sort's \
+                     final run spilled unindexed)"
                 );
             }
             MergeMode::Serial(

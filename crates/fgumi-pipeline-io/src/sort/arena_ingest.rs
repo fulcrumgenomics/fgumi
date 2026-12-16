@@ -10,7 +10,10 @@
 //! run's sort refs).
 //! Sealed mid-stream runs emit [`ArenaBlock`]s with [`RunSeal::Spill`]; the
 //! final run emits with [`RunSeal::FinalSpill`] when the merge will run in
-//! range mode over at least one spilled run, else [`RunSeal::Residual`].
+//! range mode over at least one spilled run, else [`RunSeal::Residual`]. The
+//! upstream sort of a chain with a memory hand-off gate
+//! ([`ReadBlocks::with_memory_gate_main`]) also spills it, unindexed, whenever
+//! a run is on disk, and retires its arena pool at any final seal.
 //! This is the second `unsafe` site in `fgumi-pipeline-io`; see CLAUDE.md
 //! §"Approved hot-path unsafe (parallel-inflate sort ingest, fgumi-pipeline-io)"
 //! for the full justification.
@@ -124,7 +127,10 @@ pub enum RunSeal {
     /// into the next run.
     Spill,
     /// The final run, spilled to disk because the merge will run in range
-    /// mode (which needs every run on disk and the sort buffer freed).
+    /// mode (which needs every run on disk and the sort buffer freed), or,
+    /// unindexed (stride 0), because a gated upstream sort with a run on disk
+    /// frees its sort buffer before a serial merge
+    /// ([`ReadBlocks::with_memory_gate_main`]).
     FinalSpill,
     /// The final run, kept in memory as the merge's residual.
     Residual,
@@ -173,7 +179,9 @@ impl RunSeal {
 ///
 /// Mid-stream seals set [`RunSeal::Spill`]; the final run sets
 /// [`RunSeal::FinalSpill`] when the merge will run in range mode (see
-/// [`Self::with_range_eligibility`]) and [`RunSeal::Residual`] otherwise. Only
+/// [`Self::with_range_eligibility`]), or, for a gated upstream sort, whenever
+/// a run is on disk (see [`Self::with_memory_gate_main`]), and
+/// [`RunSeal::Residual`] otherwise. Only
 /// the LAST block of a run carries a meaningful `is_last_of_run`/`seal`;
 /// downstream (`FindRecordBoundaries`) reads those fields only on the
 /// `is_last_of_run` block, so non-last blocks emit `is_last_of_run = false`
@@ -182,6 +190,8 @@ impl RunSeal {
 /// After a `FinalSpill` seal the step retires its [`ArenaPool`]: it will never
 /// acquire again, so the final run's arena is freed (not pooled) once the
 /// spill steps release its chunk, and the merge runs without the sort buffer.
+/// A gated upstream sort retires it at a `Residual` seal too, so the resident
+/// final run's arena is freed when the merge drops it.
 ///
 /// With pool capacity 1, the next run's arena cannot be acquired until the
 /// prior run's [`Arc<PooledSegmentedBuf>`] drops (i.e. after the spill steps
@@ -271,6 +281,10 @@ pub struct ReadBlocks {
     /// The level the arena-wait line is still to be logged at — `info` under
     /// `--sort-stats`, `debug` otherwise; `None` once logged.
     arena_line_level: Option<log::Level>,
+    /// The upstream (main) sort of a chain with a memory hand-off gate (see
+    /// [`Self::with_memory_gate_main`]): the final run spills whenever a run
+    /// is on disk, and the pool is retired at any final seal.
+    gated_main: bool,
     /// Test hook run between the refused acquire and the waiter registration.
     #[cfg(test)]
     before_register: Option<Box<dyn FnOnce() + Send>>,
@@ -335,9 +349,26 @@ impl ReadBlocks {
             arena_wait_ns: 0,
             arena_wake_ns: 0,
             arena_line_level: Some(log::Level::Debug),
+            gated_main: false,
             #[cfg(test)]
             before_register: None,
         }
+    }
+
+    /// Make this the upstream (main) sort of a chain with a memory hand-off
+    /// gate. When a run is already on disk the final run is spilled too
+    /// ([`RunSeal::FinalSpill`]), unindexed (stride 0) when the EOF rule
+    /// would keep it resident, so the serial merge reads every run from
+    /// disk; a sort of one run keeps it resident. At the final seal,
+    /// whatever it is, the arena pool is retired, so the final run's arena
+    /// is freed once its chunk is released instead of staying pooled until
+    /// the pipeline is torn down: the merge's release of the gate is then
+    /// true on this front too. Takes the handle the sort's merge publishes
+    /// through (`SortMerge::with_memory_gate_main`).
+    #[must_use]
+    pub fn with_memory_gate_main(mut self, _main: &crate::sort::GateMain) -> Self {
+        self.gated_main = true;
+        self
     }
 
     /// Spill the final run when the merge will run in range mode over the
@@ -910,13 +941,18 @@ impl ReadBlocks {
         }
         let (seal, stride) = match self.final_run_stride() {
             Some(stride) => (RunSeal::FinalSpill, stride),
+            // A gated main sort with a run on disk spills the final run
+            // whatever the EOF rule says; unindexed, since the rule just
+            // found no fit.
+            None if self.gated_main && self.run_seq > 0 => (RunSeal::FinalSpill, 0),
             None => (RunSeal::Residual, self.policy.stride()),
         };
         self.seal_run_at(seal, stride);
-        if seal == RunSeal::FinalSpill {
+        if seal == RunSeal::FinalSpill || self.gated_main {
             // This step is the pool's only acquirer and never acquires again:
-            // free the arena when the spill steps release the final run's
-            // chunk, instead of pooling it through the merge.
+            // free the arena when the spill steps (or, for a gated sort's
+            // resident run, the merge) release the final run's chunk,
+            // instead of pooling it through the merge.
             self.pool.retire();
         }
         self.finished = true;
@@ -2639,6 +2675,56 @@ mod tests {
         assert_eq!(emitted.last().map(|&(_, _, s, _)| s), Some(expected), "the last block emitted");
         assert_eq!(emitted.last().map(|&(.., stride)| stride), Some(expected_stride));
         assert_eq!(step.pool.is_retired(), expected == RunSeal::FinalSpill);
+    }
+
+    /// A gated main sort's front spills its final run whenever a run is
+    /// already on disk (unindexed when the EOF rule finds no range fit, at
+    /// the fit's stride when it does), and retires its arena pool at the
+    /// final seal whatever the seal, so the final run's arena is freed, not
+    /// pooled, once its chunk is released; a sort of one run keeps it
+    /// resident. Columns: eligibility, runs sealed before EOF, the final
+    /// run's seal, its stride, whether the pool is retired.
+    #[rstest]
+    #[case::forced_serial(
+        Some(crate::sort::RangeEligibility { force_serial: true, ..eligible() }),
+        1, RunSeal::FinalSpill, 0, true
+    )]
+    #[case::unindexable(
+        Some(crate::sort::RangeEligibility { indexable: false, ..eligible() }),
+        1, RunSeal::FinalSpill, 0, true
+    )]
+    #[case::no_policy(None, 1, RunSeal::FinalSpill, 0, true)]
+    // Three runs at 8 workers need about 31.5 MiB at the bound, two about 29
+    // MiB, of a 30 MiB budget: the fit first fails at the final run.
+    #[case::fit_fails_at_the_final_run(
+        Some(crate::sort::RangeEligibility { merge_memory: 30 << 20, serial_r: 1 << 20, ..eligible() }),
+        2, RunSeal::FinalSpill, 0, true
+    )]
+    #[case::range_fits_is_unchanged(Some(eligible()), 1, RunSeal::FinalSpill, 1, true)]
+    #[case::a_single_run_stays_resident(
+        Some(crate::sort::RangeEligibility { force_serial: true, ..eligible() }),
+        0, RunSeal::Residual, 0, true
+    )]
+    fn a_gated_main_front_frees_its_arena_at_the_final_seal(
+        #[case] elig: Option<crate::sort::RangeEligibility>,
+        #[case] runs_sealed_before_eof: usize,
+        #[case] expected: RunSeal,
+        #[case] expected_stride: u32,
+        #[case] retired: bool,
+    ) {
+        let gate = crate::sort::MemoryGate::new(1 << 30);
+        let main = crate::sort::GateMain::new(&gate, 1 << 30);
+        let mut step = two_block_runs(elig).with_memory_gate_main(&main);
+        // Two blocks fill a run; one more opens the final run.
+        let emitted = drive_blocks(&mut step, 2 * runs_sealed_before_eof + 1);
+        let seals = run_seals(&emitted);
+        assert_eq!(seals.len(), runs_sealed_before_eof + 1, "{emitted:?}");
+        assert!(seals[..runs_sealed_before_eof].iter().all(|&(_, s)| s == RunSeal::Spill));
+        assert_eq!(seals.last().map(|&(_, s)| s), Some(expected));
+        assert_eq!(emitted.last().map(|&(.., stride)| stride), Some(expected_stride));
+        assert_eq!(step.pool.is_retired(), retired);
+        assert_eq!(step.pool.free_len(), 0, "no arena is kept for reuse");
+        assert!(gate.published_for_test().is_empty(), "the front never publishes");
     }
 
     /// Every block of a run carries the run's stride (the last block's is the

@@ -678,7 +678,10 @@ and macOS only):
   each spill slot's raw stash; the merge pops the slots' FIFOs. The read-ahead
   target is `R = clamp(total / 16, 64 MiB, 512 MiB)` of `--max-memory`, and it
   adds to the sort buffer: in the serial merge the last run is merged from
-  memory, so up to one full buffer stays resident through the merge. Every
+  memory, so up to one full buffer stays resident through the merge (the
+  upstream sort of a chain with a memory hand-off gate,
+  `sort/memory_gate.rs`, spills its last run instead whenever a run is
+  already on disk; no chain creates a gate yet). Every
   slot may hold its cold allowance (an even share of `R` after a 48 MiB hot
   reserve, never below one 256 KiB IOP); everything a slot holds above that
   is charged to one pool, `P = max(R - k x cold, 3 x 16 MiB)`, which the hot
