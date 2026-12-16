@@ -897,9 +897,10 @@ fn zipper_inherited_placement_skip_policy(
         }
         let sorted = dir.path().join("sorted.bam");
         let dedup = dir.path().join("dedup.bam");
+        // Preserve zipper's placement tags rather than rewrite half-mapped tails in dedup.
         for (command, input, output, extra) in [
             ("sort", &output, &sorted, vec!["--order", "template-coordinate"]),
-            ("dedup", &sorted, &dedup, vec!["--no-umi", "--verify"]),
+            ("dedup", &sorted, &dedup, vec!["--no-umi", "--verify", "--no-half-mapped-join"]),
         ] {
             let result = Command::new(env!("CARGO_BIN_EXE_fgumi"))
                 .arg(command)

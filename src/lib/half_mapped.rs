@@ -3,11 +3,11 @@
 //! A half-mapped pair (paired, exactly one primary mapped) has only one end, so it is keyed apart
 //! from the fully mapped pairs it may be a copy of. Unless `--no-half-mapped-join`, `fgumi group`
 //! offers it the position groups of full pairs that have an end where its mapped read is, and gives
-//! it the molecule whose UMI is closest ([`GroupEnds`], [`closest`] per group, and across groups
+//! it the molecule whose UMI is closest ([`GroupEnds`], [`Closest`] per group, and across groups
 //! [`block::HeldBlock`]'s tie rule). The rule UMIs are matched by is in [`matcher`]. A joined pair
 //! is then written within that molecule with the molecule's coordinate in `tc`, so when that
 //! output is grouped again it is in the molecule's position group, where [`split_off_placed`] and
-//! [`attach`] (which picks with [`choose`]) find it again.
+//! [`attach`] (which picks with [`Closest`]) find it again.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -20,6 +20,7 @@ use crate::assigner::Strategy;
 use crate::template::Template;
 
 pub(crate) mod block;
+pub(crate) mod far_ends;
 pub(crate) mod matcher;
 pub(crate) mod output;
 pub(crate) mod set_aside;
@@ -28,16 +29,17 @@ pub(crate) mod spill;
 pub(crate) use matcher::Distance;
 use matcher::{EndUmis, Tolerance};
 
-/// What `fgumi group` does with a half-mapped pair, from its `--no-half-mapped-join` flag (see
-/// [`Self::from_opt_out`]).
+/// What `fgumi group` and `fgumi dedup` do with a half-mapped pair, from their
+/// `--no-half-mapped-join` flag (see [`Self::from_opt_out`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum HalfMappedMode {
-    /// Group half-mapped pairs by their mapped end, with the other templates keyed by that one end
-    /// (other half-mapped pairs and unpaired fragments): `--no-half-mapped-join`.
+    /// Group or deduplicate half-mapped pairs by their mapped end, with the other templates keyed
+    /// by that one end (other half-mapped pairs and unpaired fragments): `--no-half-mapped-join`.
     Separate,
-    /// Match a half-mapped pair with the full pairs that have its end and write it inside the
-    /// closest molecule (the default). Joins the templates `fgumi zipper` stamped (its default),
-    /// sorted with `fgumi sort`; an unstamped one is left as `Separate` leaves it.
+    /// Match a half-mapped pair with the full pairs that have its end (the default): `group`
+    /// writes it inside the closest molecule, `dedup` marks it a duplicate of that molecule.
+    /// Joins the templates `fgumi zipper` stamped (its default), sorted with `fgumi sort`; an
+    /// unstamped one is left as `Separate` leaves it.
     Join,
 }
 
@@ -352,11 +354,12 @@ pub(crate) struct GroupEnds {
     by_segment: bool,
     /// By whether the end is the group's second position, then whether R2 read it.
     ends: [[EndUmis<(u64, u8)>; 2]; 2],
-    /// Working space for [`GroupEnds::candidates`], reused across the held templates matched.
+    /// Working space for [`GroupEnds::closest_candidate`], reused across the held templates
+    /// matched.
     scratch: RefCell<Scratch>,
 }
 
-/// [`GroupEnds::candidates`]'s working space.
+/// [`GroupEnds::closest_candidate`]'s working space.
 #[derive(Default)]
 struct Scratch {
     matches: Vec<(Distance, (u64, u8))>,
@@ -366,11 +369,12 @@ struct Scratch {
 /// Calls `visit` with each end of the fully mapped pairs among `templates`, of the position group
 /// keyed `key`, read with `reader`: whether it is the group's second position, whether R2 read it,
 /// its whole UMI, and the molecule id and strand suffix of its template. Templates without a
-/// molecule are skipped.
+/// molecule are skipped, and with `only`, the ends at the other position (their UMIs not built).
 fn each_end(
     templates: &[Template],
     key: &GroupKey,
     reader: EndReader,
+    only: Option<bool>,
     mut visit: impl FnMut(bool, bool, &[u8], (u64, u8)),
 ) {
     let segments = EndReader { by_segment: true, ..reader };
@@ -378,6 +382,9 @@ fn each_end(
     for template in templates {
         let Some(payload) = id_and_strand(template.mi) else { continue };
         for (umi, second, is_r2) in segments.pair_ends(template, key).into_iter().flatten() {
+            if only.is_some_and(|only| only != second) {
+                continue;
+            }
             whole.clear();
             umi.write_whole(&mut whole);
             visit(second, is_r2, &whole, payload);
@@ -409,10 +416,8 @@ impl EndEntries {
         second: bool,
     ) -> Self {
         let mut entries = Vec::new();
-        each_end(templates, key, reader, |is_second, is_r2, umi, payload| {
-            if is_second == second {
-                entries.push((is_second, is_r2, umi.into(), payload.0, payload.1));
-            }
+        each_end(templates, key, reader, Some(second), |is_second, is_r2, umi, payload| {
+            entries.push((is_second, is_r2, umi.into(), payload.0, payload.1));
         });
         Self { entries }
     }
@@ -459,7 +464,7 @@ impl GroupEnds {
         edits: u32,
     ) -> Self {
         let mut ends = Self::empty(reader, edits);
-        each_end(templates, key, reader, |second, is_r2, umi, payload| {
+        each_end(templates, key, reader, None, |second, is_r2, umi, payload| {
             ends[usize::from(second)][usize::from(is_r2)].push(umi, payload);
         });
         Self::finish(reader, ends)
@@ -486,13 +491,34 @@ impl GroupEnds {
         Self { by_segment: reader.by_segment, ends, scratch: RefCell::default() }
     }
 
-    /// Every entry `half` may join, in the group keyed `key`: those with `half`'s end whose whole
-    /// UMI, read the way `half`'s mapped read reads it (the segment of that end first), is within
-    /// the edits of its own. With `by_segment`, only ends of the same read number are entries;
-    /// otherwise an entry of the other read number gives the other strand suffix.
+    /// Every entry [`Self::each_candidate`] visits, collected.
+    #[cfg(test)]
     pub(crate) fn candidates(&self, key: &GroupKey, half: &HalfMapped) -> Vec<Candidate> {
-        let Some(second) = slot_of(key, half) else { return Vec::new() };
         let mut found = Vec::new();
+        self.each_candidate(key, half, |candidate| found.push(candidate));
+        found
+    }
+
+    /// The distance of the closest of the entries `half` may join ([`Self::each_candidate`]), and
+    /// the molecule it joins among them ([`Closest`]), without collecting them; `None` with no
+    /// candidates.
+    pub(crate) fn closest_candidate(
+        &self,
+        key: &GroupKey,
+        half: &HalfMapped,
+    ) -> Option<(Distance, Option<MoleculeId>)> {
+        let mut closest = Closest::default();
+        self.each_candidate(key, half, |candidate| closest.push(candidate));
+        closest.finish()
+    }
+
+    /// Calls `visit` with every entry `half` may join in the group keyed `key`, in order: those
+    /// with `half`'s end whose whole UMI, read the way `half`'s mapped read reads it (the segment
+    /// of that end first), is within the edits of its own. With `by_segment`, only ends of the
+    /// same read number are entries; otherwise an entry of the other read number gives the other
+    /// strand suffix.
+    fn each_candidate(&self, key: &GroupKey, half: &HalfMapped, mut visit: impl FnMut(Candidate)) {
+        let Some(second) = slot_of(key, half) else { return };
         let Scratch { matches, sharing } = &mut *self.scratch.borrow_mut();
         for is_r2 in [false, true] {
             if self.by_segment && is_r2 != half.is_r2 {
@@ -502,30 +528,56 @@ impl GroupEnds {
             self.ends[usize::from(second)][usize::from(is_r2)].matches(&half.umi, matches, sharing);
             for &(distance, (id, strand)) in matches.iter() {
                 let strand = if is_r2 == half.is_r2 { strand } else { opposite(strand) };
-                found.push(Candidate { distance, molecule: molecule(id, strand) });
+                visit(Candidate { distance, molecule: molecule(id, strand) });
             }
         }
-        found
     }
 }
 
-/// The molecule a half-mapped pair joins among `cands`: that of the closest (under `paired`
-/// closest in the segment of its end, then in the whole UMI, and otherwise in the whole UMI:
-/// [`Distance`]), unless an entry of another molecule is as close. `None` with no candidates.
+/// The rule that picks the molecule a half-mapped pair joins among its candidates, fed one
+/// candidate at a time: that of the closest (under `paired` closest in the segment of its end,
+/// then in the whole UMI, and otherwise in the whole UMI: [`Distance`]), unless an entry of
+/// another molecule is as close. Entries of one molecule (both strands of a duplex molecule
+/// included) are not a tie; the first of them at the closest distance is the one picked. Both
+/// join paths, [`attach`] and the held templates' ([`GroupEnds::closest_candidate`]), use it.
+#[derive(Debug, Default)]
+struct Closest {
+    /// The closest distance so far, the first molecule at it, and whether every entry at it is
+    /// of that molecule.
+    best: Option<(Distance, MoleculeId, bool)>,
+}
+
+impl Closest {
+    /// Takes one more candidate.
+    fn push(&mut self, Candidate { distance, molecule }: Candidate) {
+        match self.best {
+            Some((closest, _, _)) if distance > closest => {}
+            Some((closest, first, alone)) if distance == closest => {
+                self.best = Some((closest, first, alone && molecule.id() == first.id()));
+            }
+            _ => self.best = Some((distance, molecule, true)),
+        }
+    }
+
+    /// The distance of the closest candidate, and the molecule picked (`None` if an entry of
+    /// another molecule is as close); `None` with no candidates.
+    fn finish(self) -> Option<(Distance, Option<MoleculeId>)> {
+        self.best.map(|(distance, molecule, alone)| (distance, alone.then_some(molecule)))
+    }
+}
+
+/// The molecule a half-mapped pair joins among `cands`, taken in order ([`Closest`]); `None`
+/// with no candidates.
+#[cfg(test)]
 pub(crate) fn choose(cands: &[Candidate]) -> Option<MoleculeId> {
-    closest(cands).and_then(|(_, molecule)| molecule)
+    let mut closest = Closest::default();
+    for &candidate in cands {
+        closest.push(candidate);
+    }
+    closest.finish().and_then(|(_, molecule)| molecule)
 }
 
-/// The distance of the closest of `cands`, and the molecule [`choose`] picks (`None` if an entry
-/// of another molecule is as close); `None` with no candidates.
-pub(crate) fn closest(cands: &[Candidate]) -> Option<(Distance, Option<MoleculeId>)> {
-    let best = cands.iter().map(|c| c.distance).min()?;
-    let mut closest = cands.iter().filter(|c| c.distance == best).map(|c| c.molecule);
-    let first = closest.next()?;
-    Some((best, closest.all(|m| m.id() == first.id()).then_some(first)))
-}
-
-/// Gives each of `placed` the molecule [`choose`] picks among its candidates ([`GroupEnds`]) in
+/// Gives each of `placed` the molecule [`Closest`] picks among its candidates ([`GroupEnds`]) in
 /// `templates`, its position group, and returns those given one and those not, each in their
 /// order. A template as close to two molecules as to any gets neither. The molecules of
 /// `templates` do not change.
@@ -539,8 +591,10 @@ pub(crate) fn attach(
     let ends = GroupEnds::new(templates, key, reader, edits);
     let (mut attached, mut alone) = (Vec::new(), Vec::new());
     for mut template in placed {
-        let mi =
-            reader.read_half(&template, key).and_then(|half| choose(&ends.candidates(key, &half)));
+        let mi = reader
+            .read_half(&template, key)
+            .and_then(|half| ends.closest_candidate(key, &half))
+            .and_then(|(_, molecule)| molecule);
         if let Some(mi) = mi {
             template.mi = mi;
             attached.push(template);
@@ -815,6 +869,66 @@ pub(crate) mod tests {
     fn candidates_are_at_the_ends_of_the_group(#[case] half: HalfMapped, #[case] expected: usize) {
         let templates = [pair_template("p", "AAAA-CCCC", MoleculeId::Single(7))];
         assert_eq!(candidates(&templates, &key(), &half, reader(true), 0).len(), expected);
+    }
+
+    /// [`GroupEnds::closest_candidate`] picks the closest molecule among the entries of pairs
+    /// with `entries` (UMI, molecule id), matched within one edit of the half-mapped pair's UMI
+    /// `umi`: none on a tie between two molecules, the molecule on a tie between two entries of
+    /// one molecule (two UMIs at the same distance; identical ones are one entry), and nothing
+    /// with no candidate. `expected` is the edits to the closest entry and the molecule picked.
+    /// The entries are visited in UMI order, not the table's: the half's UMI decides whether the
+    /// closer entry is visited before or after the entries it beats (`AAAT-CCCC` sorts after its
+    /// neighbours `AAAA-CCCC` and `AAAG-CCCC`, `AAAA-CCCC` before them).
+    #[rstest]
+    #[case::one("AAAA-CCCC", &[("AAAA-CCCC", 0)], Some((0, Some(0))))]
+    #[case::tie("AAAA-CCCC", &[("AAAA-CCCC", 0), ("AAAA-CCCC", 1)], Some((0, None)))]
+    #[case::tie_of_one_molecule(
+        "AAAA-CCCC",
+        &[("AAAT-CCCC", 3), ("AAAG-CCCC", 3)],
+        Some((1, Some(3)))
+    )]
+    #[case::tie_of_two_molecules(
+        "AAAA-CCCC",
+        &[("AAAT-CCCC", 3), ("AAAG-CCCC", 4)],
+        Some((1, None))
+    )]
+    #[case::tie_visited_after_a_closer_one(
+        "AAAA-CCCC",
+        &[("AAAA-CCCC", 5), ("AAAT-CCCC", 3), ("AAAG-CCCC", 4)],
+        Some((0, Some(5)))
+    )]
+    #[case::closer_visited_after_a_tie(
+        "AAAT-CCCC",
+        &[("AAAA-CCCC", 3), ("AAAG-CCCC", 4), ("AAAT-CCCC", 5)],
+        Some((0, Some(5)))
+    )]
+    #[case::closer_visited_second(
+        "AAAT-CCCC",
+        &[("AAAA-CCCC", 0), ("AAAT-CCCC", 1)],
+        Some((0, Some(1)))
+    )]
+    #[case::closer_visited_first(
+        "AAAA-CCCC",
+        &[("AAAA-CCCC", 0), ("AAAT-CCCC", 1)],
+        Some((0, Some(0)))
+    )]
+    #[case::none("AAAA-CCCC", &[("GGGG-GGGG", 0)], None)]
+    fn the_closest_candidate_is_the_closest_molecule(
+        #[case] umi: &str,
+        #[case] entries: &[(&str, u64)],
+        #[case] expected: Option<(u32, Option<u64>)>,
+    ) {
+        let templates: Vec<Template> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, &(umi, id))| pair_template(&format!("p{i}"), umi, MoleculeId::Single(id)))
+            .collect();
+        let half = half(0, 101, false, umi, false);
+        let ends = GroupEnds::new(&templates, &key(), reader(true), 1);
+        // Not `paired`, so the segment is the whole UMI.
+        let expected = expected
+            .map(|(whole, id)| (Distance { segment: whole, whole }, id.map(MoleculeId::Single)));
+        assert_eq!(ends.closest_candidate(&key(), &half), expected);
     }
 
     /// With `paired`, the pair takes the entry's strand suffix if its mapped read is the entry's

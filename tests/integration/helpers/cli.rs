@@ -49,8 +49,8 @@ pub fn run_args_and_capture_logs(args: &[&OsStr]) -> String {
     stderr
 }
 
-/// What a joining `group` run says it spilled, from its log; all zero if it spilled
-/// nothing.
+/// What a joining `group` or `dedup` run says it spilled, from its log; all zero
+/// if it spilled nothing.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Spilled {
     /// Parked templates or groups of them.
@@ -63,14 +63,14 @@ pub struct Spilled {
     pub queued_behind: u64,
     /// Position groups read back from a file while others waited in memory behind them.
     pub read_behind: u64,
-    /// Sorted runs (of held keys or of leftovers).
+    /// Sorted runs (of held keys, of leftovers, or of dedup's finished groups).
     pub runs: u64,
     /// Bytes written, over every file.
     pub bytes: u64,
     /// The most bytes on disk at once.
     pub peak_bytes: u64,
-    /// Groups of pairs across contigs set aside whose records were written to disk.
-    pub set_aside: u64,
+    /// Spilled to disk for pairs across contigs: group's set-aside groups, dedup's far ends.
+    pub far_ends: u64,
 }
 
 /// The numbers of the line a half-mapped join logs when it spills, in its order.
@@ -94,7 +94,7 @@ pub fn half_mapped_spilled(logs: &str) -> Spilled {
         runs,
         bytes,
         peak_bytes,
-        set_aside,
+        far_ends,
     ] = numbers[numbers.len() - 9..].try_into().unwrap();
     Spilled {
         records,
@@ -105,7 +105,7 @@ pub fn half_mapped_spilled(logs: &str) -> Spilled {
         runs,
         bytes,
         peak_bytes,
-        set_aside,
+        far_ends,
     }
 }
 

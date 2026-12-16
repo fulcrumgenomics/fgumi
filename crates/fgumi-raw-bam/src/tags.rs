@@ -669,10 +669,10 @@ pub fn read_tc_template_coordinate(aux_data: &[u8]) -> Option<[i32; 6]> {
 /// `(FIRST_REF, FIRST_POS, forward)` = `(-1, 0, 0)` instead (see
 /// [`Self::one_primary_first`]). That slot sorts before every real reference,
 /// so the template-coordinate sort places the template at the head of its
-/// contig, ahead of the full pairs that share its end, where
-/// `group`'s half-mapped join can hold it until those pairs arrive. It
-/// is the one exception to the ordering above: its second slot would order
-/// ahead of its first, and is kept in the second slot as written.
+/// contig, ahead of the full pairs that share its end, where the half-mapped
+/// join of `group` or `dedup` can hold it until those pairs arrive. It is the
+/// one exception to the ordering above: its second slot would order ahead of
+/// its first, and is kept in the second slot as written.
 ///
 /// # Markers in the second strand value
 ///

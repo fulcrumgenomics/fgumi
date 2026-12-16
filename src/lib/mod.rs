@@ -171,6 +171,14 @@ pub mod variant_review;
 #[cfg(feature = "simulate")]
 pub mod simulate;
 
+/// Items exposed only to the crate's own integration tests (feature `test-utils`); not part of
+/// the supported API.
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod test_hooks {
+    pub use crate::half_mapped::spill::btree_entry_bound;
+}
+
 // Re-export rejection tracking types for convenient access
 pub use rejection::RejectionReason;
 
