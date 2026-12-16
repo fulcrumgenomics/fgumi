@@ -1796,12 +1796,15 @@ impl CodecConsensusCaller {
             self.bam_builder.append_string_tag(SamTag::RW, &value);
         }
 
-        // RX tag (UmiBases) - extract from ALL records in the MI group and build consensus.
-        // This must use all_records (not just filtered source_raws) to match fgbio, which
-        // includes reads excluded from sequence consensus (unmapped, non-FR, etc.) when
-        // building the UMI consensus. Their UMI bases help resolve N's at ambiguous positions.
+        // RX tag (UmiBases) - extract from all records in the MI group and build consensus.
+        // This uses all_records (not just filtered source_raws) to match fgbio, which
+        // includes reads excluded from sequence consensus (non-FR, etc.) when building the
+        // UMI consensus. Where the group has a mapped pair, only the reads of mapped pairs are
+        // used, as in simplex and duplex.
+        let umi_source = crate::umi_source_filter(all_records.iter().map(RawRecord::flags));
         let umis: Vec<String> = all_records
             .iter()
+            .filter(|raw| umi_source(raw.flags()))
             .filter_map(|raw| {
                 RawRecordView::new(raw)
                     .tags()
