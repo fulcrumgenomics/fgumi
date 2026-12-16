@@ -2609,6 +2609,136 @@ mod tests {
         );
     }
 
+    /// What `group` and `dedup` do with a half-mapped template whose mapped read's CIGAR runs
+    /// past the end of its record (the join leaves the unmapped read without `MC`): its aux block
+    /// reads as empty, so the filter rejects it as missing its UMI (`group`'s filter is
+    /// `check_template`, and `dedup`'s default route); `dedup` with `--include-invalid-umis`
+    /// counts it as malformed rather than passing it through. Never fatal, never emitted.
+    #[rstest]
+    #[case::group_and_dedup(DedupPassthrough::default(), TemplateFilterReason::MissingUmi)]
+    #[case::dedup_include_invalid_umis(
+        DedupPassthrough { include_unmapped: false, include_invalid_umis: true },
+        TemplateFilterReason::MalformedRecord
+    )]
+    fn a_truncated_record_is_rejected_by_the_template_filter(
+        #[case] passthrough: DedupPassthrough,
+        #[case] expected_reason: TemplateFilterReason,
+    ) {
+        let mut mapped = invalid_umi_read(flags::FIRST_SEGMENT, 0, 30, Some(b"ACGTACGT"), Some(30));
+        // `n_cigar_op`, the fixed field at bytes 12-13, past the record's end.
+        mapped.as_mut_vec()[12..14].copy_from_slice(&100_u16.to_le_bytes());
+        let mut b = RawSamBuilder::new();
+        b.read_name(b"q1")
+            .sequence(b"ACGT")
+            .qualities(&[30, 30, 30, 30])
+            .flags(flags::PAIRED | flags::LAST_SEGMENT | flags::UNMAPPED);
+        b.add_string_tag(SamTag::RX, b"ACGTACGT");
+        let template = Template::from_records(vec![mapped, b.build()])
+            .expect("test template construction should not fail");
+        assert_eq!(
+            check_template(&template, &default_filter_config()).map_err(|(reason, _)| reason),
+            Err(TemplateFilterReason::MissingUmi)
+        );
+        assert_eq!(
+            route_candidate(&template, &default_filter_config(), passthrough),
+            CandidateRoute::Rejected(expected_reason, 2)
+        );
+    }
+
+    /// End to end, the rule above: the grouper joins a half-mapped template whose mapped read's
+    /// CIGAR runs past the end of its record to its unmapped read (in either order, which then
+    /// gets no `MC`), and the group goes on to the template filter, which rejects it as for
+    /// [`a_truncated_record_is_rejected_by_the_template_filter`]: `group`'s filter and `dedup`'s
+    /// processing of the joined group, by default and with `--include-invalid-umis`.
+    #[rstest]
+    fn a_truncated_record_is_joined_then_rejected_by_the_template_filter(
+        #[values(true, false)] unmapped_first: bool,
+    ) {
+        use crate::grouper::RecordPositionGrouper;
+        use crate::read_info::LibraryIndex;
+        use crate::template_filter::filter_template;
+        use fgumi_bam_io::{DecodedRecord, Grouper, compute_group_key_from_raw};
+
+        let decoded = |raw: RawRecord| {
+            let key = compute_group_key_from_raw(&raw, &LibraryIndex::default(), None);
+            DecodedRecord::from_raw_bytes(raw, key)
+        };
+        // The reads, joined by the grouper into one group.
+        let join = || {
+            let mut mapped = decoded(invalid_umi_read(
+                flags::FIRST_SEGMENT,
+                flags::MATE_UNMAPPED,
+                30,
+                Some(b"ACGTACGT"),
+                None,
+            ));
+            // The key is computed from the record before: `n_cigar_op`, the fixed field at bytes
+            // 12-13, past the record's end, as a corrupt record read from a file.
+            mapped.raw_bytes_mut().as_mut_vec()[12..14].copy_from_slice(&100_u16.to_le_bytes());
+            let mut b = RawSamBuilder::new();
+            b.read_name(b"q1")
+                .sequence(b"ACGT")
+                .qualities(&[30, 30, 30, 30])
+                .ref_id(0)
+                .pos(99)
+                .mate_ref_id(0)
+                .mate_pos(99)
+                .flags(flags::PAIRED | flags::LAST_SEGMENT | flags::UNMAPPED);
+            b.add_string_tag(SamTag::RX, b"ACGTACGT");
+            let unmapped = decoded(b.build());
+            let records = if unmapped_first { [unmapped, mapped] } else { [mapped, unmapped] };
+            let mut grouper = RecordPositionGrouper::with_secondary_supplementary();
+            let mut groups = Vec::new();
+            for record in records {
+                groups.extend(grouper.add_record(record).expect("a truncated CIGAR is no error"));
+            }
+            while let Some(group) = grouper.finish().expect("no error") {
+                groups.push(group);
+            }
+            let [group] = <[RawPositionGroup; 1]>::try_from(groups).expect("one joined group");
+            assert_eq!(group.records.len(), 2, "both reads in one group");
+            assert!(
+                group
+                    .records
+                    .iter()
+                    .all(|r| fgumi_raw_bam::find_mc_tag_in_record(r.raw_bytes()).is_none()),
+                "the unmapped read gets no MC"
+            );
+            group
+        };
+
+        // `group`'s filter.
+        let templates = build_templates_from_records(join().records).expect("templates");
+        let mut counts = fgumi_metrics::TemplateFilterCounts::new();
+        assert!(templates.iter().all(|t| !filter_template(
+            t,
+            &default_filter_config(),
+            &mut counts
+        )));
+        assert_eq!(counts.rejected_templates(TemplateFilterReason::MissingUmi), 1);
+
+        // `dedup`'s processing, by default and with `--include-invalid-umis`.
+        for (include_invalid_umis, reason) in [
+            (false, TemplateFilterReason::MissingUmi),
+            (true, TemplateFilterReason::MalformedRecord),
+        ] {
+            let processed = process_position_group(
+                join(),
+                &default_filter_config(),
+                &IdentityUmiAssigner::new(),
+                SamTag::RX,
+                None,
+                false,
+                DedupPassthrough { include_unmapped: false, include_invalid_umis },
+            )
+            .expect("not fatal");
+            assert!(processed.templates.is_empty(), "never emitted");
+            let filter_counts = &processed.dedup_counts.filter_counts;
+            assert_eq!(filter_counts.rejected_templates(reason), 1, "{include_invalid_umis}");
+            assert_eq!(filter_counts.total_rejected_templates(), 1);
+        }
+    }
+
     /// A record whose header-declared `l_seq` overruns its stored bytes: it is at least
     /// `MIN_BAM_RECORD_LEN` long, so the minimum-length check passes, but its sequence and
     /// quality payloads do not fit. Its aux block reads as empty, so it has no UMI.

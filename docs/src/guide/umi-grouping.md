@@ -268,6 +268,38 @@ and strand as a half-mapped template stays at the contig end, so in a library th
 and pairs, `fgumi group` no longer sees the two next to each other and gives them separate
 molecules, where without stamping they could share one.
 
+`fgumi group` and `fgumi dedup` key a half-mapped template by its mapped end whichever of its two
+primary reads comes first (`fgumi group` writes a template's R1 first, so a template with only R2
+mapped has its unmapped read first). Given `MC`, the unmapped read is keyed by its mate's unclipped
+5' end; without `MC`, it takes its mate's key and `MC`. Without `MC`, a template-coordinate sort
+places the unmapped read at its mate's leftmost position rather than at the mate's 5' end, so other
+templates can sort between the two reads (when the mapped read is reverse, or forward and clipped
+at its start). `group` and `dedup` join the two reads again and group the template at its mapped
+end, as if its reads had been next to each other, holding the groups in between until they do;
+earlier versions grouped the unmapped read apart and dropped it as an unmapped template. The
+template's secondary and supplementary records that follow the joined read go with it. The
+unmapped read is given its mate's `MC` (as `fgumi zipper` would have), whether or not the input had
+the two apart, so the output stays in template-coordinate order. A read whose mate comes right
+after it is always grouped with it. Which read comes first is judged by the two primaries: a
+secondary or supplementary record of the template that sorts before them (it ties with the mapped
+read) changes nothing. Otherwise an unmapped read waits until the input passes its position by
+twice the longest read seen so far (its mate's 5' end is at most a read length, plus clipping and
+deletions, away), and a forward mapped read waits until the input passes its alignment start,
+where the sort places its mate; a mapped read the sort keys by its `tc` tag (the "first" form
+`fgumi zipper` stamps on a half-mapped template) never waits, since the sort places its mate next
+to it, while one whose `tc` the sort does not key by (a pair's form) waits like an unstamped read
+(an unmapped read without `MC` waits whether or not it is stamped). A wait also ends where the input leaves the block of template-coordinate order
+it began in: positions start again from a contig's start at each block (stamped templates, pairs,
+templates with one mapped primary, each contig in turn, then the unmapped templates), and the sort
+keeps a template's two reads in one block. So what is held at any time is the groups whose sort
+position lies in one block within one window of the oldest waiting read: it depends on read length
+and depth, not on the input's size, and is not counted in `--max-memory`. A read whose other
+primary does not come in time (missing from the input, or past the window with other templates
+between, as after a deletion longer than a read) is grouped on its own: an unmapped read on its
+own, which the template filter counts as unmapped, and a mapped read without its mate. One warning
+per kind at the end of the run gives their count; add `MC` tags (as `fgumi zipper` does) and sort
+again to group them with their mates.
+
 Reads grouped by `fgumi group` with the same MI will share the same outer start/stop coordinates.
 Because 5' coordinates are strand-aware, reads from opposite strands with the same UMI and
 position will not be grouped together (they belong to different strands of the same duplex

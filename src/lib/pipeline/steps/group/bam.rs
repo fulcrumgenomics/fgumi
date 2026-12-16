@@ -10,9 +10,10 @@
 //! parallel — matches legacy's "Decode (parallel) → Group (serial)"
 //! split (`pipeline/bam.rs:329-403, 2269-2571`).
 //!
-//! Once the input is drained, `try_run` calls the grouper's `finish()` once
-//! (guarded by `finalized`) to flush any final partial template, emits whatever
-//! batches remain queued, and only then reports `Finished`.
+//! Once the input is drained, `try_run` drains the grouper's `finish()`, calling
+//! it until it returns `None` (the drain itself runs once, guarded by
+//! `finalized`), to flush any final partial template, emits whatever batches
+//! remain queued, and only then reports `Finished`.
 //!
 //! ## One emitted batch per formed batch
 //!
@@ -70,9 +71,9 @@ pub struct GroupBam {
     pending_batches: VecDeque<Vec<Template>>,
     /// Pending output (when push is rejected).
     held: HeldSlot<Unpushed<BamTemplateBatch>>,
-    /// Set once the final-flush path has called the (non-idempotent)
-    /// `grouper.finish()`; guards against a second call across the
-    /// multi-pass completion drain.
+    /// Set once the final-flush path has drained `grouper.finish()` (called
+    /// until it returns `None`); guards against running that drain loop
+    /// again across the multi-pass completion drain.
     finalized: bool,
     output_byte_limit: u64,
     name: &'static str,
@@ -151,18 +152,18 @@ impl Step for GroupBam {
         }
 
         // No input this call. If upstream is drained, flush the inner
-        // grouper's final partial template once (guarded by `finalized` —
-        // `grouper.finish()` is not idempotent), then drain whatever is still
+        // grouper's final batches once (guarded by `finalized`; `grouper.finish()`
+        // returns them until it returns `None`), then drain whatever is still
         // queued. `held` is empty here (step 1 returned `Contention`
         // otherwise); a bounced push is parked in `held` for the held-drain at
         // the top of the next pass.
         if ctx.input.is_drained() {
             if !self.finalized {
                 self.finalized = true;
-                if let Some(final_batch) = self.grouper.finish()?
-                    && !final_batch.is_empty()
-                {
-                    self.pending_batches.push_back(final_batch);
+                while let Some(final_batch) = self.grouper.finish()? {
+                    if !final_batch.is_empty() {
+                        self.pending_batches.push_back(final_batch);
+                    }
                 }
             }
             // `Finished` must wait for the queue to empty: reporting it while a

@@ -982,6 +982,21 @@ impl TemplateKey {
         }
     }
 
+    /// The block and the 0-based first position (pos1) of a key packed in [`TidLayout::Wide`].
+    ///
+    /// The block is the whole `primary` lane: tid1 and the second slot, which says whether the
+    /// template is "first", cross-first (and to which far contig), a pair (with its far contig),
+    /// carried (and from which lower contig), or has one mapped primary (see [`Self::with_form`]).
+    /// Keys of one block order by pos1 first, so positions only rise within a block of
+    /// template-coordinate order and fall back where one block ends and the next begins. A key of
+    /// [`Self::unmapped`] is in a block of its own, at position `i32::MAX`.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)] // the top 32 bits of a u64
+    pub fn wide_block_and_pos1(&self) -> (u64, i32) {
+        let pos1_packed = (self.secondary >> 32) as u32;
+        (self.primary, (pos1_packed ^ 0x8000_0000).cast_signed())
+    }
+
     /// Create a zeroed key (used as dummy for memory operations).
     #[inline]
     #[must_use]
@@ -4381,6 +4396,57 @@ mod tests {
             )
         };
         assert_eq!(wide_first(TemplateKeyForm::First), wide_first(TemplateKeyForm::Plain));
+    }
+
+    /// A wide key's block is its contig (tid1, or the far contig of a carried molecule) and the
+    /// slot of its form, and its position its pos1, however the strands, library and name differ.
+    #[rstest::rstest]
+    #[case::pair(TemplateKeyForm::Plain, (3, 100), (3, 200), (3 << 33) | ((1 << 31) + 3), 100)]
+    #[case::pair_to_another_contig(
+        TemplateKeyForm::Plain, (3, 100), (5, 200), (3 << 33) | ((1 << 31) + 5), 100
+    )]
+    #[case::first(TemplateKeyForm::First, (3, 100), (-1, 0), 3 << 33, 100)]
+    #[case::cross_first(TemplateKeyForm::CrossFirst, (3, 100), (5, 900), (3 << 33) | (1 + 5), 100)]
+    #[case::carried(
+        TemplateKeyForm::Carried, (1, 100), (3, 900), (3 << 33) | ((1 << 32) + 1), 100
+    )]
+    #[case::one_primary(
+        TemplateKeyForm::Plain, (3, 100), (i32::MAX, i32::MAX), (3 << 33) | ((1 << 33) - 1), 100
+    )]
+    #[case::before_the_contig_start(
+        TemplateKeyForm::Plain, (3, -5), (3, 200), (3 << 33) | ((1 << 31) + 3), -5
+    )]
+    fn wide_block_and_pos1_are_the_form_slot_and_first_position(
+        #[case] form: TemplateKeyForm,
+        #[case] (tid1, pos1): (i32, i32),
+        #[case] (tid2, pos2): (i32, i32),
+        #[case] block: u64,
+        #[case] pos: i32,
+        #[values(false, true)] reverse: bool,
+    ) {
+        let key = TemplateKey::with_form(
+            form,
+            TidLayout::Wide,
+            tid1,
+            pos1,
+            reverse,
+            tid2,
+            pos2,
+            !reverse,
+            7,
+            u32::from(reverse),
+            (5, true),
+            11,
+            reverse,
+        );
+        assert_eq!(key.wide_block_and_pos1(), (block, pos));
+    }
+
+    /// An unmapped key is in a block after every mapped one, at the last position.
+    #[test]
+    fn wide_block_and_pos1_of_an_unmapped_key() {
+        let key = TemplateKey::unmapped(TidLayout::Wide, 11, 7, 2, (5, true), false);
+        assert_eq!(key.wide_block_and_pos1(), (u64::MAX, i32::MAX));
     }
 
     /// The narrow lanes of each form, pinned.

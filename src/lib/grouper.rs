@@ -19,6 +19,12 @@ use fgumi_raw_bam;
 use fgumi_raw_bam::{RawRecord, raw_record_to_record_buf};
 use fgumi_sort::{LibraryLookup, TemplateKey, TidLayout, cb_hasher, extract_template_key_inline};
 
+mod rejoin;
+
+#[cfg(test)]
+use rejoin::PartedCounts;
+use rejoin::{Rejoin, Waiter};
+
 // ============================================================================
 // BatchWeight Implementations
 // ============================================================================
@@ -485,6 +491,13 @@ impl OrderVerifier {
 /// include them — they are then coalesced into their template's group by QNAME
 /// adjacency to the preceding accumulated record (requires template-coordinate
 /// sorted input so each template's reads are contiguous).
+///
+/// It also joins the two primaries of a half-mapped template (one read mapped, its mate unmapped)
+/// that other templates separate in the input, which happens when the unmapped read has no `MC`:
+/// it then holds the groups after the first of the two until the other comes, or until a bounded
+/// window passes, gives the unmapped read its mate's key and `MC`, and emits the groups in input
+/// order (see the docs of its private `rejoin` module). `add_record` may therefore return several
+/// groups at once, and [`Grouper::finish`] must be called until it returns `None`.
 pub struct RecordPositionGrouper {
     /// Current position key being accumulated (tuple for fast comparison).
     current_position_key: Option<PositionKeyTuple>,
@@ -505,6 +518,29 @@ pub struct RecordPositionGrouper {
     /// matches the full `fgumi sort --order template-coordinate` output. `None`
     /// (default) disables verification.
     verifier: Option<OrderVerifier>,
+    /// Half-mapped templates whose two primaries the input has apart, and the groups held back
+    /// until they are joined (see [`rejoin`]).
+    rejoin: Rejoin,
+    /// Groups completed at the end of the input, which [`Grouper::finish`] returns one at a time.
+    finished: VecDeque<RawPositionGroup>,
+}
+
+/// Whether `record` is a primary of a half-mapped template (paired, exactly one of its two
+/// primaries mapped), and if so whether it is the unmapped one.
+fn half_mapped_primary(record: &RawRecord) -> Option<bool> {
+    let flags = record.flags();
+    if fgumi_raw_bam::flags::is_primary(flags) {
+        fgumi_raw_bam::flags::half_mapped_read(flags)
+    } else {
+        None
+    }
+}
+
+/// Whether `a` and `b` are records of one template: the same name (the hash a fast pre-check,
+/// the bytes confirming it against collisions).
+fn same_template(a: &DecodedRecord, b: &DecodedRecord) -> bool {
+    a.key.name_hash == b.key.name_hash
+        && fgumi_raw_bam::read_name(a.raw_bytes()) == fgumi_raw_bam::read_name(b.raw_bytes())
 }
 
 impl RecordPositionGrouper {
@@ -519,6 +555,8 @@ impl RecordPositionGrouper {
             current_records: Vec::new(),
             include_secondary_supplementary: false,
             verifier: None,
+            rejoin: Rejoin::new(),
+            finished: VecDeque::new(),
         }
     }
 
@@ -601,18 +639,27 @@ impl RecordPositionGrouper {
         Ok(())
     }
 
-    /// Feed a single record to the grouper, returning a completed group if the record
-    /// starts a new position. Equivalent to `add_records(vec![decoded])` but avoids the
-    /// per-call allocation — useful in streaming hot loops.
+    /// Feed a single record to the grouper, returning the groups it completes: usually none or
+    /// one, several when it ends the wait of a half-mapped template whose reads the input has
+    /// apart, behind which later groups are held. Equivalent to `add_records(vec![decoded])`.
     ///
     /// # Errors
-    /// Returns an error if MC-tag validation fails on a paired primary record.
-    pub fn add_record(&mut self, decoded: DecodedRecord) -> io::Result<Option<RawPositionGroup>> {
-        self.process_record(decoded)
+    /// Returns an error if MC-tag validation fails on a paired primary record, or if an unmapped
+    /// read without `MC` is to be given the `MC` of a mate whose CIGAR has an operation of an
+    /// invalid type. A CIGAR that runs past the end of its record is not an error: the read is
+    /// left without `MC` and the template filter handles the malformed record.
+    pub fn add_record(&mut self, decoded: DecodedRecord) -> io::Result<Vec<RawPositionGroup>> {
+        let mut completed = Vec::new();
+        self.process_record(decoded, &mut completed)?;
+        Ok(completed)
     }
 
-    /// Process a single decoded record, potentially emitting a completed group.
-    fn process_record(&mut self, decoded: DecodedRecord) -> io::Result<Option<RawPositionGroup>> {
+    /// Process a single decoded record, pushing the groups it completes onto `completed`.
+    fn process_record(
+        &mut self,
+        decoded: DecodedRecord,
+        completed: &mut Vec<RawPositionGroup>,
+    ) -> io::Result<()> {
         // Strict sort-order verification (`--verify`), if enabled. Runs *before*
         // the secondary/supplementary skip so every record — including the
         // sec/supp reads that grouping otherwise drops — is order-checked,
@@ -636,29 +683,193 @@ impl RecordPositionGrouper {
             let record = decoded.record();
             let is_secondary_or_supplementary = record.is_secondary() || record.is_supplementary();
             if is_secondary_or_supplementary || decoded.key.ref_id1 == GroupKey::UNKNOWN_REF {
-                return Ok(None);
+                return Ok(());
             }
         }
 
         // Validate the mate position resolved during decode (i.e. the MC tag was usable)
         Self::validate_mc_tag(&decoded)?;
 
+        self.place(decoded, completed)
+    }
+
+    /// What the grouper did with half-mapped templates whose two primaries the input had apart:
+    /// how many it joined, and how many of their reads it left without their mate.
+    #[cfg(test)]
+    fn parted_counts(&self) -> PartedCounts {
+        self.rejoin.counts()
+    }
+
+    /// Places `decoded` so that a half-mapped template is grouped at its mapped end whichever of
+    /// its two primaries comes first, as `fgumi sort` keys it, and even when other templates
+    /// come between them.
+    ///
+    /// The unmapped read of such a template is keyed at its mate's unclipped 5' end given `MC`
+    /// (see `compute_group_key_from_raw`). Without `MC` it cannot be: when it comes right before
+    /// its mate, the mate gives it (and the secondary and supplementary records of its template
+    /// that follow it) its key; when other templates come between the two, the first waits for
+    /// the other within a bounded window ([`rejoin`]). Which primary comes first is decided by the
+    /// primaries alone: a secondary or supplementary record of the template may come before both
+    /// (it ties with the mapped read, keyed by its `tc` tag).
+    ///
+    /// # Errors
+    /// Returns an error if an unmapped read without `MC` is to be given the `MC` of a mapped mate
+    /// whose CIGAR has an operation of an invalid type (a CIGAR that runs past the end of its
+    /// record is not an error: the read is left without `MC`).
+    fn place(
+        &mut self,
+        decoded: DecodedRecord,
+        completed: &mut Vec<RawPositionGroup>,
+    ) -> io::Result<()> {
+        let half = half_mapped_primary(decoded.record());
+        let flag = decoded.record().flags();
+        self.rejoin.see_read(fgumi_raw_bam::l_seq(decoded.raw_bytes()));
+        let arrival = self.rejoin.arrive(
+            decoded.raw_bytes(),
+            flag,
+            half.is_some(),
+            self.current_records.len(),
+            completed,
+        );
+        // A primary takes its waiting mate before the input's position ends any wait, so it
+        // cannot end the very wait it comes to end. A mapped read waits only once its template
+        // has passed, so only an unmapped read that is its template's first primary can take one.
+        let claimed = match half {
+            Some(true) if arrival.first_primary => self.rejoin.claim(true),
+            Some(false) => self.rejoin.claim(false),
+            _ => None,
+        };
+        // The secondary and supplementary records of the template placed last sort with it, so
+        // only the other records move the input's position. Nor does a secondary or supplementary
+        // record of a template whose read waits, tagged or not: keyed by its `tc` tag, it sorts
+        // with the template's mapped read, which may still come to take the wait; untagged, it
+        // is left to the next record to move the position (a mate that comes before then is the
+        // read's own).
+        if (arrival.new_template || half.is_some())
+            && self.rejoin.is_waiting()
+            && (fgumi_raw_bam::flags::is_primary(flag) || !self.rejoin.template_waits())
+        {
+            self.rejoin.expire(decoded.raw_bytes(), completed);
+        }
+        match half {
+            Some(true) => {
+                if let Some(waiter) = claimed {
+                    if let Some(unmapped) =
+                        self.rejoin.join_mapped_first(waiter, decoded, &self.current_records)?
+                    {
+                        self.accumulate(unmapped, completed);
+                    }
+                } else if !arrival.first_primary {
+                    // Right after its template's mapped read: nothing waits. Without `MC` it gets
+                    // the mate's, as when joined, so that the output (which may put it first)
+                    // stays in template-coordinate order.
+                    self.rejoin.drop_candidate();
+                    // The template's records placed since its mapped read are the current
+                    // group's last (each joins the group as of the same template), so the mate
+                    // is found among them, and only them.
+                    let mut decoded = decoded;
+                    let name = fgumi_raw_bam::read_name(decoded.raw_bytes());
+                    let mate = self
+                        .current_records
+                        .iter()
+                        .rev()
+                        .take_while(|r| fgumi_raw_bam::read_name(r.raw_bytes()) == name)
+                        .find(|r| half_mapped_primary(r.record()) == Some(false));
+                    if let Some(mate) = mate {
+                        self.rejoin.give_mate_cigar(&mut decoded, mate.raw_bytes())?;
+                    }
+                    self.accumulate(decoded, completed);
+                } else if fgumi_raw_bam::find_mc_tag_in_record(decoded.raw_bytes()).is_none() {
+                    self.rejoin.open_slot(decoded);
+                } else {
+                    self.accumulate(decoded, completed);
+                }
+            }
+            Some(false) => {
+                if let Some(Waiter::Unmapped { slot }) = claimed {
+                    let adjacent = arrival.following_slot == Some(slot);
+                    self.join_unmapped_first(slot, decoded, adjacent, completed)?;
+                } else {
+                    self.accumulate(decoded, completed);
+                    if arrival.first_primary {
+                        let index = self.current_records.len() - 1;
+                        self.rejoin.consider_candidate(&self.current_records[index], index);
+                    }
+                }
+            }
+            None => {
+                if arrival.new_template {
+                    self.accumulate(decoded, completed);
+                } else if let Err(decoded) = self.rejoin.follow(decoded) {
+                    self.accumulate(decoded, completed);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Groups `mate`, the mapped read of a template whose unmapped read waits in the slot `slot`,
+    /// with that read and the records of its template that followed it, all under the mate's key,
+    /// the read given the mate's `MC`. A join counts unless the two were next to each other
+    /// (`adjacent`: the slot's records were placed last).
+    ///
+    /// # Errors
+    /// Returns an error if the read, without `MC`, cannot be given the mate's because the mate's
+    /// CIGAR has an operation of an invalid type (a CIGAR that runs past the end of its record
+    /// is not an error: the read is left without `MC`).
+    fn join_unmapped_first(
+        &mut self,
+        slot: u64,
+        mate: DecodedRecord,
+        adjacent: bool,
+        completed: &mut Vec<RawPositionGroup>,
+    ) -> io::Result<()> {
+        let key = mate.key;
+        for mut record in self.rejoin.take_slot(slot, adjacent) {
+            if half_mapped_primary(record.record()) == Some(true) {
+                self.rejoin.give_mate_cigar(&mut record, mate.raw_bytes())?;
+            }
+            record.key = key;
+            self.accumulate(record, completed);
+        }
+        self.accumulate(mate, completed);
+        self.rejoin.flush(completed);
+        Ok(())
+    }
+
+    /// Completes the current group: it is held behind any earlier group or slot still waiting,
+    /// with the slots that came while it was open after it.
+    fn complete_current(&mut self, completed: &mut Vec<RawPositionGroup>) {
+        if let Some(key) = self.current_group_key.take() {
+            self.rejoin.hold_current(key, std::mem::take(&mut self.current_records));
+        }
+        self.current_position_key = None;
+        self.rejoin.close_current(completed);
+    }
+
+    /// Starts a new current group with `decoded`.
+    fn start_group(&mut self, decoded: DecodedRecord) {
+        self.current_position_key = Some(decoded.key.position_key());
+        self.current_group_key = Some(decoded.key);
+        self.rejoin.open_current();
+        self.current_records.push(decoded);
+    }
+
+    /// Adds `decoded` to the group at its position, completing the current group if `decoded`
+    /// starts a new one.
+    fn accumulate(&mut self, decoded: DecodedRecord, completed: &mut Vec<RawPositionGroup>) {
         let record_pos_key = decoded.key.position_key();
 
         match self.current_position_key {
             Some(current_pos) if current_pos == record_pos_key => {
                 // Same position — accumulate
                 self.current_records.push(decoded);
-                Ok(None)
             }
             Some(_)
-                if self.current_records.last().is_some_and(|last| {
-                    // Hash match is a fast pre-check; confirm QNAME bytes to guard
-                    // against hash collisions merging unrelated templates.
-                    last.key.name_hash == decoded.key.name_hash
-                        && fgumi_raw_bam::read_name(last.raw_bytes())
-                            == fgumi_raw_bam::read_name(decoded.raw_bytes())
-                }) =>
+                if self
+                    .current_records
+                    .last()
+                    .is_some_and(|last| same_template(last, &decoded)) =>
             {
                 // Different position but same template (name_hash + QNAME match with
                 // previous record). This happens for paired reads with unmapped mates
@@ -666,36 +877,31 @@ impl RecordPositionGrouper {
                 // while R2 is unmapped (position -1:0), but they're adjacent by QNAME.
                 // Keep them in the same group so they form a complete template.
                 self.current_records.push(decoded);
-                Ok(None)
             }
             Some(_) => {
-                // Different position — emit current group, start new one
-                let finished_records = std::mem::take(&mut self.current_records);
-                let finished_key = self
-                    .current_group_key
-                    .take()
-                    .expect("current_group_key set when current_position_key is set");
-
-                let group = RawPositionGroup { group_key: finished_key, records: finished_records };
-
-                // Start new position group
-                self.current_position_key = Some(record_pos_key);
-                self.current_group_key = Some(decoded.key);
-                self.current_records.push(decoded);
-
-                Ok(Some(group))
+                // Different position — complete the current group, start a new one
+                self.complete_current(completed);
+                self.start_group(decoded);
             }
             None => {
-                // First record
-                self.current_position_key = Some(record_pos_key);
-                self.current_group_key = Some(decoded.key);
-                self.current_records.push(decoded);
-                Ok(None)
+                // No group is open (the first record): a slot opened with no group open went
+                // straight to the queue, so none waits to follow a group here.
+                self.start_group(decoded);
             }
         }
     }
-}
 
+    /// Ends every wait at the end of the input, holds the current group, and logs one warning per
+    /// kind of read left without its mate.
+    fn finish_rejoin(&mut self) {
+        let mut released = Vec::new();
+        self.rejoin.end_input(&mut released);
+        self.complete_current(&mut released);
+        self.rejoin.drain(&mut released);
+        self.finished.extend(released);
+        self.rejoin.report();
+    }
+}
 impl Default for RecordPositionGrouper {
     fn default() -> Self {
         Self::new()
@@ -708,39 +914,33 @@ impl Grouper for RecordPositionGrouper {
     fn add_records(&mut self, records: Vec<DecodedRecord>) -> io::Result<Vec<Self::Group>> {
         let mut completed_groups = Vec::new();
         for decoded in records {
-            if let Some(group) = self.process_record(decoded)? {
-                completed_groups.push(group);
-            }
+            self.process_record(decoded, &mut completed_groups)?;
         }
         Ok(completed_groups)
     }
 
+    /// Returns the groups left at the end of the input, one per call, then `None`: groups held
+    /// behind a half-mapped template waiting for its other read, and that read's own group when
+    /// the other never came, are released here too, so call it until it returns `None`.
     fn finish(&mut self) -> io::Result<Option<Self::Group>> {
-        if self.current_records.is_empty() {
-            return Ok(None);
-        }
-
-        // Unconditional, not a `debug_assert!`: the assertion compiled out in
-        // release builds, so the `if let` below simply failed and the buffered
-        // records were dropped on the floor while `has_pending()` went on
-        // reporting them. Buffered records with no key to emit them under are a
-        // bug in this grouper, and reporting it is the only way the caller can
-        // tell that data was left behind.
-        let Some(key) = self.current_group_key.take() else {
+        if !self.current_records.is_empty() && self.current_group_key.is_none() {
+            // Unconditional, not a `debug_assert!`: the assertion compiled out in
+            // release builds, so the buffered records were dropped on the floor while
+            // `has_pending()` went on reporting them. Buffered records with no key to
+            // emit them under are a bug in this grouper, and reporting it is the only
+            // way the caller can tell that data was left behind.
             return Err(io::Error::other(format!(
                 "RecordPositionGrouper reached EOF with {} buffered record(s) but no group key; \
                  the records cannot be emitted and must not be discarded",
                 self.current_records.len()
             )));
-        };
-
-        let records = std::mem::take(&mut self.current_records);
-        self.current_position_key = None;
-        Ok(Some(RawPositionGroup { group_key: key, records }))
+        }
+        self.finish_rejoin();
+        Ok(self.finished.pop_front())
     }
 
     fn has_pending(&self) -> bool {
-        !self.current_records.is_empty()
+        !self.current_records.is_empty() || self.rejoin.has_pending() || !self.finished.is_empty()
     }
 }
 

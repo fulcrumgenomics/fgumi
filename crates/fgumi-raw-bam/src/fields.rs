@@ -270,6 +270,20 @@ pub mod flags {
     pub const fn is_primary(flag: u16) -> bool {
         flag & (SECONDARY | SUPPLEMENTARY) == 0
     }
+
+    /// For a record with flags `flag` that is a read of a half-mapped template (paired, exactly
+    /// one of the pair's reads unmapped), whether it is the unmapped one; `None` for any other
+    /// record. Whether the record is primary is not checked.
+    #[inline]
+    #[must_use]
+    pub const fn half_mapped_read(flag: u16) -> Option<bool> {
+        let unmapped = flag & UNMAPPED != 0;
+        if flag & PAIRED != 0 && unmapped != (flag & MATE_UNMAPPED != 0) {
+            Some(unmapped)
+        } else {
+            None
+        }
+    }
 }
 
 /// Fixed-size tag value sizes indexed by type byte.
