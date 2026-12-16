@@ -138,7 +138,7 @@ jobs:
           # silently stops checking the moved/new site — so flag it.
           #
           # Two modules are excluded because both carry documented, approved
-          # unsafe (see CLAUDE.md → "Unsafe Code"):
+          # unsafe (each site's `// SAFETY:` comment states its invariant):
           #   - `sort.rs` — the natural-order queryname comparator, which the
           #     `sort` filter below DOES exercise under Miri.
           #   - `raw_bam_record.rs` — `read_raw_record`'s spare-capacity read.
