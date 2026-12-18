@@ -5,9 +5,11 @@
 //! - `bgzf/`                    — BGZF compress/decompress
 //! - `boundaries/`              — record-boundary discovery
 //! - `correct/`                 — UMI correction against a known-UMI set
+//! - `dedup_join.rs`            — `fgumi dedup`'s half-mapped join on stamped input
 //! - `decoded_to_records.rs`    — flatten decoded (SAM-parsed) records back
 //!   into records, for the sort ingest
 //! - `group/`                   — template grouping (BAM, position, queryname, MI)
+//! - `half_mapped_join.rs`      — what the two half-mapped join steps share
 //! - `parse/`                   — record parsing
 //! - `process.rs`               — closure-driven mid-steps (`Process`,
 //!   `ProcessWithWorkerState`, `MiAssign`)
@@ -36,8 +38,10 @@ pub mod boundaries;
 mod chain_tests;
 pub mod correct;
 pub mod decoded_to_records;
+pub(crate) mod dedup_join;
 pub mod extract;
 pub mod group;
+pub(crate) mod half_mapped_join;
 pub mod parse;
 pub mod process;
 pub mod roundtrip;

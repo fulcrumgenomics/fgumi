@@ -57,7 +57,7 @@
 //!    ahead of it, and join nothing more). Only a pair across contigs not in the "cross-first" form
 //!    (after which no pair on one contig sorts), a new contig or the end of the input ends the
 //!    pairs. Its half-mapped templates are left where they are, counted `late`, written as
-//!    unstamped input is: a `tc` on their primaries is removed (`Joiner::mark_late`).
+//!    unstamped input is: a `tc` on their primaries is removed (`mark_late`).
 //!    Fully unmapped templates sort after every contig, so they arrive as a contig of their own and
 //!    pass through.
 //! 6. **Leftovers.** Held templates that joined nothing are grouped by end (library and cell too),
@@ -107,34 +107,33 @@ use fgumi_raw_bam::{RawRecord, TemplateCoordinateTag};
 use fgumi_umi::MoleculeId;
 use noodles::sam::Header;
 
+use crate::half_mapped::block::is_cross_id;
 use crate::half_mapped::block::{HeldBlock, JoinCounts, Resolved};
 use crate::half_mapped::output::{
-    TailKey, TailOrder, cross_contig_tc, has_tc, is_cross_first_form, is_first_form,
-    is_lone_mate_keyed_first, is_resolved_by_earlier_join, mapped_tc, pair_tc, set_carried_tc,
-    set_joined_tc, set_one_primary_tc, set_unstamped_tc,
+    TailKey, TailOrder, cross_contig_tc, is_carried_group, is_cross_first_form, is_first_form,
+    is_lone_mate_keyed_first, pair_tc, set_carried_tc, set_joined_tc, set_one_primary_tc,
 };
-use crate::half_mapped::set_aside::{SetAside, SetAsideGroup, is_set_aside_id};
+use crate::half_mapped::set_aside::{SetAside, SetAsideGroup};
 use crate::half_mapped::spill::{
-    Codec, Extent, Parked, PieceReader, PieceWriter, Pieces, RECORD_READ_ERROR_BYTES,
+    Codec, Extent, NoTag, Parked, PieceReader, PieceWriter, Pieces, RECORD_READ_ERROR_BYTES,
     RecordReadError, SortedSpill, SpillCounts, SpillDir, SpillQueue, Weighed, decoded_vec_bytes,
-    is_cancellation, sorted_node_bound,
+    sorted_node_bound,
 };
-use crate::half_mapped::{is_half_mapped, is_lone_mate};
+use crate::pipeline::core::Unpushed;
 use crate::pipeline::core::held::HeldSlot;
 use crate::pipeline::core::outputs::OrderedBytesSingle;
 use crate::pipeline::core::queues::QueueSpec;
 use crate::pipeline::core::reorder::BranchOrdering;
 use crate::pipeline::core::step::{Step, StepCtx, StepKind, StepOutcome, StepProfile};
-use crate::pipeline::core::{PipelineSignal, Unpushed};
 use crate::pipeline::steps::group::position::{
     BatchedPendingPositionGroups, DEFAULT_TARGET_BATCH_COUNT,
 };
 use crate::pipeline::steps::group::processor::{FilteredPositionGroup, GroupProcessor};
+use crate::pipeline::steps::half_mapped_join::{
+    JoinCommand, MAX_BATCHES_PER_CALL, Phase, RESOLVE_CHUNK, StampedOrder, mark_late,
+    settle_cancellation,
+};
 use crate::template::Template;
-
-/// Held templates are resolved at most this many at a time, so resolving a whole contig never
-/// reads every spilled template back at once.
-const RESOLVE_CHUNK: usize = 4096;
 
 /// Bounded attachment metadata alongside the one complete output group being assembled.
 const JOIN_CHUNK: usize = 64;
@@ -224,21 +223,6 @@ impl<M> TemplateReadback<M> {
 
 /// Attachments sort by pending FIFO id, then by their lifetime arrival sequence.
 type JoinKey = (u64, u64);
-
-/// Where a contig's stream is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    /// No full pair of the contig yet: half-mapped templates with the "first" `tc` are held.
-    Head,
-    /// Groups of pairs across contigs in the "cross-first" form, which the sort puts after the
-    /// contig's half-mapped templates and before its pairs on one contig: no half-mapped template
-    /// with the "first" `tc` may follow.
-    Cross,
-    /// Groups of full pairs on one contig.
-    Pairs,
-    /// A pair across contigs has been seen: every pair on one contig is behind.
-    Tail,
-}
 
 /// A group waiting in the FIFO.
 struct Pending {
@@ -427,83 +411,12 @@ impl JoinShares {
     }
 }
 
-/// Where on its contig a stamped record is out of place: what it comes after.
-const AFTER_PAIRS: &str = "full pairs";
-const AFTER_CROSS: &str = "pairs across contigs";
-const AFTER_TAIL: &str = "reads keyed by one end";
-
-/// The error for stamped input not in the order it was stamped for, as after a sort by another
-/// tool, which ignores `tc`: `template` (a `what`, stamped by `fgumi zipper`) comes after the
-/// `after` of its contig. Joining it anyway would silently leave such templates unjoined.
-fn misplaced(what: &str, template: &Template, after: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!(
-            "the {what} '{name}', stamped by 'fgumi zipper' to sort first on its contig, comes \
-             after {after} of its contig: the records are not in the order they were stamped \
-             for, as after a sort by another tool (such as samtools or fgbio), which ignores \
-             the tc tag. Sort the input with 'fgumi sort --order template-coordinate' before \
-             'fgumi group', or pass --no-half-mapped-join (under 'fgumi runall', \
-             --group::no-half-mapped-join)",
-            name = String::from_utf8_lossy(template.name()),
-        ),
-    )
-}
-
-/// Where on its far contig a molecule carried there is out of place: what it comes before or
-/// after.
-const BEFORE_PAIRS: &str = "before full pairs or pairs across contigs of its far contig";
-const AFTER_FAR_TAIL: &str = "after reads keyed by one end of its far contig";
-const BEFORE_LOWER: &str = "before reads of an earlier contig";
-const AFTER_LATER_CARRIED: &str = "after a molecule carried to its far contig that sorts after it";
-
-/// The error for input whose molecule carried to its far contig by an earlier `group` join, of
-/// which `name` is a read, is not where `group` wrote it (after its far contig's pairs, before
-/// its tail): it comes `place`, as after a sort by another tool, which ignores `tc`.
-fn misplaced_carried(name: &[u8], place: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!(
-            "the molecule across contigs '{name}', written on its far contig by 'fgumi group' \
-             with the carried tc form, comes {place}: the records are not in the order they \
-             were written in, as after a sort by another tool (such as samtools or fgbio), which \
-             ignores the tc tag. Sort the input with 'fgumi sort --order template-coordinate' \
-             before 'fgumi group', or pass --no-half-mapped-join (under 'fgumi runall', \
-             --group::no-half-mapped-join)",
-            name = String::from_utf8_lossy(name),
-        ),
-    )
-}
-
 /// The `tc` of each template of `group` ([`cross_contig_tc`]) if it is a group of pairs across
 /// contigs, read once for the checks of its form.
 fn cross_tcs(group: &FilteredPositionGroup) -> Option<Vec<Option<TemplateCoordinateTag>>> {
     let key = &group.key;
     (key.has_mate_position() && key.ref_id2 != key.ref_id1)
         .then(|| group.templates.iter().map(cross_contig_tc).collect())
-}
-
-/// Whether a group whose templates' `tc` are `tcs` ([`cross_tcs`]) is a group of pairs across
-/// contigs that an earlier `group` join carried to their far contig (their `tc` in the "carried"
-/// form): on input, block 4 of that contig.
-fn is_carried_group(tcs: Option<&[Option<TemplateCoordinateTag>]>) -> bool {
-    tcs.is_some_and(|tcs| tcs.iter().flatten().any(TemplateCoordinateTag::is_carried))
-}
-
-/// A join step's result, with a cancellation turned into the pipeline's own: the pipeline is
-/// cancelled and the step reports no progress, so the run ends as cancelled rather than failed
-/// (a step's error reaches the command as text, without its source).
-pub(crate) fn settle_cancellation(
-    signal: &PipelineSignal,
-    result: io::Result<StepOutcome>,
-) -> io::Result<StepOutcome> {
-    match result {
-        Err(error) if is_cancellation(&error) => {
-            signal.cancel();
-            Ok(StepOutcome::NoProgress)
-        }
-        result => result,
-    }
 }
 
 /// A group of a batch that the join writes on its far contig, whose records still take the
@@ -540,17 +453,8 @@ pub(crate) struct Joiner {
     phase: Phase,
     /// The lower position of the last group of pairs on one contig.
     stream_pos: i32,
-    /// A group keyed by one end that is not a head group has been seen on the contig: on stamped
-    /// input, no pair across contigs in the "cross-first" form may follow.
-    tail_seen: bool,
-    /// A group of pairs on one contig has been seen on the contig.
-    pairs_seen: bool,
-    /// The name of a read of the first molecule carried to the contig by an earlier join that
-    /// the input has there: no pair and no head template may follow it.
-    carried_seen: Option<Vec<u8>>,
-    /// The key of the last molecule carried to the contig by an earlier join that the input has
-    /// there: the next one must not sort before it.
-    last_carried: Option<TailKey>,
+    /// What the contig has had so far, to check stamped input's order.
+    order: StampedOrder,
     next_id: u64,
     fifo: SpillQueue<Pending>,
     /// Append-only attachments; payload ownership stays in the block's record store.
@@ -630,10 +534,7 @@ impl Joiner {
             contig: None,
             phase: Phase::Head,
             stream_pos: i32::MIN,
-            tail_seen: false,
-            pairs_seen: false,
-            carried_seen: None,
-            last_carried: None,
+            order: StampedOrder::default(),
             next_id: 0,
             fifo: SpillQueue::new(dir.clone(), shares.fifo),
             joins: SortedSpill::new(dir.clone(), shares.joins),
@@ -684,10 +585,11 @@ impl Joiner {
         // A molecule an earlier join carried to its far contig sits there, after the contig's
         // pairs: it is part of that contig, not a return to its lower one.
         let mut tcs = cross_tcs(&group);
-        let carried =
-            is_carried_group(tcs.as_deref()).then(|| self.tail_order.key(&group.templates[0]));
+        let carried = is_carried_group(&key, &group.templates)
+            .then(|| self.tail_order.key(&group.templates[0]));
         self.enter_contig(if carried.is_some() { key.ref_id2 } else { key.ref_id1 })?;
-        self.check_stamped_order(&group, carried)?;
+        let (phase, order) = (self.phase, &self.order);
+        order.check(JoinCommand::Group, phase, &key, &group.templates, carried)?;
         if let Some(carried) = carried {
             return self.add_carried(group, carried);
         }
@@ -713,7 +615,7 @@ impl Joiner {
         if key.has_mate_position() {
             if key.ref_id2 == key.ref_id1 && self.phase != Phase::Tail {
                 self.phase = Phase::Pairs;
-                self.pairs_seen = true;
+                self.order.saw_pairs();
                 self.resolve_through(key.ref_id1, key.pos1)?;
                 self.stream_pos = self.stream_pos.max(key.pos1);
                 let id = self.next_id();
@@ -781,11 +683,7 @@ impl Joiner {
         if self.contig == Some(contig) {
             return Ok(());
         }
-        if let (Some(name), Some(current)) = (&self.carried_seen, self.contig)
-            && (0..current).contains(&contig)
-        {
-            return Err(misplaced_carried(name, BEFORE_LOWER));
-        }
+        self.order.check_contig(JoinCommand::Group, self.contig, contig)?;
         self.end_contig()?;
         self.contig = Some(contig);
         // The molecules carried to the contigs the stream skipped (with no records of their own)
@@ -807,7 +705,7 @@ impl Joiner {
     /// the contig, it ends the pairs: they sort before it.
     fn add_tail(&mut self, mut group: FilteredPositionGroup) -> io::Result<()> {
         let (contig, pos) = (group.key.ref_id1, group.key.pos1);
-        self.tail_seen = true;
+        self.order.saw_tail();
         let through = pos.saturating_add(1);
         if self.set_aside.next_far_tid()?.is_some_and(|far| far <= contig) {
             // The molecules carried to this contig sort before it, so they are written first,
@@ -842,17 +740,14 @@ impl Joiner {
         self.end_pairs()?;
         let lone = self.write_leftovers(Some(limit))?;
         debug_assert!(lone.is_empty(), "no lone mate shares a carried molecule's key");
-        if self.carried_seen.is_none() {
-            self.carried_seen = Some(group.templates[0].name().to_vec());
-        }
-        self.last_carried = Some(limit);
+        self.order.saw_carried(group.templates[0].name(), limit);
         let id = self.next_id();
         self.push(id, group, None)
     }
 
     /// Counts the late templates of a group of the tail and pushes it.
     fn push_tail(&mut self, mut group: FilteredPositionGroup) -> io::Result<()> {
-        self.mark_late(&mut group)?;
+        mark_late(&mut self.block, &group.key, &mut group.templates)?;
         let id = self.next_id();
         self.push(id, group, None)
     }
@@ -1168,62 +1063,6 @@ impl Joiner {
         }))
     }
 
-    /// Fails at the first template of `group` that stamped input has out of place: a half-mapped
-    /// template with the "first" `tc` after a full pair of its contig (a pair across contigs in the
-    /// "cross-first" form included), or a pair across contigs in the "cross-first" form after a
-    /// pair on one contig, after a pair across contigs not in that form, or after a group keyed by
-    /// one end of its contig; a group in the "carried" form out of place on its far contig
-    /// ([`misplaced_carried`]). `carried` is the [`TailKey`] of `group` if it is in the "carried"
-    /// form ([`is_carried_group`]).
-    fn check_stamped_order(
-        &self,
-        group: &FilteredPositionGroup,
-        carried: Option<TailKey>,
-    ) -> io::Result<()> {
-        // Molecules carried to the contig by an earlier join come after its pairs and before its
-        // tail, in the order of their keys; every pair of the contig (on one contig, cross-first,
-        // or across contigs without a form) and every half-mapped template with the "first" `tc`
-        // comes before them.
-        if let Some(carried) = carried {
-            let name = group.templates[0].name();
-            if self.tail_seen {
-                return Err(misplaced_carried(name, AFTER_FAR_TAIL));
-            }
-            if self.last_carried.is_some_and(|last| carried < last) {
-                return Err(misplaced_carried(name, AFTER_LATER_CARRIED));
-            }
-        } else if let Some(name) = &self.carried_seen
-            && (group.key.has_mate_position() || group.templates.iter().any(is_first_form))
-        {
-            return Err(misplaced_carried(name, BEFORE_PAIRS));
-        }
-        // Past the head, the pairs passed are pairs on one contig, or only pairs across contigs.
-        let after_pairs = if self.pairs_seen { AFTER_PAIRS } else { AFTER_CROSS };
-        if self.phase != Phase::Head
-            && let Some(template) = group
-                .templates
-                .iter()
-                .find(|t| is_half_mapped(t) && mapped_tc(t).is_some_and(|tc| tc.is_first()))
-        {
-            return Err(misplaced("half-mapped template", template, after_pairs));
-        }
-        // A group keyed by one end ends the pairs when molecules are carried to the contig: past
-        // it, a pair across contigs comes after it.
-        let after = match self.phase {
-            Phase::Pairs => Some(after_pairs),
-            Phase::Tail => Some(if self.tail_seen { AFTER_TAIL } else { after_pairs }),
-            Phase::Head | Phase::Cross => self.tail_seen.then_some(AFTER_TAIL),
-        };
-        if let Some(after) = after
-            && group.key.has_mate_position()
-            && group.key.ref_id2 != group.key.ref_id1
-            && let Some(template) = group.templates.iter().find(|t| is_cross_first_form(t))
-        {
-            return Err(misplaced("pair across contigs", template, after));
-        }
-        Ok(())
-    }
-
     fn next_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -1235,35 +1074,12 @@ impl Joiner {
         debug_assert_eq!(self.phase, Phase::Head, "only head templates are held");
         let contig = group.key.ref_id1;
         for template in std::mem::take(&mut group.templates) {
-            self.block.hold(contig, template, &group.key)?;
+            self.block.hold(contig, template, &group.key, NoTag)?;
         }
         // The held templates that join nothing are counted when they are assigned among the
         // leftovers; one that joins a molecule is matched to it within the edits whatever its
         // UMI's length, so it is not too long to correct.
         group.too_long_to_correct = 0;
-        Ok(())
-    }
-
-    /// Counts the half-mapped templates of a group of the tail late, leaving them in place; one
-    /// whose primary records have a `tc` fgumi does not read (as `fgumi clip` can leave) loses it
-    /// ([`set_unstamped_tc`]), and one without stays without (an unstamped template's secondary
-    /// and supplementary records, which `fgumi zipper` stamps with the one-primary form, give it
-    /// none; `group` drops them before the join in any case). Either way it is written as
-    /// unstamped input is, so running `group` again on the output takes it as unstamped again,
-    /// with the fragments at its end, as this run did: the one-primary form on its primaries
-    /// would read as resolved by an earlier join, passed through apart from them. One that already
-    /// has the one-primary form (resolved by an earlier join) is passed through uncounted. Their
-    /// molecules are those assigned in their group.
-    fn mark_late(&mut self, group: &mut FilteredPositionGroup) -> io::Result<()> {
-        let key = group.key;
-        for template in &mut group.templates {
-            if !is_resolved_by_earlier_join(template) && is_half_mapped(template) {
-                self.block.count_late(is_lone_mate(template));
-                if template.primary_reads().any(has_tc) {
-                    set_unstamped_tc(template, &key)?;
-                }
-            }
-        }
         Ok(())
     }
 
@@ -1456,10 +1272,7 @@ impl Joiner {
         self.released_before = self.next_id;
         self.phase = Phase::Head;
         self.stream_pos = i32::MIN;
-        self.tail_seen = false;
-        self.pairs_seen = false;
-        self.carried_seen = None;
-        self.last_carried = None;
+        self.order.reset();
         self.far_offered_through = i32::MIN;
         #[cfg(debug_assertions)]
         if let Some(contig) = self.contig {
@@ -1477,7 +1290,7 @@ impl Joiner {
     fn place(&mut self, resolved: Vec<Resolved>) -> io::Result<()> {
         let mut resolved = resolved.into_iter().peekable();
         while let Some(next) = resolved.peek() {
-            if let Some((id, molecule)) = next.joined.filter(|&(id, _)| !is_set_aside_id(id)) {
+            if let Some((id, molecule)) = next.joined.filter(|&(id, _)| !is_cross_id(id)) {
                 let Resolved { template, .. } = resolved.next().expect("peeked above");
                 if id < self.taken || id >= self.next_id || self.carried_marks.contains_key(&id) {
                     return Err(io::Error::new(
@@ -1499,7 +1312,7 @@ impl Joiner {
                 while let Some(next) = resolved.peek() {
                     // Ordinary routing is a barrier: retain its sequence/error order without
                     // decoding payload which will only be needed when its FIFO group leaves.
-                    if next.joined.is_some_and(|(id, _)| !is_set_aside_id(id))
+                    if next.joined.is_some_and(|(id, _)| !is_cross_id(id))
                         || !batch.admit::<Resolved>(&next.template)?
                     {
                         break;
@@ -1682,10 +1495,6 @@ impl JoinHalfMapped {
         Ok(StepOutcome::Progress)
     }
 }
-
-/// Input batches [`JoinHalfMapped`] takes in one dispatch. Taking several per dispatch saves
-/// the scheduling round trip on the step that every group passes through in order.
-const MAX_BATCHES_PER_CALL: usize = 8;
 
 impl Step for JoinHalfMapped {
     type Input = BatchedPendingPositionGroups;
@@ -1966,6 +1775,8 @@ mod tests {
         let requests: Vec<Resolved> = parked
             .into_iter()
             .map(|(_, template)| Resolved {
+                tag: NoTag,
+                had_candidates: false,
                 template,
                 key,
                 joined: (path < 2).then_some((id, MoleculeId::Single(0))),
@@ -2037,8 +1848,16 @@ mod tests {
         }
         joiner.block.records().fail_next_parked_read(&parked[&1], 13);
         let key = GroupKey::single(0, 101, 0, 0, 0, 0);
-        let requests =
-            parked.into_values().map(|template| Resolved { template, key, joined: None }).collect();
+        let requests = parked
+            .into_values()
+            .map(|template| Resolved {
+                tag: NoTag,
+                had_candidates: false,
+                template,
+                key,
+                joined: None,
+            })
+            .collect();
         let error = joiner.place(requests).unwrap_err();
         let expected = io::Error::from_raw_os_error(13);
         assert_eq!(
@@ -2103,6 +1922,8 @@ mod tests {
             let requests = parked
                 .into_iter()
                 .map(|(_, template)| Resolved {
+                    tag: NoTag,
+                    had_candidates: false,
                     template,
                     key,
                     joined: (path == 1).then_some((id, MoleculeId::Single(0))),
@@ -2146,6 +1967,8 @@ mod tests {
                 template.saturate_owned_bound();
             }
             requests.push(Resolved {
+                tag: NoTag,
+                had_candidates: false,
                 template,
                 key: GroupKey::default(),
                 joined: (path < 2).then_some((id, MoleculeId::Single(0))),
@@ -2188,6 +2011,8 @@ mod tests {
         template.saturate_owned_bound();
         joiner
             .place(vec![Resolved {
+                tag: NoTag,
+                had_candidates: false,
                 template,
                 key: GroupKey::default(),
                 joined: Some((id, MoleculeId::Single(0))),
@@ -2225,6 +2050,8 @@ mod tests {
             expected.extend(carried_contents(&[t]));
             joiner
                 .place(vec![Resolved {
+                    tag: NoTag,
+                    had_candidates: false,
                     template,
                     key: GroupKey::default(),
                     joined: Some((id, MoleculeId::PairedB(2))),
@@ -2282,6 +2109,8 @@ mod tests {
                 joiner.block.records().corrupt_parked(&template);
             }
             requests.push(Resolved {
+                tag: NoTag,
+                had_candidates: false,
                 template,
                 key,
                 joined: (path < 2).then_some((id, MoleculeId::Single(0))),
@@ -2376,7 +2205,7 @@ mod tests {
                 _ => (),
             }
             expected[destination].extend(carried_contents(&[t]));
-            requests.push(Resolved { template, key, joined });
+            requests.push(Resolved { tag: NoTag, had_candidates: false, template, key, joined });
         }
         joiner.place(requests).unwrap();
         let groups = joiner.set_aside.drain(1, None, 2).unwrap();
@@ -2535,6 +2364,8 @@ mod tests {
                 gap_handles.push(joiner.block.park(gap).unwrap());
             }
             requests.push(Resolved {
+                tag: NoTag,
+                had_candidates: false,
                 template,
                 key,
                 joined: (path < 2)
@@ -3589,7 +3420,7 @@ mod tests {
         for pos in [900, 910] {
             let template =
                 half_template_on(&format!("h{pos}"), Some("AAAA"), (4, pos - 10), true, true);
-            joiner.block.hold(4, template, &GroupKey::single(4, pos, 1, 0, 0, 0)).unwrap();
+            joiner.block.hold(4, template, &GroupKey::single(4, pos, 1, 0, 0, 0), NoTag).unwrap();
         }
         if candidate_fault {
             joiner.block.corrupt_held_keys();
@@ -3650,6 +3481,8 @@ mod tests {
                     if sequence % 2 == 0 { MoleculeId::PairedA(7) } else { MoleculeId::PairedB(7) };
                 joiner
                     .place(vec![Resolved {
+                        tag: NoTag,
+                        had_candidates: false,
                         template,
                         key: GroupKey::default(),
                         joined: Some((id, molecule)),
@@ -3721,6 +3554,8 @@ mod tests {
             let template = joiner.block.park(head_at(&format!("h{id}"), "AAAA", 100)).unwrap();
             joiner
                 .place(vec![Resolved {
+                    tag: NoTag,
+                    had_candidates: false,
                     template,
                     key: GroupKey::default(),
                     joined: Some((id, MoleculeId::Single(id))),
@@ -3761,6 +3596,8 @@ mod tests {
         let template = joiner.block.park(head_at("h", "AAAA", 100)).unwrap();
         let error = joiner
             .place(vec![Resolved {
+                tag: NoTag,
+                had_candidates: false,
                 template,
                 key: GroupKey::default(),
                 joined: Some((id, MoleculeId::Single(0))),
@@ -3778,6 +3615,8 @@ mod tests {
         let template = joiner.block.park(head_at("h", "AAAA", 100)).unwrap();
         let error = joiner
             .place(vec![Resolved {
+                tag: NoTag,
+                had_candidates: false,
                 template,
                 key: GroupKey::default(),
                 joined: Some((0, MoleculeId::Single(0))),
@@ -3808,6 +3647,8 @@ mod tests {
         assert!(!template.is_on_disk(), "spilling metadata must harden resident payloads");
         let error = joiner
             .place(vec![Resolved {
+                tag: NoTag,
+                had_candidates: false,
                 template,
                 key: GroupKey::default(),
                 joined: Some((0, MoleculeId::Single(0))),
@@ -3826,6 +3667,8 @@ mod tests {
         let template = joiner.block.park(head_at("h", "AAAA", 100)).unwrap();
         joiner
             .place(vec![Resolved {
+                tag: NoTag,
+                had_candidates: false,
                 template,
                 key: GroupKey::default(),
                 joined: Some((id, MoleculeId::Single(0))),
@@ -3930,7 +3773,7 @@ mod tests {
         assert_eq!(joiner.peak_set_aside_copies(), 0, "no attachment handles at measurement");
         let tree_peak = joiner.block.candidate_tree_peak();
         assert!(
-            tree_peak <= HeldBlock::candidate_tree_allowance(RUN_FLOOR),
+            tree_peak <= HeldBlock::<NoTag>::candidate_tree_allowance(RUN_FLOOR),
             "candidate metadata grows with held slots: {tree_peak}"
         );
         joiner.finish().unwrap();
@@ -4634,23 +4477,5 @@ mod tests {
         assert_eq!(tc_and_group(&ready, "h").1, tc_and_group(&ready, "x0").1, "h joins x0");
         let (c0, _) = tc_and_group(&ready, "c0");
         assert!(c0.iter().all(|tc| tc[5] & TemplateCoordinateTag::CARRIED != 0), "{c0:?}");
-    }
-
-    /// A cancellation from the join cancels the pipeline and reports no progress; any other
-    /// result passes through, leaving the pipeline running.
-    #[test]
-    fn a_cancellation_cancels_the_pipeline() {
-        let signal = PipelineSignal::new();
-        let cancelled = io::Error::new(io::ErrorKind::Interrupted, crate::termination::Cancelled);
-        assert_eq!(settle_cancellation(&signal, Err(cancelled)).unwrap(), StepOutcome::NoProgress);
-        assert!(signal.is_cancelled());
-        let other = PipelineSignal::new();
-        let error = settle_cancellation(&other, Err(io::Error::other("boom"))).unwrap_err();
-        assert_eq!(error.to_string(), "boom");
-        assert_eq!(
-            settle_cancellation(&other, Ok(StepOutcome::Progress)).unwrap(),
-            StepOutcome::Progress
-        );
-        assert!(!other.is_cancelled());
     }
 }

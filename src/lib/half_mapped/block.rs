@@ -19,10 +19,12 @@ use fgumi_bam_io::GroupKey;
 use fgumi_raw_bam::RawRecord;
 use fgumi_umi::MoleculeId;
 
+use super::far_ends::FarEnd;
 use super::output::{is_lone_mate_keyed_first, set_one_primary_tc};
-use super::set_aside::is_set_aside_id;
-use super::spill::{Codec, Parked, RecordSpill, SortedSpill, SpillDir, Weighed, sorted_node_bound};
-use super::{Distance, EndReader, GroupEnds, HalfMapped, closest, is_half_mapped};
+use super::spill::{
+    Codec, NoTag, Parked, RecordSpill, SortedSpill, SpillDir, Weighed, sorted_node_bound,
+};
+use super::{Distance, EndReader, GroupEnds, HalfMapped, is_half_mapped};
 use crate::template::Template;
 
 /// Where a held template sorts: contig, position and strand of its end, library and cell, and the
@@ -106,45 +108,49 @@ impl Best {
     }
 }
 
-/// One held template: what matching needs, and its records, parked.
-struct Held {
+/// One held template: what matching needs, its tag (see [`HeldBlock::hold`]), and its records,
+/// parked.
+struct Held<T> {
     /// The key of the position group it was held from: its end, library and cell.
     key: GroupKey,
     /// Its end and UMI, or `None` if [`EndReader::read_half`] cannot read it (no UMI, or one with
     /// a character other than A, C, G, T): it is held all the same and resolves unjoined.
     half: Option<HalfMapped>,
+    tag: T,
     template: Parked<Template>,
 }
 
-impl Codec for Held {
+impl<T: Codec> Codec for Held<T> {
     fn encode(&self, out: &mut Vec<u8>) {
-        let Held { key, half, template } = self;
+        let Held { key, half, tag, template } = self;
         key.encode(out);
         half.encode(out);
+        tag.encode(out);
         template.encode(out);
     }
     fn encoded_len(&self) -> usize {
-        let Held { key, half, template } = self;
-        key.encoded_len() + half.encoded_len() + template.encoded_len()
+        let Held { key, half, tag, template } = self;
+        key.encoded_len() + half.encoded_len() + tag.encoded_len() + template.encoded_len()
     }
     fn decode(input: &mut &[u8]) -> io::Result<Self> {
         Ok(Held {
             key: Codec::decode(input)?,
             half: Codec::decode(input)?,
+            tag: Codec::decode(input)?,
             template: Codec::decode(input)?,
         })
     }
 }
 
 /// A held template's own bytes: its records are counted where they are parked.
-impl Weighed for Held {
+impl<T> Weighed for Held<T> {
     fn weight(&self) -> usize {
-        size_of::<Held>() + self.half.as_ref().map_or(0, |half| half.umi.len())
+        size_of::<Self>() + self.half.as_ref().map_or(0, |half| half.umi.len())
     }
 }
 
 /// A held template whose molecule has been decided.
-pub(crate) struct Resolved {
+pub(crate) struct Resolved<T = NoTag> {
     /// The half-mapped template, its `MI` and `tc` not yet rewritten, parked: take it back with
     /// [`RecordSpill::take_all`] (through [`HeldBlock::records`]).
     pub(crate) template: Parked<Template>,
@@ -153,6 +159,28 @@ pub(crate) struct Resolved {
     /// The ordinal of the offered group the template joins and the molecule (with the strand
     /// suffix the template takes) it joins there, or `None` if it joins nothing.
     pub(crate) joined: Option<(u64, MoleculeId)>,
+    /// The tag it was held with.
+    pub(crate) tag: T,
+    /// Whether the template had a candidate, whether or not it joined (`false` for a template
+    /// counted `no_match`).
+    pub(crate) had_candidates: bool,
+}
+
+/// The bit of the id a group of pairs across contigs is offered to a [`HeldBlock`] with: the block
+/// counts a template joined to such a group in `joined_cross`. The ordinal of any other group has
+/// it clear.
+const CROSS_BIT: u64 = 1 << 63;
+
+/// Whether `id` is a [`cross_id`], the id of a group of pairs across contigs, rather than the
+/// ordinal of another group.
+pub(crate) fn is_cross_id(id: u64) -> bool {
+    id & CROSS_BIT != 0
+}
+
+/// The id a group of pairs across contigs, numbered `ordinal` among its kind, is offered with.
+pub(crate) fn cross_id(ordinal: u64) -> u64 {
+    debug_assert!(!is_cross_id(ordinal), "an ordinal has its top bit clear");
+    CROSS_BIT | ordinal
 }
 
 /// What became of the half-mapped templates, summed over every contig.
@@ -180,7 +208,7 @@ pub(crate) struct JoinCounts {
     /// stamping would let a join match. The rest of `late` are unstamped. Not a metric.
     pub(crate) late_lone: u64,
     /// Of `joined_lower` and `joined_upper`, those joined to a group of pairs across contigs (one
-    /// offered with an id of [`super::set_aside::SetAside`]).
+    /// offered with a [`cross_id`]).
     pub(crate) joined_cross: u64,
 }
 
@@ -191,10 +219,13 @@ pub(crate) struct JoinCounts {
 /// to disk and are read back when needed, so a smaller budget changes only where they are. The
 /// candidate events share the key budget, spilling as sorted runs too. They are reduced in
 /// arrival order only when the template resolves, keeping one [`Best`] and a bounded batch.
-pub(crate) struct HeldBlock {
+///
+/// Each held template carries a tag of type `T` that the caller gets back with it once resolved
+/// (`group` needs none).
+pub(crate) struct HeldBlock<T = NoTag> {
     reader: EndReader,
     edits: u32,
-    keys: SortedSpill<Slot, Held>,
+    keys: SortedSpill<Slot, Held<T>>,
     records: RecordSpill,
     /// Append-only candidates; no resident slot-to-events locator is needed.
     offers: SortedSpill<EventKey, Offered>,
@@ -205,7 +236,7 @@ pub(crate) struct HeldBlock {
     counts: JoinCounts,
 }
 
-impl HeldBlock {
+impl<T: Codec> HeldBlock<T> {
     /// A block that reads ends with `reader` and takes candidates within `edits` of a held
     /// template's whole UMI. Its keys and candidate events each receive half of `key_budget`
     /// (keys take the rounding remainder); records receive `record_budget`. Each sorted store
@@ -271,9 +302,9 @@ impl HeldBlock {
     }
 
     /// Holds a half-mapped template of `contig`, of the position group keyed `key` (which gives its
-    /// library and cell). Counts it in `seen`. The caller holds only templates at the head of
-    /// their contig, before any full-pair group of it is offered; one found later is counted with
-    /// [`HeldBlock::count_late`] instead.
+    /// library and cell), with `tag`, which [`Resolved::tag`] gives back. Counts it in `seen`. The
+    /// caller holds only templates at the head of their contig, before any full-pair group of it
+    /// is offered; one found later is counted with [`HeldBlock::count_late`] instead.
     ///
     /// The template is held at its mapped read's end, read from the template, which is also the end
     /// its key records once resolved: the group's key is that end too, but the template is the
@@ -287,6 +318,7 @@ impl HeldBlock {
         contig: i32,
         template: Template,
         key: &GroupKey,
+        tag: T,
     ) -> io::Result<()> {
         self.counts.seen += 1;
         let half = self.reader.read_half(&template, key);
@@ -300,8 +332,9 @@ impl HeldBlock {
         self.next_arrival += 1;
         let template = self.records.park(template)?;
         let records = &mut self.records;
-        self.keys
-            .insert(slot, Held { key, half, template }, |held| records.harden(&mut held.template))
+        self.keys.insert(slot, Held { key, half, tag, template }, |held| {
+            records.harden(&mut held.template)
+        })
     }
 
     /// Offers a full-pair position group keyed `key`, of ordinal `ordinal`, made of `templates`
@@ -396,6 +429,24 @@ impl HeldBlock {
         )
     }
 
+    /// Offers the far end `far`, kept of a group of pairs across contigs of ordinal `ordinal`, as
+    /// [`HeldBlock::offer_far_end`] does, building its matching index only if a held template is
+    /// at that end. Returns whether any held template took a candidate.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a spill file cannot be read.
+    pub(crate) fn offer_kept_far_end(&mut self, ordinal: u64, far: &FarEnd) -> io::Result<bool> {
+        let key = &far.key;
+        if !key.has_mate_position() || self.keys.is_empty() {
+            return Ok(false);
+        }
+        let (reader, edits) = (self.reader, self.edits);
+        let mut read = None;
+        let mut ends = Ends::Kept { far, reader, edits, read: &mut read };
+        self.offer_end(ordinal, key, (key.ref_id2, key.pos2, key.strand2), true, &mut ends)
+    }
+
     /// Records the candidates of the group keyed `key`, of ordinal `ordinal`, for every held
     /// template of its library and cell at `end` (contig, position and strand: one of `key`'s
     /// ends, its upper one if `via_upper_end`), reading the group's ends from `ends` the first
@@ -415,7 +466,7 @@ impl HeldBlock {
         let mut any = false;
         self.keys.try_visit_range(&first, &last, |slot, held| {
             let Some(half) = held.half.as_ref() else { return Ok(()) };
-            let Some((distance, molecule)) = closest(&ends.get(key).candidates(key, half)) else {
+            let Some((distance, molecule)) = ends.get(key).closest_candidate(key, half) else {
                 return Ok(());
             };
             let sequence = *next_offer;
@@ -444,7 +495,7 @@ impl HeldBlock {
         contig: i32,
         lower_pos: i32,
         max: usize,
-    ) -> io::Result<Vec<Resolved>> {
+    ) -> io::Result<Vec<Resolved<T>>> {
         let bound = (contig, lower_pos, 0, 0, 0, 0);
         let done = self.keys.pop_while(|slot| *slot < bound, max)?;
         done.into_iter().map(|(slot, held)| self.resolve(&slot, held)).collect()
@@ -458,10 +509,10 @@ impl HeldBlock {
     /// # Errors
     ///
     /// Returns an error if a spill file cannot be read.
-    pub(crate) fn finish_contig(&mut self, max: usize) -> io::Result<Vec<Resolved>> {
+    pub(crate) fn finish_contig(&mut self, max: usize) -> io::Result<Vec<Resolved<T>>> {
         debug_assert!(max > 0, "a chunk of at least one template");
         let done = self.keys.pop_while(|_| true, max)?;
-        let resolved: Vec<Resolved> = done
+        let resolved: Vec<Resolved<T>> = done
             .into_iter()
             .map(|(slot, held)| self.resolve(&slot, held))
             .collect::<io::Result<_>>()?;
@@ -499,7 +550,7 @@ impl HeldBlock {
     /// Decides `held`'s molecule: that of the closest candidate, unless candidates of another
     /// molecule or of another group are as close. Molecule ids are compared only within one group,
     /// since each group numbers its molecules on its own.
-    fn resolve(&mut self, slot: &Slot, held: Held) -> io::Result<Resolved> {
+    fn resolve(&mut self, slot: &Slot, held: Held<T>) -> io::Result<Resolved<T>> {
         let mut best: Option<Best> = None;
         loop {
             let events = self.offers.pop_while(|(held_slot, _)| held_slot <= slot, EVENT_CHUNK)?;
@@ -526,23 +577,31 @@ impl HeldBlock {
             None => &mut self.counts.ambiguous,
         };
         *counter += 1;
-        if joined.is_some_and(|(ordinal, _, _)| is_set_aside_id(ordinal)) {
+        if joined.is_some_and(|(ordinal, _, _)| is_cross_id(ordinal)) {
             self.counts.joined_cross += 1;
         }
         Ok(Resolved {
             template: held.template,
             key: held.key,
             joined: joined.map(|(ordinal, molecule, _)| (ordinal, molecule)),
+            tag: held.tag,
+            had_candidates: best.is_some(),
         })
     }
 }
 
 /// The ends of a group offered to the held templates: read already, or read from its templates
-/// the first time a held template is at one of them.
+/// (or from a kept far end) the first time a held template is at one of them.
 enum Ends<'a> {
     Read(&'a GroupEnds),
     Unread {
         templates: &'a [Template],
+        reader: EndReader,
+        edits: u32,
+        read: &'a mut Option<GroupEnds>,
+    },
+    Kept {
+        far: &'a FarEnd,
         reader: EndReader,
         edits: u32,
         read: &'a mut Option<GroupEnds>,
@@ -556,6 +615,9 @@ impl Ends<'_> {
             Ends::Read(ends) => ends,
             Ends::Unread { templates, reader, edits, read } => {
                 read.get_or_insert_with(|| GroupEnds::new(templates, key, *reader, *edits))
+            }
+            Ends::Kept { far, reader, edits, read } => {
+                read.get_or_insert_with(|| far.group_ends(*reader, *edits))
             }
         }
     }
@@ -577,7 +639,7 @@ fn mapped_end(template: &Template) -> (i32, u8) {
 mod tests {
     use super::*;
 
-    impl HeldBlock {
+    impl<T: Codec> HeldBlock<T> {
         pub(crate) fn corrupt_held_keys(&mut self) {
             self.keys.corrupt_run_data();
         }
@@ -599,6 +661,8 @@ mod tests {
             floor + 3 * sorted_node_bound::<EventKey, Offered>()
         }
     }
+    /// The tag the tests hold templates with: a group and an index in it, as `dedup` uses.
+    type Tag = (u64, u32);
     use crate::assigner::Strategy;
     use crate::half_mapped::tests::{
         cross_pair_template, half_template, half_template_on, pair_template_at, reader_under,
@@ -660,7 +724,7 @@ mod tests {
         pair_template_at(name, umi, mi, lower, upper)
     }
 
-    fn block_with(reader: EndReader, edits: u32, budget: Budget) -> HeldBlock {
+    fn block_with(reader: EndReader, edits: u32, budget: Budget) -> HeldBlock<Tag> {
         let (keys, records) = match budget {
             Budget::Unlimited => (usize::MAX, usize::MAX),
             Budget::RecordsOnDisk => (usize::MAX, 0),
@@ -669,7 +733,7 @@ mod tests {
         HeldBlock::new(reader, edits, &SpillDir::new(Vec::new()), keys, records)
     }
 
-    fn block(edits: u32, budget: Budget) -> HeldBlock {
+    fn block(edits: u32, budget: Budget) -> HeldBlock<Tag> {
         block_with(reader_under(Strategy::Adjacency), edits, budget)
     }
 
@@ -688,13 +752,13 @@ mod tests {
         }
     }
 
-    /// Holds `template`.
-    fn hold(block: &mut HeldBlock, contig: i32, template: Template, key: &GroupKey) {
-        block.hold(contig, template, key).unwrap();
+    /// Holds `template` with no tag.
+    fn hold(block: &mut HeldBlock<Tag>, contig: i32, template: Template, key: &GroupKey) {
+        block.hold(contig, template, key, (0, 0)).unwrap();
     }
 
     /// The names and joins of `resolved`, reading each template back.
-    fn outcomes(block: &mut HeldBlock, resolved: Vec<Resolved>) -> Vec<Got> {
+    fn outcomes(block: &mut HeldBlock<Tag>, resolved: Vec<Resolved<Tag>>) -> Vec<Got> {
         resolved
             .into_iter()
             .map(|r| {
@@ -705,7 +769,7 @@ mod tests {
     }
 
     /// Every template still held, resolved.
-    fn finish(block: &mut HeldBlock) -> Vec<Resolved> {
+    fn finish(block: &mut HeldBlock<Tag>) -> Vec<Resolved<Tag>> {
         let mut all = Vec::new();
         loop {
             let resolved = block.finish_contig(2).unwrap();
@@ -717,7 +781,7 @@ mod tests {
     }
 
     /// Every template resolved through `lower_pos`.
-    fn through(block: &mut HeldBlock, lower_pos: i32) -> Vec<Resolved> {
+    fn through(block: &mut HeldBlock<Tag>, lower_pos: i32) -> Vec<Resolved<Tag>> {
         let mut all = Vec::new();
         loop {
             let resolved = block.resolve_through(0, lower_pos, 2).unwrap();
@@ -824,7 +888,7 @@ mod tests {
     }
 
     /// Runs `steps` on `block`, checking each, then checks the counts.
-    fn run(mut block: HeldBlock, steps: Vec<Step>, expected_counts: JoinCounts) {
+    fn run(mut block: HeldBlock<Tag>, steps: Vec<Step>, expected_counts: JoinCounts) {
         let half_key = GroupKey::single(0, 0, 0, 0, 0, 0);
         for (i, step) in steps.into_iter().enumerate() {
             match step {
@@ -909,7 +973,7 @@ mod tests {
 
     /// `offer_reach` gives the position of the farthest end of the group with a candidate, which
     /// is how long the group's output must be kept; and a resolved template carries the key it
-    /// was held with, at its mapped end, and its records unchanged.
+    /// was held with, at its mapped end, its tag, and its records unchanged.
     #[rstest]
     #[case::lower_end(vec![at_501("l", Some("AAA-CCC"))], Some(501))]
     #[case::upper_end(vec![at_710("u", Some("AAA-CCC"))], Some(710))]
@@ -926,18 +990,19 @@ mod tests {
             .iter()
             .map(|t| t.records().iter().map(|r| r.as_ref().to_vec()).collect())
             .collect();
-        for template in held {
-            hold(&mut block, 0, template, &key);
+        for (i, template) in held.into_iter().enumerate() {
+            block.hold(0, template, &key, (9, u32::try_from(i).unwrap())).unwrap();
         }
         let pairs = [pair("p", "AAA-CCC", Single(7), 501, 710)];
         assert_eq!(block.offer_reach(1, &group(501, 710), &pairs).unwrap(), expected);
         for resolved in finish(&mut block) {
+            assert_eq!(resolved.tag.0, 9);
             let template = block.records().take(resolved.template).unwrap();
             let (pos, strand) = mapped_end(&template);
             assert_eq!(resolved.key, GroupKey { pos1: pos, strand1: strand, ..key });
             let got: Vec<Vec<u8>> =
                 template.records().iter().map(|r| r.as_ref().to_vec()).collect();
-            assert!(records.contains(&got), "the records come back unchanged");
+            assert_eq!(got, records[resolved.tag.1 as usize], "the records come back unchanged");
         }
     }
 
@@ -962,6 +1027,32 @@ mod tests {
         let joined = Some((1, Single(7)));
         assert_eq!(got, expected(&[("l", joined), ("o", None), ("f", joined)]));
         assert_eq!(block.counts(), counts([3, 1, 1, 0, 1, 0]));
+    }
+
+    /// The resolved template carries whether any full pair gave it a candidate (all `--no-umi`
+    /// needs to mark it).
+    #[rstest]
+    #[case::candidate(false, Some("AAA-CCC"), true)]
+    #[case::umi_beyond_the_edits(false, Some("GGG-CCC"), false)]
+    #[case::no_umi_any_pair(true, Some("GGG-CCC"), true)]
+    #[case::no_pair_at_its_end(false, None, false)]
+    fn resolved_carries_tag_and_candidates(
+        #[case] no_umi: bool,
+        #[case] pair_umi: Option<&str>,
+        #[case] expected: bool,
+    ) {
+        let key = GroupKey::single(0, 501, 0, 0, 0, 7);
+        let reader = EndReader::new(*SamTag::RX, no_umi, !no_umi, false, None);
+        let mut block = block_with(reader, 1, Budget::Unlimited);
+        block.hold(0, at_501("a", Some("AAA-CCC")), &key, (0, 0)).unwrap();
+        block.hold(0, at_710("b", Some("TTT-CCC")), &key, (0, 1)).unwrap();
+        if let Some(umi) = pair_umi {
+            block.offer_reach(1, &group(501, 900), &[pair("p", umi, Single(7), 501, 900)]).unwrap();
+        }
+        let got: Vec<(Tag, bool)> =
+            finish(&mut block).iter().map(|r| (r.tag, r.had_candidates)).collect();
+        // The template at 710 has no pair at its end.
+        assert_eq!(got, vec![((0, 0), expected), ((0, 1), false)]);
     }
 
     /// A group records one candidate record for a held template, however many of its pairs are
@@ -1071,10 +1162,11 @@ mod tests {
     #[case::reach(0)]
     #[case::lower(1)]
     #[case::far(2)]
+    #[case::kept_far(3)]
     fn candidate_spill_errors_reach_the_matching_caller(#[case] end: u8) {
         let mut block = block(0, Budget::Unlimited);
         let template =
-            if end == 2 { at_710("h", Some("AAA-CCC")) } else { at_501("h", Some("AAA-CCC")) };
+            if end >= 2 { at_710("h", Some("AAA-CCC")) } else { at_501("h", Some("AAA-CCC")) };
         hold(&mut block, 0, template, &GroupKey::single(0, 501, 0, 0, 0, 0));
         let not_a_directory = tempfile::NamedTempFile::new().unwrap();
         block.offers =
@@ -1084,13 +1176,38 @@ mod tests {
         let error = match end {
             0 => block.offer_reach(0, &key, &pairs).unwrap_err(),
             1 => block.offer_lower_end(0, &key, &pairs).unwrap_err(),
-            _ => {
+            2 => {
                 let ends = GroupEnds::new(&pairs, &key, block.reader, block.edits);
                 block.offer_far_end(0, &key, &ends).unwrap_err()
+            }
+            _ => {
+                let far = FarEnd::read(&pairs, &key, block.reader);
+                block.offer_kept_far_end(0, &far).unwrap_err()
             }
         };
         assert!(matches!(error.kind(), io::ErrorKind::NotADirectory | io::ErrorKind::Other));
         assert_eq!(block.counts(), counts([1, 0, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn kept_far_end_stops_at_first_candidate_write_error() {
+        let mut block = block(0, Budget::Unlimited);
+        let key = group(501, 710);
+        for name in ["first", "second"] {
+            hold(&mut block, 0, at_710(name, Some("AAA-CCC")), &key);
+        }
+        let not_a_directory = tempfile::NamedTempFile::new().unwrap();
+        block.offers =
+            SortedSpill::new(SpillDir::new(vec![not_a_directory.path().join("spill")]), 0);
+        // If the visitor continues after the failed write, the next offer instead overflows.
+        block.next_offer = u64::MAX - 1;
+        let pairs = [pair("p", "AAA-CCC", Single(7), 501, 710)];
+        let far = FarEnd::read(&pairs, &key, block.reader);
+        let error = block.offer_kept_far_end(0, &far).unwrap_err();
+        assert!(!error.to_string().contains("offer sequence"));
+        assert!(matches!(error.kind(), io::ErrorKind::NotADirectory | io::ErrorKind::Other));
+        assert_eq!(block.next_offer, u64::MAX);
+        assert_eq!(block.counts(), counts([2, 0, 0, 0, 0, 0]));
     }
 
     #[test]

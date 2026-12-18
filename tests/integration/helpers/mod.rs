@@ -15,6 +15,7 @@ pub mod cli;
 pub mod copy_umi_fixtures;
 pub mod cutover;
 pub mod fastq;
+pub mod half_mapped;
 pub mod merge_fixtures;
 pub mod rscript;
 pub mod umi_routing;

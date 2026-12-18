@@ -1529,7 +1529,7 @@ settings: SpillBlockCompressConsolidation: codec=Zstd level=1 index=true
 settings: WriteConsolidatedRun: codec=Zstd
 settings: BgzfCompress: level=5 index=false capped=false
 settings: WriteBgzfFile: level=5 bai=false detached=false
-Pipeline DAG (24 steps):
+Pipeline DAG (25 steps):
   [0] ReadBgzfBlocks           Serial sticky=true branches=1
       .0: ByteBounded { limit_bytes: 4194304 } None → ReadBlocks
       wake: .0 → ReadBlocks Driver(0)
@@ -1588,18 +1588,21 @@ Pipeline DAG (24 steps):
       .0: ByteBounded { limit_bytes: 4194304 } None → DedupProcess
       wake: .0 → DedupProcess Pool
   [19] DedupProcess             Parallel sticky=false branches=1
-      .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → MiAssignDedup
+      .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → DedupJoin
+      wake: .0 → DedupJoin Pool
+  [20] DedupJoin                Serial sticky=false branches=1
+      .0: ByteBounded { limit_bytes: 4194304 } None → MiAssignDedup
       wake: .0 → MiAssignDedup Pool
-  [20] MiAssignDedup            Serial sticky=false branches=1
+  [21] MiAssignDedup            Serial sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } None → DedupSerialize
       wake: .0 → DedupSerialize Pool
-  [21] DedupSerialize           Parallel sticky=false branches=1
+  [22] DedupSerialize           Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → BgzfCompress
       wake: .0 → BgzfCompress Pool
-  [22] BgzfCompress             Parallel sticky=false branches=1
+  [23] BgzfCompress             Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → WriteBgzfFile
       wake: .0 → WriteBgzfFile Worker(3)
-  [23] WriteBgzfFile            Serial sticky=true branches=0 (sink)
+  [24] WriteBgzfFile            Serial sticky=true branches=0 (sink)
       wake: (sink)
 ";
 

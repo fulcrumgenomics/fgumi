@@ -3,7 +3,8 @@
 //! `group` writes a template's reads in R1, R2 order, so a template with R2 mapped has its
 //! unmapped R1 first. The half-mapped join must treat such a template as it treats one whose
 //! mapped read comes first: both are keyed by their mapped end, a stamped one joined and an
-//! unstamped one placed and counted as with its mapped read first.
+//! unstamped one placed and counted as with its mapped read first. `dedup`'s join must do the
+//! same.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -11,15 +12,14 @@ use std::fs;
 use std::path::Path;
 
 use fgumi_metrics::UmiGroupingHalfMappedMetrics;
-use fgumi_metrics::writer::read_metrics_auto;
 use noodles::sam::alignment::RecordBuf;
 use noodles::sam::alignment::io::Write as _;
 use rstest::rstest;
 use tempfile::TempDir;
 
 use crate::helpers::cli::{run_and_capture_logs, utf8_path as p};
+use crate::helpers::half_mapped::{grouping_metrics, late_logged, tc_of};
 use crate::helpers::{assert_bam_sorted, decompressed_records_without_pg, read_bam_output};
-use crate::test_group_half_mapped::tc_of;
 use crate::test_half_mapped_keying::{mi_by_template, read_orders, sorted};
 
 const HEADER: &str = "@HD\tVN:1.6\tSO:unsorted\n\
@@ -111,9 +111,7 @@ fn group(input: &Path, output: &Path, args: &[&str]) -> Option<UmiGroupingHalfMa
     if args.contains(&"--no-half-mapped-join") {
         return None;
     }
-    let mut rows: Vec<UmiGroupingHalfMappedMetrics> = read_metrics_auto(&metrics).unwrap();
-    assert_eq!(rows.len(), 1, "one row of grouping metrics");
-    rows.pop()
+    Some(grouping_metrics(&metrics))
 }
 
 /// The templates of `path` grouped by molecule.
@@ -340,10 +338,10 @@ fn unstamped_tcs(
 }
 
 /// The `tc` values expected on the primary records (the only ones these templates have) of each
-/// unstamped half-mapped template of `templates`, as [`unstamped_tcs`] reads them, once the join
-/// has counted it late: none, whichever of its reads comes first, also on one whose input carried
-/// a `tc` fgumi does not read, which the join removes so that the template is written as
-/// unstamped input is.
+/// unstamped half-mapped template of `templates`, as [`unstamped_tcs`] reads them, once a join
+/// (`group`'s or `dedup`'s) has counted it late: none, whichever of its reads comes first, also on
+/// one whose input carried a `tc` fgumi does not read, which the join removes so that the template
+/// is written as unstamped input is, and a second run takes it as unstamped too.
 fn late_tcs(templates: &[Template]) -> BTreeMap<String, BTreeSet<Option<[i32; 6]>>> {
     let (_, unstamped) = half_mapped_names(templates);
     unstamped.into_iter().map(|name| (name, BTreeSet::from([None]))).collect()
@@ -603,4 +601,234 @@ fn group_counts_a_template_with_a_stale_tc_late_again_on_its_output() {
         assert_eq!(metrics.half_mapped_late, 1, "{label}: {metrics:?}");
         assert_eq!(unstamped_tcs(output, &templates), late_tcs(&templates), "{label}");
     }
+}
+
+/// Runs `dedup` on `input` into `output` with `args`, returning the templates it marked as
+/// duplicates (all of a template's records must agree).
+fn dedup(input: &Path, output: &Path, args: &[&str]) -> BTreeSet<String> {
+    dedup_logged(input, output, args).0
+}
+
+/// [`dedup`], also returning the count of half-mapped templates it logged as late.
+fn dedup_logged(input: &Path, output: &Path, args: &[&str]) -> (BTreeSet<String>, u64) {
+    let logs =
+        run_and_capture_logs("dedup", input, output, &[&["--strategy", "paired"], args].concat());
+    // A run with `--no-half-mapped-join` logs no count: nothing is late.
+    let late = late_logged(&logs).unwrap_or(0);
+    let mut marks: BTreeMap<String, BTreeSet<bool>> = BTreeMap::new();
+    for record in read_bam_output(output).1 {
+        let name = record.name().expect("a name").to_string();
+        marks.entry(name).or_default().insert(record.flags().is_duplicate());
+    }
+    let marked = marks
+        .into_iter()
+        .filter_map(|(name, marks)| {
+            assert_eq!(marks.len(), 1, "{name}: its records disagree on the duplicate flag");
+            marks.contains(&true).then_some(name)
+        })
+        .collect();
+    (marked, late)
+}
+
+/// `dedup` marks a half-mapped copy whose unmapped read comes first, whichever read is mapped,
+/// with or without another stamped template after it, exactly as it marks the copy with its
+/// mapped read first.
+#[rstest]
+#[case::r1_mapped(Mapped::R1, false)]
+#[case::r2_mapped(Mapped::R2, false)]
+#[case::r1_mapped_before_another(Mapped::R1, true)]
+#[case::r2_mapped_before_another(Mapped::R2, true)]
+fn dedup_marks_a_copy_whose_unmapped_read_comes_first(#[case] mapped: Mapped, #[case] other: bool) {
+    let dir = TempDir::new().unwrap();
+    let mapped_first = sorted(&dir, &sam(mapped, other));
+    let input = dir.path().join("unmapped_first.bam");
+    unmapped_first(&mapped_first, &input);
+    assert!(unmapped_read_first(&input, "copy"));
+
+    let copy = BTreeSet::from(["copy".to_string()]);
+    assert_eq!(dedup(&mapped_first, &dir.path().join("expected.bam"), &[]), copy);
+    assert_eq!(dedup(&input, &dir.path().join("out.bam"), &[]), copy);
+}
+
+/// `dedup` on the output of `group --no-half-mapped-join` marks what `dedup` on the original
+/// input marks.
+#[rstest]
+fn dedup_of_opt_out_group_output_marks_as_dedup_of_its_input(
+    #[values(Mapped::R1, Mapped::R2)] mapped: Mapped,
+    #[values(false, true)] other: bool,
+) {
+    let dir = TempDir::new().unwrap();
+    let input = sorted(&dir, &sam(mapped, other));
+    let opt_out = dir.path().join("opt_out.bam");
+    group(&input, &opt_out, &["--no-half-mapped-join"]);
+    assert_eq!(unmapped_read_first(&opt_out, "copy"), matches!(mapped, Mapped::R2));
+
+    let expected = dedup(&input, &dir.path().join("expected.bam"), &[]);
+    assert_eq!(expected, BTreeSet::from(["copy".to_string()]));
+    assert_eq!(dedup(&opt_out, &dir.path().join("deduped.bam"), &[]), expected);
+}
+
+/// `dedup`'s join places and counts an unstamped half-mapped template (`u`) as `group`'s does
+/// ([`an_unstamped_template_is_placed_and_counted_whichever_read_comes_first`]): whether its
+/// mapped or its unmapped read comes first, with one or four threads and in memory or spilled,
+/// the outputs are the same records in template-coordinate order, it is logged late, the
+/// unstamped templates are marked as with `--no-half-mapped-join`, and a `tc` it carries that
+/// fgumi does not read is removed from its primaries. With its unmapped read first
+/// it is keyed at its mapped end, given `MC` from that tag and without it from its mate, which
+/// follows it. `marked` names the stamped templates marked as copies of `full`.
+#[rstest]
+#[case::alone(&[Template::Half("u", "chr1", 301, Mapped::R2, OTHER_UMI, UNSTAMPED)], &[])]
+#[case::r1_mapped_alone(
+    &[Template::Half("u", "chr1", 301, Mapped::R1, OTHER_UMI, UNSTAMPED)],
+    &[],
+)]
+#[case::after_a_full_pair(&[
+    Template::Full("full", 101, 201, UMI),
+    Template::Half("u", "chr1", 301, Mapped::R2, OTHER_UMI, UNSTAMPED),
+], &[])]
+#[case::after_unmatched_stamped_templates(&[
+    Template::Half("h1", "chr1", 101, Mapped::R1, UMI, FIRST),
+    Template::Half("h2", "chr1", 250, Mapped::R1, "CCCC-GGGG", FIRST),
+    Template::Half("u", "chr1", 301, Mapped::R2, OTHER_UMI, UNSTAMPED),
+], &[])]
+#[case::after_a_full_pair_and_an_unmatched_stamped_template(&[
+    Template::Full("full", 101, 601, UMI),
+    Template::Half("h", "chr1", 250, Mapped::R1, "CCCC-GGGG", FIRST),
+    Template::Half("u", "chr1", 301, Mapped::R2, OTHER_UMI, UNSTAMPED),
+], &[])]
+#[case::beside_a_marked_copy(&[
+    Template::Full("full", 101, 601, UMI),
+    Template::Half("copy", "chr1", 101, Mapped::R1, UMI, FIRST),
+    Template::Half("u", "chr1", 301, Mapped::R2, OTHER_UMI, UNSTAMPED),
+    Template::Half("v", "chr1", 301, Mapped::R2, OTHER_UMI, UNSTAMPED),
+], &["copy"])]
+#[case::stale(&[
+    Template::Half("a", "chr1", 101, Mapped::R1, UMI, UNSTAMPED),
+    Template::Half("u", "chr1", 301, Mapped::R2, OTHER_UMI, STALE),
+], &[])]
+#[case::stale_beside_a_marked_copy(&[
+    Template::Full("full", 101, 601, UMI),
+    Template::Half("copy", "chr1", 101, Mapped::R1, UMI, FIRST),
+    Template::Half("u", "chr1", 301, Mapped::R2, OTHER_UMI, STALE),
+], &["copy"])]
+#[case::without_mc_after_an_unmatched_stamped_template(&[
+    Template::Half("h", "chr1", 100, Mapped::R1, "CCCC-GGGG", FIRST),
+    Template::Half("u", "chr1", 301, Mapped::R2, OTHER_UMI, WITHOUT_MC),
+], &[])]
+#[case::r1_mapped_without_mc_after_an_unmatched_stamped_template(&[
+    Template::Half("h", "chr1", 100, Mapped::R1, "CCCC-GGGG", FIRST),
+    Template::Half("u", "chr1", 301, Mapped::R1, OTHER_UMI, WITHOUT_MC),
+], &[])]
+#[case::stale_without_mc_after_an_unmatched_stamped_template(&[
+    Template::Half("h", "chr1", 100, Mapped::R1, "CCCC-GGGG", FIRST),
+    Template::Half("u", "chr1", 301, Mapped::R2, OTHER_UMI, Stamp::Unstamped {
+        tc: Some(STALE_TC),
+        mc: false,
+    }),
+], &[])]
+fn dedup_places_and_counts_an_unstamped_template_whichever_read_comes_first(
+    #[case] templates: &[Template],
+    #[case] marked_copies: &[&str],
+) {
+    let dir = TempDir::new().unwrap();
+    let mapped_first = sorted(&dir, &templates_sam(templates));
+    let unmapped_first_input = dir.path().join("unmapped_first.bam");
+    unmapped_first(&mapped_first, &unmapped_first_input);
+    assert!(unmapped_read_first(&unmapped_first_input, "u"));
+    let (half_mapped, unstamped) = half_mapped_names(templates);
+    let stamped: BTreeSet<String> = half_mapped.difference(&unstamped).cloned().collect();
+    let expected_copies: BTreeSet<String> =
+        marked_copies.iter().map(|name| (*name).to_string()).collect();
+
+    let opt_out = dir.path().join("opt_out.bam");
+    let (opt_out_marked, _) = dedup_logged(&mapped_first, &opt_out, &["--no-half-mapped-join"]);
+    let mut runs = Vec::new();
+    for (input, label) in
+        [(&mapped_first, "mapped_first"), (&unmapped_first_input, "unmapped_first")]
+    {
+        for (threads, memory) in [("1", "1GiB"), ("4", "1B")] {
+            let output = dir.path().join(format!("{label}.{threads}.bam"));
+            let args = ["--threads", threads, "--max-memory", memory];
+            let (marked, late) = dedup_logged(input, &output, &args);
+            assert_bam_sorted(&output, "template-coordinate", None);
+            assert_eq!(late, unstamped.len() as u64, "{label}");
+            assert_eq!(
+                marked.intersection(&unstamped).collect::<Vec<_>>(),
+                opt_out_marked.intersection(&unstamped).collect::<Vec<_>>(),
+                "{label}: the unstamped templates are marked as with the opt-out"
+            );
+            assert_eq!(
+                marked.intersection(&stamped).cloned().collect::<BTreeSet<_>>(),
+                expected_copies,
+                "{label}"
+            );
+            assert_eq!(unstamped_tcs(&output, templates), late_tcs(templates), "{label}");
+            runs.push((label, output, marked));
+        }
+    }
+    let (_, expected_output, expected_marked) = &runs[0];
+    for (label, output, marked) in &runs[1..] {
+        assert_eq!(marked, expected_marked, "{label}");
+        assert_eq!(
+            decompressed_records_without_pg(output),
+            decompressed_records_without_pg(expected_output),
+            "{label}"
+        );
+    }
+}
+
+/// `dedup` on `group`'s output, with a molecule carried to its far contig beside an unstamped
+/// half-mapped template there whose unmapped R1 `group` wrote first, keeps the order, logs the
+/// unstamped template late and leaves it unmarked. Keyed as a pair, that
+/// template was taken for a full pair after the carried molecule, and the run failed, naming the
+/// molecule as out of place.
+#[rstest]
+fn dedup_of_group_output_with_a_carried_molecule_and_an_unstamped_template(
+    #[values(Mapped::R1, Mapped::R2)] copy: Mapped,
+) {
+    let dir = TempDir::new().unwrap();
+    let copy = match copy {
+        Mapped::R1 => Template::Half("copy", "chr1", 501, Mapped::R1, UMI, FIRST),
+        Mapped::R2 => Template::Half("copy", "chr2", 701, Mapped::R2, UMI, FIRST),
+        Mapped::R1Reverse => unreachable!("not a value of this test"),
+    };
+    let templates = [
+        Template::Cross("cross", 501, 701, UMI),
+        copy,
+        Template::Half("u", "chr2", 901, Mapped::R2, OTHER_UMI, UNSTAMPED),
+    ];
+    let input = sorted(&dir, &templates_sam(&templates));
+    let grouped = dir.path().join("grouped.bam");
+    group(&input, &grouped, &[]);
+    assert!(unmapped_read_first(&grouped, "u"));
+    let deduped = dir.path().join("deduped.bam");
+    let (marked, late) = dedup_logged(&grouped, &deduped, &[]);
+    assert_bam_sorted(&deduped, "template-coordinate", None);
+    assert!(!marked.contains("u"), "{marked:?}");
+    assert_eq!(late, 1);
+}
+
+/// `dedup` keeps two unstamped templates without `MC` (`u`, `w`) with one UMI at two mapped ends
+/// apart, each with its unmapped read first, with the join and with `--no-half-mapped-join`:
+/// neither is marked a duplicate of the other, and a stamped template held between their ends
+/// (`h`) is written between them, in template-coordinate order. Both were keyed at position 0 by
+/// their unmapped reads, so they were one position group and one was marked.
+#[rstest]
+fn dedup_keeps_unstamped_templates_without_mc_at_two_ends_apart(
+    #[values(false, true)] opt_out: bool,
+) {
+    let dir = TempDir::new().unwrap();
+    let templates = [
+        Template::Half("u", "chr1", 101, Mapped::R2, OTHER_UMI, WITHOUT_MC),
+        Template::Half("h", "chr1", 200, Mapped::R1, UMI, FIRST),
+        Template::Half("w", "chr1", 301, Mapped::R2, OTHER_UMI, WITHOUT_MC),
+    ];
+    let input = sorted(&dir, &templates_sam(&templates));
+    assert!(unmapped_read_first(&input, "u"));
+    assert!(unmapped_read_first(&input, "w"));
+    let output = dir.path().join("deduped.bam");
+    let args: &[&str] = if opt_out { &["--no-half-mapped-join"] } else { &[] };
+    let marked = dedup(&input, &output, args);
+    assert_bam_sorted(&output, "template-coordinate", None);
+    assert!(marked.is_empty(), "{marked:?}");
 }

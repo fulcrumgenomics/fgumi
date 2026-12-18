@@ -174,38 +174,43 @@ fn read_name_r1(path: &Path) -> Vec<(String, bool)> {
 /// where the two are uniform and tie): stamped copies at the head of chr1, unstamped ones after
 /// the `spacer` pair. Mixed stamping (stamped `a-copy`, unstamped `b-copy`) logs one warning
 /// naming the stamped and the unstamped read, and the kind; uniform inputs, and coordinate and
-/// queryname merges of mixed inputs (whose order ignores `tc`), log none.
+/// queryname merges of mixed inputs (whose order ignores `tc`), log none. `fgumi dedup --no-umi`
+/// then marks every record of the templates `marked` among the 6 records of a template-coordinate
+/// merge: one copy of the template, or, for stamped half-mapped copies, both, as each is a
+/// half-mapped copy of the `spacer` pair, whose R1 shares its mapped end. Of mixed copies only the
+/// stamped half-mapped one is marked: an unstamped copy is deduplicated as with
+/// `--no-half-mapped-join`, apart from the stamped one.
 #[rstest::rstest]
 #[case::mixed_half_mapped(
     Copied::HalfMapped, true, false, "template-coordinate",
     Some(&["a-copy", "a-copy", "spacer", "spacer", "b-copy", "b-copy"][..]),
-    Some("half-mapped templates"),
+    Some("half-mapped templates"), &["a-copy"],
 )]
 #[case::mixed_cross_contig(
     Copied::CrossContig, true, false, "template-coordinate",
     Some(&["a-copy", "a-copy", "spacer", "spacer", "b-copy", "b-copy"][..]),
-    Some("pairs across contigs"),
+    Some("pairs across contigs"), &[],
 )]
 #[case::uniform_stamped_half_mapped(
     Copied::HalfMapped, true, true, "template-coordinate",
-    Some(&["copy", "copy", "copy", "copy", "spacer", "spacer"][..]), None,
+    Some(&["copy", "copy", "copy", "copy", "spacer", "spacer"][..]), None, &["a-copy", "b-copy"],
 )]
 #[case::uniform_stamped_cross_contig(
     Copied::CrossContig, true, true, "template-coordinate",
-    Some(&["copy", "copy", "copy", "copy", "spacer", "spacer"][..]), None,
+    Some(&["copy", "copy", "copy", "copy", "spacer", "spacer"][..]), None, &["b-copy"],
 )]
 #[case::uniform_standard_half_mapped(
     Copied::HalfMapped, false, false, "template-coordinate",
-    Some(&["spacer", "spacer", "copy", "copy", "copy", "copy"][..]), None,
+    Some(&["spacer", "spacer", "copy", "copy", "copy", "copy"][..]), None, &["b-copy"],
 )]
 #[case::uniform_standard_cross_contig(
     Copied::CrossContig, false, false, "template-coordinate",
-    Some(&["spacer", "spacer", "copy", "copy", "copy", "copy"][..]), None,
+    Some(&["spacer", "spacer", "copy", "copy", "copy", "copy"][..]), None, &["b-copy"],
 )]
-#[case::coordinate_half_mapped(Copied::HalfMapped, true, false, "coordinate", None, None)]
-#[case::coordinate_cross_contig(Copied::CrossContig, true, false, "coordinate", None, None)]
-#[case::queryname_half_mapped(Copied::HalfMapped, true, false, "queryname", None, None)]
-#[case::queryname_cross_contig(Copied::CrossContig, true, false, "queryname", None, None)]
+#[case::coordinate_half_mapped(Copied::HalfMapped, true, false, "coordinate", None, None, &[])]
+#[case::coordinate_cross_contig(Copied::CrossContig, true, false, "coordinate", None, None, &[])]
+#[case::queryname_half_mapped(Copied::HalfMapped, true, false, "queryname", None, None, &[])]
+#[case::queryname_cross_contig(Copied::CrossContig, true, false, "queryname", None, None, &[])]
 fn merge_of_mixed_stamping(
     #[case] copied: Copied,
     #[case] a_stamped: bool,
@@ -213,6 +218,7 @@ fn merge_of_mixed_stamping(
     #[case] order: &str,
     #[case] expected: Option<&[&str]>,
     #[case] warned_noun: Option<&str>,
+    #[case] marked: &[&str],
 ) {
     let dir = TempDir::new().unwrap();
     let header: Header = "@SQ\tSN:chr1\tLN:10000\n@SQ\tSN:chr2\tLN:10000\n".parse().unwrap();
@@ -265,6 +271,25 @@ fn merge_of_mixed_stamping(
             )
             .collect();
         assert_eq!(names, expected);
+        let dedup = dir.path().join("dedup.bam");
+        let dedup_args = ["dedup", "--no-umi", "--verify", "-i"];
+        let mut args: Vec<&std::ffi::OsStr> = dedup_args.iter().map(AsRef::as_ref).collect();
+        args.extend([out.as_os_str(), "-o".as_ref(), dedup.as_os_str()]);
+        run_args_and_capture_logs(&args);
+        let (_, records) = crate::helpers::merge_fixtures::read_raw(&dedup);
+        assert_eq!(records.len(), 6);
+        let mut got: Vec<(String, bool)> = records
+            .iter()
+            .filter(|r| fgumi_raw_bam::RawRecordView::new(r).flags() & flags::DUPLICATE != 0)
+            .map(|r| {
+                let view = fgumi_raw_bam::RawRecordView::new(r);
+                let name = String::from_utf8_lossy(fgumi_raw_bam::read_name(r)).into_owned();
+                (name, view.flags() & flags::FIRST_SEGMENT != 0)
+            })
+            .collect();
+        got.sort();
+        let want: Vec<(String, bool)> = marked.iter().copied().flat_map(both).collect();
+        assert_eq!(got, want, "the records marked");
     }
     assert_bam_sorted(&out, order, None);
     let warnings = stderr.matches("mixes stamped and unstamped").count();
@@ -284,7 +309,9 @@ fn merge_of_mixed_stamping(
             );
             // merge joins nothing itself, so it names the command that does not join them.
             assert!(
-                stderr.contains("so 'fgumi group' does not join them to those copies"),
+                stderr.contains(
+                    "so 'fgumi group' and 'fgumi dedup' do not join them to those copies"
+                ),
                 "{stderr}"
             );
         }
