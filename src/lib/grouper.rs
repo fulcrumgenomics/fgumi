@@ -17,7 +17,7 @@ use fgumi_bam_io::{DecodedRecord, Grouper, MemoryEstimate};
 use fgumi_metrics::TemplateFilterCounts;
 use fgumi_raw_bam;
 use fgumi_raw_bam::{RawRecord, raw_record_to_record_buf};
-use fgumi_sort::{LibraryLookup, TemplateKey, cb_hasher, extract_template_key_inline};
+use fgumi_sort::{LibraryLookup, TemplateKey, TidLayout, cb_hasher, extract_template_key_inline};
 
 // ============================================================================
 // BatchWeight Implementations
@@ -370,6 +370,10 @@ impl MemoryEstimate for RawPositionGroup {
 /// pass). The exception: fgumi orders cell barcodes by `cb_hash` and MI values
 /// numerically, while samtools compares both as strings, so samtools-sorted input
 /// with several cell barcodes or MI values at one position can fail this check.
+/// So can samtools-sorted input whose half-mapped templates or cross-contig pairs
+/// carry the "first" or "cross-first" form of `tc` (stamped by `fgumi zipper` unless
+/// `--no-half-mapped-join`): the key places them at the head of their contig, while
+/// samtools ignores `tc` and leaves them later on it.
 /// A record whose key sorts strictly before its predecessor is a violation and
 /// aborts the run.
 ///
@@ -388,6 +392,9 @@ impl MemoryEstimate for RawPositionGroup {
 struct OrderVerifier {
     /// Read-group -> library-ordinal lookup, built once from the BAM header.
     lib_lookup: LibraryLookup,
+    /// How the key packs reference ids, chosen from the header's reference count as the
+    /// sorter chooses it.
+    layout: TidLayout,
     /// Deterministic (fixed-seed) hasher for the cell-barcode lane, matching the
     /// sorter's; constructed once and reused so key extraction is allocation-free
     /// per record.
@@ -407,6 +414,7 @@ impl OrderVerifier {
     fn from_header(header: &noodles::sam::Header) -> Self {
         Self {
             lib_lookup: LibraryLookup::from_header(header),
+            layout: TidLayout::for_refs(header.reference_sequences().len()),
             cb_hasher: cb_hasher(),
             prev_key: None,
             prev_name: Vec::new(),
@@ -425,6 +433,7 @@ impl OrderVerifier {
             &self.lib_lookup,
             Some(Self::CELL_TAG),
             &self.cb_hasher,
+            self.layout,
         );
         let name = fgumi_raw_bam::RawRecordView::new(bam).read_name();
         if let Some(prev) = self.prev_key.as_ref()
@@ -1484,7 +1493,13 @@ mod tests {
         lib: &LibraryLookup,
         hasher: &ahash::RandomState,
     ) -> TemplateKey {
-        extract_template_key_inline(rec.record(), lib, Some(fgumi_raw_bam::SamTag::CB), hasher)
+        extract_template_key_inline(
+            rec.record(),
+            lib,
+            Some(fgumi_raw_bam::SamTag::CB),
+            hasher,
+            TidLayout::Narrow,
+        )
     }
 
     proptest::proptest! {

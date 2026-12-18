@@ -50,7 +50,7 @@ use crate::commands::command::Command;
 use crate::logging::OperationTimer;
 use crate::reference::find_dict_path;
 use crate::sam::{SamTag, check_sort};
-use crate::template::{Template, TemplateIterator};
+use crate::template::{TcStamping, Template, TemplateIterator};
 use crate::umi::TagInfo;
 use crate::validation::{validate_file_exists, validate_input_exists};
 use anyhow::{Context, Result, bail, ensure};
@@ -226,12 +226,34 @@ pub struct Zipper {
     /// reads is a different tag, and renaming it destroys alignment metadata and
     /// leaves a `tc` of the wrong type. Passing this flag (or its pre-0.5.0 spelling)
     /// only stops zipper from adding its own sort-key tag on any release; it does not
-    /// strip a tag the input already carries. Unless the input supplied one, the
+    /// strip a tag the input already carries, except from the primaries of a half-mapped
+    /// template or of a pair on two contigs, which never keep an input `tc` (see
+    /// `--no-half-mapped-join`). Because it writes no `tc`, it also implies
+    /// `--no-half-mapped-join`. Unless the input supplied one, the
     /// secondary and supplementary reads come out with no `tc`, which is what
     /// `dedup` checks on those reads, so it rejects that output too — re-zipper
-    /// without the flag.
+    /// without the flag. Inherited placement stamps that would separate secondary or
+    /// supplementary records from cleaned primaries are rejected; rerun without this flag
+    /// to regenerate coherent tags.
     #[arg(long = "skip-tc-tags", alias = "skip-pa-tags", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub skip_tc_tags: bool,
+
+    /// Do not stamp half-mapped templates and cross-contig pairs to sort first on their contig.
+    ///
+    /// By default, zipper stamps every record of a half-mapped template (a pair with exactly
+    /// one mapped primary) with a `tc` tag that sorts the whole template to the head of the
+    /// mapped read's contig under `fgumi sort --order template-coordinate`, ahead of every full
+    /// pair. It stamps every record of a cross-contig pair (both primaries mapped, to different
+    /// contigs) with a `tc` tag that sorts the pair right after the half-mapped templates of its
+    /// lower contig. This controls template-coordinate ordering only; it does not join
+    /// molecules. Other pairs and unmapped templates are unaffected.
+    ///
+    /// With this flag, zipper stamps none of these, as before this stamping existed. With or
+    /// without it, a `tc` the inputs carry on the primaries of a half-mapped template or a
+    /// cross-contig pair is removed, so only zipper's own stamping places one there.
+    /// `--skip-tc-tags` implies this flag.
+    #[arg(long = "no-half-mapped-join", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub no_half_mapped_join: bool,
 
     /// Keep a QC-fail flag (0x200) that the aligner set on a mapped record.
     ///
@@ -313,6 +335,19 @@ pub struct ZipperOptions {
         hide_possible_values = true
     )]
     pub skip_tc_tags: bool,
+    /// Do not stamp half-mapped templates and cross-contig pairs to sort first on their
+    /// contig (see `fgumi zipper --no-half-mapped-join`). Implied by `--skip-tc-tags`.
+    #[arg(
+        long = "no-half-mapped-join",
+        value_name = "true|false",
+        default_value = "false",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        hide_possible_values = true
+    )]
+    pub no_half_mapped_join: bool,
     /// Keep a QC-fail flag (0x200) the aligner set on a mapped record, rather than
     /// overwriting it with the unmapped read's (see `fgumi zipper --keep-aligner-qc-fail`).
     #[arg(
@@ -358,8 +393,9 @@ pub(crate) const RESTORE_UNCONVERTED_BASES_REMOVED: &str = "--restore-unconverte
 pub(crate) struct ZipperMergeRules {
     /// Tags to remove / reverse / reverse-complement on the merged records.
     pub(crate) tag_info: std::sync::Arc<TagInfo>,
-    /// Whether to skip adding `tc` tags to secondary/supplementary records.
-    pub(crate) skip_tc_tags: bool,
+    /// How `tc` tags are stamped (`--skip-tc-tags`, `--no-half-mapped-join`; see
+    /// [`Template::add_template_coordinate_tags`]).
+    pub(crate) tc_stamping: TcStamping,
     /// Whether a mapped record keeps a QC-fail flag the aligner set (OR with the
     /// unmapped read's) instead of taking the unmapped read's flag outright.
     pub(crate) keep_aligner_qc_fail: bool,
@@ -375,6 +411,13 @@ impl ZipperOptions {
     pub(crate) fn merge_rules(&self) -> Result<ZipperMergeRules> {
         if self.restore_unconverted_bases {
             bail!(RESTORE_UNCONVERTED_BASES_REMOVED);
+        }
+        let tc_stamping = TcStamping::from_flags(self.skip_tc_tags, self.no_half_mapped_join);
+        if self.skip_tc_tags {
+            info!(
+                "--skip-tc-tags writes no tc, so half-mapped templates and cross-contig pairs \
+                 are not stamped"
+            );
         }
         let tag_info = TagInfo::new(
             self.tags_to_remove.clone(),
@@ -393,7 +436,7 @@ impl ZipperOptions {
 
         Ok(ZipperMergeRules {
             tag_info: std::sync::Arc::new(tag_info),
-            skip_tc_tags: self.skip_tc_tags,
+            tc_stamping,
             keep_aligner_qc_fail: self.keep_aligner_qc_fail,
         })
     }
@@ -409,6 +452,7 @@ impl Zipper {
             tags_to_revcomp: self.tags_to_revcomp.clone(),
             exclude_missing_reads: self.exclude_missing_reads,
             skip_tc_tags: self.skip_tc_tags,
+            no_half_mapped_join: self.no_half_mapped_join,
             keep_aligner_qc_fail: self.keep_aligner_qc_fail,
             restore_unconverted_bases: self.restore_unconverted_bases,
         }
@@ -451,10 +495,7 @@ pub fn build_output_header(unmapped: &Header, mapped: &Header, dict_path: &Path)
         header = header.add_reference_sequence(name.clone(), map.clone());
     }
 
-    for comment in unmapped.comments() {
-        header = header.add_comment(comment.clone());
-    }
-    for comment in mapped.comments() {
+    for comment in unmapped.comments().iter().chain(mapped.comments()) {
         header = header.add_comment(comment.clone());
     }
 
@@ -670,7 +711,9 @@ impl ZipperTags {
 ///
 /// Step 4 always uses the default QC-flag transfer: the unmapped read's flag replaces
 /// the mapped record's, matching fgbio's `ZipperBams`. This wrapper has no option to
-/// keep a QC-fail flag the aligner set.
+/// keep a QC-fail flag the aligner set. Step 6 stamps as `fgumi zipper --no-half-mapped-join`
+/// does (secondary and supplementary records from their primaries), or adds no `tc` with
+/// `skip_tc_tags`. It never stamps the sort-first forms.
 pub fn merge_raw(
     unmapped: &Template,
     mapped: &mut Template,
@@ -682,7 +725,7 @@ pub fn merge_raw(
         unmapped,
         mapped,
         &ZipperTags::from_tag_info(tag_info),
-        skip_tc_tags,
+        TcStamping::from_flags(skip_tc_tags, true),
         false,
         &mut aux_scratch,
     )
@@ -706,7 +749,7 @@ pub(crate) fn merge_raw_with(
     unmapped: &Template,
     mapped: &mut Template,
     tags: &ZipperTags,
-    skip_tc_tags: bool,
+    tc_stamping: TcStamping,
     keep_aligner_qc_fail: bool,
     aux_scratch: &mut Vec<u8>,
 ) -> Result<()> {
@@ -891,10 +934,15 @@ pub(crate) fn merge_raw_with(
         }
     }
 
-    // Step 6: Add tc (template coordinate) tags
-    if !skip_tc_tags {
-        mapped.add_template_coordinate_tags();
+    // Step 6: Add tc (template coordinate) tags. The `tc` of a half-mapped or cross-contig primary
+    // is first removed, whatever the stamping: the sort keys such a primary from the tag, so one
+    // copied over from the unmapped input (e.g. a reverted stamped BAM) would otherwise place the
+    // template where an earlier run put it. Only this run's stamping puts one back.
+    if tc_stamping == TcStamping::Skip {
+        mapped.validate_skip_tc_tags()?;
     }
+    mapped.remove_sort_first_primary_tc();
+    mapped.add_template_coordinate_tags(tc_stamping);
 
     Ok(())
 }
@@ -1282,7 +1330,7 @@ impl Zipper {
                         &unmapped_template,
                         mapped_template,
                         tags,
-                        rules.skip_tc_tags,
+                        rules.tc_stamping,
                         rules.keep_aligner_qc_fail,
                         &mut aux_scratch,
                     )?;
@@ -1586,7 +1634,8 @@ pub(crate) mod merge_step {
     #[derive(Clone)]
     pub struct ZipperMergeConfig {
         pub tag_info: Arc<TagInfo>,
-        pub skip_tc_tags: bool,
+        /// How `tc` tags are stamped (see [`super::ZipperMergeRules::tc_stamping`]).
+        pub tc_stamping: super::TcStamping,
         /// Keep a QC-fail flag the aligner set (see
         /// [`super::ZipperMergeRules::keep_aligner_qc_fail`]).
         pub keep_aligner_qc_fail: bool,
@@ -1787,7 +1836,7 @@ pub(crate) mod merge_step {
                 &unmapped,
                 &mut mapped,
                 &self.tags,
-                self.cfg.skip_tc_tags,
+                self.cfg.tc_stamping,
                 self.cfg.keep_aligner_qc_fail,
                 &mut self.aux_scratch,
             )
@@ -2381,7 +2430,7 @@ pub(crate) mod merge_step {
                             &unmapped,
                             &mut mapped,
                             &self.tags,
-                            self.cfg.skip_tc_tags,
+                            self.cfg.tc_stamping,
                             self.cfg.keep_aligner_qc_fail,
                             &mut self.aux_scratch,
                         )
@@ -2432,7 +2481,7 @@ pub(crate) mod merge_step {
         fn make_cfg(exclude: bool) -> ZipperMergeConfig {
             ZipperMergeConfig {
                 tag_info: Arc::new(TagInfo::new(vec![], vec![], vec![])),
-                skip_tc_tags: true,
+                tc_stamping: crate::template::TcStamping::Skip,
                 keep_aligner_qc_fail: false,
                 exclude_missing_reads: exclude,
                 pg_renames: Arc::default(),
@@ -2517,7 +2566,7 @@ pub(crate) mod merge_step {
                     &unmapped,
                     &mut mapped,
                     &step.tags,
-                    step.cfg.skip_tc_tags,
+                    step.cfg.tc_stamping,
                     step.cfg.keep_aligner_qc_fail,
                     &mut Vec::new(),
                 )
@@ -2576,7 +2625,7 @@ pub(crate) mod merge_step {
                     &unmapped,
                     &mut mapped,
                     &step.tags,
-                    step.cfg.skip_tc_tags,
+                    step.cfg.tc_stamping,
                     step.cfg.keep_aligner_qc_fail,
                     &mut Vec::new(),
                 )
@@ -2740,28 +2789,9 @@ mod tests {
     ///
     /// Returns `None` if the `tc` tag is absent or malformed.
     fn tc_info_from_raw(rec: &RawRecord) -> Option<TemplateCoordinateInfo> {
-        let arr = rec.tags().find_array(SamTag::TC)?;
-        // tc tag is B:i with 6 int32 elements
-        if arr.elem_type != b'i' || arr.count != 6 {
-            return None;
-        }
-        let read_i32 = |idx: usize| -> i32 {
-            let off = idx * 4;
-            i32::from_le_bytes([
-                arr.data[off],
-                arr.data[off + 1],
-                arr.data[off + 2],
-                arr.data[off + 3],
-            ])
-        };
-        Some(TemplateCoordinateInfo {
-            tid1: read_i32(0),
-            pos1: read_i32(1),
-            neg1: read_i32(2) != 0,
-            tid2: read_i32(3),
-            pos2: read_i32(4),
-            neg2: read_i32(5) != 0,
-        })
+        TemplateCoordinateInfo::from_values(fgumi_raw_bam::read_tc_template_coordinate(
+            fgumi_raw_bam::aux_data_slice(rec),
+        )?)
     }
 
     /// Runs `zipper-bams` and returns the output records
@@ -2820,6 +2850,7 @@ mod tests {
             bwa_chunk_size: 150_000_000,
             exclude_missing_reads: false,
             skip_tc_tags: false,
+            no_half_mapped_join: false,
             keep_aligner_qc_fail: false,
             restore_unconverted_bases: false,
         };
@@ -2868,6 +2899,7 @@ mod tests {
             bwa_chunk_size: 150_000_000,
             exclude_missing_reads: false,
             skip_tc_tags: false,
+            no_half_mapped_join: false,
             keep_aligner_qc_fail: false,
             restore_unconverted_bases: false,
         };
@@ -3606,7 +3638,14 @@ mod tests {
         ])?;
 
         let tags = ZipperTags::from_tag_info(&TagInfo::new(vec![], vec![], vec![]));
-        merge_raw_with(&unmapped, &mut mapped, &tags, true, keep_aligner_qc_fail, &mut Vec::new())?;
+        merge_raw_with(
+            &unmapped,
+            &mut mapped,
+            &tags,
+            TcStamping::Skip,
+            keep_aligner_qc_fail,
+            &mut Vec::new(),
+        )?;
 
         let qc_fail = |want: u16, unwanted: u16| {
             let record = mapped
@@ -3857,6 +3896,7 @@ mod tests {
             bwa_chunk_size: 150_000_000,
             exclude_missing_reads: false,
             skip_tc_tags: false,
+            no_half_mapped_join: false,
             keep_aligner_qc_fail: false,
             restore_unconverted_bases: false,
         };
@@ -3936,6 +3976,7 @@ mod tests {
                 bwa_chunk_size: 150_000_000,
                 exclude_missing_reads: false,
                 skip_tc_tags: false,
+                no_half_mapped_join: false,
                 keep_aligner_qc_fail: false,
                 restore_unconverted_bases: false,
             };
@@ -4015,6 +4056,7 @@ mod tests {
             bwa_chunk_size: 150_000_000,
             exclude_missing_reads: exclude_missing,
             skip_tc_tags: false,
+            no_half_mapped_join: false,
             keep_aligner_qc_fail: false,
             restore_unconverted_bases: false,
         };
@@ -4158,6 +4200,7 @@ mod tests {
             bwa_chunk_size: 150_000_000,
             exclude_missing_reads: false,
             skip_tc_tags: false,
+            no_half_mapped_join: false,
             keep_aligner_qc_fail: false,
             restore_unconverted_bases: false,
         };
@@ -4675,6 +4718,7 @@ mod tests {
             bwa_chunk_size: 150_000_000,
             exclude_missing_reads,
             skip_tc_tags: false,
+            no_half_mapped_join: false,
             keep_aligner_qc_fail: false,
             restore_unconverted_bases: false,
         };
@@ -4766,6 +4810,7 @@ mod tests {
             bwa_chunk_size: 150_000_000,
             exclude_missing_reads: false,
             skip_tc_tags: false,
+            no_half_mapped_join: false,
             keep_aligner_qc_fail: false,
             restore_unconverted_bases: false,
         };
@@ -4828,7 +4873,7 @@ mod tests {
         let mut template = Template::from_records(vec![primary_r1, supplementary_r1])?;
 
         // Call Template::add_template_coordinate_tags
-        template.add_template_coordinate_tags();
+        template.add_template_coordinate_tags(TcStamping::Standard);
 
         // Check that supplementary has tc tag
         let supp = template
@@ -4888,7 +4933,7 @@ mod tests {
 
         let mut template = Template::from_records(vec![primary_r1, secondary_r1])?;
 
-        template.add_template_coordinate_tags();
+        template.add_template_coordinate_tags(TcStamping::Standard);
 
         let secondary =
             template.records().iter().find(|r| r.is_secondary()).expect("Should have secondary");
@@ -5003,7 +5048,7 @@ mod tests {
 
         let mut template = Template::from_records(vec![r1, r2, non_primary])?;
         template.fix_mate_info()?;
-        template.add_template_coordinate_tags();
+        template.add_template_coordinate_tags(TcStamping::Standard);
 
         let records = template.records();
         let is_non_primary = |r: &RawRecord| r.is_secondary() || r.is_supplementary();
@@ -5033,12 +5078,18 @@ mod tests {
         )]
         which: NonPrimary,
     ) -> Result<()> {
-        use fgumi_sort::{LibraryLookup, cb_hasher, extract_template_key_inline};
+        use fgumi_sort::{LibraryLookup, TidLayout, cb_hasher, extract_template_key_inline};
 
         let (own_primary, tagged) = tc_tagged_template(layout, which)?;
         let lib_lookup = LibraryLookup::from_header(&noodles::sam::Header::default());
         let key = |rec: &RawRecord| {
-            extract_template_key_inline(rec.as_ref(), &lib_lookup, None, &cb_hasher())
+            extract_template_key_inline(
+                rec.as_ref(),
+                &lib_lookup,
+                None,
+                &cb_hasher(),
+                TidLayout::Narrow,
+            )
         };
 
         // `core_cmp` covers every positional lane; the last tiebreak (`is_upper`,
@@ -5162,7 +5213,7 @@ mod tests {
 
         let mut template = Template::from_records(records)?;
         template.fix_mate_info()?;
-        template.add_template_coordinate_tags();
+        template.add_template_coordinate_tags(TcStamping::Standard);
 
         let is_non_primary = |r: &RawRecord| r.is_secondary() || r.is_supplementary();
         let mut tagged =
@@ -5198,13 +5249,19 @@ mod tests {
         #[values(false, true)] legacy_tag: bool,
     ) -> Result<()> {
         use fgumi_bam_io::{LibraryIndex, compute_group_key_from_raw};
-        use fgumi_sort::{LibraryLookup, cb_hasher, extract_template_key_inline};
+        use fgumi_sort::{LibraryLookup, TidLayout, cb_hasher, extract_template_key_inline};
 
         let (primary, tagged) = tc_tagged_one_primary_template(shape, kind_flag, legacy_tag)?;
 
         let lib_lookup = LibraryLookup::from_header(&noodles::sam::Header::default());
         let sort_key = |rec: &RawRecord| {
-            extract_template_key_inline(rec.as_ref(), &lib_lookup, None, &cb_hasher())
+            extract_template_key_inline(
+                rec.as_ref(),
+                &lib_lookup,
+                None,
+                &cb_hasher(),
+                TidLayout::Narrow,
+            )
         };
         // The full key, `is_upper` tiebreak included: a one-primary template's
         // primary is always the lower lane, whichever segment it is.
@@ -5277,7 +5334,7 @@ mod tests {
 
         let mut template = Template::from_records(vec![primary_r1, primary_r2, supplementary_r2])?;
 
-        template.add_template_coordinate_tags();
+        template.add_template_coordinate_tags(TcStamping::Standard);
 
         let supp = template
             .records()
@@ -5322,7 +5379,7 @@ mod tests {
 
         let mut template = Template::from_records(vec![supplementary])?;
 
-        template.add_template_coordinate_tags();
+        template.add_template_coordinate_tags(TcStamping::Standard);
 
         let supp = template
             .records()
@@ -5439,7 +5496,7 @@ mod tests {
         let mut template = Template::from_records(vec![primary_r1, primary_r2])?;
 
         // Call Template::add_template_coordinate_tags - should return early
-        template.add_template_coordinate_tags();
+        template.add_template_coordinate_tags(TcStamping::Standard);
 
         // Verify no tc tags were added (primaries don't get tc tags)
         for record in template.records() {
@@ -5484,7 +5541,7 @@ mod tests {
 
         let mut template = Template::from_records(vec![primary_r1, secondary_r1])?;
 
-        template.add_template_coordinate_tags();
+        template.add_template_coordinate_tags(TcStamping::Standard);
 
         // Check each record
         for record in template.records() {
@@ -5617,6 +5674,83 @@ mod tests {
 
         assert!(has_tc_tag, "Supplementary should have tc tag when skip_tc_tags=false");
 
+        Ok(())
+    }
+
+    /// `merge_raw` stamps as `--no-half-mapped-join` does: the primaries of a half-mapped template
+    /// and of a pair across contigs get no `tc`, and the R1 supplementary gets the plain form from
+    /// its primaries, never a sort-first form. `r2_ref` is the R2 primary's reference (`None`:
+    /// unmapped).
+    #[rstest]
+    #[case::half_mapped(None, [0, 100, 0, i32::MAX, i32::MAX, 0])]
+    #[case::cross_contig(Some(1), [0, 100, 0, 1, 200, 0])]
+    fn merge_raw_does_not_stamp_sort_first_forms(
+        #[case] r2_ref: Option<i32>,
+        #[case] supplementary_tc: [i32; 6],
+    ) -> Result<()> {
+        use crate::template::Template;
+
+        const FLAG_UNMAPPED: u16 = 0x4;
+        const FLAG_MATE_UNMAPPED: u16 = 0x8;
+
+        let mapped = |flags: u16, ref_id: i32, pos: i32| {
+            let mut b = RawSamBuilder::new();
+            b.read_name(b"q1")
+                .flags(FLAG_PAIRED | flags)
+                .ref_id(ref_id)
+                .pos(pos)
+                .mapq(60)
+                .cigar_ops(&[encode_op(0, 4)])
+                .sequence(b"ACGT")
+                .qualities(&[30u8; 4]);
+            b.build()
+        };
+        let records = match r2_ref {
+            None => {
+                let mut b = RawSamBuilder::new();
+                b.read_name(b"q1")
+                    .flags(FLAG_PAIRED | FLAG_READ2 | FLAG_UNMAPPED)
+                    .ref_id(0)
+                    .pos(99)
+                    .sequence(b"ACGT")
+                    .qualities(&[30u8; 4]);
+                vec![
+                    mapped(FLAG_READ1 | FLAG_MATE_UNMAPPED, 0, 99),
+                    b.build(),
+                    mapped(FLAG_READ1 | FLAG_MATE_UNMAPPED | FLAG_SUPPLEMENTARY, 5, 4999),
+                ]
+            }
+            Some(r2_ref) => vec![
+                mapped(FLAG_READ1, 0, 99),
+                mapped(FLAG_READ2, r2_ref, 199),
+                mapped(FLAG_READ1 | FLAG_SUPPLEMENTARY, 5, 4999),
+            ],
+        };
+        let mut template = Template::from_records(records)?;
+        let unmapped = Template::from_records(
+            [FLAG_READ1, FLAG_READ2]
+                .map(|read| {
+                    let mut b = RawSamBuilder::new();
+                    b.read_name(b"q1").flags(FLAG_PAIRED | read | FLAG_UNMAPPED);
+                    b.add_string_tag(SamTag::RX, b"AAAA");
+                    b.sequence(b"ACGT").qualities(&[30u8; 4]);
+                    b.build()
+                })
+                .into(),
+        )?;
+
+        merge_raw(&unmapped, &mut template, &TagInfo::new(vec![], vec![], vec![]), false)?;
+
+        let tcs: Vec<(bool, Option<[i32; 6]>)> = template
+            .records()
+            .iter()
+            .map(|r| {
+                let tc =
+                    fgumi_raw_bam::read_tc_template_coordinate(fgumi_raw_bam::aux_data_slice(r));
+                (r.is_supplementary(), tc)
+            })
+            .collect();
+        assert_eq!(tcs, [(false, None), (false, None), (true, Some(supplementary_tc))]);
         Ok(())
     }
 
@@ -6816,6 +6950,7 @@ mod tests {
             PrefixedZipper::try_parse_from(["x"]).expect("parses").opts.validate().expect("valid");
         assert_eq!(multi.exclude_missing_reads, base.exclude_missing_reads);
         assert_eq!(multi.skip_tc_tags, base.skip_tc_tags);
+        assert_eq!(multi.no_half_mapped_join, base.no_half_mapped_join);
         assert_eq!(multi.keep_aligner_qc_fail, base.keep_aligner_qc_fail);
         assert_eq!(multi.restore_unconverted_bases, base.restore_unconverted_bases);
         assert!(

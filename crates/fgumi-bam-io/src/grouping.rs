@@ -965,6 +965,45 @@ mod tests {
         assert_eq!(key.name_hash, LibraryIndex::hash_name(Some(b"sec_with_tc")));
     }
 
+    /// A supplementary stamped with the "first" form of `tc` (`fgumi zipper`, by
+    /// default) keys in the same position group as its half-mapped
+    /// primary, which is keyed from its own fields: both are `single` keys at the
+    /// mapped read's unclipped 5' position.
+    #[rstest]
+    #[case::forward(false)]
+    #[case::reverse(true)]
+    fn first_form_supplementary_keys_with_its_half_mapped_primary(#[case] reverse: bool) {
+        let lib = library_index_with_two_groups();
+        let strand = if reverse { flags::REVERSE } else { 0 };
+        let record = |flag: u16, pos: i32, tc: Option<[i32; 6]>| {
+            let mut b = SamBuilder::new();
+            b.ref_id(0)
+                .pos(pos)
+                .flags(flags::PAIRED | flags::FIRST_SEGMENT | flags::MATE_UNMAPPED | strand | flag)
+                .mate_ref_id(0)
+                .mate_pos(1000)
+                .read_name(b"half")
+                .cigar_ops(&[cigar_m(50)])
+                .sequence(b"ACGT")
+                .qualities(&[30, 30, 30, 30])
+                .add_string_tag(SamTag::RG, b"RG1");
+            if let Some(tc) = tc {
+                b.add_array_i32(SamTag::TC, &tc);
+            }
+            b.build()
+        };
+
+        let primary = record(0, 1000, None);
+        let five_prime = fgumi_raw_bam::unclipped_5prime_from_raw_bam(primary.as_ref());
+        let tc = [0, five_prime, i32::from(reverse), -1, 0, 0];
+        let supplementary = record(flags::SUPPLEMENTARY, 7000, Some(tc));
+
+        let primary_key = compute_group_key_from_raw(primary.as_ref(), &lib, None);
+        let supplementary_key = compute_group_key_from_raw(supplementary.as_ref(), &lib, None);
+        assert_eq!(primary_key.position_key(), supplementary_key.position_key());
+        assert_eq!(supplementary_key.ref_id2, GroupKey::UNKNOWN_REF, "a single key");
+    }
+
     /// Without a `tc` tag the secondary path still falls back to the name-only
     /// key — including for a mapped record with an EMPTY cigar, where
     /// `unclipped_5prime_from_raw_bam` returns `i32::MAX`. The fallback must not

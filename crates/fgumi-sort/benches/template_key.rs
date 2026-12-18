@@ -121,6 +121,7 @@ fn bench_template_key(c: &mut Criterion) {
                         &lookup,
                         None,
                         &hasher,
+                        fgumi_sort::TidLayout::Narrow,
                     );
                     black_box(&key);
                 }

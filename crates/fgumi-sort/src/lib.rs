@@ -197,8 +197,9 @@ pub use fd_limit::{
 };
 pub use inline::{
     CbKey32, ChunkRef, InMemoryChunk, PackedCoordinateKey, RecordBuffer, RecordRef,
-    SORT_SEGMENT_SIZE, TemplateKey, TemplateKey24, TemplateLaneKey, TemplateRecordRef, TertKey32,
-    extract_coordinate_key_inline, radix_sort_record_refs, radix_sort_record_refs_with_max,
+    SORT_SEGMENT_SIZE, TemplateKey, TemplateKey24, TemplateKeyForm, TemplateLaneKey,
+    TemplateRecordRef, TertKey32, TidLayout, extract_coordinate_key_inline, radix_sort_record_refs,
+    radix_sort_record_refs_with_max,
 };
 /// The template run sort's kernels, for the `seal_allocations` test.
 #[cfg(feature = "test-utils")]
@@ -256,8 +257,8 @@ pub use template_arena::{
     seal_template_refs_pieces, template_chunk_from_arena_refs,
 };
 pub use template_key::{
-    DroppedLaneViolation, KeyTypesSpec, LibraryLookup, TemplateKeyVariant, cb_hasher,
-    extract_template_key_inline,
+    DroppedLaneViolation, KeyTypesSpec, LibraryLookup, MixedStamping, MixedStampingCheck,
+    StampedKind, TemplateKeyVariant, cb_hasher, extract_template_key_inline,
 };
 pub use template_key::{ExtractedRefs, KeyViolation, TemplateKeyContext, TemplateKeySeed};
 pub use tmp_dir_alloc::TmpDirAllocator;

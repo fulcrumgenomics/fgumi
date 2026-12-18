@@ -55,7 +55,7 @@ use anyhow::{Result, anyhow, bail};
 use fgumi_raw_bam::{RawRecord, RawRecordView};
 use fgumi_sort::{
     LibraryLookup, QuerynameComparator, RawQuerynameKey, RawQuerynameLexKey, RawSortKey,
-    SortContext, SortOrder, TemplateKey, cb_hasher, extract_coordinate_key_inline,
+    SortContext, SortOrder, TemplateKey, TidLayout, cb_hasher, extract_coordinate_key_inline,
     extract_template_key_inline,
 };
 use noodles::sam::Header;
@@ -1193,6 +1193,7 @@ pub(crate) fn sort_verify_compare_opened_with_window(
         }
         SortOrder::TemplateCoordinate => {
             let lib_lookup = LibraryLookup::from_header(&header1);
+            let layout = TidLayout::for_refs(header1.reference_sequences().len());
             let hasher = cb_hasher();
             // Matches `fgumi sort`'s own `--verify` (crate::commands::sort::parse_cell_tag):
             // template-coordinate always hashes the CB tag into the sort key when present.
@@ -1201,7 +1202,7 @@ pub(crate) fn sort_verify_compare_opened_with_window(
                 reader1,
                 reader2,
                 extract_key: move |bam: &[u8]| {
-                    extract_template_key_inline(bam, &lib_lookup, cell_tag, &hasher)
+                    extract_template_key_inline(bam, &lib_lookup, cell_tag, &hasher, layout)
                 },
                 is_violation: |key: &TemplateKey, prev: &TemplateKey| {
                     key.core_cmp(prev) == Ordering::Less
@@ -1293,11 +1294,13 @@ impl OrderCheck {
             }
             SortOrder::TemplateCoordinate => {
                 let lib_lookup = LibraryLookup::from_header(header);
+                let layout = TidLayout::for_refs(header.reference_sequences().len());
                 let hasher = cb_hasher();
                 let cell_tag = Some(SamTag::CB);
                 let mut prev: Option<TemplateKey> = None;
                 Box::new(move |bam: &[u8]| {
-                    let key = extract_template_key_inline(bam, &lib_lookup, cell_tag, &hasher);
+                    let key =
+                        extract_template_key_inline(bam, &lib_lookup, cell_tag, &hasher, layout);
                     let violated = prev.as_ref().is_some_and(|p| key.core_cmp(p) == Ordering::Less);
                     prev = Some(key);
                     violated

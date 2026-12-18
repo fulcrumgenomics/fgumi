@@ -163,13 +163,14 @@ fn test_merge_ported_template_coordinate_sort() {
     // merge reordered or duplicated records.
     let (_, hdr) = create_raw_bam_reader(&merged, 1).expect("header");
     let lib = fgumi_sort::LibraryLookup::from_header(&hdr);
+    let layout = fgumi_sort::TidLayout::for_refs(hdr.reference_sequences().len());
     let hasher = cb_hasher();
     let file = std::fs::File::open(&merged).expect("open merged");
     let mut raw_reader = fgumi_sort::RawBamRecordReader::new(file).expect("reader");
     raw_reader.skip_header().expect("skip header");
     let (total, violations, first) = fgumi_sort::verify_sort_order(
         raw_reader,
-        |bam| extract_template_key_inline(bam, &lib, None, &hasher),
+        |bam| extract_template_key_inline(bam, &lib, None, &hasher, layout),
         |cur: &fgumi_sort::TemplateKey, prev: &fgumi_sort::TemplateKey| {
             cur.core_cmp(prev) == std::cmp::Ordering::Less
         },

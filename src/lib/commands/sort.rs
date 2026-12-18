@@ -279,6 +279,9 @@ pub struct Sort {
     ///
     /// The library is always part of the key. The `library` token is still
     /// accepted for compatibility and has no effect (`library` alone is auto).
+    /// Past the 16-bit key's reference limit (a header with more than 16,383
+    /// reference sequences) the CB lane is always kept: it also carries the
+    /// strands and library, which no longer fit beside the tids.
     ///
     /// A record carrying a value in a dropped lane aborts the sort with a message
     /// naming the field and the token to re-include it.
@@ -632,6 +635,9 @@ pub struct SortOptions {
     ///
     /// The library is always part of the key. The `library` token is still
     /// accepted for compatibility and has no effect (`library` alone is auto).
+    /// Past the 16-bit key's reference limit (a header with more than 16,383
+    /// reference sequences) the CB lane is always kept: it also carries the
+    /// strands and library, which no longer fit beside the tids.
     ///
     /// A record carrying a value in a dropped lane aborts the sort with a message
     /// naming the field and the token to re-include it.
@@ -1407,8 +1413,8 @@ impl Sort {
     fn execute_verify(&self) -> Result<()> {
         use fgumi_sort::open_raw_bam_record_reader_with_header;
         use fgumi_sort::{
-            LibraryLookup, RawQuerynameKey, RawQuerynameLexKey, RawSortKey, SortContext, cb_hasher,
-            extract_coordinate_key_inline, extract_template_key_inline,
+            LibraryLookup, RawQuerynameKey, RawQuerynameLexKey, RawSortKey, SortContext, TidLayout,
+            cb_hasher, extract_coordinate_key_inline, extract_template_key_inline,
         };
         use std::cmp::Ordering;
 
@@ -1457,12 +1463,15 @@ impl Sort {
             SortOrderArg::TemplateCoordinate => {
                 let lib_lookup = LibraryLookup::from_header(&header);
                 let hasher = cb_hasher();
+                let layout = TidLayout::for_refs(header.reference_sequences().len());
                 verify_sort_order(
                     raw_reader,
-                    |bam| extract_template_key_inline(bam, &lib_lookup, cell_tag, &hasher),
+                    |bam| extract_template_key_inline(bam, &lib_lookup, cell_tag, &hasher, layout),
                     // Use core_cmp to ignore name_hash tie-breaker differences, so
                     // samtools-sorted files pass too (except where several CB or MI
-                    // values share a position; see `TemplateKey::core_cmp`)
+                    // values share a position, see `TemplateKey::core_cmp`, and where
+                    // half-mapped templates carry the "first" `tc` form, which samtools
+                    // ignores)
                     |key, prev| key.core_cmp(prev) == Ordering::Less,
                 )?
             }
