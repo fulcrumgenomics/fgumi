@@ -76,6 +76,7 @@ pub use cigar::{
     // -- typed CIGAR iteration --
     CigarKind,
     CigarOp,
+    InvalidCigar,
     alignment_end_from_raw,
     alignment_start_from_raw,
     cigar_to_bytes_into,
@@ -92,6 +93,7 @@ pub use cigar::{
     reference_length_from_cigar,
     reference_length_from_raw_bam,
     reference_length_from_raw_bam_checked,
+    try_cigar_to_bytes_into,
     unclipped_5prime_from_raw_bam,
     unclipped_5prime_raw,
 };

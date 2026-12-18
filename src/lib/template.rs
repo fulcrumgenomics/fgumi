@@ -566,13 +566,13 @@ impl Template {
 
             if !r1_is_unmapped && !r2_is_unmapped {
                 // Case 1: Both mapped
-                self.set_mate_info_both_mapped(r1_i, r2_i);
+                self.set_mate_info_both_mapped(r1_i, r2_i)?;
             } else if r1_is_unmapped && r2_is_unmapped {
                 // Case 2: Both unmapped
                 self.set_mate_info_both_unmapped(r1_i, r2_i);
             } else {
                 // Case 3: One mapped, one unmapped
-                self.set_mate_info_one_unmapped(r1_i, r2_i, r1_is_unmapped);
+                self.set_mate_info_one_unmapped(r1_i, r2_i, r1_is_unmapped)?;
             }
 
             // Set mate score tags (ms) in all cases
@@ -593,10 +593,10 @@ impl Template {
 
         // Supplementals point at the other end's primary as their mate.
         if let (Some((r2_i, _)), Some(range)) = (self.r2, self.r1_supplementals) {
-            self.set_mate_info_on(range, r2_i);
+            self.set_mate_info_on(range, r2_i)?;
         }
         if let (Some((r1_i, _)), Some(range)) = (self.r1, self.r2_supplementals) {
-            self.set_mate_info_on(range, r1_i);
+            self.set_mate_info_on(range, r1_i)?;
         }
 
         Ok(())
@@ -604,7 +604,7 @@ impl Template {
 
     /// Points the records in `start..end` at the primary record `mate_i` as their
     /// mate: RNEXT/PNEXT, the mate flags, TLEN, `MQ`, `MC` and `ms`.
-    fn set_mate_info_on(&mut self, (start, end): (usize, usize), mate_i: usize) {
+    fn set_mate_info_on(&mut self, (start, end): (usize, usize), mate_i: usize) -> Result<()> {
         let rr = &self.records;
         let mate_ref_id = fgumi_raw_bam::ref_id(&rr[mate_i]);
         let mate_pos = fgumi_raw_bam::pos(&rr[mate_i]);
@@ -614,7 +614,7 @@ impl Template {
         let mate_end = insert_size_end(&rr[mate_i]);
         let mate_mapq = fgumi_raw_bam::mapq(&rr[mate_i]);
         let mut mate_cigar = Vec::new();
-        fgumi_raw_bam::cigar_to_bytes_into(&mut mate_cigar, &rr[mate_i]);
+        mate_cigar_to_bytes_into(&mut mate_cigar, &rr[mate_i])?;
         let mate_as =
             fgumi_raw_bam::find_int_tag(fgumi_raw_bam::aux_data_slice(&rr[mate_i]), SamTag::AS);
 
@@ -645,20 +645,26 @@ impl Template {
                 fgumi_raw_bam::append_signed_int_tag(rec.as_mut_vec(), SamTag::MS, v);
             }
         }
+        Ok(())
     }
 
     /// Like the supplementary step of [`Self::fix_mate_info`], for the secondary
     /// records: each points at the other end's primary as its mate.
     /// [`Self::fix_mate_info`] leaves secondaries as the aligner wrote them; this is
     /// for a caller that moved a primary after the aligner set them.
-    pub(crate) fn fix_secondary_mate_info(&mut self) {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a mate's CIGAR contains an unsupported operation type.
+    pub(crate) fn fix_secondary_mate_info(&mut self) -> Result<()> {
         self.cached_umi_position = None;
         if let (Some((r2_i, _)), Some(range)) = (self.r2, self.r1_secondaries) {
-            self.set_mate_info_on(range, r2_i);
+            self.set_mate_info_on(range, r2_i)?;
         }
         if let (Some((r1_i, _)), Some(range)) = (self.r1, self.r2_secondaries) {
-            self.set_mate_info_on(range, r1_i);
+            self.set_mate_info_on(range, r1_i)?;
         }
+        Ok(())
     }
 
     /// The segment bit (`FIRST_SEGMENT` or `LAST_SEGMENT`) of a lone mate: a
@@ -948,7 +954,7 @@ impl Template {
     }
 
     /// Raw-byte: both reads mapped. Sets mate info, TLEN, MQ, MC.
-    fn set_mate_info_both_mapped(&mut self, r1_i: usize, r2_i: usize) {
+    fn set_mate_info_both_mapped(&mut self, r1_i: usize, r2_i: usize) -> Result<()> {
         use fgumi_raw_bam;
 
         let rr = &self.records;
@@ -960,7 +966,7 @@ impl Template {
             (RawRecordView::new(&rr[r2_i]).flags() & fgumi_raw_bam::flags::REVERSE) != 0;
         let r2_mapq = fgumi_raw_bam::mapq(&rr[r2_i]);
         let mut r2_cigar = Vec::new();
-        fgumi_raw_bam::cigar_to_bytes_into(&mut r2_cigar, &rr[r2_i]);
+        mate_cigar_to_bytes_into(&mut r2_cigar, &rr[r2_i])?;
 
         // Get R1's info for R2
         let r1_ref_id = fgumi_raw_bam::ref_id(&rr[r1_i]);
@@ -969,7 +975,7 @@ impl Template {
             (RawRecordView::new(&rr[r1_i]).flags() & fgumi_raw_bam::flags::REVERSE) != 0;
         let r1_mapq = fgumi_raw_bam::mapq(&rr[r1_i]);
         let mut r1_cigar = Vec::new();
-        fgumi_raw_bam::cigar_to_bytes_into(&mut r1_cigar, &rr[r1_i]);
+        mate_cigar_to_bytes_into(&mut r1_cigar, &rr[r1_i])?;
 
         // Compute insert size before mutating
         let insert_size = compute_insert_size_raw(&rr[r1_i], &rr[r2_i]);
@@ -1003,6 +1009,7 @@ impl Template {
         // Set insert size
         fgumi_raw_bam::set_template_length(&mut rr[r1_i], insert_size);
         fgumi_raw_bam::set_template_length(&mut rr[r2_i], -insert_size);
+        Ok(())
     }
 
     /// Raw-byte: both reads unmapped. Clears ref/pos, removes MQ/MC, TLEN=0.
@@ -1043,7 +1050,12 @@ impl Template {
     }
 
     /// Raw-byte: one mapped, one unmapped. Places unmapped at mapped coords.
-    fn set_mate_info_one_unmapped(&mut self, r1_i: usize, r2_i: usize, r1_is_unmapped: bool) {
+    fn set_mate_info_one_unmapped(
+        &mut self,
+        r1_i: usize,
+        r2_i: usize,
+        r1_is_unmapped: bool,
+    ) -> Result<()> {
         use fgumi_raw_bam;
 
         let (mapped_i, unmapped_i) = if r1_is_unmapped { (r2_i, r1_i) } else { (r1_i, r2_i) };
@@ -1055,7 +1067,7 @@ impl Template {
         let mapped_is_reverse = (mapped_flags & fgumi_raw_bam::flags::REVERSE) != 0;
         let mapped_mapq = fgumi_raw_bam::mapq(&rr[mapped_i]);
         let mut mapped_cigar = Vec::new();
-        fgumi_raw_bam::cigar_to_bytes_into(&mut mapped_cigar, &rr[mapped_i]);
+        mate_cigar_to_bytes_into(&mut mapped_cigar, &rr[mapped_i])?;
 
         let unmapped_is_reverse =
             (RawRecordView::new(&rr[unmapped_i]).flags() & fgumi_raw_bam::flags::REVERSE) != 0;
@@ -1093,6 +1105,7 @@ impl Template {
         // POS moved from unmapped (-1) to the mate's coordinate; refresh the bin so
         // the placed read carries its position's bin (htsjdk recomputes on write).
         fgumi_raw_bam::set_bin_from_raw_bam(&mut rr[unmapped_i]);
+        Ok(())
     }
 }
 
@@ -1135,6 +1148,25 @@ fn primary_read_cached_umi(records: &[DecodedRecord]) -> Option<(u32, u16)> {
     let r2 = primary_r2?;
     let (offset, len) = r2.cached_umi_position();
     if offset == DecodedRecord::UMI_OFFSET_UNCACHED { None } else { Some((offset, len)) }
+}
+
+/// Formats a mate's CIGAR for MC, preserving empty output for short/truncated
+/// records. Opcode errors propagate; record-boundary validation is not this step's policy.
+fn mate_cigar_to_bytes_into(out: &mut Vec<u8>, bam: &[u8]) -> Result<()> {
+    use fgumi_raw_bam::InvalidCigar;
+
+    match fgumi_raw_bam::try_cigar_to_bytes_into(out, bam) {
+        Ok(())
+        | Err(InvalidCigar::Truncated { .. } | InvalidCigar::ShorterThanFixedFields { .. }) => {
+            Ok(())
+        }
+        Err(err @ InvalidCigar::OpType(_)) => {
+            // The checked formatter has bounded the core and read-name span on this path.
+            let name = String::from_utf8_lossy(fgumi_raw_bam::read_name(bam));
+            let message = format!("Cannot generate MC for read '{name}': {err}");
+            Err(anyhow::Error::new(err).context(message))
+        }
+    }
 }
 
 /// Sets mate flags (`MATE_REVERSE`, `MATE_UNMAPPED`) on a raw BAM record.
@@ -1849,6 +1881,97 @@ mod tests {
         tlen: i32,
     ) -> RawRecord {
         create_mapped_raw_with_tlen(name, flags, pos, mapq, tlen)
+    }
+
+    /// Invalid raw CIGAR types used to construct MC must return an error, not panic.
+    /// Controls without a mate do not stringify CIGARs; this is not general BAM validation.
+    #[rstest]
+    #[case::both_mapped_invalid_r1(&[(FLAG_PAIRED | FLAG_READ1, 9), (FLAG_PAIRED | FLAG_READ2, 0)], true)]
+    #[case::both_mapped_invalid_r2(&[(FLAG_PAIRED | FLAG_READ1, 0), (FLAG_PAIRED | FLAG_READ2, 9)], true)]
+    #[case::mapped_r1_unmapped_r2(&[(FLAG_PAIRED | FLAG_READ1, 9), (FLAG_PAIRED | FLAG_READ2 | FLAG_UNMAPPED, 0)], true)]
+    #[case::unmapped_r1_mapped_r2(&[(FLAG_PAIRED | FLAG_READ1 | FLAG_UNMAPPED, 0), (FLAG_PAIRED | FLAG_READ2, 9)], true)]
+    #[case::supplementary_mate_only(&[(FLAG_PAIRED | FLAG_READ2, 9), (FLAG_PAIRED | FLAG_READ1 | FLAG_SUPPLEMENTARY, 0)], true)]
+    #[case::valid_pair(&[(FLAG_PAIRED | FLAG_READ1, 0), (FLAG_PAIRED | FLAG_READ2, 0)], false)]
+    #[case::unpaired_invalid_cigar(&[(0, 9)], false)]
+    #[case::lone_paired_invalid_cigar(&[(FLAG_PAIRED | FLAG_READ1, 9)], false)]
+    #[case::both_unmapped_invalid_cigar(&[(FLAG_PAIRED | FLAG_READ1 | FLAG_UNMAPPED, 9), (FLAG_PAIRED | FLAG_READ2 | FLAG_UNMAPPED, 9)], false)]
+    fn fix_mate_info_invalid_cigar_is_not_a_panic(
+        #[case] specs: &[(u16, u32)],
+        #[case] expected_error: bool,
+    ) -> Result<()> {
+        let records = specs
+            .iter()
+            .map(|&(flags, op_type)| {
+                let mut builder = RawSamBuilder::new();
+                builder
+                    .read_name(b"invalid-cigar")
+                    .sequence(&[b'A'; 100])
+                    .qualities(&[30; 100])
+                    .flags(flags)
+                    .ref_id(0)
+                    .pos(99)
+                    .mapq(60)
+                    .cigar_ops(&[(100u32 << 4) | op_type]);
+                builder.build()
+            })
+            .collect();
+        let mut template = Template::from_records(records)?;
+        let result = template.fix_mate_info();
+        assert_eq!(result.is_err(), expected_error, "unexpected result: {result:?}");
+        if let Err(err) = result {
+            assert_eq!(
+                err.to_string(),
+                "Cannot generate MC for read 'invalid-cigar': a CIGAR operation of invalid type 9"
+            );
+            assert_eq!(
+                err.downcast_ref::<fgumi_raw_bam::InvalidCigar>(),
+                Some(&fgumi_raw_bam::InvalidCigar::OpType(9))
+            );
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::unsupported_opcode(
+        9,
+        Some("Cannot generate MC for read 'q': a CIGAR operation of invalid type 9")
+    )]
+    #[case::valid_cigar(0, None)]
+    fn fix_secondary_mate_info_propagates_cigar_error(
+        #[case] opcode: u32,
+        #[case] expected_error: Option<&str>,
+        #[values(FLAG_READ1, FLAG_READ2)] primary_segment: u16,
+    ) -> Result<()> {
+        let mut primary = create_mapped_raw(b"q", FLAG_PAIRED | primary_segment, 100, 60);
+        primary.set_cigar_ops(&[(100u32 << 4) | opcode]);
+        let mate_segment = if primary_segment == FLAG_READ1 { FLAG_READ2 } else { FLAG_READ1 };
+        let secondary =
+            create_mapped_raw(b"q", FLAG_PAIRED | mate_segment | FLAG_SECONDARY, 200, 60);
+        let mut template = Template::from_records(vec![primary, secondary])?;
+        let result = template.fix_secondary_mate_info();
+        assert_eq!(result.err().map(|err| err.to_string()).as_deref(), expected_error);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::short_fixed_fields(13, 0, 0)]
+    #[case::short_core(31, 0, 0)]
+    #[case::truncated_read_name(32, 10, 0)]
+    #[case::truncated_cigar(38, 3, 2)]
+    fn mate_cigar_to_bytes_into_preserves_truncation_policy(
+        #[case] len: usize,
+        #[case] name_len: u8,
+        #[case] cigar_count: u16,
+    ) -> Result<()> {
+        let mut bam = vec![0; len];
+        if len >= 32 {
+            bam[8] = name_len;
+            bam[12..14].copy_from_slice(&cigar_count.to_le_bytes());
+        }
+        let mut out = b"stale".to_vec();
+        mate_cigar_to_bytes_into(&mut out, &bam)?;
+        assert!(out.is_empty());
+        Ok(())
     }
 
     /// Tests that `fix_mate_info` correctly sets ms tag when AS is stored as `Int8`.
