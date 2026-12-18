@@ -44,6 +44,33 @@ fn write_fixture_of(dir: &Path, n: usize) -> PathBuf {
     input
 }
 
+/// Fixture transcoding preserves the SAM bytes and flushes even a partial output buffer.
+#[rstest]
+#[case::empty(0)]
+#[case::small(4)]
+#[case::larger(512)]
+fn sam_fixture_transcoding_matches_in_memory_serialization(#[case] count: usize) {
+    use noodles::sam::alignment::io::Write as _;
+
+    let dir = TempDir::new().expect("tempdir");
+    let input = write_fixture_of(dir.path(), count);
+    let output = dir.path().join("fixture.sam");
+    let mut reader = noodles::bam::io::Reader::new(std::io::BufReader::new(
+        fs::File::open(&input).expect("open BAM"),
+    ));
+    let header = reader.read_header().expect("read header");
+    let mut expected = noodles::sam::io::Writer::new(Vec::new());
+    expected.write_header(&header).expect("write header");
+    for record in reader.record_bufs(&header) {
+        expected
+            .write_alignment_record(&header, &record.expect("read record"))
+            .expect("write record");
+    }
+
+    transcode_bam_to_sam(&input, &output);
+    assert_eq!(fs::read(&output).expect("read SAM"), expected.into_inner());
+}
+
 /// How the sort's input reaches it.
 #[derive(Clone, Copy, Debug)]
 enum Feed {
