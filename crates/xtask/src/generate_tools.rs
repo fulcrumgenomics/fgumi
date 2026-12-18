@@ -260,7 +260,7 @@ fn render_tool_page(
         }
     }
 
-    md
+    crate::generate_docs::normalize_markdown(&md)
 }
 
 /// Format an argument's flag representation (e.g., `-i, --input <FILE>`).
@@ -318,12 +318,147 @@ fn render_tools_index(by_category: &BTreeMap<String, Vec<(String, String, String
         md.push('\n');
     }
 
-    md
+    crate::generate_docs::normalize_markdown(&md)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::scheduler("[`SchedulerStrategy`]", "`SchedulerStrategy`")]
+    #[case::tag_depth("[cD]", r"\[cD\]")]
+    #[case::tag_min_depth("[cM]", r"\[cM\]")]
+    #[case::tag_error("[cE]", r"\[cE\]")]
+    #[case::tag_base_depth("[cd]", r"\[cd\]")]
+    #[case::tag_base_errors("[ce]", r"\[ce\]")]
+    #[case::duplex_depth("[aD,bD,cD]", r"\[aD,bD,cD\]")]
+    #[case::duplex_min_depth("[aM,bM,cM]", r"\[aM,bM,cM\]")]
+    #[case::duplex_error("[aE,bE,cE]", r"\[aE,bE,cE\]")]
+    #[case::duplex_base_depth("[ad,bd]", r"\[ad,bd\]")]
+    #[case::duplex_base_errors("[ae,be]", r"\[ae,be\]")]
+    #[case::duplex_bases("[ac,bc]", r"\[ac,bc\]")]
+    #[case::duplex_quals("[aq,bq]", r"\[aq,bq\]")]
+    #[case::array_forward("[1,2,3]", r"\[1,2,3\]")]
+    #[case::array_reverse("[3,2,1]", r"\[3,2,1\]")]
+    #[case::flag_mask("[0x900 = secondary|supplementary]", r"\[0x900 = secondary|supplementary\]")]
+    #[case::depth_vector(
+        "[duplex, single-strand consensus, single-strand consensus]",
+        r"\[duplex, single-strand consensus, single-strand consensus\]"
+    )]
+    #[case::error_vector(
+        "[duplex, AB consensus, BA consensus]",
+        r"\[duplex, AB consensus, BA consensus\]"
+    )]
+    #[case::methylation_vector(
+        "[total, better strand, worse strand]",
+        r"\[total, better strand, worse strand\]"
+    )]
+    #[case::inline_link("[cD](guide.md)", "[cD](guide.md)")]
+    #[case::reference_link("[cD][depth]\n\n[depth]: guide.md", "[cD][depth]\n\n[depth]: guide.md")]
+    #[case::shortcut_link("[cD]\n\n[cD]: guide.md", "[cD]\n\n[cD]: guide.md")]
+    #[case::code_reference(
+        "[`SchedulerStrategy`]\n\n[`SchedulerStrategy`]: api.html",
+        "[`SchedulerStrategy`]\n\n[`SchedulerStrategy`]: api.html"
+    )]
+    #[case::inline_code("`[cD]`", "`[cD]`")]
+    #[case::multi_backtick_code("``[`SchedulerStrategy`]``", "``[`SchedulerStrategy`]``")]
+    #[case::fenced_code("```text\n[cD]\n```", "```text\n[cD]\n```")]
+    #[case::tilde_code("~~~text\n[cD]\n~~~", "~~~text\n[cD]\n~~~")]
+    #[case::indented_code("    [cD]", "    [cD]")]
+    #[case::escaped_literal(r"\[cD\]", r"\[cD\]")]
+    #[case::missing_reference("[missing]", "[missing]")]
+    #[case::missing_explicit_reference("[cD][missing]", "[cD][missing]")]
+    #[case::unicode_prefix("\u{03bb} [cD]", "\u{03bb} \\[cD\\]")]
+    #[case::multiple_literals("[cD] [cM] [cE]", r"\[cD\] \[cM\] \[cE\]")]
+    #[case::multiple_unicode_edits(
+        "\u{03bb} [cD] [`SchedulerStrategy`] [cM]",
+        "\u{03bb} \\[cD\\] `SchedulerStrategy` \\[cM\\]"
+    )]
+    #[case::missing_collapsed_literal("[cD][]", "[cD][]")]
+    #[case::missing_collapsed_scheduler("[`SchedulerStrategy`][]", "[`SchedulerStrategy`][]")]
+    #[case::missing_collapsed_metric(
+        "[`crate::ProcessingMetrics`][]",
+        "[`crate::ProcessingMetrics`][]"
+    )]
+    #[case::resolved_collapsed_literal("[cD][]\n\n[cD]: guide.md", "[cD][]\n\n[cD]: guide.md")]
+    #[case::resolved_collapsed_scheduler(
+        "[`SchedulerStrategy`][]\n\n[`SchedulerStrategy`]: api.html",
+        "[`SchedulerStrategy`][]\n\n[`SchedulerStrategy`]: api.html"
+    )]
+    #[case::resolved_collapsed_metric(
+        "[`crate::ProcessingMetrics`][]\n\n[`crate::ProcessingMetrics`]: api.html",
+        "[`crate::ProcessingMetrics`][]\n\n[`crate::ProcessingMetrics`]: api.html"
+    )]
+    #[case::adjacent_code_after("[`SchedulerStrategy`]`value`", r"\[`SchedulerStrategy`\]`value`")]
+    #[case::adjacent_code_before(
+        "``prefix``[`SchedulerStrategy`]",
+        r"``prefix``\[`SchedulerStrategy`\]"
+    )]
+    #[case::adjacent_code_both(
+        "`prefix`[`crate::ProcessingMetrics`]``suffix``",
+        r"`prefix`\[`crate::ProcessingMetrics`\]``suffix``"
+    )]
+    #[case::inline_nested_literal("[outer [cD]](guide.md)", "[outer [cD]](guide.md)")]
+    #[case::inline_nested_code(
+        "[outer [`SchedulerStrategy`]](guide.md)",
+        "[outer [`SchedulerStrategy`]](guide.md)"
+    )]
+    #[case::reference_nested_literal(
+        "[outer [cD]][ref]\n\n[ref]: guide.md",
+        "[outer [cD]][ref]\n\n[ref]: guide.md"
+    )]
+    #[case::reference_nested_code(
+        "[outer [`SchedulerStrategy`]][ref]\n\n[ref]: guide.md",
+        "[outer [`SchedulerStrategy`]][ref]\n\n[ref]: guide.md"
+    )]
+    #[case::inline_image_nested_literal("![outer [cD]](plot.png)", "![outer [cD]](plot.png)")]
+    #[case::inline_image_nested_code(
+        "![outer [`SchedulerStrategy`]](plot.png)",
+        "![outer [`SchedulerStrategy`]](plot.png)"
+    )]
+    #[case::reference_image_nested_literal(
+        "![outer [cD]][ref]\n\n[ref]: plot.png",
+        "![outer [cD]][ref]\n\n[ref]: plot.png"
+    )]
+    #[case::reference_image_nested_code(
+        "![outer [`SchedulerStrategy`]][ref]\n\n[ref]: plot.png",
+        "![outer [`SchedulerStrategy`]][ref]\n\n[ref]: plot.png"
+    )]
+    #[case::unicode_link_and_standalone(
+        "\u{03bb} [outer [`SchedulerStrategy`]](guide.md) [cM]",
+        "\u{03bb} [outer [`SchedulerStrategy`]](guide.md) \\[cM\\]"
+    )]
+    fn test_generated_markdown(#[case] input: &str, #[case] expected: &str) {
+        let cmd = clap::Command::new("demo");
+        let markdown = render_tool_page("demo", "Example", "Description", Some(input), &cmd);
+        assert_eq!(
+            markdown,
+            format!(
+                "# demo\n\n**Category:** Example\n\nDescription\n\n## Description\n\n{expected}\n\n"
+            )
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::scheduler("[`SchedulerStrategy`]", "`SchedulerStrategy`")]
+    #[case::flag_mask("[0x900 = secondary|supplementary]", r"\[0x900 = secondary\|supplementary\]")]
+    #[case::inline_link("[cD](guide.md)", "[cD](guide.md)")]
+    #[case::inline_code("`[cD]`", "`[cD]`")]
+    #[case::collapsed_reference("[cD][]", "[cD][]")]
+    #[case::nested_link("[outer [cD]](guide.md)", "[outer [cD]](guide.md)")]
+    #[case::adjacent_code("[`SchedulerStrategy`]`value`", r"\[`SchedulerStrategy`\]`value`")]
+    fn test_generated_argument_markdown(#[case] input: &'static str, #[case] expected: &str) {
+        let cmd = clap::Command::new("demo").arg(clap::Arg::new("value").long("value").help(input));
+        let markdown = render_tool_page("demo", "Example", "Description", None, &cmd);
+        assert_eq!(
+            markdown,
+            format!(
+                "# demo\n\n**Category:** Example\n\nDescription\n\n## Arguments\n\n| Flag | Description | Default |\n|------|-------------|--------|\n| `--value <VALUE>` | {expected} |  |\n\n"
+            )
+        );
+        assert_eq!(cmd.get_arguments().next().unwrap().get_help().unwrap().to_string(), input);
+    }
 
     #[test]
     fn test_strip_ansi() {
