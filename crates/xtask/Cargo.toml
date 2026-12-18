@@ -20,8 +20,10 @@ clap = { workspace = true }
 syn = { workspace = true, features = ["extra-traits"] }
 quote = { workspace = true }
 fgumi = { path = "../.." }
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [dev-dependencies]
+rstest = { workspace = true }
 tempfile = { workspace = true }
 
 [lints.clippy]
