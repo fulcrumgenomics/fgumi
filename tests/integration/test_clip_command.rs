@@ -1975,6 +1975,929 @@ fn test_clip_command_threads_mode_secondary_only() {
     assert_ne!(flag_bits & flags::SECONDARY, 0, "SECONDARY flag must be preserved");
 }
 
+/// A mapped primary with nonempty SEQ but no CIGAR has no computable unclipped end.
+/// Preserve a useful input tc so sorting keeps its non-primary alignment adjacent, ahead
+/// of an intervening fragment, and dedup retains every original record.
+#[rstest]
+#[case::secondary(flags::SECONDARY)]
+#[case::supplementary(flags::SUPPLEMENTARY)]
+fn test_clip_preserves_existing_tc_when_mapped_primary_has_no_cigar(
+    #[case] non_primary_flag: u16,
+    #[values("1", "4")] threads: &str,
+) {
+    use crate::helpers::bam_generator::write_bam;
+    use crate::helpers::cutover::current_bin;
+    use noodles::sam::alignment::record_buf::data::field::{Value, value::Array};
+
+    let dir = TempDir::new().unwrap();
+    let reference = create_test_reference(dir.path());
+    let [input, clipped, sorted, deduped] =
+        ["input.bam", "clipped.bam", "sorted.bam", "deduped.bam"].map(|f| dir.path().join(f));
+    let tc = [0, 100, 0, i32::MAX, i32::MAX, 0];
+    let mut records = vec![
+        mapped_read(b"fragment", 0, 199, 10, 60),
+        SamBuilder::new()
+            .read_name(b"x")
+            .flags(0)
+            .ref_id(0)
+            .pos(99)
+            .mapq(60)
+            .mate_ref_id(0)
+            .mate_pos(99)
+            .sequence(b"AAAAAAAAAA")
+            .qualities(&[30; 10])
+            .cigar_ops(&[])
+            .build(),
+        mapped_read(b"x", non_primary_flag, 499, 10, 60),
+    ];
+    for record in &mut records {
+        let umi: &[u8] = if record.read_name() == b"fragment" { b"CCCC" } else { b"AAAA" };
+        record.tags_editor().update_string(SamTag::RX, umi);
+    }
+    fgumi_raw_bam::append_i32_array_tag(records[2].as_mut_vec(), SamTag::TC, &tc);
+    let expected: Vec<_> =
+        [1, 2, 0].into_iter().map(|i| record_identity(&to_record_buf(&records[i]))).collect();
+    write_bam(&input, &create_minimal_header("chr1", 10000), &records);
+    let bin = current_bin();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&bin).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let p = |path: &Path| path.to_str().unwrap().to_string();
+    run(&[
+        "clip",
+        "-i",
+        &p(&input),
+        "-o",
+        &p(&clipped),
+        "-r",
+        &p(&reference),
+        "--upgrade-clipping",
+        "--threads",
+        threads,
+    ]);
+    let clipped_records = read_output_record_bufs(&clipped);
+    let primary = clipped_records
+        .iter()
+        .find(|r| {
+            r.name().unwrap() == b"x".as_slice()
+                && !r.flags().is_secondary()
+                && !r.flags().is_supplementary()
+        })
+        .unwrap();
+    assert!(!primary.flags().is_unmapped());
+    assert!(primary.cigar().as_ref().is_empty());
+    assert_eq!(primary.sequence().as_ref(), b"AAAAAAAAAA");
+    let non_primary = clipped_records
+        .iter()
+        .find(|r| r.flags().is_secondary() || r.flags().is_supplementary())
+        .unwrap();
+    assert_eq!(
+        non_primary.data().get(&SamTag::TC.to_noodles_tag()),
+        Some(&Value::Array(Array::Int32(tc.to_vec()))),
+        "preserve the usable input coordinate"
+    );
+    run(&[
+        "sort",
+        "-i",
+        &p(&clipped),
+        "-o",
+        &p(&sorted),
+        "--order",
+        "template-coordinate",
+        "--key-types",
+        "cb,mi",
+        "--threads",
+        threads,
+    ]);
+    let identities =
+        |path: &Path| read_output_record_bufs(path).iter().map(record_identity).collect::<Vec<_>>();
+    assert_eq!(identities(&sorted), expected, "x stays adjacent before fragment at 200");
+    run(&[
+        "sort",
+        "-i",
+        &p(&sorted),
+        "--order",
+        "template-coordinate",
+        "--key-types",
+        "cb,mi",
+        "--verify",
+    ]);
+    run(&[
+        "dedup",
+        "-i",
+        &p(&sorted),
+        "-o",
+        &p(&deduped),
+        "--strategy",
+        "identity",
+        "--threads",
+        threads,
+    ]);
+    assert_eq!(identities(&deduped), expected, "dedup retains exact original identities in order");
+    run(&[
+        "sort",
+        "-i",
+        &p(&deduped),
+        "--order",
+        "template-coordinate",
+        "--key-types",
+        "cb,mi",
+        "--verify",
+    ]);
+}
+
+/// A surviving primary still sorts by its mapped absent mate's fields. Preserve the input tc
+/// rather than replacing that mate with unknowns and separating the non-primary alignment.
+#[rstest]
+#[case::lone_r1(true)]
+#[case::lone_r2(false)]
+fn test_clip_preserves_existing_tc_for_absent_mapped_mate(
+    #[case] first: bool,
+    #[values(flags::SECONDARY, flags::SUPPLEMENTARY)] non_primary_flag: u16,
+    #[values("1", "4")] threads: &str,
+    #[values(false, true)] intervening_pair: bool,
+) {
+    use crate::helpers::bam_generator::write_bam;
+    use crate::helpers::cutover::current_bin;
+    use noodles::sam::alignment::record_buf::data::field::{Value, value::Array};
+
+    let dir = TempDir::new().unwrap();
+    let reference = create_test_reference(dir.path());
+    let input = dir.path().join("input.bam");
+    let clipped = dir.path().join("clipped.bam");
+    let tc = [0, 100, 0, 0, 309, 1];
+    let r1_flags = flags::PAIRED | flags::FIRST_SEGMENT | flags::MATE_REVERSE;
+    let r2_flags = flags::PAIRED | flags::LAST_SEGMENT | flags::REVERSE;
+    let (primary_flags, pos, mate_pos) =
+        if first { (r1_flags, 99, 299) } else { (r2_flags, 299, 99) };
+    let mut records = if intervening_pair {
+        vec![
+            read_with_cigar_mc(b"intervening", r1_flags, 99, 399, &[10 << 4], 60, b"10M"),
+            read_with_cigar_mc(b"intervening", r2_flags, 399, 99, &[10 << 4], 60, b"10M"),
+        ]
+    } else {
+        vec![mapped_read(b"fragment", 0, 99, 10, 60)]
+    };
+    let primary_index = records.len();
+    records.extend([
+        read_with_cigar_mc(b"x", primary_flags, pos, mate_pos, &[10 << 4], 60, b"10M"),
+        read_with_cigar_mc(
+            b"x",
+            primary_flags | non_primary_flag,
+            499,
+            mate_pos,
+            &[10 << 4],
+            60,
+            b"10M",
+        ),
+    ]);
+    for record in &mut records {
+        let umi: &[u8] = if record.read_name() == b"x" { b"CCCC" } else { b"AAAA" };
+        record.tags_editor().update_string(SamTag::RX, umi);
+    }
+    fgumi_raw_bam::append_i32_array_tag(records[primary_index + 1].as_mut_vec(), SamTag::TC, &tc);
+    let expected: Vec<_> = [primary_index, primary_index + 1]
+        .into_iter()
+        .chain(0..primary_index)
+        .map(|i| record_identity(&to_record_buf(&records[i])))
+        .collect();
+    write_bam(&input, &create_minimal_header("chr1", 10000), &records);
+    let bin = current_bin();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&bin).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let p = |path: &Path| path.to_str().unwrap().to_string();
+    let assert_pipeline_identity = |source: &Path, label: &str| {
+        let sorted = dir.path().join(format!("{label}.sorted.bam"));
+        let deduped = dir.path().join(format!("{label}.deduped.bam"));
+        run(&[
+            "sort",
+            "-i",
+            &p(source),
+            "-o",
+            &p(&sorted),
+            "--order",
+            "template-coordinate",
+            "--key-types",
+            "cb,mi",
+            "--threads",
+            threads,
+        ]);
+        let identities = |path: &Path| {
+            read_output_record_bufs(path).iter().map(record_identity).collect::<Vec<_>>()
+        };
+        assert_eq!(identities(&sorted), expected, "{label}: x stays adjacent before intervening");
+        run(&[
+            "sort",
+            "-i",
+            &p(&sorted),
+            "--order",
+            "template-coordinate",
+            "--key-types",
+            "cb,mi",
+            "--verify",
+        ]);
+        run(&[
+            "dedup",
+            "-i",
+            &p(&sorted),
+            "-o",
+            &p(&deduped),
+            "--strategy",
+            "identity",
+            "--threads",
+            threads,
+        ]);
+        assert_eq!(identities(&deduped), expected, "{label}: exact original identities survive");
+        run(&[
+            "sort",
+            "-i",
+            &p(&deduped),
+            "--order",
+            "template-coordinate",
+            "--key-types",
+            "cb,mi",
+            "--verify",
+        ]);
+    };
+    // Establish independently that the incomplete input already sorts and dedups losslessly.
+    assert_pipeline_identity(&input, "control");
+    run(&[
+        "clip",
+        "-i",
+        &p(&input),
+        "-o",
+        &p(&clipped),
+        "-r",
+        &p(&reference),
+        "--upgrade-clipping",
+        "--threads",
+        threads,
+    ]);
+    let clipped_records = read_output_record_bufs(&clipped);
+    assert_eq!(
+        clipped_records.iter().map(record_identity).collect::<Vec<_>>(),
+        records.iter().map(|r| record_identity(&to_record_buf(r))).collect::<Vec<_>>(),
+        "clip leaves these alignments and mapped-mate flags intact"
+    );
+    assert_eq!(mate_cigar(&clipped_records[primary_index]), Some("10M".to_owned()));
+    assert_eq!(clipped_records[primary_index].mate_reference_sequence_id(), Some(0));
+    assert_eq!(
+        clipped_records[primary_index + 1].data().get(&SamTag::TC.to_noodles_tag()),
+        Some(&Value::Array(Array::Int32(tc.to_vec()))),
+        "preserve both known coordinates when the mapped mate's primary is absent"
+    );
+    assert_pipeline_identity(&clipped, "clipped");
+}
+
+/// The default sort's CB-aware aux scan may reach a later duplicate MC when CB is absent or
+/// follows both MCs. No-op clipping must choose the same mate coordinate, not split the template.
+#[rstest]
+#[case::duplicate_mc_cb_absent(true, None, 319)]
+#[case::duplicate_mc_cb_later(true, Some(false), 319)]
+#[case::duplicate_mc_cb_before(true, Some(true), 309)]
+#[case::one_mc_cb_absent(false, None, 319)]
+#[case::one_mc_cb_later(false, Some(false), 319)]
+#[case::one_mc_cb_before(false, Some(true), 319)]
+fn test_clip_absent_mate_mc_scan_matches_default_sort(
+    #[case] duplicate_mc: bool,
+    #[case] cb_before: Option<bool>,
+    #[case] mate_end: i32,
+    #[values(flags::SECONDARY, flags::SUPPLEMENTARY)] non_primary_flag: u16,
+    #[values("1", "4")] threads: &str,
+) {
+    use crate::helpers::cutover::current_bin;
+    use crate::helpers::merge_fixtures::{read_raw, write_raw_bam};
+    use noodles::sam::header::record::value::map::read_group::tag::LIBRARY;
+    use noodles::sam::header::record::value::{Map, map::ReadGroup};
+
+    let dir = TempDir::new().unwrap();
+    let reference = create_test_reference(dir.path());
+    let input = dir.path().join("input.bam");
+    let clipped = dir.path().join("clipped.bam");
+    let tc = [0, 100, 0, 0, mate_end, 1];
+    let r1 = flags::PAIRED | flags::FIRST_SEGMENT | flags::MATE_REVERSE;
+    let r2 = flags::PAIRED | flags::LAST_SEGMENT | flags::REVERSE;
+    let read = |name: &[u8], flag, pos, mate_pos, mc: &[u8], duplicate| {
+        let mut builder = SamBuilder::new();
+        builder
+            .read_name(name)
+            .flags(flag)
+            .ref_id(0)
+            .pos(pos)
+            .mapq(60)
+            .mate_ref_id(0)
+            .mate_pos(mate_pos)
+            .cigar_ops(&[10 << 4])
+            .sequence(b"AAAAAAAAAA")
+            .qualities(&[30; 10])
+            .add_string_tag(SamTag::MI, b"88")
+            .add_string_tag(SamTag::RG, b"test-rg");
+        if cb_before == Some(true) {
+            builder.add_string_tag(SamTag::CB, b"cell");
+        }
+        if duplicate {
+            builder.add_string_tag(SamTag::MC, b"10M");
+        }
+        builder.add_string_tag(SamTag::MC, mc);
+        if cb_before == Some(false) {
+            builder.add_string_tag(SamTag::CB, b"cell");
+        }
+        builder.add_string_tag(SamTag::RX, if name == b"x" { b"CCCC" } else { b"AAAA" });
+        builder.build()
+    };
+    let mut records = vec![
+        read(b"x", r1, 99, 299, b"20M", duplicate_mc),
+        read(b"x", r1 | non_primary_flag, 499, 299, b"20M", false),
+        read(b"y", r1, 99, 304, b"10M", false),
+        read(b"y", r2, 304, 99, b"10M", false),
+    ];
+    fgumi_raw_bam::append_i32_array_tag(records[1].as_mut_vec(), SamTag::TC, &tc);
+    let mut header = create_minimal_header("chr1", 10000);
+    header.read_groups_mut().insert(
+        "test-rg".into(),
+        Map::<ReadGroup>::builder().insert(LIBRARY, "library").build().unwrap(),
+    );
+    // RecordBuf rejects duplicate tags; preserve and inspect this accepted raw layout verbatim.
+    write_raw_bam(&input, &header, &records);
+    let (_, raw_input) = read_raw(&input);
+    assert_eq!(raw_input[0].as_slice(), records[0].as_ref());
+    let aux = fgumi_raw_bam::aux_data_slice(&raw_input[0]);
+    assert!(aux.starts_with(b"MIZ88\0RGZtest-rg\0"), "MI and RG must precede MC");
+    assert_eq!(
+        aux.windows(3).filter(|tag| *tag == b"MCZ").count(),
+        if duplicate_mc { 2 } else { 1 }
+    );
+    let identity = |r: &RawRecord| {
+        (
+            r.read_name().to_vec(),
+            r.flags(),
+            r.ref_id(),
+            r.pos(),
+            r.mate_ref_id(),
+            r.mate_pos(),
+            r.cigar_ops_vec(),
+            r.sequence_vec(),
+            r.quality_scores().to_vec(),
+        )
+    };
+    let read_records =
+        |path: &Path| read_raw(path).1.into_iter().map(RawRecord::from).collect::<Vec<_>>();
+    let identities = |path: &Path| read_records(path).iter().map(identity).collect::<Vec<_>>();
+    let original: Vec<_> = records.iter().map(identity).collect();
+    let order = if mate_end == 309 { [0, 1, 2, 3] } else { [2, 3, 0, 1] };
+    let expected: Vec<_> = order.into_iter().map(|i| original[i].clone()).collect();
+    let bin = current_bin();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&bin).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let p = |path: &Path| path.to_str().unwrap().to_string();
+    let assert_pipeline_identity = |source: &Path, label: &str| {
+        let sorted = dir.path().join(format!("{label}.sorted.bam"));
+        let deduped = dir.path().join(format!("{label}.deduped.bam"));
+        run(&[
+            "sort",
+            "-i",
+            &p(source),
+            "-o",
+            &p(&sorted),
+            "--order",
+            "template-coordinate",
+            "--key-types",
+            "cb,mi",
+            "--threads",
+            threads,
+        ]);
+        assert_eq!(identities(&sorted), expected, "{label}: exact placement and adjacency");
+        run(&[
+            "sort",
+            "-i",
+            &p(&sorted),
+            "--order",
+            "template-coordinate",
+            "--key-types",
+            "cb,mi",
+            "--verify",
+        ]);
+        run(&[
+            "dedup",
+            "-i",
+            &p(&sorted),
+            "-o",
+            &p(&deduped),
+            "--strategy",
+            "identity",
+            "--threads",
+            threads,
+        ]);
+        assert_eq!(identities(&deduped), expected, "{label}: exact surviving identities");
+        run(&[
+            "sort",
+            "-i",
+            &p(&deduped),
+            "--order",
+            "template-coordinate",
+            "--key-types",
+            "cb,mi",
+            "--verify",
+        ]);
+    };
+    assert_pipeline_identity(&input, "control");
+    run(&[
+        "clip",
+        "-i",
+        &p(&input),
+        "-o",
+        &p(&clipped),
+        "-r",
+        &p(&reference),
+        "--upgrade-clipping",
+        "--threads",
+        threads,
+    ]);
+    let clipped_records = read_records(&clipped);
+    assert_eq!(clipped_records.iter().map(identity).collect::<Vec<_>>(), original);
+    assert_eq!(
+        fgumi_raw_bam::read_tc_template_coordinate(fgumi_raw_bam::aux_data_slice(
+            &clipped_records[1]
+        )),
+        Some(tc)
+    );
+    assert_eq!(
+        fgumi_raw_bam::aux_data_slice(&clipped_records[0])
+            .windows(3)
+            .filter(|tag| *tag == b"MCZ")
+            .count(),
+        if duplicate_mc { 2 } else { 1 }
+    );
+    assert_pipeline_identity(&clipped, "clipped");
+}
+
+/// Clipping across a deletion changes the surviving primary's unclipped end; fully clipping it
+/// removes its lane altogether. Its absent mapped mate still determines the other lane.
+#[rstest]
+#[case::crosses_deletion(&[5 << 4, (5 << 4) | 2, 5 << 4], 6, (101, 10), [0, 105, 0, 0, 309, 1], false)]
+#[case::unmaps_sole_primary(&[10 << 4], 10, (199, 20), [0, 309, 1, i32::MAX, i32::MAX, 0], true)]
+fn test_clip_reconstructs_absent_mate_placement_after_clipping(
+    #[case] primary_cigar: &[u32],
+    #[case] bases: usize,
+    #[case] intervening: (i32, u32),
+    #[case] expected_tc: [i32; 6],
+    #[case] primary_unmapped: bool,
+    #[values(flags::SECONDARY, flags::SUPPLEMENTARY)] non_primary_flag: u16,
+    #[values("1", "4")] threads: &str,
+) {
+    use crate::helpers::bam_generator::write_bam;
+    use crate::helpers::cutover::current_bin;
+    use noodles::sam::alignment::record_buf::data::field::{Value, value::Array};
+
+    let dir = TempDir::new().unwrap();
+    let reference = create_test_reference(dir.path());
+    let input = dir.path().join("input.bam");
+    let clipped = dir.path().join("clipped.bam");
+    let r1 = flags::PAIRED | flags::FIRST_SEGMENT | flags::MATE_REVERSE;
+    let r2 = flags::PAIRED | flags::LAST_SEGMENT | flags::REVERSE;
+    let (intervening_pos, intervening_len) = intervening;
+    let intervening_mate_cigar = format!("{intervening_len}M");
+    let mut records = vec![
+        read_with_cigar_mc(b"x", r1, 99, 299, primary_cigar, 60, b"10M"),
+        read_with_cigar_mc(b"x", r1 | non_primary_flag, 499, 299, &[10 << 4], 60, b"10M"),
+        read_with_cigar_mc(
+            b"y",
+            r1,
+            intervening_pos,
+            399,
+            &[intervening_len << 4],
+            60,
+            intervening_mate_cigar.as_bytes(),
+        ),
+        read_with_cigar_mc(
+            b"y",
+            r2,
+            399,
+            intervening_pos,
+            &[intervening_len << 4],
+            60,
+            intervening_mate_cigar.as_bytes(),
+        ),
+    ];
+    for record in &mut records {
+        let umi: &[u8] = if record.read_name() == b"x" { b"CCCC" } else { b"AAAA" };
+        record.tags_editor().update_string(SamTag::RX, umi);
+    }
+    fgumi_raw_bam::append_i32_array_tag(
+        records[1].as_mut_vec(),
+        SamTag::TC,
+        &[0, 100, 0, 0, 309, 1],
+    );
+    write_bam(&input, &create_minimal_header("chr1", 10000), &records);
+    // Unlike record_identity, this identity also handles a primary that lost its alignment.
+    let identity = |r: &RecordBuf| {
+        (
+            r.name().unwrap().to_string(),
+            u16::from(r.flags()),
+            r.reference_sequence_id(),
+            r.alignment_start().map(usize::from),
+            r.mate_reference_sequence_id(),
+            r.mate_alignment_start().map(usize::from),
+            cigar_ops(r),
+            r.sequence().as_ref().to_vec(),
+            r.quality_scores().as_ref().to_vec(),
+            mate_cigar(r),
+        )
+    };
+    let bin = current_bin();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(&bin).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let p = |path: &Path| path.to_str().unwrap().to_string();
+    let assert_pipeline_identity =
+        |source: &Path, label: &str, expected_sorted: &[_], expected_deduped: &[_]| {
+            let sorted = dir.path().join(format!("{label}.sorted.bam"));
+            let deduped = dir.path().join(format!("{label}.deduped.bam"));
+            run(&[
+                "sort",
+                "-i",
+                &p(source),
+                "-o",
+                &p(&sorted),
+                "--order",
+                "template-coordinate",
+                "--key-types",
+                "cb,mi",
+                "--threads",
+                threads,
+            ]);
+            assert_eq!(
+                read_output_record_bufs(&sorted).iter().map(identity).collect::<Vec<_>>(),
+                expected_sorted,
+                "{label}: exact canonical identities and adjacency"
+            );
+            run(&[
+                "sort",
+                "-i",
+                &p(&sorted),
+                "--order",
+                "template-coordinate",
+                "--key-types",
+                "cb,mi",
+                "--verify",
+            ]);
+            // The same pre-existing flag is used on the unclipped control and clipped output;
+            // it retains the deliberately unmapped primary, not an orphaned non-primary record.
+            run(&[
+                "dedup",
+                "-i",
+                &p(&sorted),
+                "-o",
+                &p(&deduped),
+                "--strategy",
+                "identity",
+                "--include-unmapped",
+                "--threads",
+                threads,
+            ]);
+            assert_eq!(
+                read_output_record_bufs(&deduped).iter().map(identity).collect::<Vec<_>>(),
+                expected_deduped,
+                "{label}: every exact clipped identity survives"
+            );
+            run(&[
+                "sort",
+                "-i",
+                &p(&deduped),
+                "--order",
+                "template-coordinate",
+                "--key-types",
+                "cb,mi",
+                "--verify",
+            ]);
+        };
+    let original: Vec<_> = records.iter().map(|r| identity(&to_record_buf(r))).collect();
+    assert_pipeline_identity(&input, "control", &original, &original);
+    run(&[
+        "clip",
+        "-i",
+        &p(&input),
+        "-o",
+        &p(&clipped),
+        "-r",
+        &p(&reference),
+        "--read-one-five-prime",
+        &bases.to_string(),
+        "--threads",
+        threads,
+    ]);
+    let clipped_records = read_output_record_bufs(&clipped);
+    assert_eq!(clipped_records[0].flags().is_unmapped(), primary_unmapped);
+    assert!(!clipped_records[0].flags().is_mate_unmapped());
+    assert_eq!(clipped_records[0].mate_reference_sequence_id(), Some(0));
+    assert_eq!(clipped_records[0].mate_alignment_start().map(usize::from), Some(300));
+    assert_eq!(mate_cigar(&clipped_records[0]).as_deref(), Some("10M"));
+    assert_eq!(
+        clipped_records[1].data().get(&SamTag::TC.to_noodles_tag()),
+        Some(&Value::Array(Array::Int32(expected_tc.to_vec())))
+    );
+
+    // These expected post-clip alignments are specified independently of clip's output.
+    let primary = if primary_unmapped {
+        SamBuilder::new()
+            .read_name(b"x")
+            .flags(r1 | flags::UNMAPPED)
+            .mate_ref_id(0)
+            .mate_pos(299)
+            .sequence(b"AAAAAAAAAA")
+            .qualities(&[30; 10])
+            .add_string_tag(SamTag::MC, b"10M")
+            .build()
+    } else {
+        read_with_cigar_mc(b"x", r1, 110, 299, &[(6 << 4) | 5, 4 << 4], 60, b"10M")
+    };
+    let remaining = intervening_len - u32::try_from(bases).unwrap();
+    let clipped_cigar = [(u32::try_from(bases).unwrap() << 4) | 5, remaining << 4];
+    let clipped_mate_cigar = format!("{bases}H{remaining}M");
+    let expected_records = [
+        primary,
+        records[1].clone(),
+        read_with_cigar_mc(
+            b"y",
+            r1,
+            intervening_pos + i32::try_from(bases).unwrap(),
+            399,
+            &clipped_cigar,
+            60,
+            intervening_mate_cigar.as_bytes(),
+        ),
+        read_with_cigar_mc(
+            b"y",
+            r2,
+            399,
+            intervening_pos + i32::try_from(bases).unwrap(),
+            &[intervening_len << 4],
+            60,
+            clipped_mate_cigar.as_bytes(),
+        ),
+    ];
+    let expected_clipped: Vec<_> =
+        expected_records.iter().map(|r| identity(&to_record_buf(r))).collect();
+    assert_eq!(clipped_records.iter().map(identity).collect::<Vec<_>>(), expected_clipped);
+    let order = if primary_unmapped { [2, 3, 1, 0] } else { [2, 3, 0, 1] };
+    let expected_sorted: Vec<_> = order.into_iter().map(|i| expected_clipped[i].clone()).collect();
+    // Sort's final upper-end tie-break puts the non-primary before an unmapped primary;
+    // dedup builds Template records primary-first. Both retain the same canonical core key.
+    let expected_deduped: Vec<_> =
+        [2, 3, 0, 1].into_iter().map(|i| expected_clipped[i].clone()).collect();
+    assert_pipeline_identity(&clipped, "clipped", &expected_sorted, &expected_deduped);
+}
+
+/// A clipped primary can become unmapped while its supplementary/secondary still has an
+/// alignment. Native zipper tags must be refreshed so an intervening fragment cannot separate
+/// those records from their primaries and make dedup filter them as a no-primary template.
+#[rstest]
+#[case::unmaps_r1([10, 0], &[true, false], Some((16, 189)), true)]
+#[case::unmaps_r2([0, 10], &[false, true], Some((0, 99)), true)]
+#[case::unmaps_both_with_fragment([10, 10], &[true, true], Some((0, 99)), true)]
+#[case::unmaps_both_alone([10, 10], &[true, true], None, true)]
+#[case::unmaps_unpaired_with_fragment([10, 0], &[true], Some((0, 199)), false)]
+#[case::unmaps_unpaired_alone([10, 0], &[true], None, false)]
+fn test_clip_sort_dedup_retains_non_primary_after_unmapping(
+    #[case] clips: [usize; 2],
+    #[case] expected_unmapped: &[bool],
+    #[case] fragment: Option<(u16, i32)>,
+    #[case] paired: bool,
+    #[values(1, 4)] threads: usize,
+    #[values(flags::SECONDARY, flags::SUPPLEMENTARY)] non_primary_flag: u16,
+    #[values(false, true)] with_library_and_cell: bool,
+) {
+    use fgumi_lib::commands::{dedup::MarkDuplicates, sort::Sort, zipper::Zipper};
+    use noodles::sam::alignment::{record::data::field::Tag, record_buf::data::field::Value};
+    use noodles::sam::header::record::value::map::read_group::tag::LIBRARY;
+    use noodles::sam::header::record::value::{Map, map::ReadGroup};
+
+    let dir = TempDir::new().unwrap();
+    let reference = create_test_reference(dir.path());
+    let mapped = dir.path().join("mapped.bam");
+    let unmapped = dir.path().join("unmapped.bam");
+    let zipped = dir.path().join("zipped.bam");
+    let clipped = dir.path().join("clipped.bam");
+    let sorted = dir.path().join("sorted.bam");
+    let deduped = dir.path().join("deduped.bam");
+    let thread_count = threads.to_string();
+
+    let mut header = create_minimal_header("chr1", 10000);
+    for (id, library) in [("rga", "a-library"), ("rgz", "z-library")] {
+        header.read_groups_mut().insert(
+            id.into(),
+            Map::<ReadGroup>::builder().insert(LIBRARY, library).build().unwrap(),
+        );
+    }
+    let write_bam = |path: &Path, records: &[RawRecord]| {
+        let mut writer = bam::io::Writer::new(fs::File::create(path).unwrap());
+        writer.write_header(&header).unwrap();
+        for record in records {
+            writer.write_alignment_record(&header, &to_record_buf(record)).unwrap();
+        }
+        writer.try_finish().unwrap();
+    };
+    let mut records = Vec::new();
+    if let Some((flag, pos)) = fragment {
+        records.push(mapped_read(b"fragment", flag, pos, 20, 60));
+    }
+    let r1_flags =
+        if paired { flags::PAIRED | flags::FIRST_SEGMENT | flags::MATE_REVERSE } else { 0 };
+    records.push(mapped_read(b"x", r1_flags, 99, 10, 60));
+    if paired {
+        records.push(mapped_read(
+            b"x",
+            flags::PAIRED | flags::LAST_SEGMENT | flags::REVERSE,
+            199,
+            10,
+            60,
+        ));
+    }
+    records.push(mapped_read(b"x", r1_flags | non_primary_flag, 499, 10, 60));
+    write_bam(&mapped, &records);
+    let raw_unmapped = |name: &[u8], segment| {
+        let length = if name == b"fragment" { 20 } else { 10 };
+        let mut record = SamBuilder::new()
+            .read_name(name)
+            .flags(flags::UNMAPPED | segment)
+            .sequence(&vec![b'A'; length])
+            .qualities(&vec![30; length])
+            .add_string_tag(SamTag::RX, if name == b"fragment" { b"CCCC" } else { b"AAAA" })
+            .build();
+        if with_library_and_cell {
+            record
+                .tags_editor()
+                .update_string(SamTag::RG, if name == b"fragment" { b"rga" } else { b"rgz" });
+            record.tags_editor().update_string(
+                SamTag::CB,
+                if name == b"fragment" { b"cell-fragment" } else { b"cell-x" },
+            );
+        }
+        record
+    };
+    let mut raw_records = Vec::new();
+    if fragment.is_some() {
+        raw_records.push(raw_unmapped(b"fragment", 0));
+    }
+    raw_records.push(raw_unmapped(
+        b"x",
+        if paired { flags::PAIRED | flags::MATE_UNMAPPED | flags::FIRST_SEGMENT } else { 0 },
+    ));
+    if paired {
+        raw_records
+            .push(raw_unmapped(b"x", flags::PAIRED | flags::MATE_UNMAPPED | flags::LAST_SEGMENT));
+    }
+    write_bam(&unmapped, &raw_records);
+    Zipper::try_parse_from([
+        "zipper",
+        "-i",
+        mapped.to_str().unwrap(),
+        "-u",
+        unmapped.to_str().unwrap(),
+        "-r",
+        reference.to_str().unwrap(),
+        "-o",
+        zipped.to_str().unwrap(),
+    ])
+    .unwrap()
+    .execute("fgumi zipper")
+    .expect("zipper native template-coordinate tags");
+    let r1_clip = clips[0].to_string();
+    let r2_clip = clips[1].to_string();
+    Clip::try_parse_from([
+        "clip",
+        "-i",
+        zipped.to_str().unwrap(),
+        "-o",
+        clipped.to_str().unwrap(),
+        "-r",
+        reference.to_str().unwrap(),
+        "--read-one-five-prime",
+        &r1_clip,
+        "--read-two-five-prime",
+        &r2_clip,
+        "--threads",
+        &thread_count,
+    ])
+    .unwrap()
+    .execute("fgumi clip")
+    .expect("clip primaries");
+    let clipped_records = read_output_record_bufs(&clipped);
+    let primary_unmapped: Vec<_> = clipped_records
+        .iter()
+        .filter(|r| {
+            !r.flags().is_secondary()
+                && !r.flags().is_supplementary()
+                && r.name().unwrap() == b"x".as_slice()
+        })
+        .map(|r| r.flags().is_unmapped())
+        .collect();
+    assert_eq!(
+        primary_unmapped, expected_unmapped,
+        "clipping must really unmap the expected primaries"
+    );
+    assert!(
+        clipped_records
+            .iter()
+            .filter(|r| r.name().unwrap() == b"fragment".as_slice())
+            .all(|r| !r.flags().is_unmapped()),
+        "the intervening fragment must stay mapped"
+    );
+    if with_library_and_cell {
+        let text_tag = |r: &RecordBuf, tag: SamTag| match r.data().get(&Tag::from(tag)) {
+            Some(Value::String(value)) => Some(value.to_string()),
+            _ => None,
+        };
+        assert!(
+            clipped_records
+                .iter()
+                .filter(|r| r.name().unwrap() == b"x".as_slice())
+                .all(|r| text_tag(r, SamTag::RG).as_deref() == Some("rgz")
+                    && text_tag(r, SamTag::CB).as_deref() == Some("cell-x")),
+            "all x records must carry the nondefault library and cell barcode"
+        );
+    }
+
+    Sort::try_parse_from([
+        "sort",
+        "-i",
+        clipped.to_str().unwrap(),
+        "-o",
+        sorted.to_str().unwrap(),
+        "--order",
+        "template-coordinate",
+        "--key-types",
+        "cb,mi",
+        "--threads",
+        &thread_count,
+    ])
+    .unwrap()
+    .execute("fgumi sort")
+    .expect("template-coordinate sort");
+    MarkDuplicates::try_parse_from([
+        "dedup",
+        "-i",
+        sorted.to_str().unwrap(),
+        "-o",
+        deduped.to_str().unwrap(),
+        "--strategy",
+        "identity",
+        "--include-unmapped",
+        "--threads",
+        &thread_count,
+    ])
+    .unwrap()
+    .execute("fgumi dedup")
+    .expect("dedup clipped templates");
+    let mut identities: Vec<_> = read_output_record_bufs(&deduped)
+        .iter()
+        .map(|r| {
+            (
+                r.name().unwrap().to_string(),
+                u16::from(r.flags())
+                    & (flags::FIRST_SEGMENT
+                        | flags::LAST_SEGMENT
+                        | flags::SECONDARY
+                        | flags::SUPPLEMENTARY),
+            )
+        })
+        .collect();
+    identities.sort();
+    let r1_segment = if paired { flags::FIRST_SEGMENT } else { 0 };
+    let mut expected =
+        vec![("x".to_owned(), r1_segment), ("x".to_owned(), r1_segment | non_primary_flag)];
+    if paired {
+        expected.push(("x".to_owned(), flags::LAST_SEGMENT));
+    }
+    if fragment.is_some() {
+        expected.push(("fragment".to_owned(), 0));
+    }
+    expected.sort();
+    assert_eq!(identities, expected, "all records must survive clip -> sort -> dedup");
+    let names: Vec<_> =
+        read_output_record_bufs(&sorted).iter().map(|r| r.name().unwrap().to_string()).collect();
+    let x_positions: Vec<_> =
+        names.iter().enumerate().filter_map(|(i, name)| (name == "x").then_some(i)).collect();
+    assert!(x_positions.windows(2).all(|w| w[1] == w[0] + 1), "x must sort together: {names:?}");
+    Sort::try_parse_from([
+        "sort",
+        "-i",
+        deduped.to_str().unwrap(),
+        "--verify",
+        "--key-types",
+        "cb,mi",
+    ])
+    .unwrap()
+    .execute("fgumi sort --verify")
+    .expect("dedup output remains template-coordinate sorted");
+}
+
 /// `--threads` mode with a chimeric/split template — primary R1 + primary R2 + a supplementary
 /// R1 — exercises the PR's headline fix end-to-end: after the primary pair is clipped,
 /// `fix_supplemental_mate_info` must repair the supplementary alignment's mate metadata to point
