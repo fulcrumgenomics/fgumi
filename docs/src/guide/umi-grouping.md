@@ -89,7 +89,7 @@ Similar to adjacency but for duplex sequencing where each template has two UMIs 
 
 The molecular IDs produced have structure: `{base}/{A|B}`. For example, UMI pairs `AAAA-GGGG` and `GGGG-AAAA` map to `1/A` and `1/B` respectively. See [Tracking Reads](tracking-reads.md) for details. **Recommended for duplex workflows.**
 
-The `edit`, `adjacency`, and `paired` strategies use the `--edits` parameter to control matching of non-identical UMIs.
+The `edit`, `adjacency`, and `paired` strategies use the `--edits` parameter to control matching of non-identical UMIs. The half-mapped join uses the same `--edits` to bound a half-mapped template's whole UMI (see [Matching rule](#matching-rule)).
 
 The `edit` and `adjacency` strategies only compare UMIs whose dashes are in the same places. UMIs
 whose dash-delimited segments differ in length, such as `ACGT-ACGT` and `ACGTA-CGT`, or `ACGTACGT`
@@ -181,6 +181,290 @@ The `position_group_sizes.txt` file is a histogram of how many distinct UMI fami
 observed at each unique genomic position (coordinate + strand). A distribution skewed toward
 large position groups may indicate high on-target duplication or UMI exhaustion.
 
+## Half-Mapped Templates
+
+A half-mapped template is a read pair with exactly one mapped primary read. By default, on input
+stamped by `fgumi zipper` (see [Stamped input](#stamped-input)), `fgumi group` gives each
+half-mapped template the `MI` of the molecule it copies and writes it inside that molecule's
+reads, so `fgumi group | fgumi simplex` (or `duplex`, `codec`) needs no sort in between. This
+includes molecules whose two reads map to different contigs: a copy at either end joins them, and
+they are written on their far contig (see [Matching rule](#matching-rule)).
+
+With `--no-half-mapped-join`, `group` keys a half-mapped template by its one mapped end and groups
+it with the other templates keyed by that end (other half-mapped templates, and unpaired
+fragments), never with full pairs, so it gets its own `MI` even when it is a copy of a molecule
+made of full pairs. It does so whichever of the template's two primary reads comes first (`group`
+writes a template's R1 first, so a template with only R2 mapped has its unmapped read first): given
+`MC`, the unmapped read is keyed by its mate's unclipped 5' end, and without `MC` it takes its
+mate's key and `MC` (below). The join groups unstamped templates as the opt-out does.
+Unless `fgumi zipper` stamped them (see [Stamped input](#stamped-input)), each contig's half-mapped
+templates arrive in template-coordinate order as one block after all of that contig's full pairs.
+
+Without `MC` on the unmapped read, a template-coordinate sort places that read at its mate's
+leftmost position rather than at the mate's 5' end, so other templates can sort between the two
+reads of a half-mapped template (when the mapped read is reverse, or forward and clipped at its
+start). `group` and `dedup` join the two reads again and group the template at its mapped end, as
+if its reads had been next to each other, holding the groups in between until they do; earlier
+versions grouped the unmapped read apart and dropped it as an unmapped template. The template's
+secondary and supplementary records that follow the joined read go with it. The unmapped read is
+given its mate's `MC` (as `fgumi zipper` would have), whether or not the input had the two apart,
+so the output stays in template-coordinate order. A read whose mate comes right after it is always
+grouped with it. Which read comes first is judged by the two primaries: a secondary or
+supplementary record of the template that sorts before them (it ties with the mapped read) changes
+nothing. Otherwise an unmapped read waits until the input passes its position by twice the longest
+read seen so far (its mate's 5' end is at most a read length, plus clipping and deletions, away),
+and a forward mapped read waits until the input passes its alignment start, where the sort places
+its mate; a mapped read the sort keys by its `tc` tag (the "first" form `fgumi zipper` stamps on a
+half-mapped template) never waits, since the sort places its mate next to it, while one whose `tc`
+the sort does not key by (a pair's form) waits like an unstamped read (an unmapped read without
+`MC` waits whether or not it is stamped). A wait also ends where the
+input leaves the block of template-coordinate order it began in: positions start again from a
+contig's start at each block (stamped templates, pairs, templates with one mapped primary, each
+contig in turn, then the unmapped templates), and the sort keeps a template's two reads in one
+block. What is held is bounded in [Memory](#memory). A read whose other primary does not come in
+time (missing from the input, or past the window with other templates between, as after a deletion
+longer than a read) is grouped on its own: an unmapped read on its own, which the template filter
+counts as unmapped, and a mapped read without its mate. One warning per kind at the end of the run
+gives their count; add `MC` tags (as `fgumi zipper` does) and sort again to group them with their
+mates.
+
+### Matching rule
+
+A half-mapped template joins a molecule when its mapped end (library, cell barcode, contig,
+unclipped 5' position and strand) is an end of that molecule's full pairs, at either the lower or
+the upper end, and the UMIs agree:
+
+- `--edits` bounds the whole UMI, as it does for full pairs: the mismatches of both segments
+  together. Unlike full pairs, whose UMIs too long to encode (see above) are matched exactly only, a
+  half-mapped template is matched within `--edits` whatever its UMI's length. A two-segment UMI is
+  read the way the mapped read reads it, its own segment first, so it is compared with the same
+  segment of each full pair at that end. For example, with `--edits 1` a molecule with UMI `AAA-CCC`
+  is not matched by a half-mapped pair with UMI `AAA-GTG` (three mismatches), but is matched by one
+  with UMI `AAA-CCG` (one mismatch).
+- A UMI with no dash is one segment. A UMI of three or more segments is compared whole. UMIs with
+  different dash layouts or segment lengths are never compared; with `--min-umi-length`, bases are
+  compared over the shorter length. A UMI containing an `N` never joins.
+- The template is compared with every UMI in the molecule, and the closest molecule wins. With
+  the `paired` strategy, closest is fewest mismatches in the segment of the mapped end (the
+  segment its mapped read reads), then fewest in the whole UMI. For example, with `--edits 2` a
+  half-mapped pair with UMI `AAAA-CCCC`, mapped by the read that reads `AAAA`, joins a molecule
+  with UMI `AAAA-CCGG` (no mismatch in its segment, two in all) over one with `AAAT-CCCC` (one in
+  its segment, one in all). A UMI with no dash, or of three or more segments, is its own segment,
+  so only the whole UMI counts. With every other strategy (`identity`, `edit`, `adjacency`),
+  closest is fewest mismatches in the whole UMI alone, since only `paired` says a UMI's two
+  segments are those read with R1 and R2 (they may come from index reads, for example). The same
+  pair then joins the molecule with UMI `AAAT-CCCC` (one mismatch) over `AAAA-CCGG` (two), and is
+  as close to `AAAT-CCCC` as to `AAAA-CCCG`, so it joins neither. If two different molecules are
+  as close, or none is within `--edits`, it joins nothing, so structural-variant evidence is kept
+  (fgbio issues #768 and #948).
+- With the `paired` strategy the template takes the `/A` or `/B` suffix of the matched entry when
+  its mapped read is the same read number as the entry's, and the other suffix otherwise. When the
+  read numbers differ, the template is from the other strand, so its UMI is compared swapped
+  (`B-A` against `A-B`), as full pairs of the two strands are. With other strategies only entries
+  with the same read number are candidates.
+- A molecule of pairs whose two reads map to different contigs is matched at both ends: at its
+  lower end (on the lower contig) and at its far end (on the far contig), each time together with
+  the molecules of pairs on one contig at that end: the closest wins, and a tie between them joins
+  nothing. Such a molecule is carried to its far contig and written there, with every template
+  joined to it at either end, after the far contig's pairs on one contig and before its
+  half-mapped leftovers and fragments. Every record of it takes the "carried" form of `tc` (its
+  two ends, with 8 added to the last value; a joined template's form adds 2 as well), which is
+  what sorts it there. A far contig with no records of its own still gets its molecules, where
+  the stream passes it, before the unmapped templates. `fgumi sort`, `fgumi merge` and `--verify`
+  keep this order; `samtools sort` and fgbio, which ignore `tc`, place such molecules back at their
+  lower end. Running `group` again on its output reads a carried molecule as an ordinary group
+  where it sits on its far contig, with the templates joined to it, and does not carry it again.
+  A file whose carried molecules are elsewhere (before their far contig's pairs, after its
+  fragments, or on their lower contig) fails, naming a read of the molecule.
+
+A joined template also gets the molecule's template coordinate in its `tc` tag, on every record, in
+a "joined" form: the last value (the second end's strand) has 2 added, so a reader never takes it
+for the older form that copied a template's one primary into both ends. A template held at the head
+of its contig that joins nothing is written at the end of its contig with the one-primary form of
+`tc` (at its mapped end), grouped among the other leftovers at that end as with
+`--no-half-mapped-join`, but never with an unpaired fragment there: the fragment is grouped after
+the leftovers, apart from them. Running `group` again on the output may put such a leftover and
+fragment in one molecule, since both then arrive at the contig end. `group` drops secondary and
+supplementary records, as it does with `--no-half-mapped-join`.
+
+### Stamped input
+
+The join needs each contig's half-mapped templates ahead of its full pairs, and it decides from
+each record's `tc` tag. By default `fgumi zipper` stamps both primaries of each half-mapped
+template, and its secondary and supplementary records, with a "first" `tc` tag that sorts the whole
+template to the head of the mapped read's contig, ahead of every full pair. It stamps both
+primaries of each cross-contig pair (both primaries mapped, to different contigs), and its secondary
+and supplementary records, with a "cross-first" `tc` tag that sorts the pair right after the
+half-mapped templates of its lower contig. Same-contig pairs and unmapped templates are unaffected.
+`fgumi sort --order template-coordinate` puts them there, and `group` streams the result:
+
+```bash
+fgumi zipper ... \
+  | fgumi sort --order template-coordinate ... \
+  | fgumi group ...
+```
+
+`fgumi zipper --no-half-mapped-join` stamps neither form, so the output uses standard placement;
+`--skip-tc-tags` adds no `tc`, so it implies `--no-half-mapped-join` (zipper logs this; giving both
+is allowed). If inherited placement stamps would separate secondary or supplementary records from
+cleaned primaries, zipper rejects this combination: rerun without `--skip-tc-tags` to regenerate
+coherent tags. Whether it stamps or not, zipper removes a `tc` its inputs carry on the primaries of
+a half-mapped template or a cross-contig pair, so a BAM reverted from stamped output and re-aligned
+sorts only as this run stamps it. `fgumi sort` adds no stamp.
+
+**Unstamped input is not joined.** On input whose half-mapped templates carry no stamp (from
+`fgumi zipper --no-half-mapped-join` or `--skip-tc-tags`, or another tool), `group` processes them
+as with `--no-half-mapped-join`: the records (apart from such a `tc`, below) and their molecules
+are the same, and the grouping metrics add the half-mapped columns, with every half-mapped template
+counted in `half_mapped_late`. A `tc` that fgumi does not read on the primary records of such a
+template (as `fgumi clip` can leave) is removed, so the template is written as unstamped input is
+and a `group` run on the output takes it as unstamped again, with the fragments at its end (its
+place in the sort is the same with or without that `tc`); one on its secondary or supplementary
+records alone (as `fgumi zipper --no-half-mapped-join` writes them) leaves its primaries without a
+`tc`, and `group` drops those records. At the end of the run one
+warning names their count and the fix: re-run `fgumi zipper` (without those options), then
+`fgumi sort --order template-coordinate`.
+In `fgumi runall`, a chain that merges (zipper or a fused align) stamps in the merge, as
+`fgumi zipper` does by default; a chain that does not (for example `--start-from sort`,
+`--zipper::no-half-mapped-join` or `--zipper::skip-tc-tags`) does not join, with the same warning.
+With `--group::no-half-mapped-join` the chain neither joins nor stamps.
+
+**Mixed input is warned about.** A stream that mixes stamped and unstamped half-mapped templates,
+or stamped and unstamped cross-contig pairs, is processed: each record is joined or not by its own
+`tc`, so the stamped templates are joined as usual and the unstamped ones are left as
+`--no-half-mapped-join` leaves them, apart from stamped copies of the same template. Mixing costs
+only joins. `group` logs one warning per kind, naming a read of each, and says how to stamp the
+unstamped ones where that is possible: if they come from `fgumi zipper --no-half-mapped-join` or
+`--skip-tc-tags`, an older fgumi or another tool, run `fgumi zipper` without those options before
+sorting. The end-of-run count of unstamped half-mapped templates then refers to that warning
+instead of repeating it. With `--no-half-mapped-join` nothing is joined, so there is no such
+warning. Valid fgumi output can mix: a tool that unmaps reads after zipper, such as `fgumi clip`
+unmapping a fully clipped read of a pair, leaves a half-mapped template zipper never stamped beside
+stamped ones; so can files from both kinds of zipper run, merged. `fgumi merge --order
+template-coordinate` gives the same warning; `fgumi sort` does not check. The check is best-effort:
+it finds an unstamped template when no other unstamped primary read of its kind comes between its
+two primary reads, which needs the `MC` tag on each primary read whose mate is mapped (the unmapped
+read of a half-mapped template, both reads of a cross-contig pair).
+
+Pass `--no-half-mapped-join` to `group` to skip the join.
+
+The join's output has no templates waiting at the head of their contig (the one-primary form of
+`tc` places leftovers at the contig end, and the "carried" form places molecules across contigs on
+their far contig); a later `fgumi sort` keeps that order, since it reads the same `tc` tags.
+
+A stamped file sorted again by another tool (`samtools sort` or fgbio, which ignore `tc`) has its
+stamped templates (half-mapped templates and cross-contig pairs) among or after the full pairs of
+their contig, where they could no longer be joined. `group` fails on the first one it finds, naming
+the read, rather than leave them unjoined; sort such a file with
+`fgumi sort --order template-coordinate` first, or pass `--no-half-mapped-join`. With
+`--no-half-mapped-join`, `group` takes a stamped file's records as ordinary groups where they sit,
+and its output stays in that order. A leftover of an earlier join (one-primary `tc`) is already
+resolved: running `group` again on its own output passes it through without counting it late.
+
+A lone mate (a template whose other primary read is missing) is never joined. Zipper stamps only
+templates with both primary reads present, so a lone mate usually has no stamp and sorts after the
+full pairs of its contig. One whose other primary was removed after zipper stamped it (by a filter,
+say) keeps the "first" `tc` and sorts at the head of its contig; `group` defers it to the end of
+the contig, where it would sort unstamped, and writes it there with the one-primary form of `tc`.
+Either way it is counted late, once. An unmapped read whose mapped mate was removed after stamping
+(kept with `--allow-unmapped`) is deferred the same way, but not counted: it is not half-mapped.
+The end-of-run warning counts lone mates apart from unstamped templates, since re-running zipper
+does not help them.
+
+Stamping moves only pairs. An unpaired mapped read (a single-end fragment) at the same
+position and strand stays at the contig end, so in a library that mixes fragments and pairs, a
+stamped half-mapped pair and a fragment are no longer next to each other and get separate
+molecules, where unstamped input could give them one.
+
+`samtools sort` and fgbio ignore `tc`, so they place joined templates back at the contig end, away
+from their molecule. Use `fgumi sort` after any step that must keep the joined layout. A stamped
+file sorted by `samtools sort` also fails `--verify` (in `fgumi sort`, `group` and `dedup`), whose
+order places stamped templates first.
+
+### Metrics
+
+When it joins, `group`'s `grouping_metrics.txt` file keeps fgbio's five columns and adds seven
+more (see [`UmiGroupingHalfMappedMetrics`](../metrics/umi-grouping-half-mapped-metrics.md)), all
+counts of half-mapped templates: `half_mapped_seen`, `half_mapped_joined_lower`,
+`half_mapped_joined_upper`, `half_mapped_ambiguous` (two molecules were as close),
+`half_mapped_no_match` (nothing within `--edits`), `half_mapped_late` and
+`half_mapped_joined_cross`. `half_mapped_seen` is the sum of the five before the last.
+`half_mapped_joined_cross` counts again those of `half_mapped_joined_lower` and
+`half_mapped_joined_upper` joined to a molecule across contigs. Templates an earlier join already
+resolved are not counted: one placed inside a molecule (joined `tc`) is matched to it again, and a
+leftover (one-primary `tc`) is passed through, so running `group` again on its own output reports
+zeros for them. An unstamped template counted in `half_mapped_late` stays unstamped in the output
+(a `tc` fgumi does not read is removed), so it is counted there again; a lone mate deferred with
+the "first" `tc` is written with the one-primary form, so it is not. With `--no-half-mapped-join` the file has fgbio's five columns only.
+
+### Deduplicating joined output
+
+`fgumi dedup` on `group`'s joined output keys a joined template by its joined `tc`, so
+it lands in its molecule's position group. Dedup's own rules then decide its molecule: when its
+orientation (the mapped read's strand, an unmapped read counted as forward) is that of the
+molecule's pairs, as for a template joined at the upper end of a forward-reverse pair, it is
+marked a duplicate of the molecule; otherwise, as for one joined at the lower end, it is kept as
+a molecule of its own. Leftovers (one-primary `tc`) are keyed at their mapped end, as without the
+join.
+
+### Memory
+
+When it joins, `group` keeps the join's state within a quarter of `--max-memory`: each contig's
+half-mapped templates, the groups of full pairs waiting for an upper-end match, and the molecules
+across contigs set aside until the input reaches their far contig. The queues between the
+pipeline's steps get the rest of `--max-memory`, so the two together stay within `--max-memory`.
+Past its quarter the join spills to temporary files and reads them back when it needs them; it
+logs what it spilled and the most the files held at once.
+
+A few things sit outside the quarter: per-thread working memory, as without the join; the groups
+held while a half-mapped read without `MC` waits for its mate (see above, with or without the join,
+and in `dedup` too): the groups whose sort position lies in one block of template-coordinate order
+within one window of the oldest waiting read (twice the longest read past an unmapped read, up to
+the leading clip past a forward mapped read), so a function of read length and depth, not of the
+input's size; a few words for each template joined to a molecule across contigs, until that molecule
+is written (`group` logs their peak at debug level); and the spill files' own buffers and indexes, a
+fixed allowance of a few tens of megabytes, whatever the budget. A very small `--max-memory`
+therefore spills early but does not shrink the process below that allowance. To size `--max-memory`
+for your data, measure the peak memory of a run, for example with `/usr/bin/time -v` on Linux or
+`/usr/bin/time -l` on macOS.
+
+The files go to the sort's temporary directories (`--sort::tmp-dir` in a `runall` that sorts,
+else `FGUMI_TMP_DIRS` when set, else the system's temporary directory), spread across them as the
+sort spreads its own. A `runall` with no sort stage (for example `--start-from group`) ignores
+`--sort::tmp-dir`, and the join uses `FGUMI_TMP_DIRS`. A file whose contents have all been read
+back is deleted, so the files hold about what is still on disk, not everything spilled. The output
+never depends on `--max-memory` or `--threads`: a smaller budget changes only how much is written
+to disk.
+
+These figures are estimates, not measurements. They assume the largest contig holds about 8% of
+the data, 1% of pairs are half-mapped, and an uncompressed pair is about 800 bytes:
+
+| Data | Held half-mapped templates, largest contig |
+|------|--------------------------------------------|
+| Panel, 50M pairs | ~30 MB |
+| Exome, 100M pairs | ~65 MB |
+| 30x genome, 450M pairs | ~290 MB |
+
+Output held for upper-end matches spans about one insert size near hits: a few MB at 1,000x,
+about 270 MB at 100,000x amplicon depth. A single-contig reference multiplies the first table by
+about 12, and a 5-10% half-mapped rate scales it linearly.
+
+### Cross-contig cost
+
+On libraries with many pairs across contigs, such as CODEC, grouping with the join takes
+noticeably more CPU and wall time than with `--no-half-mapped-join`: molecules across contigs are
+held, and may spill, until the input reaches their far contig, and the join runs on one thread.
+Libraries with few such pairs see little difference. Temporary disk usage grows with the number of
+cross-contig molecules held for their far contig. `--no-half-mapped-join` avoids the cost.
+
+### Differences from fgbio
+
+fgbio's `GroupReadsByUmi` groups a half-mapped pair with the other templates keyed by its one
+mapped end (other half-mapped pairs, and unpaired fragments), never with full pairs, which
+matches `fgumi group --no-half-mapped-join`. It has no equivalent of the join. fgbio's sort,
+like `samtools sort`, ignores `tc`, so on `group`'s joined output it would move joined templates
+back to the end of their contig and molecules across contigs back to their lower contig.
+
 ## Template-Coordinate Sort Order
 
 By default, `fgumi group` requires template-coordinate sorted input: the header must advertise
@@ -215,52 +499,6 @@ Template-coordinate order sorts reads by:
 6. Read name
 7. Library (from read group)
 8. Whether R1 has the lower coordinates of the pair
-
-A half-mapped template (a read pair with exactly one mapped primary read) is keyed by its mapped
-end, and a cross-contig pair (both primaries mapped, to different contigs) by its lower end; left
-alone, both sort after the same-contig pairs of that contig. By default, `fgumi zipper` stamps them
-so that they sort first on that contig instead:
-
-- both primaries of a half-mapped template, and its secondary and supplementary records, get a
-  "first" `tc` tag that sorts the whole template to the head of the mapped read's contig, ahead of
-  every full pair;
-- both primaries of a cross-contig pair, and its secondary and supplementary records, get a
-  "cross-first" `tc` tag that sorts the pair right after the half-mapped templates of its lower
-  contig.
-
-Same-contig pairs and unmapped templates are unaffected. Pass `--no-half-mapped-join` to stamp
-neither form; the output uses standard placement. `--skip-tc-tags` adds no `tc`, so it
-implies `--no-half-mapped-join` (zipper logs this; giving both is allowed). If inherited placement
-stamps would separate secondary or supplementary records from cleaned primaries, zipper rejects
-this combination: rerun without `--skip-tc-tags` to regenerate coherent tags. In `fgumi runall`, the
-zipper stage stamps the same way and opts out with `--zipper::no-half-mapped-join` or
-`--zipper::skip-tc-tags`.
-
-Nothing about the stamping is written to the header: each record's `tc` says how it was stamped,
-and the sort reads it. Stamping controls ordering, not molecule joining. Whether it stamps or not,
-zipper removes a `tc` its inputs carry on the primaries of a half-mapped template or a cross-contig
-pair, so a BAM reverted from stamped output and re-aligned sorts only as this run stamps it.
-`samtools sort` and fgbio ignore `tc`, so they place these templates back where they would sort
-unstamped, and such a file then fails `--verify` (in `fgumi sort`, `group` and `dedup`); sort it
-with `fgumi sort --order template-coordinate` instead.
-`fgumi merge --order template-coordinate` warns when its inputs mix stamping (a stamped and an
-unstamped half-mapped template, or a stamped and an unstamped cross-contig pair), once per kind,
-naming a read of each (not the input, which a merged record does not record), and merges as usual;
-the unstamped templates sort at their own positions, apart from stamped copies of the same
-template. Where they come from `fgumi zipper --no-half-mapped-join` or `--skip-tc-tags`, an older
-fgumi or another tool, running `fgumi zipper` without those options before sorting stamps them.
-Mixed stamping also arises within one file when a tool unmaps reads after zipper: for example,
-`fgumi clip` unmapping a fully clipped read of a pair leaves a half-mapped template that zipper
-never stamped beside stamped ones. The check is best-effort: it finds an unstamped template when no
-other unstamped primary read of its kind comes between its two primary reads, which
-template-coordinate order gives when each primary read whose mate is mapped has the `MC` tag (the
-unmapped read of a half-mapped template, both reads of a cross-contig pair). `fgumi sort` does not
-check.
-
-Stamping moves only pairs. An unpaired mapped read (a single-end fragment) at the same position
-and strand as a half-mapped template stays at the contig end, so in a library that mixes fragments
-and pairs, `fgumi group` no longer sees the two next to each other and gives them separate
-molecules, where without stamping they could share one.
 
 Reads grouped by `fgumi group` with the same MI will share the same outer start/stop coordinates.
 Because 5' coordinates are strand-aware, reads from opposite strands with the same UMI and

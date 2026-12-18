@@ -622,64 +622,60 @@ pub fn extract_template_key_inline(
     // cannot achieve. Falls through to the position-based computation when absent.
     // A half-mapped primary (paired, exactly one of the pair unmapped) may carry the "first" form
     // of `tc`, when `fgumi zipper` stamped it (its default), so the pair sorts at the head of its
-    // contig, or the "carried" form. A primary of a pair on two contigs may carry the "cross-first"
+    // contig, the "carried" form, or the "joined" or one-primary form a group join writes, so the
+    // pair sorts with its molecule. A primary of a pair on two contigs may carry the "cross-first"
     // or "carried" form. Any other `tc` on a primary is ignored, so a primary keys from its own
     // fields unless it carries one of these forms. Only those primaries and secondary/supplementary
     // records pay the aux lookup; same-contig and unpaired primaries never do.
     let stamped_kind = StampedKind::of_primary(flag, tid, mate_tid);
     let is_half_mapped_primary = stamped_kind == Some(StampedKind::HalfMapped);
     let is_cross_contig_primary = stamped_kind == Some(StampedKind::Cross);
-    if !fgumi_raw_bam::flags::is_primary(flag) || is_half_mapped_primary || is_cross_contig_primary
-    {
-        let aux_slice = fgumi_raw_bam::aux_data_slice(bam_bytes);
-        let tc = keying_tc(aux_slice, flag, is_half_mapped_primary, is_cross_contig_primary);
-        if let Some(tc) = tc {
-            // `tc` positions are 1-based; this key is 0-based like the per-record
-            // path below (#1088). The decoder orders the two primaries as the
-            // per-record path does, forward first on an equal (tid, pos), so the
-            // strand lanes match the primaries' too. A template with one mapped
-            // primary decodes with the `i32::MAX` second slot that primary is
-            // keyed with below (#1089).
-            let (pos1, pos2) = tc.zero_based_positions();
-            //
-            // `TemplateKey::new`'s final argument is the `is_upper` bit, packed
-            // into `name_hash_upper` as the *last* tiebreak (after position,
-            // strand, library, CB, MI, and name). For a mapped read it answers
-            // "is this read's own primary the upper (lane-2) end?", derived from
-            // this read's position vs. its mate. A secondary/supplementary read
-            // cannot recover that: `tc` does not record which segment (R1/R2)
-            // landed on which lane, and the
-            // read's own alignment position is exactly the misleading coordinate
-            // this branch exists to avoid. We use `is_read2` because it mirrors
-            // the primary's `is_upper` for the standard FR pair (R1 is the lower
-            // lane -> is_upper=false; R2 is the upper lane -> is_upper=true) and
-            // is fully deterministic; see
-            // `test_extract_template_key_secondary_supplementary_matches_primary_via_tc`,
-            // which asserts the tc-keyed key is byte-identical to the primary's.
-            // Any residual disagreement (an exotic pair whose R2 is the lower
-            // lane) only reorders same-name records at an identical coordinate,
-            // so it cannot affect co-location or dedup grouping. A template with
-            // one mapped primary has no upper lane: its primary is keyed
-            // `is_upper = false` whichever segment it is, so this read is too.
-            //
-            // A stamped half-mapped primary is keyed on the same coordinate as its mapped mate,
-            // with the unmapped record as the upper (lane-2) end, as in the untagged path below.
-            //
-            // A primary of a pair on two contigs is the upper end when it is on the higher contig,
-            // as in the per-record path below.
-            let is_upper = if is_half_mapped_primary {
-                is_unmapped
-            } else if is_cross_contig_primary {
-                tid > mate_tid
-            } else {
-                (flag & 0x80) != 0 && !tc.has_one_primary()
-            };
-            let form = TemplateKeyForm::of(&tc);
-            return TemplateKey::with_form(
-                form, layout, tc.tid1, pos1, tc.neg1, tc.tid2, pos2, tc.neg2, cb_hash, library, mi,
-                name_hash, is_upper,
-            );
-        }
+    if let Some(tc) = record_keying_tc(bam_bytes, flag, stamped_kind) {
+        // `tc` positions are 1-based; this key is 0-based like the per-record
+        // path below (#1088). The decoder orders the two primaries as the
+        // per-record path does, forward first on an equal (tid, pos), so the
+        // strand lanes match the primaries' too. A template with one mapped
+        // primary decodes with the `i32::MAX` second slot that primary is
+        // keyed with below (#1089).
+        let (pos1, pos2) = tc.zero_based_positions();
+        //
+        // `TemplateKey::new`'s final argument is the `is_upper` bit, packed
+        // into `name_hash_upper` as the *last* tiebreak (after position,
+        // strand, library, CB, MI, and name). For a mapped read it answers
+        // "is this read's own primary the upper (lane-2) end?", derived from
+        // this read's position vs. its mate. A secondary/supplementary read
+        // cannot recover that: `tc` does not record which segment (R1/R2)
+        // landed on which lane, and the
+        // read's own alignment position is exactly the misleading coordinate
+        // this branch exists to avoid. We use `is_read2` because it mirrors
+        // the primary's `is_upper` for the standard FR pair (R1 is the lower
+        // lane -> is_upper=false; R2 is the upper lane -> is_upper=true) and
+        // is fully deterministic; see
+        // `test_extract_template_key_secondary_supplementary_matches_primary_via_tc`,
+        // which asserts the tc-keyed key is byte-identical to the primary's.
+        // Any residual disagreement (an exotic pair whose R2 is the lower
+        // lane) only reorders same-name records at an identical coordinate,
+        // so it cannot affect co-location or dedup grouping. A template with
+        // one mapped primary has no upper lane: its primary is keyed
+        // `is_upper = false` whichever segment it is, so this read is too.
+        //
+        // A stamped half-mapped primary is keyed on the same coordinate as its mapped mate,
+        // with the unmapped record as the upper (lane-2) end, as in the untagged path below.
+        //
+        // A primary of a pair on two contigs is the upper end when it is on the higher contig,
+        // as in the per-record path below.
+        let is_upper = if is_half_mapped_primary {
+            is_unmapped
+        } else if is_cross_contig_primary {
+            tid > mate_tid
+        } else {
+            (flag & 0x80) != 0 && !tc.has_one_primary()
+        };
+        let form = TemplateKeyForm::of(&tc);
+        return TemplateKey::with_form(
+            form, layout, tc.tid1, pos1, tc.neg1, tc.tid2, pos2, tc.neg2, cb_hash, library, mi,
+            name_hash, is_upper,
+        );
     }
 
     // Handle unmapped reads
@@ -754,9 +750,10 @@ pub fn extract_template_key_inline(
 }
 
 /// The `tc` [`extract_template_key_inline`] keys a record from, given its aux data and flags: on a
-/// half-mapped primary only the "first" or "carried" form, on a primary of a pair on two contigs
-/// only the "cross-first" or "carried" form, and on a secondary or supplementary record any tag
-/// (see [`fgumi_raw_bam::TemplateCoordinateTag::from_record_aux`]).
+/// half-mapped primary only a form fgumi writes on one (see
+/// [`fgumi_raw_bam::TemplateCoordinateTag::from_half_mapped_aux`]), on a primary of a pair on two
+/// contigs only the "cross-first" or "carried" form, and on a secondary or supplementary record any
+/// tag (see [`fgumi_raw_bam::TemplateCoordinateTag::from_record_aux`]).
 fn keying_tc(
     aux_slice: &[u8],
     flag: u16,
@@ -765,8 +762,11 @@ fn keying_tc(
 ) -> Option<fgumi_raw_bam::TemplateCoordinateTag> {
     use fgumi_raw_bam::TemplateCoordinateTag;
     if is_half_mapped_primary {
-        TemplateCoordinateTag::from_aux_data(aux_slice)
-            .filter(|tc| tc.is_first() || tc.is_carried())
+        // `from_record_aux` collapses equal slots into the one-primary form for tags written by old
+        // zipper versions on secondary/supplementary records. A half-mapped primary's tag is never
+        // that: only the forms fgumi writes on one are read, the joined one marked so it is never
+        // collapsed.
+        TemplateCoordinateTag::from_half_mapped_aux(aux_slice)
     } else if is_cross_contig_primary {
         TemplateCoordinateTag::from_aux_data(aux_slice)
             .filter(|tc| tc.is_cross_first() || tc.is_carried())
@@ -795,11 +795,9 @@ impl StampedKind {
         if !flags::is_primary(flag) || flag & flags::PAIRED == 0 {
             return None;
         }
-        let (unmapped, mate_unmapped) =
-            (flag & flags::UNMAPPED != 0, flag & flags::MATE_UNMAPPED != 0);
-        if unmapped != mate_unmapped {
+        if flags::half_mapped_read(flag).is_some() {
             Some(Self::HalfMapped)
-        } else if !unmapped && tid != mate_tid {
+        } else if flag & flags::UNMAPPED == 0 && tid != mate_tid {
             Some(Self::Cross)
         } else {
             None
@@ -813,6 +811,41 @@ impl StampedKind {
             Self::Cross => "pairs across contigs",
         }
     }
+}
+
+/// The `tc` [`extract_template_key_inline`] keys the record `bam_bytes` (with `flag`, a primary of
+/// a template of kind `stamped_kind`, see [`StampedKind::of_primary`]) from, if any: only a
+/// secondary or supplementary record, or a primary of a half-mapped template or of a pair on two
+/// contigs, is keyed from one (see [`keying_tc`]). Only those pay the aux lookup; same-contig and
+/// unpaired primaries never do. The one gate both [`extract_template_key_inline`] and
+/// [`is_keyed_by_tc`] use.
+fn record_keying_tc(
+    bam_bytes: &[u8],
+    flag: u16,
+    stamped_kind: Option<StampedKind>,
+) -> Option<fgumi_raw_bam::TemplateCoordinateTag> {
+    let is_half_mapped_primary = stamped_kind == Some(StampedKind::HalfMapped);
+    let is_cross_contig_primary = stamped_kind == Some(StampedKind::Cross);
+    if fgumi_raw_bam::flags::is_primary(flag) && !is_half_mapped_primary && !is_cross_contig_primary
+    {
+        return None;
+    }
+    keying_tc(
+        fgumi_raw_bam::aux_data_slice(bam_bytes),
+        flag,
+        is_half_mapped_primary,
+        is_cross_contig_primary,
+    )
+}
+
+/// Whether [`extract_template_key_inline`] keys the record `bam_bytes` by its `tc` tag rather than
+/// by its own fields (and those of its mate).
+#[must_use]
+pub fn is_keyed_by_tc(bam_bytes: &[u8]) -> bool {
+    let v = fgumi_raw_bam::RawRecordView::new(bam_bytes);
+    let flag = v.flags();
+    record_keying_tc(bam_bytes, flag, StampedKind::of_primary(flag, v.ref_id(), v.mate_ref_id()))
+        .is_some()
 }
 
 /// A stream with both a stamped and an unstamped template of one kind, by read name: the first of
@@ -830,17 +863,21 @@ pub struct MixedStamping {
 
 impl MixedStamping {
     /// The whole warning `fgumi {command}` logs for this mix: what the stream mixes, naming the
-    /// two reads, where the unstamped templates sort, and the causes and the remedy.
+    /// two reads, where the unstamped templates sort and that they are not joined, and the causes
+    /// and the remedy. `joins` says whether `command` is one that joins (`group`); one that does
+    /// not (`merge`) names `group`, which would join them.
     #[must_use]
-    pub fn warning(&self, command: &str) -> String {
+    pub fn warning(&self, command: &str, joins: bool) -> String {
         format!(
             "fgumi {command}: the input mixes stamped and unstamped {noun}: '{stamped}' has a tc \
              form that fgumi writes on such templates, '{unstamped}' has none. The unstamped ones \
-             sort at their own positions, apart from stamped copies of the same template. If they \
-             come from 'fgumi zipper --no-half-mapped-join' or '--skip-tc-tags', an older fgumi \
-             or another tool, run 'fgumi zipper' without those options before sorting to stamp \
-             them; a tool that unmaps reads after zipper, such as 'fgumi clip', also leaves \
-             templates unstamped",
+             sort at their own positions, apart from stamped copies of the same template, so \
+             {not_joined} to those copies (as on input with no stamps). If they come from 'fgumi \
+             zipper --no-half-mapped-join' or '--skip-tc-tags', an older fgumi or another tool, \
+             run 'fgumi zipper' without those options before sorting to stamp them; a tool that \
+             unmaps reads after zipper, such as 'fgumi clip', also leaves templates unstamped",
+            not_joined =
+                if joins { "they are not joined" } else { "'fgumi group' does not join them" },
             noun = self.kind.noun(),
             stamped = String::from_utf8_lossy(&self.stamped),
             unstamped = String::from_utf8_lossy(&self.unstamped),
@@ -2268,17 +2305,111 @@ mod moved_key_tests {
         );
     }
 
-    /// A half-mapped primary keys from a "first" or "carried" `tc`. Other tags (the
-    /// `i32::MAX` one-primary form, or a two-primary tag), whether or not it agrees with the
-    /// record's own fields, is ignored: the pair keys exactly as the same records without `tc`.
+    /// A half-mapped pair re-stamped with its molecule's two-primary `tc` (the "joined" form a
+    /// group join writes) keys with that molecule's full pair, so a joined half-mapped pair sorts
+    /// and groups with it.
+    #[test]
+    fn joined_form_sorts_with_its_molecule() {
+        let tc = [0, 501, 0, 0, 801, 3];
+        let [mapped, unmapped] = half_mapped_pair(500, &[10 << 4], false, Mc::With, Some(tc));
+
+        let r1 = build_primary_bam(500, 800, flags::PAIRED | 0x40 | flags::MATE_REVERSE, b"tmpl");
+        let r2 = build_primary_bam(800, 500, flags::PAIRED | 0x80 | flags::REVERSE, b"tmpl");
+        let pair = key_of(&r1);
+        assert_eq!(pair.core_cmp(&key_of(&r2)), std::cmp::Ordering::Equal);
+
+        for bam in [&mapped, &unmapped] {
+            let k = key_of(bam);
+            assert_eq!((k.primary, k.secondary), (pair.primary, pair.secondary));
+            assert_eq!(k.core_cmp(&pair), std::cmp::Ordering::Equal);
+        }
+        // The mapped record is the pair's lower end and keys identically to its R1; the unmapped
+        // one differs only in the `is_upper` tiebreak.
+        assert_eq!(key_of(&mapped), pair);
+        assert_ne!(key_of(&unmapped), pair);
+    }
+
+    /// A joined `tc` whose slots are equal (the molecule's other primary shares the half-mapped
+    /// primary's tid, position and strand) keys both records alike, not collapsed for the mapped
+    /// record only.
     #[rstest]
+    #[case::forward(&[10 << 4], false, [0, 501, 0, 0, 501, 2])]
+    #[case::reverse(&[10 << 4], true, [0, 510, 1, 0, 510, 3])]
+    fn joined_form_with_equal_slots_keys_both_records_alike(
+        #[case] cigar: &[u32],
+        #[case] reverse: bool,
+        #[case] tc: [i32; 6],
+    ) {
+        let [mapped, unmapped] = half_mapped_pair(500, cigar, reverse, Mc::With, Some(tc));
+        let (m, u) = (key_of(&mapped), key_of(&unmapped));
+        assert_eq!((m.primary, m.secondary), (u.primary, u.secondary));
+        let expected = TemplateKey::new(
+            TidLayout::Narrow,
+            0,
+            tc[1] - 1,
+            reverse,
+            0,
+            tc[4] - 1,
+            reverse,
+            0,
+            0,
+            (0, true),
+            tmpl_hash(),
+            false,
+        );
+        assert_eq!(m, expected);
+    }
+
+    /// A secondary or supplementary record of a joined half-mapped template (its mate unmapped, as
+    /// zipper sets it from the primaries) keys at its template's coordinate, with its mapped
+    /// primary, even when the molecule's two primaries share a reference, position and strand.
+    #[rstest]
+    #[case::equal_slots_forward_supplementary(
+        (0, 501, false), (0, 501, false), false, flags::SUPPLEMENTARY,
+    )]
+    #[case::equal_slots_reverse_supplementary(
+        (0, 510, true), (0, 510, true), true, flags::SUPPLEMENTARY,
+    )]
+    #[case::equal_slots_secondary((0, 501, false), (0, 501, false), false, flags::SECONDARY)]
+    #[case::distinct_slots_supplementary(
+        (0, 501, false), (0, 801, true), false, flags::SUPPLEMENTARY,
+    )]
+    fn joined_secondary_or_supplementary_keys_with_its_primary(
+        #[case] lower: (i32, i32, bool),
+        #[case] upper: (i32, i32, bool),
+        #[case] reverse: bool,
+        #[case] sec_supp_flag: u16,
+    ) {
+        let tc =
+            fgumi_raw_bam::TemplateCoordinateTag::from_primaries(lower, upper).to_joined_values();
+        let [mapped, _] = half_mapped_pair(500, &[10 << 4], reverse, Mc::With, Some(tc));
+        let mut builder = fgumi_raw_bam::SamBuilder::new();
+        builder
+            .read_name(b"tmpl")
+            .ref_id(0)
+            .pos(9000)
+            .mate_ref_id(0)
+            .mate_pos(500)
+            .flags(flags::PAIRED | flags::FIRST_SEGMENT | flags::MATE_UNMAPPED | sec_supp_flag)
+            .cigar_ops(&[10 << 4])
+            .add_array_i32(SamTag::TC, &tc);
+        let sec_supp = builder.build().as_ref().to_vec();
+        let (p, s) = (key_of(&mapped), key_of(&sec_supp));
+        assert_eq!((s.primary, s.secondary), (p.primary, p.secondary));
+        assert_eq!(s.core_cmp(&p), std::cmp::Ordering::Equal);
+    }
+
+    /// A half-mapped primary carrying a `tc` fgumi never writes on one (a plain two-primary tag,
+    /// with no joined bit, or the "first" form's slots reversed) keys exactly as the same records
+    /// without `tc`.
+    #[rstest]
+    #[case::two_primary(&[10 << 4], false, [0, 501, 0, 0, 801, 1])]
+    #[case::two_primary_equal_slots(&[10 << 4], false, [0, 501, 0, 0, 501, 0])]
+    #[case::two_primary_elsewhere(&[10 << 4], false, [0, 9001, 0, 0, 9301, 1])]
+    #[case::first_form_reversed_slots(&[10 << 4], false, [-1, 0, 0, 0, 501, 0])]
     #[case::max_form_forward(&[10 << 4], false, [0, 501, 0, i32::MAX, i32::MAX, 0])]
     #[case::max_form_soft_clipped(&[3 << 4 | 4, 7 << 4], false, [0, 498, 0, i32::MAX, i32::MAX, 0])]
     #[case::max_form_reverse(&[10 << 4], true, [0, 510, 1, i32::MAX, i32::MAX, 0])]
-    #[case::max_form_elsewhere(&[10 << 4], false, [0, 9001, 0, i32::MAX, i32::MAX, 0])]
-    #[case::two_primary(&[10 << 4], false, [0, 501, 0, 0, 801, 1])]
-    #[case::two_primary_equal_slots(&[10 << 4], false, [0, 501, 0, 0, 501, 0])]
-    #[case::first_form_reversed_slots(&[10 << 4], false, [-1, 0, 0, 0, 501, 0])]
     fn half_mapped_with_other_tc_keys_as_without_tc(
         #[case] cigar: &[u32],
         #[case] reverse: bool,
@@ -2288,6 +2419,18 @@ mod moved_key_tests {
         let [m_plain, u_plain] = half_mapped_pair(500, cigar, reverse, Mc::With, None);
         assert_eq!(key_of(&m_tc), key_of(&m_plain));
         assert_eq!(key_of(&u_tc), key_of(&u_plain));
+    }
+
+    /// A half-mapped primary carrying the one-primary `tc` at another end than its own (a tag
+    /// written by another tool) keys at the tag's end: both records key as a pair whose mapped read
+    /// is there, as the grouper keys them.
+    #[test]
+    fn half_mapped_with_max_form_tc_elsewhere_keys_at_the_tag() {
+        let tc = [0, 9001, 0, i32::MAX, i32::MAX, 0];
+        let [m_tc, u_tc] = half_mapped_pair(500, &[10 << 4], false, Mc::With, Some(tc));
+        let [m_there, u_there] = half_mapped_pair(9000, &[10 << 4], false, Mc::With, None);
+        assert_eq!(key_of(&m_tc), key_of(&m_there));
+        assert_eq!(key_of(&u_tc), key_of(&u_there));
     }
 
     /// One end of a template for [`form_record`]: `(tid, 0-based position)`; every read is a
@@ -2331,6 +2474,68 @@ mod moved_key_tests {
             (a.0, a.1 + 1, false),
             (b.0, b.1 + 1, false),
         )
+    }
+
+    /// `is_keyed_by_tc` says whether `extract_template_key_inline` keys a record by its `tc`: the
+    /// key with the tag differs from the key without it exactly when it says so (every tag here
+    /// points away from the record's own fields). A same-contig or unpaired primary ignores any
+    /// tag, a half-mapped primary reads only a form fgumi writes on one, a primary of a pair on
+    /// two contigs only the "cross-first" or "carried" form, and a secondary or supplementary
+    /// record any tag.
+    #[rstest]
+    #[case::same_contig_pair(
+        flags::PAIRED | flags::FIRST_SEGMENT, (0, 100), (0, 200),
+        Some(tc_of((0, 5000), (0, 5100)).to_values()), false
+    )]
+    #[case::unpaired(0, (0, 100), (-1, -1), Some([0, 5001, 0, i32::MAX, i32::MAX, 0]), false)]
+    #[case::supplementary(
+        flags::PAIRED | flags::FIRST_SEGMENT | flags::SUPPLEMENTARY, (0, 100), (0, 200),
+        Some(tc_of((0, 5000), (0, 5100)).to_values()), true
+    )]
+    #[case::secondary(
+        flags::PAIRED | flags::FIRST_SEGMENT | flags::SECONDARY, (0, 100), (0, 200),
+        Some(tc_of((0, 5000), (0, 5100)).to_values()), true
+    )]
+    #[case::supplementary_without_tc(
+        flags::PAIRED | flags::FIRST_SEGMENT | flags::SUPPLEMENTARY, (0, 100), (0, 200), None, false
+    )]
+    #[case::half_mapped_mapped_read_first_form(
+        flags::PAIRED | flags::FIRST_SEGMENT | flags::MATE_UNMAPPED, (0, 100), (0, 100),
+        Some([0, 101, 0, -1, 0, 0]), true
+    )]
+    #[case::half_mapped_unmapped_read_first_form(
+        flags::PAIRED | flags::LAST_SEGMENT | flags::UNMAPPED, (0, 100), (0, 100),
+        Some([0, 101, 0, -1, 0, 0]), true
+    )]
+    #[case::half_mapped_mapped_read_pair_tc(
+        flags::PAIRED | flags::FIRST_SEGMENT | flags::MATE_UNMAPPED, (0, 100), (0, 100),
+        Some(tc_of((0, 5000), (0, 5100)).to_values()), false
+    )]
+    #[case::cross_contig_cross_first(
+        flags::PAIRED | flags::FIRST_SEGMENT, (0, 100), (1, 200),
+        Some(
+            fgumi_raw_bam::TemplateCoordinateTag::cross_first((0, 5001, false), (1, 5101, false))
+                .to_values()
+        ),
+        true
+    )]
+    #[case::cross_contig_pair_tc(
+        flags::PAIRED | flags::FIRST_SEGMENT, (0, 100), (1, 200),
+        Some(tc_of((0, 5000), (1, 5100)).to_values()), false
+    )]
+    fn is_keyed_by_tc_agrees_with_the_key(
+        #[case] flag: u16,
+        #[case] me: At,
+        #[case] mate: At,
+        #[case] tc: Option<[i32; 6]>,
+        #[case] keyed_by_tc: bool,
+    ) {
+        let stamped = form_record("r", flag, me, mate, tc);
+        let unstamped = form_record("r", flag, me, mate, None);
+        assert_eq!(
+            (is_keyed_by_tc(&stamped), key_of(&stamped) != key_of(&unstamped)),
+            (keyed_by_tc, keyed_by_tc)
+        );
     }
 
     /// Complete records in template-coordinate order, with byte identity as a tie breaker.
@@ -3085,23 +3290,46 @@ mod mixed_stamping_tests {
     }
 
     /// The warning names the command, the kind, which read is stamped and which is not, where
-    /// the unstamped templates sort, and the causes and the remedy.
+    /// the unstamped templates sort, that they are not joined (a command that does not join names
+    /// the one that does, a joining command says so of itself), and the causes and the remedy.
     #[rstest]
-    #[case::half_mapped(StampedKind::HalfMapped, "merge", "half-mapped templates")]
-    #[case::cross(StampedKind::Cross, "merge", "pairs across contigs")]
+    #[case::half_mapped(
+        StampedKind::HalfMapped,
+        "merge",
+        false,
+        "half-mapped templates",
+        "'fgumi group' does not join them"
+    )]
+    #[case::cross(
+        StampedKind::Cross,
+        "merge",
+        false,
+        "pairs across contigs",
+        "'fgumi group' does not join them"
+    )]
+    #[case::group(
+        StampedKind::HalfMapped,
+        "group",
+        true,
+        "half-mapped templates",
+        "they are not joined"
+    )]
     fn mixed_stamping_warning(
         #[case] kind: StampedKind,
         #[case] command: &str,
+        #[case] joins: bool,
         #[case] noun: &str,
+        #[case] not_joined: &str,
     ) {
         let mixed = MixedStamping { kind, stamped: b"s".to_vec(), unstamped: b"u".to_vec() };
         assert_eq!(
-            mixed.warning(command),
+            mixed.warning(command, joins),
             format!(
                 "fgumi {command}: the input mixes stamped and unstamped {noun}: 's' has a tc form \
                  that fgumi writes on such templates, 'u' has none. The unstamped ones sort at \
-                 their own positions, apart from stamped copies of the same template. If they come \
-                 from 'fgumi zipper --no-half-mapped-join' or '--skip-tc-tags', an older fgumi or \
+                 their own positions, apart from stamped copies of the same template, so \
+                 {not_joined} to those copies (as on input with no stamps). If they come from \
+                 'fgumi zipper --no-half-mapped-join' or '--skip-tc-tags', an older fgumi or \
                  another tool, run 'fgumi zipper' without those options before sorting to stamp \
                  them; a tool that unmaps reads after zipper, such as 'fgumi clip', also leaves \
                  templates unstamped"

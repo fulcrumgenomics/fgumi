@@ -7,6 +7,7 @@ use crate::commands::common::{
     append_suffix, is_r1_genomically_earlier_raw,
 };
 use crate::commands::group_census::AssignCensus;
+use crate::half_mapped::HalfMappedMode;
 use crate::metrics::TemplateFilterCounts;
 use crate::metrics::group::UmiGroupingMetrics;
 use crate::template::Template;
@@ -449,6 +450,57 @@ pub struct GroupReadsByUmi {
     #[arg(long = "realign-window", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub realign_window: bool,
 
+    /// Do not join half-mapped pairs (one read mapped, its mate not) to the molecule they copy.
+    ///
+    /// By default, group gives each half-mapped pair the molecule of a full pair with the same end
+    /// (lower or upper) and the closest molecule whose whole UMI is within `--edits` (both segments
+    /// of a two-segment UMI count, compared as full pairs are; under `--strategy paired` closest
+    /// in the segment of the mapped end first, then in the whole UMI, and under any other strategy
+    /// closest in the whole UMI; two molecules as close join nothing), and
+    /// writes it inside that molecule with the molecule's template coordinate in `tc`; one that
+    /// joins nothing is written at the end of its contig with the one-primary form of `tc`. A
+    /// molecule of pairs across contigs is a candidate at both ends, and is written on its far
+    /// contig, after the pairs on one contig there, with every pair joined to it and the "carried"
+    /// form of `tc`; `fgumi sort`, `fgumi merge` and `--verify` keep it there, while
+    /// `samtools sort` and fgbio would move it back to its lower end. The join reads each contig's
+    /// half-mapped pairs and pairs across contigs ahead of its full pairs, the order `fgumi zipper`
+    /// stamps them for (its default, in `tc`) and `fgumi sort --order template-coordinate` writes;
+    /// it decides from each record's `tc`. Unstamped input (from
+    /// `fgumi zipper --no-half-mapped-join` or `--skip-tc-tags`, or another tool) is not joined:
+    /// its half-mapped pairs are grouped as with this flag, counted in `half_mapped_late`, and one
+    /// warning at the end of the run names their count and the fix: re-run `fgumi zipper` without
+    /// those options, then `fgumi sort --order template-coordinate`. Input that mixes stamped and
+    /// unstamped half-mapped pairs, or stamped and unstamped pairs across contigs (such as stamped
+    /// output in which `fgumi clip` unmapped a read of a pair), is grouped as usual: the stamped
+    /// ones are joined and the unstamped ones grouped as with this flag, with one warning per kind
+    /// naming a read of each (best-effort: it needs `MC` on each primary read whose mate is
+    /// mapped), to which the end-of-run count of unstamped half-mapped pairs then refers. With
+    /// this flag nothing is joined, so there is no such warning. On stamped
+    /// input, a stamped pair found after the full pairs of its contig, or a carried molecule found
+    /// off its place on its far contig (a stamped file sorted again by another tool), fails the
+    /// run, naming the read: sort such a file with `fgumi sort --order template-coordinate` first,
+    /// or pass this flag. Lone mates (a mapped read whose mate's record is missing) are never
+    /// joined. The grouping metrics gain seven half-mapped columns, `half_mapped_joined_cross`
+    /// counting the pairs joined to a molecule across contigs.
+    ///
+    /// The join keeps the half-mapped templates, the groups waiting for them, and the pairs across
+    /// contigs set aside for them within a quarter of `--max-memory`, spilling to temporary files
+    /// past it (in `FGUMI_TMP_DIRS` when set); the queues between
+    /// the pipeline's steps get the rest. Outside the quarter are a few words per template joined
+    /// to a molecule across contigs, until that molecule is written, and the spill files' buffers
+    /// and indexes, a fixed allowance of a few tens of megabytes that does not shrink with the
+    /// budget. The output never depends on `--max-memory` or `--threads`. On libraries with many
+    /// pairs across contigs (such as CODEC) the join takes noticeably more CPU and wall time than
+    /// this flag, because those molecules are held, and may spill, until the input reaches their
+    /// far contig, and the join runs on one thread; this flag avoids that cost.
+    ///
+    /// With this flag, group keys half-mapped pairs by their mapped end and groups them with the
+    /// other templates keyed by that one end (unpaired fragments too), as before the join existed,
+    /// takes stamped pairs as ordinary groups where they sit, and writes no half-mapped columns in
+    /// its grouping metrics.
+    #[arg(long = "no-half-mapped-join", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub no_half_mapped_join: bool,
+
     /// Allow fully unmapped templates (both reads unmapped) and query-grouped input.
     /// Input must be template-coordinate sorted or query-grouped (`SO:queryname` or `GO:query`).
     ///
@@ -641,6 +693,13 @@ pub struct GroupOptions {
     /// removes it, so without one of those the tag reaches the final BAM.
     #[arg(long = "realign-window", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub realign_window: bool,
+    /// Do not join half-mapped pairs to the molecule they copy (see `fgumi group
+    /// --no-half-mapped-join`). By default, a `runall` chain that aligns or zips stamps them as
+    /// `fgumi zipper` does, so its sort places them first and group joins them; a chain that does
+    /// not (for example `--start-from sort` on unstamped input) does not join them and warns.
+    /// With this flag, the chain stamps nothing, as with `--zipper::no-half-mapped-join`.
+    #[arg(long = "no-half-mapped-join", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub no_half_mapped_join: bool,
 }
 
 impl Default for GroupOptions {
@@ -665,6 +724,7 @@ impl Default for GroupOptions {
             assign_census: None,
             verify: false,
             realign_window: false,
+            no_half_mapped_join: false,
         }
     }
 }
@@ -714,6 +774,11 @@ pub(crate) fn validate_umi_grouping_flags(
 }
 
 impl GroupOptions {
+    /// What this group does with half-mapped pairs: joins them unless `--no-half-mapped-join`.
+    pub(crate) fn half_mapped_mode(&self) -> HalfMappedMode {
+        HalfMappedMode::from_opt_out(self.no_half_mapped_join)
+    }
+
     /// Resolve the effective grouping strategy/edits: `--no-umi` forces
     /// `Strategy::Identity`/0; `Strategy::Identity` forces `edits` 0; otherwise
     /// the requested pair.
@@ -764,6 +829,7 @@ impl GroupReadsByUmi {
             assign_census: self.assign_census.clone(),
             verify: self.verify,
             realign_window: self.realign_window,
+            no_half_mapped_join: self.no_half_mapped_join,
         }
     }
 }
@@ -971,8 +1037,30 @@ pub(crate) fn write_metrics_for_chain(
     family_size_histogram: Option<&Path>,
     grouping_metrics_path: Option<&Path>,
     metrics_prefix: Option<&Path>,
+    half_mapped: Option<&crate::half_mapped::block::JoinCounts>,
 ) -> Result<()> {
     use crate::metrics::group::{FamilySizeMetrics, PositionGroupSizeMetrics};
+
+    // With the half-mapped join the grouping metrics carry the half-mapped columns too; without
+    // it they are exactly fgbio's five.
+    let write_grouping = |path: &Path| -> Result<()> {
+        match half_mapped {
+            Some(counts) => {
+                let metrics = fgumi_metrics::UmiGroupingHalfMappedMetrics {
+                    half_mapped_seen: counts.seen,
+                    half_mapped_joined_lower: counts.joined_lower,
+                    half_mapped_joined_upper: counts.joined_upper,
+                    half_mapped_ambiguous: counts.ambiguous,
+                    half_mapped_no_match: counts.no_match,
+                    half_mapped_late: counts.late,
+                    half_mapped_joined_cross: counts.joined_cross,
+                    ..fgumi_metrics::UmiGroupingHalfMappedMetrics::from_grouping(grouping_metrics)
+                };
+                write_metrics(path, std::slice::from_ref(&metrics), "grouping metrics")
+            }
+            None => write_metrics(path, std::slice::from_ref(grouping_metrics), "grouping metrics"),
+        }
+    };
 
     let family_size_metrics =
         FamilySizeMetrics::from_size_counts(family_sizes.iter().map(|(&s, &c)| (s, c)));
@@ -985,14 +1073,14 @@ pub(crate) fn write_metrics_for_chain(
         write_metrics(path, &family_size_metrics, "family size histogram")?;
     }
     if let Some(path) = grouping_metrics_path {
-        write_metrics(path, std::slice::from_ref(grouping_metrics), "grouping metrics")?;
+        write_grouping(path)?;
     }
 
     // --metrics prefix outputs (all three files)
     if let Some(prefix) = metrics_prefix {
         let [family_path, gm_path, position_path] = group_metrics_paths(prefix)?;
         write_metrics(&family_path, &family_size_metrics, "family size histogram")?;
-        write_metrics(&gm_path, std::slice::from_ref(grouping_metrics), "grouping metrics")?;
+        write_grouping(&gm_path)?;
         write_metrics(
             &position_path,
             &position_group_size_metrics,
@@ -1032,6 +1120,7 @@ mod tests {
             Some(&histogram),
             None,
             Some(&prefix),
+            None,
         )?;
         let family_header = "family_size\tcount\tfraction\tfraction_gt_or_eq_family_size\n";
         let position_header =
@@ -1115,6 +1204,27 @@ mod tests {
         assert_eq!(cmd.min_map_q, expected);
     }
 
+    /// `--no-half-mapped-join` opts out of the join, which is the default; there is no
+    /// `--half-mapped` option, so one is rejected as unknown, with or without a value.
+    #[rstest]
+    #[case::absent(&[], Some(false))]
+    #[case::bare(&["--no-half-mapped-join"], Some(true))]
+    #[case::explicit_true(&["--no-half-mapped-join=true"], Some(true))]
+    #[case::explicit_false(&["--no-half-mapped-join=false"], Some(false))]
+    #[case::half_mapped_join_rejected(&["--half-mapped", "join"], None)]
+    #[case::half_mapped_separate_rejected(&["--half-mapped", "separate"], None)]
+    fn no_half_mapped_join_flag(#[case] extra: &[&str], #[case] expected: Option<bool>) {
+        let mut args = vec!["group", "-i", "in.bam", "-o", "out.bam", "-s", "adjacency"];
+        args.extend_from_slice(extra);
+        match (GroupReadsByUmi::try_parse_from(args), expected) {
+            (Ok(cmd), Some(no_join)) => assert_eq!(cmd.no_half_mapped_join, no_join),
+            (Err(err), None) => {
+                assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument, "{err}");
+            }
+            (result, _) => panic!("unexpected parse result for {extra:?}: {result:?}"),
+        }
+    }
+
     /// Every tuning flag must survive the projection into [`GroupOptions`].
     ///
     /// Parsed rather than constructed so a renamed or unwired flag fails here.
@@ -1148,10 +1258,14 @@ mod tests {
             "--allow-unmapped=true",
             "--verify=true",
             "--realign-window",
+            "--no-half-mapped-join",
         ])
         .expect("parses");
 
         let opts = cmd.to_group_options();
+
+        assert!(opts.no_half_mapped_join);
+        assert_eq!(opts.half_mapped_mode(), HalfMappedMode::Separate);
 
         assert_eq!(opts.min_map_q, 30);
         assert!(opts.include_non_pf_reads);
@@ -1201,6 +1315,8 @@ mod tests {
         assert!(!opts.allow_unmapped);
         assert!(!opts.verify, "an absent --verify defaults to false");
         assert!(!opts.realign_window, "an absent --realign-window defaults to false");
+        assert!(!opts.no_half_mapped_join, "an absent --no-half-mapped-join defaults to false");
+        assert_eq!(opts.half_mapped_mode(), HalfMappedMode::Join, "group joins by default");
         assert_eq!(opts.edits, 1);
         assert_eq!(opts.min_umi_length, None);
         assert_eq!(opts.index_threshold, IndexThreshold::MinUmis(100));
@@ -1257,6 +1373,7 @@ mod tests {
         assert_eq!(multi.metrics_prefix, base.metrics_prefix);
         assert_eq!(multi.verify, base.verify);
         assert_eq!(multi.realign_window, base.realign_window);
+        assert_eq!(multi.no_half_mapped_join, base.no_half_mapped_join);
 
         // Divergence: PR A leaves effective_* at the skip defaults. The
         // standalone `to_group_options` resolves them to (Adjacency, 1) for
@@ -1314,6 +1431,7 @@ mod tests {
             "--group::metrics",
             "mp",
             "--group::verify=true",
+            "--group::no-half-mapped-join",
         ])
         .expect("parses")
         .opts
@@ -1332,6 +1450,7 @@ mod tests {
         assert_eq!(multi.grouping_metrics, Some(PathBuf::from("gm.txt")));
         assert_eq!(multi.metrics_prefix, Some(PathBuf::from("mp")));
         assert!(multi.verify, "--group::verify=true must round-trip to verify=true");
+        assert!(multi.no_half_mapped_join, "--group::no-half-mapped-join must round-trip");
     }
 
     /// Guards the hand-written `impl Default for GroupOptions` against
@@ -1615,6 +1734,7 @@ mod tests {
             include_non_pf_reads: false,
             verify: false,
             realign_window: false,
+            no_half_mapped_join: true,
             strategy,
             edits,
             min_umi_length: None,
@@ -7150,6 +7270,7 @@ mod tests {
             None,
             None,
             Some(&prefix),
+            None,
         )
         .expect("write_metrics_for_chain succeeds");
 

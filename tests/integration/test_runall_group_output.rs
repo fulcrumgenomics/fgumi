@@ -602,8 +602,8 @@ mod chain_shape {
     use crate::helpers::bam_generator::{create_minimal_header, write_bam};
 
     /// The `sort → group → simplex` step names with no side output. Captured
-    /// from the chain before stage tees existed; a change here changes the
-    /// default path.
+    /// before stage tees existed, updated for the default half-mapped join; a
+    /// change here changes the default path.
     const SORT_GROUP_SIMPLEX: &[&str] = &[
         "ReadBgzfBlocks",
         "ReadBlocks",
@@ -624,7 +624,9 @@ mod chain_shape {
         "MergeWork",
         "DecodeFromRecords",
         "GroupByPosition",
-        "GroupProcess",
+        "GroupAssign",
+        "JoinHalfMapped",
+        "GroupFinish",
         "MiAssignGroups",
         "TemplatesToMiGroups",
         "SimplexConsensus",
@@ -642,7 +644,7 @@ mod chain_shape {
 
     /// The `dag()` step names of a `sort → group → simplex` chain, with a
     /// `--group::output` when `side`.
-    fn sort_group_simplex_steps(side: bool) -> Vec<String> {
+    fn sort_group_simplex_steps(side: bool, no_join: bool) -> Vec<String> {
         let dir = TempDir::new().unwrap();
         let input = dir.path().join("in.bam");
         write_bam(&input, &create_minimal_header("chr1", 10_000), &[]);
@@ -663,7 +665,10 @@ mod chain_shape {
             sink: SinkSpec::Bam(dir.path().join("out.bam")),
             stage_opts: StageOptionsBag {
                 sort: Some(SortOptions::default()),
-                group: Some(GroupOptions::default()),
+                group: Some(GroupOptions {
+                    no_half_mapped_join: no_join,
+                    ..GroupOptions::default()
+                }),
                 simplex: Some(SimplexOptions::default()),
                 ..Default::default()
             },
@@ -686,13 +691,30 @@ mod chain_shape {
     /// `BgzfCompress` and `WriteBgzfFile`; every other step keeps its place.
     #[test]
     fn no_side_output_chain_shape_is_unchanged() {
-        let without = sort_group_simplex_steps(false);
+        let without = sort_group_simplex_steps(false, false);
         assert_eq!(without, SORT_GROUP_SIMPLEX, "default-path chain shape");
 
-        let mut with = sort_group_simplex_steps(true);
+        let mut with = sort_group_simplex_steps(true, false);
         let tee = with.iter().position(|n| n == "TeeGroups").expect("the tee is wired");
         let side: Vec<String> = with.drain(tee..tee + 3).collect();
         assert_eq!(side, ["TeeGroups", "BgzfCompress", "WriteBgzfFile"], "the tee and its writer");
         assert_eq!(with, SORT_GROUP_SIMPLEX, "--group::output adds only the tee and its writer");
+    }
+
+    /// Opting out retains the unsplit process step, with or without a side output.
+    #[rstest::rstest]
+    #[case::without_side_output(false)]
+    #[case::with_side_output(true)]
+    fn opt_out_keeps_group_process(#[case] side: bool) {
+        let mut actual = sort_group_simplex_steps(side, true);
+        if side {
+            let tee = actual.iter().position(|n| n == "TeeGroups").expect("the tee is wired");
+            let branch: Vec<String> = actual.drain(tee..tee + 3).collect();
+            assert_eq!(branch, ["TeeGroups", "BgzfCompress", "WriteBgzfFile"]);
+        }
+        let mut expected: Vec<&str> = SORT_GROUP_SIMPLEX.to_vec();
+        let assign = expected.iter().position(|n| *n == "GroupAssign").expect("default assigns");
+        expected.splice(assign..assign + 3, ["GroupProcess"]);
+        assert_eq!(actual, expected, "opt-out changes only the group processing spine");
     }
 }

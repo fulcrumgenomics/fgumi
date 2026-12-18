@@ -122,7 +122,8 @@ fn test_group_command_rejects_n_bases_in_umi() {
 /// five columns with fgbio's spellings, whatever fgumi tracks internally. The
 /// struct-level test in `fgumi-metrics` pins the serialization; this pins what the
 /// command actually writes to disk, so an internal refactor of the filter
-/// accounting cannot change the file fgbio has to be able to read.
+/// accounting cannot change the file fgbio has to be able to read. Only with
+/// `--no-half-mapped-join`: by default the file adds the half-mapped columns.
 #[test]
 fn test_grouping_metrics_header_is_fgbio_five_columns() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -146,6 +147,7 @@ fn test_grouping_metrics_header_is_fgbio_five_columns() {
         metrics_file.to_str().unwrap(),
         "--compression-level",
         "1",
+        "--no-half-mapped-join",
     ])
     .expect("failed to parse group args");
     cmd.execute("fgumi group").expect("Failed to run group command");
@@ -928,25 +930,27 @@ fn test_group_verify_accepts_sorted_input(#[case] threads: &[&str]) {
 }
 
 /// `--verify` on an input that is out of template-coordinate order (despite a
-/// header that advertises it) must abort with a non-zero exit and an error that
-/// names the ordering requirement. The same input WITHOUT `--verify` is accepted
-/// — proving the gate is what rejects it, not some other validation. Covers both
-/// the single-threaded and `--threads N` chain paths.
+/// header that advertises it), with `--no-half-mapped-join`, must abort with a
+/// non-zero exit and an error that names the ordering requirement. The same input
+/// WITHOUT `--verify` is accepted — proving the gate is what rejects it, not some
+/// other validation. The same holds by default (joining), which reads its input
+/// as it is. Covers both the single-threaded and `--threads N` chain paths.
 #[rstest]
-#[case::single_threaded(&[])]
-#[case::chain_threads2(&["--threads", "2"])]
-fn test_group_verify_rejects_out_of_order_input(#[case] threads: &[&str]) {
+#[case::opt_out_single_threaded(&["--no-half-mapped-join"])]
+#[case::opt_out_chain_threads2(&["--no-half-mapped-join", "--threads", "2"])]
+#[case::join_single_threaded(&[])]
+#[case::join_chain_threads2(&["--threads", "2"])]
+fn test_group_verify_on_out_of_order_input(#[case] extra: &[&str]) {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let input_bam = temp_dir.path().join("input.bam");
     // Descending positions → genuinely out of order under a TC-advertising header.
     create_tc_bam_at_positions(&input_bam, &[500, 400, 300, 200, 100]);
 
     // Without --verify the out-of-order input is accepted (no ordering guard).
-    let without = run_group_records(temp_dir.path(), "without_verify", &input_bam, threads);
+    let without = run_group_records(temp_dir.path(), "without_verify", &input_bam, extra);
     assert!(!without.is_empty(), "sanity: without --verify the input is grouped without error");
 
-    // With --verify it is rejected before completing.
-    let err = group_verify_result(temp_dir.path(), &input_bam, threads)
+    let err = group_verify_result(temp_dir.path(), &input_bam, extra)
         .expect_err("out-of-order input must be rejected under --verify");
     let message = format!("{err:#}");
     assert!(
@@ -1305,6 +1309,61 @@ fn test_group_assign_census(
     assert_eq!(census.call_counts(), expected_calls);
     assert_eq!(census.group_counts(), expected_groups);
     census.assert_times_consistent();
+}
+
+/// An unmatched stamped half-mapped template is assigned once at the contig head and
+/// again by the serial join when it writes the leftover. Both passes belong in the census,
+/// and enabling the census must leave the ordered output records unchanged.
+#[rstest]
+#[case::adjacency(&["--strategy", "adjacency"], "0", &[[1, 1, 2]], &[[1, 1, 2, 2]])]
+#[case::paired(&["--strategy", "paired"], "0/B", &[[1, 1, 2]], &[[1, 1, 2, 2]])]
+fn test_group_assign_census_records_serial_leftover_reassignment(
+    #[case] strategy: &[&str],
+    #[case] expected_mi: &str,
+    #[case] expected_calls: &[[u64; 3]],
+    #[case] expected_groups: &[[u64; 4]],
+    #[values("1", "4")] threads: &str,
+) {
+    use crate::helpers::assertions::assert_bam_sorted;
+    use crate::helpers::cli::run_and_capture_logs;
+    use crate::test_group_half_mapped::tc_of;
+    use noodles::sam::alignment::record_buf::data::field::Value;
+
+    let dir = TempDir::new().expect("temp dir");
+    let sam = dir.path().join("half.sam");
+    let input = dir.path().join("half.sorted.bam");
+    fs::write(
+        &sam,
+        "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr1\tLN:10000\n\
+         half\t73\tchr1\t200\t60\t8M\t=\t200\t0\tACGTACGT\tIIIIIIII\tRX:Z:AAAA-CCCC\ttc:B:i,0,200,0,-1,0,0\n\
+         half\t133\tchr1\t200\t0\t*\t=\t200\t0\tACGTACGT\tIIIIIIII\tRX:Z:AAAA-CCCC\tMC:Z:8M\ttc:B:i,0,200,0,-1,0,0\n",
+    )
+    .expect("write stamped half-mapped pair");
+    run_and_capture_logs("sort", &sam, &input, &["--order", "template-coordinate"]);
+    let mut args = strategy.to_vec();
+    args.extend_from_slice(&["--threads", threads]);
+    let (census, observed) = run_census(dir.path(), "on", &input, &args, true);
+    let census = census.expect("census requested");
+    assert_eq!(census.call_counts(), expected_calls);
+    assert_eq!(census.group_counts(), expected_groups);
+    census.assert_times_consistent();
+    let (_, plain) = run_census(dir.path(), "off", &input, &args, false);
+    assert_eq!(observed, plain, "census must not change records or their order");
+    assert_eq!(observed.len(), 2, "both primary records survive");
+    assert_eq!(
+        observed.iter().map(|record| record.flags().bits()).collect::<Vec<_>>(),
+        [73, 133],
+        "mapped R1 and unmapped R2 retain their input identities"
+    );
+    for record in &observed {
+        assert_eq!(record.name().expect("read name").to_string(), "half");
+        assert_eq!(
+            record.data().get(&SamTag::MI.to_noodles_tag()),
+            Some(&Value::String(expected_mi.into())),
+        );
+        assert_eq!(tc_of(record), Some([0, 200, 0, i32::MAX, i32::MAX, 0]));
+    }
+    assert_bam_sorted(&dir.path().join("on.bam"), "template-coordinate", Some("mi"));
 }
 
 /// Writes one position group whose UMIs differ in length: `ACGTACGTAA` x2, `ACGTACGT` x3

@@ -163,6 +163,7 @@ impl TemplateCoordinateInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noodles::sam::alignment::record_buf::data::field::value::Array as TagArray;
 
     #[rstest::rstest]
     #[case::cross_forward([0, 10, 0, 1, 20, 4], Some([0, 10, 0, 1, 20, 4]))]
@@ -301,6 +302,22 @@ mod tests {
         assert_eq!(info.tid2, 3);
         assert_eq!(info.pos2, 2000);
         assert!(info.neg2);
+    }
+
+    /// The "joined" form adds 2 to the last value; only the low bit of each strand value is read,
+    /// on the fast (`Int32`) path and on the slow path alike.
+    #[rstest::rstest]
+    #[case::joined_forward_int32(TagArray::Int32(vec![0, 501, 0, 0, 501, 2]), false)]
+    #[case::joined_reverse_int32(TagArray::Int32(vec![0, 501, 0, 0, 801, 3]), true)]
+    #[case::joined_forward_int16(TagArray::Int16(vec![0, 501, 0, 0, 501, 2]), false)]
+    #[case::joined_reverse_int16(TagArray::Int16(vec![0, 501, 0, 0, 801, 3]), true)]
+    fn test_from_tag_value_reads_the_low_bit_of_each_strand(
+        #[case] array: TagArray,
+        #[case] neg2: bool,
+    ) {
+        use noodles::sam::alignment::record_buf::data::field::Value;
+        let info = TemplateCoordinateInfo::from_tag_value(&Value::Array(array)).expect("decoded");
+        assert_eq!((info.neg1, info.neg2), (false, neg2));
     }
 
     #[test]

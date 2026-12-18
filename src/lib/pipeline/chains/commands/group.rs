@@ -4,8 +4,8 @@
 //! Phase 3 (T3a.7) lifts that logic into
 //! [`crate::pipeline::chains::builder::ChainBuilder`]; this module
 //! now holds the group-specific types and step factories that the builder
-//! imports: `GroupFinalizeHook` and the three step-factory functions used
-//! by `ChainBuilder::add_group`.
+//! imports: `GroupFinalizeHook` and the step-factory functions used by
+//! `ChainBuilder::add_group`.
 //!
 //! Mirrors the dedup (6423252), filter (8eead93), clip (8e95428) reference
 //! migrations.
@@ -15,19 +15,21 @@ use std::sync::Arc;
 
 use ahash::AHashMap;
 use anyhow::Result;
+use fgumi_metrics::TemplateFilterCounts;
 
-use crate::assigner::Strategy;
 use crate::commands::group::{
-    GroupMetricsAccumulator, assign_umi_groups_impl, build_grouping_metrics,
-    write_metrics_for_chain,
+    GroupMetricsAccumulator, build_grouping_metrics, write_metrics_for_chain,
 };
-use crate::grouper::{ProcessedPositionGroup, build_templates_from_records};
+use crate::grouper::ProcessedPositionGroup;
+use crate::half_mapped::block::JoinCounts;
 use crate::logging::OperationTimer;
 use crate::per_thread_accumulator::PerThreadAccumulator;
 use crate::pipeline::chains::FinalizeHook;
+use crate::pipeline::steps::group::join::{CarriedStamp, stamp_carried};
 use crate::pipeline::steps::group::position::{
-    BatchedProcessedPositionGroups, BatchedRawPositionGroups,
+    BatchedPendingPositionGroups, BatchedProcessedPositionGroups, BatchedRawPositionGroups,
 };
+use crate::pipeline::steps::group::processor::GroupProcessor;
 use crate::pipeline::steps::process::{
     MiAssign, ProcessOrdered, ProcessWithWorkerState, mi_assign, process_ordered,
 };
@@ -35,11 +37,6 @@ use crate::pipeline::steps::serialize_processed::{
     SerializeState, build_serialize_processed_groups_step,
 };
 use crate::pipeline::steps::types::DecompressedBlock;
-use crate::template::Template;
-use crate::template_filter::{TemplateFilterConfig, filter_template};
-use fgumi_metrics::TemplateFilterCounts;
-use fgumi_umi::AssignerPool;
-use fgumi_umi::IndexThreshold;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GroupFinalizeHook
@@ -64,6 +61,12 @@ pub(crate) struct GroupFinalizeHook {
     /// The `--group::output` side output, when the chain writes one.
     pub(crate) side_output: Option<std::path::PathBuf>,
     pub(crate) timer: OperationTimer,
+    /// With the half-mapped join: what became of the half-mapped templates, filled in by the
+    /// `JoinHalfMapped` step when its input drains. `None` without it.
+    pub(crate) half_mapped: Option<Arc<parking_lot::Mutex<JoinCounts>>>,
+    /// Set when the run warned about input that mixes stamped and unstamped half-mapped
+    /// templates, so the end-of-run count of unstamped ones refers to that warning.
+    pub(crate) mixed_half_mapped_warned: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FinalizeHook for GroupFinalizeHook {
@@ -80,6 +83,8 @@ impl FinalizeHook for GroupFinalizeHook {
             assign_census,
             side_output,
             timer,
+            half_mapped,
+            mixed_half_mapped_warned,
         } = *self;
 
         // Reduce per-thread accumulators.
@@ -106,6 +111,13 @@ impl FinalizeHook for GroupFinalizeHook {
         // Log summary banner (verbatim from the original execute).
         log_umi_grouping_summary(&metrics);
         crate::umi::warn_too_long_to_correct(too_long_to_correct);
+        let half_mapped = half_mapped.map(|counts| *counts.lock());
+        if let Some(counts) = &half_mapped {
+            log_half_mapped_counts(
+                counts,
+                mixed_half_mapped_warned.load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
 
         // Write individual flag outputs and --metrics prefix outputs when any
         // output path was requested.
@@ -118,6 +130,7 @@ impl FinalizeHook for GroupFinalizeHook {
                 family_size_histogram.as_deref(),
                 grouping_metrics.as_deref(),
                 metrics_prefix.as_deref(),
+                half_mapped.as_ref(),
             )?;
         }
 
@@ -138,6 +151,59 @@ impl FinalizeHook for GroupFinalizeHook {
     }
 }
 
+/// Logs what became of the half-mapped templates under the half-mapped join, and warns once for
+/// each cause of those not joined because they came late: lone mates, and unstamped templates
+/// (see [`unstamped_input_warning`]; `mixed` when the input also has stamped ones and the run
+/// warned about that), each with its own count.
+fn log_half_mapped_counts(counts: &JoinCounts, mixed: bool) {
+    log::info!(
+        "Half-mapped templates: {} seen, {} joined at a lower end, {} joined at an upper end, \
+         {} ambiguous, {} with no match, {} late; {} of those joined were joined to a pair across \
+         contigs",
+        counts.seen,
+        counts.joined_lower,
+        counts.joined_upper,
+        counts.ambiguous,
+        counts.no_match,
+        counts.late,
+        counts.joined_cross,
+    );
+    let lone = counts.late_lone;
+    if lone > 0 {
+        log::warn!(
+            "{lone} half-mapped templates came too late to be joined (column half_mapped_late): \
+             lone mates, whose other primary read is missing, are never joined"
+        );
+    }
+    let unstamped = counts.late - lone;
+    if unstamped > 0 {
+        log::warn!("{}", unstamped_input_warning("group", unstamped, mixed));
+    }
+}
+
+/// The one warning `command` (`group`, the only command that joins) gives for `late` half-mapped
+/// templates that are not lone mates: they carry no stamp, so they were processed as with
+/// `--no-half-mapped-join`. When the input is `mixed` (the run already warned that it mixes stamped
+/// and unstamped half-mapped templates, with the causes and the remedy), it gives the count and
+/// refers to that warning.
+pub(crate) fn unstamped_input_warning(command: &str, late: u64, mixed: bool) -> String {
+    if mixed {
+        return format!(
+            "{late} half-mapped templates were not joined (column half_mapped_late): they are the \
+             unstamped ones \
+             of the input that mixes stamped and unstamped half-mapped templates (see the \
+             warning above), so '{command}' processed them as with --no-half-mapped-join"
+        );
+    }
+    format!(
+        "{late} half-mapped templates were not joined (column half_mapped_late): they are not \
+         stamped (no tc form from 'fgumi zipper' on them, as in output of 'fgumi zipper \
+         --no-half-mapped-join' or '--skip-tc-tags', an older fgumi, or another tool), so \
+         '{command}' processed them as with --no-half-mapped-join. To join them, re-run \
+         'fgumi zipper' (without those options), then 'fgumi sort --order template-coordinate'"
+    )
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Step factories — extracted from build_group_chain (T3a.7).
 //
@@ -153,31 +219,10 @@ impl FinalizeHook for GroupFinalizeHook {
 /// metrics, and emits [`BatchedProcessedPositionGroups`].
 ///
 /// `pub(crate)` — consumed only by `ChainBuilder::add_group`.
-#[allow(clippy::type_complexity, clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::type_complexity)]
 pub(crate) fn build_group_process_step(
     limit_bytes: u64,
-    strategy: Strategy,
-    effective_edits: u32,
-    index_threshold: IndexThreshold,
-    raw_tag: [u8; 2],
-    no_umi: bool,
-    // The run's one `--threads`-sized pool, shared by every batch's assigner.
-    assigner_pool: AssignerPool,
-    filter_config: TemplateFilterConfig,
-    accumulators: Arc<PerThreadAccumulator<GroupMetricsAccumulator>>,
-    consensus_metrics: Option<Arc<crate::inline_metrics_collector::ConsensusMetricsCaptures>>,
-    // `Some` exactly when `consensus_metrics` is `Some` — both are built together
-    // in `add_group` only when a downstream consensus stage requested metrics.
-    // `None` on the default (metrics-off) path, so nothing is cloned or retained.
-    header: Option<Arc<noodles::sam::Header>>,
-    library_index: Option<Arc<fgumi_bam_io::LibraryIndex>>,
-    // `Some` exactly when `--realign-window` is set: the header used to name each
-    // segment window's contig. `None` leaves every code path untouched.
-    realign_window_header: Option<Arc<noodles::sam::Header>>,
-    // `true` under the hidden `--assign-census`: record every `assign` call and each
-    // position group's processing time into the accumulators (see
-    // `crate::commands::group_census`).
-    assign_census: bool,
+    processor: Arc<GroupProcessor>,
 ) -> ProcessOrdered<
     BatchedRawPositionGroups,
     BatchedProcessedPositionGroups,
@@ -186,157 +231,85 @@ pub(crate) fn build_group_process_step(
     + Sync
     + 'static,
 > {
-    // Name the contigs once for the whole run, not once per batch.
-    let realign_contigs = realign_window_header
-        .map(|h| Arc::new(crate::realign::window_group::ContigNames::from_header(&h)));
     process_ordered::<BatchedRawPositionGroups, BatchedProcessedPositionGroups, _>(
         "GroupProcess",
         limit_bytes,
         move |item: BatchedRawPositionGroups| -> io::Result<BatchedProcessedPositionGroups> {
             let BatchedRawPositionGroups { batch_serial, groups } = item;
+            let batch_assigner = processor.batch_assigner();
             let mut processed_batch: Vec<ProcessedPositionGroup> = Vec::with_capacity(groups.len());
-
-            // Every strategy builds one assigner for the whole batch, on the run's shared
-            // pool, and reuses it across every group (`reset` before each).
-            let assigner = strategy.new_assigner_with_pool(
-                effective_edits,
-                index_threshold,
-                assigner_pool.clone(),
-            );
-
             for group in groups {
-                let census_start = assign_census.then(std::time::Instant::now);
-                let mut census_calls: Vec<crate::umi::census::AssignCall> = Vec::new();
-                let mut filter_counts = TemplateFilterCounts::new();
-                let all_templates =
-                    build_templates_from_records(group.records).map_err(io::Error::other)?;
-                let input_record_count: u64 =
-                    all_templates.iter().map(|t| t.read_count() as u64).sum();
-
-                let filtered_templates: Vec<Template> = all_templates
-                    .into_iter()
-                    .filter(|t| filter_template(t, &filter_config, &mut filter_counts))
-                    .collect();
-
-                if filtered_templates.is_empty() {
-                    accumulators.with_slot(|acc| {
-                        acc.record_group(AHashMap::new(), &filter_counts);
-                    });
-                    processed_batch.push(ProcessedPositionGroup {
-                        templates: Vec::new(),
-                        family_sizes: AHashMap::new(),
-                        filter_counts,
-                        input_record_count,
-                        distinct_mi_count: 0,
-                        windows: None,
-                    });
-                    continue;
-                }
-
-                assigner.reset();
-
-                let mut templates = filtered_templates;
-                let too_long_to_correct = match assign_umi_groups_impl(
-                    &mut templates,
-                    assigner.as_ref(),
-                    raw_tag,
-                    filter_config.min_umi_length,
-                    no_umi,
-                    census_start.is_some().then_some(&mut census_calls),
-                ) {
-                    Ok(count) => count,
-                    Err(e) => {
-                        // A failed assignment means this position group's reads cannot be
-                        // grouped at all — an unparseable UMI for the chosen strategy, a
-                        // missing `RX` tag, mixed UMI lengths. Substituting an empty group
-                        // would silently drop every read in it and still exit 0, so fail
-                        // the run and let the user fix the input or the strategy. (Matches
-                        // the non-chain `Group::execute` path.)
-                        return Err(crate::umi::assign_umi_groups_error(&e));
-                    }
-                };
-
-                let distinct_mi_count: u64 =
-                    templates.iter().filter_map(|t| t.mi.id()).max().map_or(0, |max_id| max_id + 1);
-
-                templates.sort_by(|a, b| {
-                    let a_idx = a.mi.to_vec_index();
-                    let b_idx = b.mi.to_vec_index();
-                    a_idx.cmp(&b_idx).then_with(|| a.name().cmp(b.name()))
-                });
-
-                let windows = realign_contigs
-                    .as_ref()
-                    .map(|c| crate::realign::window_group::compute_segment_windows(&templates, c))
-                    .transpose()
-                    .map_err(io::Error::other)?;
-
-                let mut family_sizes: AHashMap<usize, u64> = AHashMap::with_capacity(50);
-                if !templates.is_empty() {
-                    let mut current_mi = templates[0].mi.to_vec_index();
-                    let mut current_count = 1usize;
-                    for template in templates.iter().skip(1) {
-                        let mi = template.mi.to_vec_index();
-                        if mi == current_mi {
-                            current_count += 1;
-                        } else {
-                            if current_mi.is_some() {
-                                *family_sizes.entry(current_count).or_insert(0) += 1;
-                            }
-                            current_mi = mi;
-                            current_count = 1;
-                        }
-                    }
-                    if current_mi.is_some() {
-                        *family_sizes.entry(current_count).or_insert(0) += 1;
-                    }
-                }
-                let census_elapsed = census_start.map(|start| start.elapsed());
-                accumulators.with_slot(|acc| {
-                    acc.record_group(family_sizes.clone(), &filter_counts);
-                    acc.record_too_long_to_correct(too_long_to_correct);
-                    if let Some(elapsed) = census_elapsed {
-                        acc.census.record_group(templates.len(), &census_calls, elapsed);
-                    }
-                });
-
-                // T1 fused inline-metrics tap: when a downstream consensus
-                // stage in this chain requested `--metrics`, record this
-                // position group's templates into the shared accumulator now,
-                // reusing the already-decoded `Template`s (no second BAM read).
-                // `header`/`library_index` are `Some` exactly when
-                // `consensus_metrics` is (built together in `add_group`), so the
-                // three-way match both drives the tap and unwraps the metrics
-                // header/library index without a separate expect.
-                if let (Some(consensus_metrics), Some(header), Some(library_index)) =
-                    (&consensus_metrics, &header, &library_index)
-                {
-                    let infos =
-                        crate::inline_metrics_collector::coordinate_group_from_processed_position(
-                            &templates,
-                            header,
-                            library_index,
-                        )
-                        .map_err(io::Error::other)?;
-                    consensus_metrics
-                        .accumulator
-                        .with_slot(|slot| {
-                            slot.acc.record_coordinate_group(&infos, &consensus_metrics.intervals)
-                        })
-                        .map_err(io::Error::other)?;
-                }
-
-                processed_batch.push(ProcessedPositionGroup {
-                    templates,
-                    family_sizes,
-                    filter_counts,
-                    input_record_count,
-                    distinct_mi_count,
-                    windows,
-                });
+                let group = processor.assign(group, Some(batch_assigner.as_ref()))?;
+                processed_batch.push(processor.finish(group)?);
             }
-
             Ok(BatchedProcessedPositionGroups::new(batch_serial, processed_batch))
+        },
+    )
+}
+
+/// Build the `GroupAssign` step used with the half-mapped join: parallel, `ByItemOrdinal`.
+/// Filters templates and assigns UMI groups like [`build_group_process_step`], but leaves each
+/// group unfinished ([`BatchedPendingPositionGroups`]) for the serial `JoinHalfMapped` step;
+/// [`build_group_finish_step`] finishes it once half-mapped templates have joined it.
+///
+/// `pub(crate)` — consumed only by `ChainBuilder::add_group`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn build_group_assign_step(
+    limit_bytes: u64,
+    processor: Arc<GroupProcessor>,
+) -> ProcessOrdered<
+    BatchedRawPositionGroups,
+    BatchedPendingPositionGroups,
+    impl Fn(BatchedRawPositionGroups) -> io::Result<BatchedPendingPositionGroups>
+    + Send
+    + Sync
+    + 'static,
+> {
+    process_ordered::<BatchedRawPositionGroups, BatchedPendingPositionGroups, _>(
+        "GroupAssign",
+        limit_bytes,
+        move |item: BatchedRawPositionGroups| -> io::Result<BatchedPendingPositionGroups> {
+            let BatchedRawPositionGroups { batch_serial, groups } = item;
+            let batch_assigner = processor.batch_assigner();
+            let groups = groups
+                .into_iter()
+                .map(|group| processor.assign(group, Some(batch_assigner.as_ref())))
+                .collect::<io::Result<Vec<_>>>()?;
+            Ok(BatchedPendingPositionGroups { batch_serial, groups, carried: Vec::new() })
+        },
+    )
+}
+
+/// Build the `GroupFinish` step used with the half-mapped join: parallel, `ByItemOrdinal`.
+/// Finishes each group the serial `JoinHalfMapped` step lets go ([`GroupProcessor::finish`]),
+/// as [`build_group_process_step`] does without the join.
+///
+/// `pub(crate)` — consumed only by `ChainBuilder::add_group`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn build_group_finish_step(
+    limit_bytes: u64,
+    processor: Arc<GroupProcessor>,
+) -> ProcessOrdered<
+    BatchedPendingPositionGroups,
+    BatchedProcessedPositionGroups,
+    impl Fn(BatchedPendingPositionGroups) -> io::Result<BatchedProcessedPositionGroups>
+    + Send
+    + Sync
+    + 'static,
+> {
+    process_ordered::<BatchedPendingPositionGroups, BatchedProcessedPositionGroups, _>(
+        "GroupFinish",
+        limit_bytes,
+        move |item: BatchedPendingPositionGroups| -> io::Result<BatchedProcessedPositionGroups> {
+            let BatchedPendingPositionGroups { batch_serial, mut groups, carried } = item;
+            for CarriedStamp { group, own } in carried {
+                stamp_carried(&mut groups[group], own)?;
+            }
+            let groups = groups
+                .into_iter()
+                .map(|group| processor.finish(group))
+                .collect::<io::Result<Vec<_>>>()?;
+            Ok(BatchedProcessedPositionGroups::new(batch_serial, groups))
         },
     )
 }
@@ -376,6 +349,9 @@ pub(crate) fn build_group_mi_assign_step(
 ///
 /// Each group reserves a contiguous block `[base, base + distinct_mi_count)`
 /// from the global counter and shifts its templates' local MI ids by `base`.
+/// A group whose block was reserved when it was read (`mi_base`, set by the
+/// half-mapped join in input order) is shifted by that base instead, and the
+/// counter is left as it is.
 ///
 /// # Errors
 ///
@@ -386,14 +362,18 @@ fn assign_mi_offsets(
     item: &mut BatchedProcessedPositionGroups,
 ) -> io::Result<()> {
     for processed in &mut item.groups {
-        let count = processed.distinct_mi_count;
-        let base = *next_mi;
-        *next_mi = next_mi.checked_add(count).ok_or_else(|| {
-            io::Error::other(
-                "MoleculeId offset overflow: cumulative MI counter \
-                 exceeded u64::MAX",
-            )
-        })?;
+        let base = if let Some(base) = processed.mi_base {
+            base
+        } else {
+            let base = *next_mi;
+            *next_mi = next_mi.checked_add(processed.distinct_mi_count).ok_or_else(|| {
+                io::Error::other(
+                    "MoleculeId offset overflow: cumulative MI counter \
+                     exceeded u64::MAX",
+                )
+            })?;
+            base
+        };
         for template in &mut processed.templates {
             template.mi = template.mi.with_offset(base);
         }
@@ -441,7 +421,37 @@ pub(crate) fn build_group_serialize_step(
 mod tests {
     use super::*;
     use crate::grouper::ProcessedPositionGroup;
+    use crate::template::Template;
     use fgumi_umi::MoleculeId;
+    use rstest::rstest;
+
+    /// The end-of-run warning for unstamped half-mapped templates gives the count (and `group`'s
+    /// column) and, unless the run already warned that the input mixes stamping, the causes and
+    /// the fix; after that warning it refers to it instead of repeating them.
+    #[rstest]
+    #[case::group(
+        "group",
+        false,
+        "3 half-mapped templates were not joined (column half_mapped_late): they are not stamped \
+         (no tc form from 'fgumi zipper' on them, as in output of 'fgumi zipper \
+         --no-half-mapped-join' or '--skip-tc-tags', an older fgumi, or another tool), so 'group' \
+         processed them as with --no-half-mapped-join. To join them, re-run 'fgumi zipper' \
+         (without those options), then 'fgumi sort --order template-coordinate'"
+    )]
+    #[case::group_mixed(
+        "group",
+        true,
+        "3 half-mapped templates were not joined (column half_mapped_late): they are the \
+         unstamped ones of the input that mixes stamped and unstamped half-mapped templates (see \
+         the warning above), so 'group' processed them as with --no-half-mapped-join"
+    )]
+    fn unstamped_input_warning_text(
+        #[case] command: &str,
+        #[case] mixed: bool,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(unstamped_input_warning(command, 3, mixed), expected);
+    }
 
     /// Build a [`ProcessedPositionGroup`] carrying `distinct_mi_count` and the
     /// given local-id templates (each as a `MoleculeId::Single`).
@@ -460,6 +470,7 @@ mod tests {
             filter_counts: TemplateFilterCounts::default(),
             input_record_count: 0,
             distinct_mi_count,
+            mi_base: None,
             windows: None,
         }
     }
@@ -483,6 +494,19 @@ mod tests {
         // Second group offset by base 12 (10 + first group's count of 2).
         assert_eq!(item.groups[1].templates[0].mi, MoleculeId::Single(12));
         assert_eq!(item.groups[1].templates[2].mi, MoleculeId::Single(14));
+    }
+
+    /// A group whose molecule ids were reserved when it was read is shifted by its own base and
+    /// leaves the counter alone; the others take theirs from the counter, in order.
+    #[test]
+    fn assign_mi_offsets_keeps_a_base_reserved_when_the_group_was_read() {
+        let reserved = ProcessedPositionGroup { mi_base: Some(3), ..make_group(2, &[0, 1]) };
+        let mut item = BatchedProcessedPositionGroups::new(0, vec![reserved, make_group(1, &[0])]);
+        let mut next_mi = 10;
+        assign_mi_offsets(&mut next_mi, &mut item).expect("no overflow");
+        assert_eq!(next_mi, 11);
+        assert_eq!(item.groups[0].templates[1].mi, MoleculeId::Single(4));
+        assert_eq!(item.groups[1].templates[0].mi, MoleculeId::Single(10));
     }
 
     #[test]
