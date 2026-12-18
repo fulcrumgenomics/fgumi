@@ -5038,7 +5038,13 @@ mod tests {
         let (own_primary, tagged) = tc_tagged_template(layout, which)?;
         let lib_lookup = LibraryLookup::from_header(&noodles::sam::Header::default());
         let key = |rec: &RawRecord| {
-            extract_template_key_inline(rec.as_ref(), &lib_lookup, None, &cb_hasher())
+            extract_template_key_inline(
+                rec.as_ref(),
+                &lib_lookup,
+                None,
+                &cb_hasher(),
+                fgumi_sort::TidLayout::Narrow,
+            )
         };
 
         // `core_cmp` covers every positional lane; the last tiebreak (`is_upper`,
@@ -5204,7 +5210,13 @@ mod tests {
 
         let lib_lookup = LibraryLookup::from_header(&noodles::sam::Header::default());
         let sort_key = |rec: &RawRecord| {
-            extract_template_key_inline(rec.as_ref(), &lib_lookup, None, &cb_hasher())
+            extract_template_key_inline(
+                rec.as_ref(),
+                &lib_lookup,
+                None,
+                &cb_hasher(),
+                fgumi_sort::TidLayout::Narrow,
+            )
         };
         // The full key, `is_upper` tiebreak included: a one-primary template's
         // primary is always the lower lane, whichever segment it is.
