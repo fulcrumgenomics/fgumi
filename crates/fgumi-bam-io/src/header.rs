@@ -1,8 +1,10 @@
-//! Utilities for adding @PG (program) records to SAM headers.
+//! SAM header utilities, reconciliation, and read-tag translation.
 //!
-//! This module provides functions for managing @PG records in SAM/BAM headers,
-//! including automatic PP (previous program) chaining and ID collision handling.
+//! Includes automatic @PG chaining, ID collision handling, and reconciliation of
+//! multiple inputs without record I/O or command-specific logging.
 
+pub mod reconcile;
+pub mod translate;
 use anyhow::Result;
 use bstr::BString;
 use noodles::sam::Header;
