@@ -1,4 +1,31 @@
 //! Sort typed-steps for the declarative chain.
+//!
+//! # Invariants
+//!
+//! A change to these steps must keep:
+//!
+//! - Output bytes. Spill files are byte-identical to serial framing
+//!   (`SpillGather`'s range plan and `ConsolidateRuns` both cut blocks by
+//!   `frame_one_block`'s rule); each split-front run's chunk equals what a
+//!   single-step front would produce; merge-thread compression
+//!   (`OutputCompressor`) leaves the BAM and `.bai` unchanged.
+//! - Run boundaries are a function of the input alone: the run sort publishes
+//!   each run's totals to the `RunLedger` before its chunk can free the arena,
+//!   and `run_cap_for` sizes the next run from those totals.
+//! - `--max-memory` bounds a run's records plus their sort refs. A run's refs
+//!   are resident once (moved into its chunk at the seal), and through phase 1
+//!   the only run indexes held are the open run's and an in-flight
+//!   consolidation's.
+//! - A merge slot keeps its read-ahead charge until it is drained, so
+//!   read-ahead never exceeds `k × cold + P` (`read_ahead_budget`).
+//! - Supply maps key by `slot_id`, never `file_id`: a consolidated run inherits
+//!   its first input's `file_id` and is read again. No consolidation job may be
+//!   in flight at `AllAnnounced`.
+//! - Range merge: the next result the merge thread needs is always delivered,
+//!   running on a worker, or claimable by the merge thread itself, and it posts
+//!   ranges whatever the ticket edge does, so the pool never paces posting.
+//! - Split-front key extraction reads only bytes below the boundary scan's
+//!   cursor (see `arena_split`).
 
 /// `DetachedGroup::Shared` label for the sort's **coordination** driver thread:
 /// the serial phase-1 coordination steps (`ReadBlocks` admit, the split front's

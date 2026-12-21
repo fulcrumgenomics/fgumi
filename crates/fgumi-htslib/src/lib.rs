@@ -27,9 +27,45 @@
 //! input and settings: htslib picks each block's codec adaptively, from trial
 //! compressions. The decoded records are the same every time.
 //!
-//! All `unsafe` in fgumi's CRAM support lives in this crate.
+//! All `unsafe` in fgumi's CRAM support lives in this crate; it is the one
+//! workspace crate that allows `unsafe_code` at its root, because htslib
+//! exposes CRAM only through C and no safe codec matches its speed. Other
+//! crates reach it only through the safe API above.
+//!
+//! # Safety invariants
+//!
+//! Each `unsafe` block carries a `// SAFETY:` comment. The invariants they
+//! share:
+//!
+//! * **Ownership.** Containers and slices are freed exactly once. A
+//!   [`SliceJob`] owns its slice and holds an `Arc` to its container and file;
+//!   a container is freed once the reader has moved past it and its last slice
+//!   job drops; the file closes when the last `Arc` drops. A write-side
+//!   container is owned by one [`EncodeJob`]/[`EncodedContainer`] at a time
+//!   (`cram_free_container` on drop).
+//! * **Concurrency mirrors htslib's own thread pool.** Slice decodes and
+//!   container encodes run on any thread concurrently, guarded by htslib's
+//!   `ref_lock`/`metrics_lock`/`bam_list_lock`, exactly as under
+//!   `CRAM_OPT_THREAD_POOL`. Like that option, the crate sets
+//!   `fd->shared_ref = 1`; otherwise concurrent decodes clobber a shared
+//!   partial reference window and bases decode as `N`. The patch guards every
+//!   decoder access to a container's mutable `unsorted` flag with `ref_lock`.
+//!   Serial operations (`next_slice`, `write_raw`, `seal`) take `&mut`;
+//!   container writes are serialized by a mutex and checked for order.
+//! * **Dispatch context.** The executor hook's context is the writer's
+//!   `DispatchSink`, owned through a raw pointer for its whole life. Only
+//!   `CramWriter::drop` detaches the executor and frees the sink, and it always
+//!   runs before a [`CramFinisher`] or the last `WriterInner` reference can use
+//!   the file, because [`CramWriter::seal`] consumes the writer.
+//! * **Callbacks.** htslib calls `read_cb` and `dispatch_cb` only from the
+//!   thread driving the matching serial operation (`next_slice`; `write_raw`
+//!   or `seal`). `close_cb` runs from `hts_close` in `ReaderInner::drop`, on
+//!   whichever thread drops the file's last `Arc`, when no other reference to
+//!   the file exists. Before calling a safe Rust `Read`, the callback
+//!   initializes the destination; afterward it rejects counts exceeding the
+//!   buffer or `isize` range.
 #![allow(unsafe_code)]
-// Every `unsafe` block states its invariant (CLAUDE.md, "Approved FFI crate").
+// Every `unsafe` block states its invariant; see "Safety invariants" above.
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 // Linked for the C libraries htslib calls (zlib, libdeflate, bzip2, lzma).
