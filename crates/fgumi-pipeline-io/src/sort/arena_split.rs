@@ -59,7 +59,7 @@ use fgumi_sort::{
 };
 use log::{debug, info};
 
-use super::arena_ingest::{FRONT_REGION, InflatedBlock, RunSeal, reserve_for_run_sort};
+use super::arena_ingest::{FRONT_REGION, InflatedBlock, RunSeal, name_input, reserve_for_run_sort};
 use super::run_ledger::{RUN0_MEAN_RECORD_BYTES, RunLedger, run_cap_for};
 use crate::boundaries::bam_header_len;
 use crate::sort::protocol::{MemoryChunkErased, SortChunkEvent};
@@ -310,6 +310,10 @@ pub struct FindRecordBoundaries<X: ArenaKeyExtractor> {
     /// Receives the ref width and the spill key kind when the sort's first
     /// record provisions them.
     ledger: Option<Arc<RunLedger>>,
+    /// The input the last ingested block came from ([`InflatedBlock::source`]).
+    current_source: u32,
+    /// Names of the inputs of a multi-input stream, by source index, for errors.
+    input_labels: Option<Arc<[String]>>,
     /// Test probe: may hold the scan after batch 0 until it is extracted.
     #[cfg(test)]
     probe: Option<Arc<SplitProbe>>,
@@ -343,6 +347,8 @@ impl<X: ArenaKeyExtractor> FindRecordBoundaries<X> {
             next_seq: 0,
             finalized: false,
             ledger: None,
+            current_source: 0,
+            input_labels: None,
             #[cfg(test)]
             probe: None,
         }
@@ -354,6 +360,14 @@ impl<X: ArenaKeyExtractor> FindRecordBoundaries<X> {
     #[must_use]
     pub fn with_run_ledger(mut self, ledger: Arc<RunLedger>) -> Self {
         self.ledger = Some(ledger);
+        self
+    }
+
+    /// Name the inputs of a multi-input stream (by [`InflatedBlock::source`])
+    /// in the errors of their records: malformed, too long or truncated.
+    #[must_use]
+    pub fn with_input_labels(mut self, labels: Option<Arc<[String]>>) -> Self {
+        self.input_labels = labels;
         self
     }
 
@@ -404,6 +418,31 @@ impl<X: ArenaKeyExtractor> FindRecordBoundaries<X> {
     /// short header (or one longer than a spilled run), or a truncated final
     /// record.
     pub(crate) fn ingest_block(&mut self, block: &InflatedBlock) -> io::Result<u64> {
+        if block.source != self.current_source {
+            // A new input begins: every complete record of the previous one has
+            // been scanned, so any byte still pending is a record it left
+            // incomplete, which this input's bytes must not complete.
+            if block.source < self.current_source {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{}: input order regressed (input {} after input {})",
+                        X::STEP_NAMES[0],
+                        block.source + 1,
+                        self.current_source + 1
+                    ),
+                ));
+            }
+            let pending = if self.arena.is_some() {
+                if self.header_skipped { self.run_end - self.scan_cursor } else { 0 }
+            } else {
+                self.carry.len() as u64
+            };
+            if pending != 0 {
+                return Err(self.incomplete_input(pending, Some(block.source)));
+            }
+            self.current_source = block.source;
+        }
         let block_end = block.offset + u64::from(block.len);
         if self.arena.is_none() {
             let scan_start = if self.carry.is_empty() {
@@ -416,14 +455,11 @@ impl<X: ArenaKeyExtractor> FindRecordBoundaries<X> {
             } else {
                 let l = self.carry.len();
                 if l > FRONT_REGION {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "{}: carry ({l} bytes) exceeds FRONT_REGION ({FRONT_REGION}); record \
-                             exceeds max straddler size — raise --max-memory",
-                            X::STEP_NAMES[0]
-                        ),
-                    ));
+                    return Err(self.record_error(format!(
+                        "{}: carry ({l} bytes) exceeds FRONT_REGION ({FRONT_REGION}); record \
+                         exceeds max straddler size — raise --max-memory",
+                        X::STEP_NAMES[0]
+                    )));
                 }
                 let write_offset = FRONT_REGION - l;
                 // SAFETY: `[FRONT_REGION - l, FRONT_REGION)` is the front region
@@ -505,14 +541,10 @@ impl<X: ArenaKeyExtractor> FindRecordBoundaries<X> {
             // A frame shorter than the 32 fixed BAM bytes cannot be a record, and
             // every order's key extractor (and `provision`) indexes those fields.
             if bs < MIN_BAM_RECORD_LEN {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{}: block_size {bs} is shorter than a BAM record \
-                         ({MIN_BAM_RECORD_LEN} bytes)",
-                        X::STEP_NAMES[0]
-                    ),
-                ));
+                return Err(self.record_error(format!(
+                    "{}: block_size {bs} is shorter than a BAM record ({MIN_BAM_RECORD_LEN} bytes)",
+                    X::STEP_NAMES[0]
+                )));
             }
             if let Some(ahead) = span.get(cur + KEY_PREFETCH_DISTANCE) {
                 prefetch_read_l1(ahead);
@@ -566,23 +598,16 @@ impl<X: ArenaKeyExtractor> FindRecordBoundaries<X> {
         if seal == RunSeal::Spill {
             if tail_len > 0 {
                 if tail_len > FRONT_REGION {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "{}: carry ({tail_len} bytes) exceeds FRONT_REGION \
-                             ({FRONT_REGION}); record exceeds max straddler size — raise \
-                             --max-memory",
-                            X::STEP_NAMES[0]
-                        ),
-                    ));
+                    return Err(self.record_error(format!(
+                        "{}: carry ({tail_len} bytes) exceeds FRONT_REGION ({FRONT_REGION}); \
+                         record exceeds max straddler size — raise --max-memory",
+                        X::STEP_NAMES[0]
+                    )));
                 }
                 self.carry.extend_from_slice(arena.slice(cursor, tail_len));
             }
         } else if tail_len > 0 || !self.carry.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated BAM: final record incomplete at end of input",
-            ));
+            return Err(self.incomplete_input(0, None));
         }
         debug_assert_eq!(
             run_seq,
@@ -614,6 +639,43 @@ impl<X: ArenaKeyExtractor> FindRecordBoundaries<X> {
         Ok(())
     }
 
+    /// The error for a record of the current input that cannot be scanned.
+    fn record_error(&self, message: String) -> io::Error {
+        name_input(
+            self.input_labels.as_ref(),
+            self.current_source,
+            io::Error::new(io::ErrorKind::InvalidData, message),
+        )
+    }
+
+    /// The error for a record left incomplete: at the end of the input stream
+    /// (`next` is `None`), or by the input before `next`, `pending` bytes short of
+    /// a record boundary. Names the input when the stream has labelled inputs.
+    fn incomplete_input(&self, pending: u64, next: Option<u32>) -> io::Error {
+        let Some(next) = next else {
+            return self.record_error(
+                "truncated BAM: final record incomplete at end of input".to_string(),
+            );
+        };
+        // Two inputs exist, so name them even when the stream has no labels.
+        let label = |source: u32| {
+            let labels = self.input_labels.as_ref();
+            labels
+                .and_then(|labels| labels.get(source as usize))
+                .cloned()
+                .unwrap_or_else(|| format!("input {}", source + 1))
+        };
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{}: truncated BAM: the final record is incomplete ({pending} trailing byte(s) \
+                 do not form a complete record) where {} begins",
+                label(self.current_source),
+                label(next),
+            ),
+        )
+    }
+
     /// Input drained: seal an open run as the residual. No run at all (empty
     /// input) emits nothing; spills with no final run (impossible under
     /// `ReadBlocks`' deferred seal) fail on a non-empty carry and otherwise
@@ -627,10 +689,7 @@ impl<X: ArenaKeyExtractor> FindRecordBoundaries<X> {
             return self.seal_run(RunSeal::Residual, seq, 0);
         }
         if self.next_seq > 0 && !self.carry.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated BAM: final record incomplete at end of input (no-residual path)",
-            ));
+            return Err(self.incomplete_input(0, None));
         }
         self.finalized = true;
         Ok(())

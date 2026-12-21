@@ -927,21 +927,31 @@ mod tests {
         path
     }
 
+    /// One input's header passes through whole: every @RG and @PG field, their
+    /// order, the @HD line, the comments and the dictionary.
     #[test]
     fn test_merge_headers_single_input() {
         let dir = tempfile::tempdir().expect("failed to create temp dir");
-        let bam = write_bam_with_read_groups(dir.path(), "single", &["RG1", "RG2"]);
+        let path = dir.path().join("single.bam");
+        let header: Header = "@HD\tVN:1.6\tSO:coordinate\n\
+             @SQ\tSN:chr2\tLN:200\tM5:0123456789abcdef0123456789abcdef\n@SQ\tSN:chr1\tLN:100\n\
+             @RG\tID:RG2\tSM:s\tLB:b\tPG:bwa\n@RG\tID:RG1\tSM:s\tLB:a\n\
+             @PG\tID:sort\tPN:sort\tPP:bwa\tCL:sort x\n@PG\tID:bwa\tPN:bwa\tVN:1\tCL:bwa mem\n\
+             @CO\tfirst\n@CO\tsecond\n"
+            .parse()
+            .expect("valid header");
+        let writer = fgumi_bam_io::create_raw_bam_writer(&path, &header, 1, 1).expect("writer");
+        writer.finish().expect("finish");
 
-        let header = merge_headers(std::slice::from_ref(&bam), SortOrderArg::Coordinate)
-            .expect("merge_headers should succeed")
-            .header;
-
-        // Should be the same header (same RGs)
-        let rg_ids: Vec<String> =
-            header.read_groups().iter().map(|(id, _)| id.to_string()).collect();
-        assert_eq!(rg_ids.len(), 2);
-        assert!(rg_ids.contains(&"RG1".to_string()));
-        assert!(rg_ids.contains(&"RG2".to_string()));
+        let merged = merge_headers(std::slice::from_ref(&path), SortOrderArg::Coordinate)
+            .expect("merge_headers should succeed");
+        let render = |header: &Header| {
+            let mut bytes = Vec::new();
+            fgumi_bam_io::write_bam_header(&mut bytes, header).expect("render header");
+            bytes
+        };
+        assert_eq!(render(&merged.header), render(&header));
+        assert!(merged.input_renames.iter().all(InputIdRenames::is_empty));
     }
 
     #[test]

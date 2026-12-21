@@ -599,6 +599,7 @@ impl ReadBlocks {
             ordinal,
             offset,
             len,
+            source: b.source,
             block: b.bytes,
             is_last_of_run: false,
             run_seq: self.run_seq,
@@ -1006,6 +1007,8 @@ pub struct ArenaBlock {
     /// How the run ends; meaningful only on its last block
     /// (`is_last_of_run`), [`RunSeal::Residual`] on the others.
     pub seal: RunSeal,
+    /// Forwarded from [`BgzfBlock::source`]: the input the block was read from.
+    pub source: u32,
     /// The run's index stride (`0` = no index). Only the run's last block
     /// (`is_last_of_run`) is authoritative: `FindRecordBoundaries` reads the
     /// stride from it alone. The other blocks carry the stride `ReadBlocks`
@@ -1047,6 +1050,8 @@ pub struct InflatedBlock {
     pub run_seq: u32,
     /// Forwarded from `ArenaBlock`: how the run ends.
     pub seal: RunSeal,
+    /// Forwarded from `ArenaBlock`: the input the block was read from.
+    pub source: u32,
     /// Forwarded from `ArenaBlock`: the run's index stride.
     pub index_stride: u32,
 }
@@ -1083,6 +1088,22 @@ pub struct InflateToArena {
     /// Admission cap shared with the other phase-1 pool steps (set by the
     /// chain builder via `with_phase_cap`; `None` = uncapped).
     cap: Option<Arc<PhaseCap>>,
+    /// The inputs of a multi-input sort, by source index, to name the one a
+    /// block that fails to inflate came from; `None` for a single input.
+    input_labels: Option<Arc<[String]>>,
+}
+
+/// `error` prefixed with the label of the input it came from, when the stream
+/// has labelled inputs.
+pub(crate) fn name_input(
+    labels: Option<&Arc<[String]>>,
+    source: u32,
+    error: io::Error,
+) -> io::Error {
+    match labels.and_then(|labels| labels.get(source as usize)) {
+        Some(label) => io::Error::new(error.kind(), format!("{label}: {error}")),
+        None => error,
+    }
 }
 
 impl InflateToArena {
@@ -1109,6 +1130,7 @@ impl InflateToArena {
             output_byte_limit,
             verify_crc,
             cap: None,
+            input_labels: None,
         }
     }
 
@@ -1118,6 +1140,13 @@ impl InflateToArena {
     #[must_use]
     pub fn with_phase_cap(mut self, cap: Option<Arc<PhaseCap>>) -> Self {
         self.cap = cap;
+        self
+    }
+
+    /// Name each input, by source index, in the errors of its blocks.
+    #[must_use]
+    pub fn with_input_labels(mut self, labels: Option<Arc<[String]>>) -> Self {
+        self.input_labels = labels;
         self
     }
 
@@ -1198,6 +1227,7 @@ impl InflateToArena {
             is_last_of_run,
             run_seq,
             seal,
+            source,
             index_stride,
         } = item;
 
@@ -1221,7 +1251,8 @@ impl InflateToArena {
         let slot = unsafe { arena.slice_mut(offset_usize, len_usize) };
 
         let n =
-            decompress_into_slice_with_crc(&block, &mut self.decompressor, slot, self.verify_crc)?;
+            decompress_into_slice_with_crc(&block, &mut self.decompressor, slot, self.verify_crc)
+                .map_err(|error| name_input(self.input_labels.as_ref(), source, error))?;
         debug_assert_eq!(n, len_usize, "decompressed length must match ISIZE");
 
         Ok(InflatedBlock {
@@ -1232,6 +1263,7 @@ impl InflateToArena {
             is_last_of_run,
             run_seq,
             seal,
+            source,
             index_stride,
         })
     }
@@ -1263,6 +1295,7 @@ impl Step for InflateToArena {
     fn new_worker_copy(&self) -> Self {
         Self {
             cap: self.cap.clone(),
+            input_labels: self.input_labels.clone(),
             ..Self::new_with_crc(self.output_byte_limit, self.verify_crc)
         }
     }
@@ -1741,6 +1774,7 @@ mod tests {
         // byte-bounded queues would otherwise over-charge by the arena size and
         // stall the pipeline.
         let block = ArenaBlock {
+            source: 0,
             arena: test_arena(),
             ordinal: 7,
             offset: 64,
@@ -1761,6 +1795,7 @@ mod tests {
         let mut bytes = Vec::with_capacity(64);
         bytes.extend_from_slice(&[0xAB; 40]);
         let block = ArenaBlock {
+            source: 0,
             arena: test_arena(),
             ordinal: 0,
             offset: 0,
@@ -1777,6 +1812,7 @@ mod tests {
     #[test]
     fn inflated_block_is_heap_free_because_its_bytes_live_in_the_arena() {
         let token = InflatedBlock {
+            source: 0,
             arena: test_arena(),
             ordinal: 11,
             offset: 0,
@@ -1886,6 +1922,7 @@ mod tests {
         let probe = StepProbe::new(&step);
         let stolen = step.pool.try_acquire().expect("the pool's one arena");
         probe.push_input(BgzfBlock {
+            source: 0,
             batch_serial: 0,
             bytes: bytes.into(),
             uncompressed_size: isz,
@@ -1919,6 +1956,7 @@ mod tests {
         let mut step = ReadBlocks::new(64 * 1024 * 1024, 64 * 1024 * 1024, RunLedger::new(Some(0)));
         assert!(
             step.admit_block(BgzfBlock {
+                source: 0,
                 batch_serial: 0,
                 bytes: blk0.clone().into(),
                 uncompressed_size: u32::try_from(isz0).unwrap(),
@@ -1928,6 +1966,7 @@ mod tests {
         );
         assert!(
             step.admit_block(BgzfBlock {
+                source: 0,
                 batch_serial: 1,
                 bytes: blk1.clone().into(),
                 uncompressed_size: u32::try_from(isz1).unwrap(),
@@ -1960,6 +1999,49 @@ mod tests {
         assert!(Arc::ptr_eq(&emitted[0].arena, &emitted[1].arena));
     }
 
+    /// A block's input index survives admission and inflation unchanged: the
+    /// boundary scan checks input ends by it.
+    #[rstest::rstest]
+    fn source_tag_survives_admit_and_inflate(#[values(0, 3)] source: u32) {
+        let raw = make_test_bgzf_block(b"payload");
+        let mut step = ReadBlocks::new(64 * 1024 * 1024, 64 * 1024 * 1024, RunLedger::new(Some(0)));
+        let admitted = step.admit_block(BgzfBlock {
+            source,
+            batch_serial: 0,
+            bytes: raw.clone().into(),
+            uncompressed_size: u32::try_from(uncompressed_size_of(&raw)).unwrap(),
+            index: None,
+        });
+        assert!(admitted.is_ok());
+        let emitted = step.seal_and_drain_for_test();
+        assert_eq!(emitted.iter().map(|b| b.source).collect::<Vec<_>>(), vec![source]);
+        let block = emitted.into_iter().next().unwrap();
+        let inflated = InflateToArena::new(1 << 20).inflate_one(block).expect("inflate");
+        assert_eq!(inflated.source, source);
+    }
+
+    /// A block that fails to inflate names the input it came from, on every
+    /// worker's copy of the step; without labels the error is unchanged.
+    #[rstest::rstest]
+    #[case::labelled(true)]
+    #[case::unlabelled(false)]
+    fn a_block_that_fails_to_inflate_names_its_input(
+        #[case] labelled: bool,
+        #[values(false, true)] worker_copy: bool,
+    ) {
+        let payload = vec![7u8; 100];
+        let (mut item, _arena) =
+            arena_block_for(with_flipped_crc(compress_one_block(&payload)), payload.len());
+        item.source = 1;
+        let labels: Arc<[String]> = ["input 1 (a.bam)".into(), "input 2 (b.bam)".into()].into();
+        let seed = InflateToArena::new(1 << 20).with_input_labels(labelled.then_some(labels));
+        let mut step = if worker_copy { seed.new_worker_copy() } else { seed };
+        let Err(error) = step.inflate_one(item) else { panic!("the CRC32 does not match") };
+        let error = error.to_string();
+        assert_eq!(error.starts_with("input 2 (b.bam): "), labelled, "{error}");
+        assert!(error.to_lowercase().contains("crc"), "{error}");
+    }
+
     /// Each run's arena cap leaves room for its refs: run 0 is charged at the
     /// run-0 prior (258 B/record) and the configured width, run 1 at run 0's
     /// exact mean record size. The expected caps are computed here from the
@@ -1973,6 +2055,7 @@ mod tests {
         // Four 250-byte "records" per 1000-byte block.
         let payload = vec![7u8; 1000];
         let block = |serial| BgzfBlock {
+            source: 0,
             batch_serial: serial,
             bytes: make_test_bgzf_block(&payload).into(),
             uncompressed_size: 1000,
@@ -2032,6 +2115,7 @@ mod tests {
         // Admit run 0 blocks.
         assert!(
             step.admit_block(BgzfBlock {
+                source: 0,
                 batch_serial: 0,
                 bytes: blk0.clone().into(),
                 uncompressed_size: u32::try_from(isz0).unwrap(),
@@ -2041,6 +2125,7 @@ mod tests {
         );
         assert!(
             step.admit_block(BgzfBlock {
+                source: 0,
                 batch_serial: 1,
                 bytes: blk1.clone().into(),
                 uncompressed_size: u32::try_from(isz1).unwrap(),
@@ -2091,6 +2176,7 @@ mod tests {
             let probe_blk = make_test_bgzf_block(b"pool-exhaustion-probe");
             let probe_isz = uncompressed_size_of(&probe_blk);
             let result = step.admit_block(BgzfBlock {
+                source: 0,
                 batch_serial: 99,
                 bytes: probe_blk.into(),
                 uncompressed_size: u32::try_from(probe_isz).unwrap(),
@@ -2110,6 +2196,7 @@ mod tests {
         // Now admit run 1 blocks — the pool has one free (reused) arena.
         assert!(
             step.admit_block(BgzfBlock {
+                source: 0,
                 batch_serial: 2,
                 bytes: blk2.clone().into(),
                 uncompressed_size: u32::try_from(isz2).unwrap(),
@@ -2120,6 +2207,7 @@ mod tests {
         );
         assert!(
             step.admit_block(BgzfBlock {
+                source: 0,
                 batch_serial: 3,
                 bytes: blk3.clone().into(),
                 uncompressed_size: u32::try_from(isz3).unwrap(),
@@ -2190,6 +2278,7 @@ mod tests {
         let arena = Arc::new(PooledSegmentedBuf::unpooled(arena));
 
         let item = ArenaBlock {
+            source: 0,
             arena: Arc::clone(&arena),
             ordinal: 0,
             offset,
@@ -2342,6 +2431,7 @@ mod tests {
         let offset = arena.extend_from_slice(&vec![0u8; payload_len]) as u64;
         let arena = Arc::new(PooledSegmentedBuf::unpooled(arena));
         let item = ArenaBlock {
+            source: 0,
             arena: Arc::clone(&arena),
             ordinal: 0,
             offset,
@@ -2614,6 +2704,7 @@ mod tests {
         let out = probe.take_output::<ArenaBlock>(0);
         for serial in 0..n {
             probe.push_input(BgzfBlock {
+                source: 0,
                 batch_serial: serial as u64,
                 bytes: make_test_bgzf_block(&[7u8; PAYLOAD_LEN]).into(),
                 uncompressed_size: u32::try_from(PAYLOAD_LEN).unwrap(),

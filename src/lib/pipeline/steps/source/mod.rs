@@ -17,6 +17,7 @@ pub mod parse_zip_fastq;
 pub mod read_bam;
 pub mod read_fastq;
 pub mod read_sam_chunks;
+pub(crate) mod spliced_alignment;
 pub mod zip_raw_fastq_k;
 
 use std::fs::File;
@@ -121,7 +122,8 @@ use noodles::sam;
 
 /// Opaque, opened input source ready to feed into the typed-step pipeline.
 ///
-/// The two variants encode the BAM vs. SAM choice. The BAM variant carries
+/// The variants encode the input format: BAM, SAM, CRAM (feature `cram`), or
+/// several alignment inputs spliced for a sort. The BAM variant carries
 /// a `Box<dyn Read + Send>` whose first bytes are the BAM header (file
 /// seeked to byte 0 for on-disk inputs, or a `TeeReader`/`ChainedReader`
 /// replay for stdin) and the parsed header. The SAM variant carries the
@@ -149,6 +151,15 @@ pub enum InputSource {
     /// `FindBamBoundaries::new_no_header`).
     #[cfg(feature = "cram")]
     Cram { reader: fgumi_htslib::CramReader, header: sam::Header, label: String },
+    /// Several alignment inputs as one stream of BGZF blocks, each tagged with
+    /// its input (see the `spliced_alignment` module), led by the reconciled header's
+    /// blocks. Only a chain that starts by sorting reads it: the boundary scan requires every
+    /// input to end on a record boundary. `has_cram`: at least one input is CRAM.
+    SplicedBam {
+        blocks: Box<dyn fgumi_pipeline_io::BgzfBlockSource>,
+        header: sam::Header,
+        has_cram: bool,
+    },
 }
 
 impl InputSource {
@@ -319,7 +330,9 @@ impl InputSource {
     #[must_use]
     pub fn header(&self) -> &sam::Header {
         match self {
-            InputSource::Bam { header, .. } | InputSource::Sam { header, .. } => header,
+            InputSource::Bam { header, .. }
+            | InputSource::Sam { header, .. }
+            | InputSource::SplicedBam { header, .. } => header,
             #[cfg(feature = "cram")]
             InputSource::Cram { header, .. } => header,
         }

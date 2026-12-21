@@ -120,6 +120,15 @@ mod with_cram {
             .collect()
     }
 
+    /// Every record of a SAM, in file order, normalized as [`bam_records`] does
+    /// with `strip_md_nm`.
+    #[cfg(unix)]
+    fn sam_records(path: &Path) -> Vec<sam::alignment::RecordBuf> {
+        let mut reader = sam::io::reader::Builder::default().build_from_path(path).unwrap();
+        let header = reader.read_header().unwrap();
+        reader.record_bufs(&header).map(|record| normalize_record(record.unwrap(), true)).collect()
+    }
+
     /// Decode slices sequentially so the returned records retain emitted order.
     /// Pass the reference explicitly, without changing process-global lookup settings.
     fn cram_records(path: &Path, reference: &Path) -> Vec<sam::alignment::RecordBuf> {
@@ -401,6 +410,70 @@ mod with_cram {
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
         assert!(!crai_offsets(&dir.path().join("out.cram.crai")).is_empty());
         assert!(!dir.path().join("out.cram.bai").exists());
+    }
+
+    /// `--ref` is used when any of several inputs is CRAM, wherever it is listed
+    /// and whether it is a file or a stream; with none, it is rejected.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::cram_first(["cram", "bam"], None)]
+    #[case::cram_second(["bam", "cram"], None)]
+    #[case::cram_stream_first(["cram-fifo", "bam"], None)]
+    #[case::cram_stream_second(["bam", "cram-fifo"], None)]
+    #[case::bam_stream(["bam", "bam-fifo"], Some("--ref requires --methylation-mode"))]
+    #[case::no_cram(["bam", "bam"], Some("--ref requires --methylation-mode"))]
+    fn runall_reference_with_several_inputs(#[case] kinds: [&str; 2], #[case] error: Option<&str>) {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, fa, _) = write_inputs_with(dir.path(), 3);
+        // The same reads under other names, so that no input can stand in for the other.
+        let second = dir.path().join("second.sam");
+        let text = std::fs::read_to_string(&first).unwrap();
+        std::fs::write(&second, text.replace("\nq", "\nsecond-q").replace("\nu", "\nsecond-u"))
+            .unwrap();
+        let sams = [first, second];
+        let mut producers = Vec::new();
+        let inputs = [0, 1].map(|i| {
+            let (format, is_fifo) = match kinds[i].strip_suffix("-fifo") {
+                Some(format) => (format, true),
+                None => (kinds[i], false),
+            };
+            let file = dir.path().join(format!("input{i}.{format}"));
+            sort(&sams[i], &file, "template-coordinate", &fa);
+            if !is_fifo {
+                return file;
+            }
+            let fifo = dir.path().join(format!("fifo{i}"));
+            assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            let copy = ["-c", "cat \"$1\" > \"$2\"", "sh", utf8_path(&file), utf8_path(&fifo)];
+            producers.push(Command::new("sh").args(copy).spawn().unwrap());
+            fifo
+        });
+        let output = dir.path().join("out.bam");
+        let result = fgumi_command()
+            .args(["runall", "--start-from", "sort", "--stop-after", "sort"])
+            .args(["-i", utf8_path(&inputs[0]), "-i", utf8_path(&inputs[1])])
+            .args(["-o", utf8_path(&output), "--ref", utf8_path(&fa)])
+            .output()
+            .unwrap();
+        // A rejected run may never have opened its FIFO.
+        for mut producer in producers {
+            let _ = producer.kill();
+            producer.wait().unwrap();
+        }
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.success(), error.is_none(), "{stderr}");
+        if let Some(error) = error {
+            assert!(stderr.contains(error), "{stderr}");
+        } else {
+            let by_read = |mut records: Vec<sam::alignment::RecordBuf>| {
+                records.sort_by_key(|r| (r.name().map(ToOwned::to_owned), r.flags().bits()));
+                records
+            };
+            let expected = sams.iter().flat_map(|path| sam_records(path)).collect();
+            assert_eq!(by_read(bam_records(&output, true)), by_read(expected));
+            let order = "template-coordinate";
+            fgumi(&["sort", "--verify", "-i", utf8_path(&output), "--order", order], &fa);
+        }
     }
 
     #[test]

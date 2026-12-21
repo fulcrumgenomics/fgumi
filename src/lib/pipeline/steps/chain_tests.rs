@@ -134,6 +134,7 @@ fn bgzf_blocks_for(records: &[RawRecord], payload_bytes: usize) -> Vec<BgzfBlock
             let mut blocks = compressor.take_blocks();
             assert_eq!(blocks.len(), 1, "payload must fit one BGZF block");
             BgzfBlock {
+                source: 0,
                 batch_serial: i as u64,
                 bytes: blocks.remove(0).data.into(),
                 uncompressed_size: u32::try_from(payload.len()).expect("payload fits u32"),
@@ -759,6 +760,7 @@ fn the_no_header_boundary_variant_consumes_a_header_stripped_stream(
             let mut blocks = compressor.take_blocks();
             assert_eq!(blocks.len(), 1);
             BgzfBlock {
+                source: 0,
                 batch_serial: i as u64,
                 bytes: blocks.remove(0).data.into(),
                 uncompressed_size: u32::try_from(payload.len()).expect("fits u32"),
@@ -913,6 +915,7 @@ fn a_truncated_record_stream_fails_the_run(#[values(1, 4)] threads: usize) {
             let mut blocks = compressor.take_blocks();
             assert_eq!(blocks.len(), 1);
             BgzfBlock {
+                source: 0,
                 batch_serial: i as u64,
                 bytes: blocks.remove(0).data.into(),
                 uncompressed_size: u32::try_from(payload.len()).expect("fits u32"),

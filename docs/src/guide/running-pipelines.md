@@ -10,7 +10,7 @@ Most fgumi work is a *pipeline*: extract UMIs, align, sort, group, call consensu
 
 Reach for individual commands when you want to inspect or reuse an intermediate BAM other than the grouped BAM and the consensus BAM (for example, the sorted BAM), or when you need a metrics file that `runall` does not emit, such as `simplex-metrics` or `duplex-metrics` (see [Caveats](#caveats)).
 
-`runall` processes one input. If you have several BAMs from separate sequencing runs, combine them first with `fgumi merge --order template-coordinate`, then point `runall` at the merged file with `--start-from group`. Use `--start-from sort` only for raw aligned input that still needs sorting.
+If you have several aligned files, such as scattered chunks or separate sequencing runs, that still need sorting, repeat `--input` with `--start-from sort`: `runall` sorts them together, exactly as [`fgumi sort` with repeated `--input`](best-practices.md) does, and streams the result on to the later stages. The block checksums (CRC) of several inputs are always verified, stdin included. Every other start stage reads one input. If your BAMs are already in template-coordinate order, combine them with `fgumi merge --order template-coordinate` instead, then point `runall` at the merged file with `--start-from group`.
 
 ## The stage model
 
@@ -29,7 +29,7 @@ A chain ends at either `dedup` or the group → consensus → filter branch, nev
 | `correct` | Correct UMIs against a fixed whitelist | unmapped BAM (`--input`) |
 | `align` | Run the aligner subprocess and zipper-merge the result | unmapped BAM (`--input`) + `--ref` + an aligner (`--aligner::preset` or `--aligner::command`) |
 | `zipper` | Merge a mapped BAM with its unmapped BAM, restoring tags | mapped BAM (`--input`) + `--unmapped` + `--ref` (with a companion `.dict`) |
-| `sort` | Sort into template-coordinate order | aligned BAM (`--input`) |
+| `sort` | Sort into template-coordinate order | aligned BAM (`--input`, repeated for several files) |
 | `group` | Group reads by UMI, assigning MI tags | template-coordinate-sorted BAM (`--input`) |
 | `consensus` | Call consensus (algorithm set by `--consensus`) | grouped, MI-tagged BAM (`--input`) |
 | `filter` | Filter/mask consensus reads | consensus BAM (`--input`) |
