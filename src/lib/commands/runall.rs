@@ -832,7 +832,8 @@ record while the staged run writes one `@PG` per command, and `@HD` `VN` and \
   zipper-merges the result.
 * `zipper` reads a queryname-sorted mapped BAM via `--input` plus the matching \
   unmapped BAM via `--unmapped` and the reference (`--ref` + `.dict`).
-* `sort` reads a raw unsorted aligned BAM via `--input`.
+* `sort` reads a raw unsorted aligned BAM via `--input`, repeated to sort \
+  several files together.
 * `group` reads a template-coordinate-sorted BAM via `--input`.
 * `consensus` reads a grouped (MI-tagged) BAM via `--input`.
 * `filter` reads a consensus BAM via `--input`.
@@ -892,8 +893,11 @@ pub struct RunAll {
     /// stages (`correct`/`align`/`sort`/`group`/consensus) require
     /// `--input`. Presence is validated per start-stage in
     /// `RunAll::derive_source_spec`.
-    #[arg(short = 'i', long = "input")]
-    pub input: Option<PathBuf>,
+    ///
+    /// With `--start-from sort`, repeat `--input` to sort several files
+    /// together, as `fgumi sort` does. Every other start stage reads one.
+    #[arg(short = 'i', long = "input", action = clap::ArgAction::Append, num_args = 1)]
+    pub input: Vec<PathBuf>,
 
     /// Output BAM file.
     #[arg(short = 'o', long = "output")]
@@ -1415,9 +1419,17 @@ impl RunAll {
     ///
     /// # Errors
     ///
-    /// Returns `Err` if `--input` was not supplied.
+    /// Returns `Err` if `--input` was not supplied, or was repeated.
     pub(crate) fn require_input(&self) -> Result<PathBuf> {
-        self.input.clone().ok_or_else(|| {
+        if self.input.len() > 1 {
+            bail!(
+                "--input was given {} times, but --start-from {} reads one input; several \
+                 inputs are read only with --start-from sort",
+                self.input.len(),
+                self.start_from
+            );
+        }
+        self.input.first().cloned().ok_or_else(|| {
             anyhow::anyhow!(
                 "--input is required with --start-from {} (the input BAM)",
                 self.start_from
@@ -1529,7 +1541,8 @@ impl RunAll {
     /// | `correct`          | `Bam(self.require_input()?)` — unmapped BAM feeding correct       |
     /// | `align`            | `Bam(self.require_input()?)` — unmapped BAM feeding AAM           |
     /// | `zipper`           | `PairedBams { unmapped, mapped: input, reference }`               |
-    /// | `sort` / `group` / consensus / `filter` / `dedup` | `Bam(self.require_input()?)` — aligned BAM |
+    /// | `sort`             | `Bam`, or `AlignmentFiles` when `--input` is repeated             |
+    /// | `group` / consensus / `filter` / `dedup` | `Bam(self.require_input()?)` — aligned BAM  |
     ///
     /// # Errors
     ///
@@ -1545,7 +1558,7 @@ impl RunAll {
             RunAllStage::Extract => {
                 // When --start-from extract, FASTQ paths come from
                 // --extract::inputs, not from -i/--input.
-                if self.input.is_some() {
+                if !self.input.is_empty() {
                     bail!(
                         "when --start-from extract, pass --extract::inputs instead of \
                          -i/--input (--input is for BAM-source start-from values)"
@@ -1588,6 +1601,10 @@ impl RunAll {
                     );
                     SourceSpec::fastqs(opts.inputs, opts.read_structures)
                 }
+            }
+
+            RunAllStage::Sort if self.input.len() > 1 => {
+                SourceSpec::alignment_files(self.input.clone())
             }
 
             RunAllStage::Correct
@@ -1764,7 +1781,7 @@ impl RunAll {
             }
             // The source's own classification, so an input is CRAM here exactly
             // when the chain reads it as CRAM (including a CRAM named `*.bam`).
-            self.input.as_ref().is_some_and(|path| match checks {
+            self.input.iter().any(|path| match checks {
                 FileChecks::All => crate::pipeline::steps::source::regular_file_is_cram(path),
                 FileChecks::None => fgumi_bam_io::is_cram_path(path),
             })
@@ -2590,6 +2607,13 @@ impl RunAll {
         // streamed `-` works for every start stage.
 
         self.validate_stages()?;
+        // Before anything reads an input: only a sort reads several.
+        if self.input.len() > 1
+            && !matches!(self.start_from, RunAllStage::Sort | RunAllStage::Extract)
+        {
+            self.require_input()?;
+        }
+        crate::pipeline::steps::source::spliced_alignment::validate_single_stdin(&self.input)?;
 
         if checks == FileChecks::All {
             log::info!(
@@ -2597,10 +2621,13 @@ impl RunAll {
                 self.start_from,
                 self.stop_after_stage()
             );
-            if let Some(input) = &self.input {
+            for input in &self.input {
                 log::info!("Input: {}", input.display());
             }
             log::info!("Output: {}", self.output.display());
+            if self.input.len() > 1 {
+                log::info!("CRC verify: on (multiple inputs)");
+            }
         }
 
         // Derive the ordered stage list for this (start_from, stop_after) pair.
@@ -2627,7 +2654,7 @@ impl RunAll {
             && self.reference.is_some()
             && self.methylation_mode.is_none();
         let defer_reference_validation = cfg!(feature = "cram")
-            && self.input.as_ref().is_some_and(|path| {
+            && self.input.iter().any(|path| {
                 fgumi_bam_io::is_stdin_path(path) || fgumi_bam_io::is_stream_input(path)
             });
         if ref_needs_cram_input {
@@ -2641,7 +2668,7 @@ impl RunAll {
                 if !defer_reference_validation {
                     bail!("--ref requires --methylation-mode to be set");
                 }
-            } else if !cfg!(feature = "cram") || self.input.is_none() {
+            } else if !cfg!(feature = "cram") || self.input.is_empty() {
                 bail!("--ref requires --methylation-mode to be set");
             } else {
                 notes.push(
@@ -2935,20 +2962,26 @@ impl RunAll {
         // `--start-from extract` has no `--input` (FASTQ comes from
         // `--extract::inputs`, validated in `derive_source_spec`), so this is
         // conditional.
-        if let Some(input) = &self.input
-            && checks == FileChecks::All
-        {
-            BamIoOptions::new(input, &self.output).validate()?;
+        if checks == FileChecks::All {
+            for input in &self.input {
+                BamIoOptions::new(input, &self.output).validate()?;
+            }
+            if self.input.len() > 1 {
+                crate::pipeline::steps::source::spliced_alignment::validate_paths(&self.input)?;
+            }
         }
 
         // The pieces of the ChainSpec, from the derived stages and the
         // spec-construction helpers.
-        let verify_crc = match &self.input {
-            Some(p) => BamIoOptions::new(p, &self.output).effective_check_crc(),
+        let verify_crc = match self.input.as_slice() {
+            [input] => BamIoOptions::new(input, &self.output).effective_check_crc(),
+            // Several inputs verify by default, streams included, as in
+            // `fgumi sort`.
+            [_, _, ..] => true,
             // FASTQ source: inert. Both FASTQ decode fronts resolve their CRC
             // policy from `--extract::check-crc` / `--extract::no-check-crc`
             // (see `ChainBuilder::open_fastq_source` / `build_bgzf_fastq_split`).
-            None => true,
+            [] => true,
         };
         let source = self.derive_source_spec()?;
         let sink = self.derive_sink_spec()?;
@@ -3107,7 +3140,20 @@ impl Command for RunAll {
             }
             Ok(())
         })?
-        .run()?;
+        .run()
+        .map_err(|error| {
+            use crate::commands::sort::{is_key_lane_error, several_inputs_key_lane_advice};
+            if !is_key_lane_error(&error) {
+                return error;
+            }
+            // The error names `fgumi sort`'s flag, which runall spells differently.
+            let error = error.context("in runall, --key-types is --sort::key-types");
+            if self.input.len() > 1 {
+                error.context(several_inputs_key_lane_advice("--sort::key-types"))
+            } else {
+                error
+            }
+        })?;
 
         timer.log_completion(0);
         log::info!("runall completed successfully");
@@ -3141,6 +3187,9 @@ fn read_targets<'a>(
 
     let mut targets: Vec<(&std::path::Path, &'static str)> = match source {
         SourceSpec::Bam(path) | SourceSpec::Sam(path) => vec![(path.as_path(), "--input")],
+        SourceSpec::AlignmentFiles { paths } => {
+            paths.iter().map(|path| (path.as_path(), "--input")).collect()
+        }
         SourceSpec::RecordStream { .. } => Vec::new(),
         SourceSpec::PairedBams { unmapped, mapped, reference: _ } => {
             vec![(mapped.as_path(), "--input"), (unmapped.as_path(), "--unmapped")]

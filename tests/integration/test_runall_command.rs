@@ -592,6 +592,140 @@ fn sort_to_group_matches_staged_chain() {
     assert_bam_headers_equivalent_ignoring_pg(&runall_out, &staged_out);
 }
 
+/// Two unsorted SAM inputs declaring the same `@RG` ID for different libraries,
+/// each with a UMI family at the same position and with the same UMI.
+fn clashing_read_group_inputs(dir: &Path) -> [PathBuf; 2] {
+    ["liba", "libb"].map(|library| {
+        let mut text = format!(
+            "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr1\tLN:10000\n\
+             @RG\tID:rg\tSM:sample\tLB:{library}\n"
+        );
+        for (name, pos) in [("late", 500), ("early", 100)] {
+            for read in 0..3 {
+                use std::fmt::Write as _;
+                writeln!(
+                    text,
+                    "{library}_{name}_{read}\t0\tchr1\t{pos}\t60\t8M\t*\t0\t0\tACGTACGT\t\
+                     IIIIIIII\tRG:Z:rg\tRX:Z:ACGT"
+                )
+                .unwrap();
+            }
+        }
+        let path = dir.join(format!("{library}.sam"));
+        std::fs::write(&path, text).unwrap();
+        path
+    })
+}
+
+/// `runall --start-from sort` over several inputs is `fgumi sort` over the same
+/// inputs, then the later stages: read groups renamed to keep the inputs apart
+/// reach the stages after the sort.
+#[rstest::rstest]
+#[case::sort_only("sort", false)]
+#[case::sort_to_group("group", false)]
+#[case::sort_to_group_async_reader("group", true)]
+fn several_inputs_from_sort_match_the_staged_chain(
+    #[case] stop_after: &str,
+    #[case] async_reader: bool,
+) {
+    let tmp = TempDir::new().unwrap();
+    let [first, second] = clashing_read_group_inputs(tmp.path());
+    let runall_out = tmp.path().join("runall.bam");
+    let sorted = tmp.path().join("sorted.bam");
+    let grouped = tmp.path().join("grouped.bam");
+    let mut args = vec!["runall", "--start-from", "sort", "--stop-after", stop_after];
+    args.extend(["-i", p(&first), "-i", p(&second), "-o", p(&runall_out)]);
+    if stop_after == "group" {
+        args.extend(["--group::strategy", "identity", "--group::edits", "0"]);
+    }
+    if async_reader {
+        args.push("--async-reader");
+    }
+    let run = run_ok_with_env(args, &[("RUST_LOG", "info")], "runall from sort over two inputs");
+    let log = String::from_utf8_lossy(&run.stderr);
+    let prefetched = if async_reader { 2 } else { 0 };
+    assert_eq!(log.matches("async reader enabled").count(), prefetched, "{log}");
+    run_ok(["sort", "-i", p(&first), "-i", p(&second), "-o", p(&sorted)], "staged sort");
+    let staged = if stop_after == "group" {
+        run_ok(
+            [
+                "group",
+                "-i",
+                p(&sorted),
+                "-o",
+                p(&grouped),
+                "--strategy",
+                "identity",
+                "--edits",
+                "0",
+            ],
+            "staged group",
+        );
+        &grouped
+    } else {
+        &sorted
+    };
+    assert_bams_record_equivalent_nonempty(&runall_out, staged);
+    assert_bam_headers_equivalent_ignoring_pg(&runall_out, staged);
+    let (header, records) = read_bam_output(&runall_out);
+    let groups: Vec<_> = header.read_groups().keys().map(ToString::to_string).collect();
+    assert_eq!(groups, ["rg", "rg.1"]);
+    assert_eq!(records.len(), 12);
+}
+
+/// Several inputs are read only by a sort: any other start stage rejects them
+/// before reading a file, `--explain` included.
+#[rstest::rstest]
+fn several_inputs_are_rejected_unless_starting_from_sort(
+    #[values("correct", "group", "consensus", "filter", "dedup")] start_from: &str,
+    #[values(false, true)] explain: bool,
+) {
+    let tmp = TempDir::new().unwrap();
+    let out = tmp.path().join("out.bam");
+    let mut args = vec!["runall", "--start-from", start_from, "--stop-after", start_from];
+    args.extend(["-i", "missing-a.bam", "-i", "missing-b.bam", "-o", p(&out)]);
+    if explain {
+        args.push("--explain");
+    }
+    assert_rejected_with(
+        args,
+        &format!("--input was given 2 times, but --start-from {start_from} reads one input"),
+        "several inputs without a sort",
+    );
+}
+
+/// The multi-input checks `fgumi sort` makes also hold for `runall`: an output
+/// may not be one of the inputs, whichever it is, and it is left untouched.
+#[rstest::rstest]
+#[case::first(0)]
+#[case::second(1)]
+fn runall_output_aliasing_any_input_is_rejected(#[case] aliased: usize) {
+    let tmp = TempDir::new().unwrap();
+    let inputs = clashing_read_group_inputs(tmp.path());
+    let before = std::fs::read(&inputs[aliased]).unwrap();
+    let mut args = vec!["runall", "--start-from", "sort", "--stop-after", "sort"];
+    args.extend(["-i", p(&inputs[0]), "-i", p(&inputs[1]), "-o", p(&inputs[aliased])]);
+    assert_rejected_with(args, "same file as", "output is an input");
+    assert_eq!(std::fs::read(&inputs[aliased]).unwrap(), before);
+}
+
+/// Stdin can be read once, so listing it twice is an argument error, which
+/// `--explain` reports as a run does.
+#[rstest::rstest]
+fn stdin_listed_twice_is_rejected(
+    #[values("-", "/dev/stdin")] second: &str,
+    #[values(false, true)] explain: bool,
+) {
+    let tmp = TempDir::new().unwrap();
+    let out = tmp.path().join("out.bam");
+    let mut args = vec!["runall", "--start-from", "sort", "--stop-after", "sort"];
+    args.extend(["-i", "-", "-i", second, "-o", p(&out)]);
+    if explain {
+        args.push("--explain");
+    }
+    assert_rejected_with(args, "stdin is listed more than once", "stdin listed twice");
+}
+
 #[cfg(feature = "consensus")]
 #[test]
 fn sort_to_simplex_matches_staged_chain() {

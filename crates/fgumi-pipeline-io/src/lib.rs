@@ -29,7 +29,7 @@ pub use fgumi_pipeline_core::HeaderHandle;
 pub use sink::write_bgzf::{DeferredOpen, WriteBgzfFile};
 pub use sort::{SortBuffer, SortMerge, SortSpillDecompress};
 pub use source::read_bam::{
-    DEFAULT_BLOCKS_PER_BATCH, ReadBgzfBlocks, read_bam, read_bam_auto, read_bam_from_reader,
-    read_bam_stdin,
+    BgzfBlockSource, DEFAULT_BLOCKS_PER_BATCH, ReadBgzfBlocks, SourcedBlock, read_bam,
+    read_bam_auto, read_bam_from_reader, read_bam_stdin,
 };
 pub use types::{BgzfBlock, DecompressedBlock, RecordBatch, RecordBatchBuilder};

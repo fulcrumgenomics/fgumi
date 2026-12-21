@@ -140,7 +140,23 @@ impl From<SortOrderArg> for SortOrder {
     name = "sort",
     about = "\x1b[38;5;72m[ALIGNMENT]\x1b[0m      \x1b[36mSort BAM file by coordinate, queryname, or template-coordinate\x1b[0m",
     long_about = r#"
-Sort a BAM file using high-performance external merge-sort.
+Sort alignment files using high-performance external merge-sort.
+
+Repeat -i/--input to sort multiple inputs together, in the order given. Inputs
+need not be sorted. Reference names, lengths and order must match. Conflicting
+read-group and program IDs are renamed and their record tags updated. Programs
+that differ only in their command line (CL) are combined, keeping the first CL.
+Multiple inputs support BAM and SAM (and CRAM with feature cram), and require a
+destination distinct from every input. --verify takes one input. Streams must
+not be repeated, including aliases of stdin or one FIFO. Use an independent
+producer for each stream: one program writing several (such as tee) can block on
+a stream that is not being read yet and never finish. With several
+streams, a warning names the input waited on for 30 seconds.
+CRC verification defaults to on for multiple inputs, including stdin; use
+--no-check-crc to disable it. Multiple inputs are read sequentially, not with
+positional --read-streams. For heterogeneous CB/MI tags in template-coordinate
+sorts, --key-types full keeps all optional key lanes instead of inferring them
+from the first record across all inputs.
 
 This tool provides efficient BAM sorting with support for multiple sort orders:
 
@@ -180,6 +196,9 @@ EXAMPLES:
   # Sort by coordinate for IGV
   fgumi sort -i input.bam -o sorted.bam --order coordinate
 
+  # Sort multiple unsorted inputs into one output
+  fgumi sort -i lane1.bam -i lane2.sam -o sorted.bam --order coordinate
+
   # Sort by queryname for zipper
   fgumi sort -i input.bam -o sorted.bam --order queryname
 
@@ -217,9 +236,18 @@ EXAMPLES:
 )]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Sort {
-    /// Input BAM file.
-    #[arg(short = 'i', long = "input")]
-    pub input: PathBuf,
+    /// Input alignment file. Repeat -i/--input to sort multiple files together.
+    ///
+    /// Inputs are read in the order given and need not be sorted. Their
+    /// reference names, lengths and order must match. Conflicting read-group
+    /// and program IDs are renamed; programs differing only in CL are combined
+    /// with the first command line retained. With multiple inputs,
+    /// --verify and in-place output are not supported, and CRC checks default
+    /// to on even when one input is stdin. Streams must not be repeated, even
+    /// through aliases, and need independent producers: one program writing
+    /// several (such as tee) can block and never finish.
+    #[arg(short = 'i', long = "input", required = true, action = clap::ArgAction::Append, num_args = 1)]
+    pub input: Vec<PathBuf>,
 
     /// Output BAM file (required unless --verify is used).
     #[arg(short = 'o', long = "output")]
@@ -237,7 +265,8 @@ pub struct Sort {
     /// exclusive with `--no-check-crc`. Applies to the sort's own record
     /// decode; the BAM header block is always verified, and `--verify` mode is
     /// unaffected. Every run logs a `CRC verify:` line at startup stating what
-    /// actually happened.
+    /// actually happened. With multiple inputs, verification defaults to on
+    /// for every input, including stdin.
     #[arg(long = "check-crc", default_value_t = false, conflicts_with = "no_check_crc")]
     pub check_crc: bool,
 
@@ -504,7 +533,9 @@ pub struct Sort {
     /// count; when the input is read sequentially, an explicit count still
     /// applies to the spill reads (spill files are always seekable) and `auto`
     /// reads them with one stream. SAM, plain-gzip, stdin and other non-seekable
-    /// inputs are read sequentially.
+    /// inputs are read sequentially. Multiple alignment inputs also use the
+    /// sequential reader; an explicit count above one warns, while auto falls
+    /// back silently. The setting still applies to spill reads.
     #[arg(long = "read-streams", default_value_t = fgumi_bam_io::ReadStreams::Auto)]
     pub read_streams: fgumi_bam_io::ReadStreams,
 
@@ -857,6 +888,16 @@ impl SortOptions {
 }
 
 impl Sort {
+    /// Preserve the single-input file/stdin policy; multiple inputs default to
+    /// verification even when an input is stdin.
+    fn verify_crc(&self) -> bool {
+        if let [input] = self.input.as_slice() {
+            resolve_check_crc(self.check_crc, self.no_check_crc, input)
+        } else {
+            self.check_crc || !self.no_check_crc
+        }
+    }
+
     /// Projects the parsed CLI flags into [`SortOptions`] for the chain builder.
     #[must_use]
     pub fn to_sort_options(&self) -> SortOptions {
@@ -965,7 +1006,12 @@ impl Sort {
         let stage_opts = StageOptionsBag { sort: Some(sort_options), ..Default::default() };
         ChainSpec {
             stages: vec![Stage::Sort],
-            source: SourceSpec::Bam(self.input.clone()),
+            source: if let [input] = self.input.as_slice() {
+                SourceSpec::Bam(input.clone())
+            } else {
+                SourceSpec::alignment_files(self.input.clone())
+                    .expect("execute checks input count before building the sort spec")
+            },
             sink,
             stage_opts,
             threading: ThreadingOptions { threads: Some(self.threads) },
@@ -996,11 +1042,10 @@ impl Sort {
             // chain-native input reads (Auto ratchets the stream count, Fixed(n)
             // pins it); Fixed(1) is the plain sequential reader.
             read_streams: self.read_streams,
-            // Same policy every other BAM command uses (`resolve_check_crc`):
-            // explicit flag wins, else verify file input and trust stdin. This
-            // reaches both decode paths -- the arena front (`InflateToArena`)
-            // for standalone sort and `BgzfDecompress` otherwise.
-            verify_crc: resolve_check_crc(self.check_crc, self.no_check_crc, &self.input),
+            // Single input keeps the file/stdin policy; multiple inputs default
+            // to verification, including stdin. The spliced block source and
+            // both decode paths use this same setting.
+            verify_crc: self.verify_crc(),
             command_line: command_line.to_string(),
             side_outputs: Vec::new(),
         }
@@ -1081,8 +1126,35 @@ pub(crate) fn parse_key_types(s: &str) -> Result<KeyTypesSpec, String> {
     Ok(KeyTypesSpec::Explicit { cb, tertiary })
 }
 
+/// Whether a sort failed on a record whose CB or MI key lane the first record
+/// did not have. The error is string-backed, so it is recognised by its text.
+pub(crate) fn is_key_lane_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let message = cause.to_string();
+        message.contains("value absent from the input's first record;")
+            && message.contains("re-run with --key-types")
+    })
+}
+
+/// What to do about [`is_key_lane_error`] with several inputs, `flag` being the
+/// command's name for `--key-types`.
+pub(crate) fn several_inputs_key_lane_advice(flag: &str) -> String {
+    format!(
+        "with multiple inputs, optional key lanes are inferred from the first record across all \
+         inputs; use {flag} full for heterogeneous CB/MI tags"
+    )
+}
+
 impl Command for Sort {
     fn execute(&self, command_line: &str) -> Result<()> {
+        if self.input.is_empty() {
+            bail!("at least one --input is required");
+        }
+        if self.verify && self.input.len() != 1 {
+            bail!(
+                "--verify requires exactly one input; multiple inputs are only supported for sorting"
+            );
+        }
         if self.verify && self.output.is_some() {
             bail!("--verify cannot be used with --output");
         }
@@ -1105,7 +1177,9 @@ impl Command for Sort {
         // file-existence check would spuriously reject it — matching the stdin
         // exemption in group/dedup/clip. `--verify` takes the same single-pass
         // path, so it is not an exception.
-        validate_input_exists(&self.input, "Input BAM")?;
+        for input in &self.input {
+            validate_input_exists(input, "Input BAM")?;
+        }
 
         // Either --output or --verify must be specified
         if !self.verify && self.output.is_none() {
@@ -1260,6 +1334,22 @@ impl Sort {
     /// Execute sort mode: read, sort, and write output.
     fn execute_sort(&self, command_line: &str) -> Result<()> {
         let output = self.output.as_ref().expect("output required for sort mode");
+        #[cfg(not(feature = "cram"))]
+        if fgumi_bam_io::is_cram_path(output) {
+            bail!("{}", crate::pipeline::chains::validate::cram_requires_feature(output));
+        }
+        if self.input.len() > 1 {
+            crate::pipeline::steps::source::spliced_alignment::validate_paths(&self.input)?;
+            let inputs: Vec<_> =
+                self.input.iter().map(|path| (path.as_path(), "--input")).collect();
+            let index =
+                crate::pipeline::chains::sink_spec::IndexKind::for_path(output).sidecar(output);
+            let mut outputs = vec![(output.as_path(), "--output")];
+            if self.write_index {
+                outputs.push((index.as_path(), "--write-index sidecar"));
+            }
+            crate::commands::common::reject_writes_aliasing_inputs(&inputs, &outputs)?;
+        }
 
         // --write-index only valid for coordinate sort
         if self.write_index && !matches!(self.order, SortOrderArg::Coordinate) {
@@ -1304,12 +1394,34 @@ impl Sort {
         // the warning makes all derive from this value, so they cannot describe
         // different limits if `RLIMIT_NOFILE` changes mid-run.
         let soft_nofile = fgumi_sort::soft_nofile();
+        let stream_handles =
+            crate::pipeline::steps::source::spliced_alignment::stream_handle_reservation(
+                &self.input,
+            );
+        let spill_nofile = soft_nofile.map(|soft| soft.saturating_sub(stream_handles));
 
         debug!("Starting Sort");
-        info!("Input: {}", self.input.display());
+        if let [input] = self.input.as_slice() {
+            info!("Input: {}", input.display());
+        } else {
+            for (index, input) in self.input.iter().enumerate() {
+                info!("Input {}: {}", index + 1, input.display());
+            }
+        }
         info!("Output: {}", output.display());
         info!("Sort order: {:?}", self.order);
-        log_check_crc(self.check_crc, self.no_check_crc, &self.input);
+        if let [input] = self.input.as_slice() {
+            log_check_crc(self.check_crc, self.no_check_crc, input);
+        } else {
+            let reason = if self.check_crc {
+                " (--check-crc)"
+            } else if self.no_check_crc {
+                " (--no-check-crc)"
+            } else {
+                " (multiple inputs)"
+            };
+            info!("CRC verify: {}{reason}", if self.verify_crc() { "on" } else { "off" });
+        }
         if let Some(ct) = cell_tag {
             let ct_bytes = *ct;
             info!("Cell tag: {}{}", ct_bytes[0] as char, ct_bytes[1] as char);
@@ -1340,15 +1452,21 @@ impl Sort {
         // The resolved max-temp-files the sort will actually consolidate at,
         // sourced the same way as the thread counts above so the banner cannot
         // drift from the value handed to the sort.
-        let max_temp_files = self.resolved_max_temp_files(soft_nofile);
+        let max_temp_files = self.resolved_max_temp_files(spill_nofile);
+        if stream_handles > 0 {
+            info!(
+                "Reserved input stream handles: {stream_handles} (subtracted from the spill descriptor budget)"
+            );
+        }
         info!("{}", max_temp_files_log_line(self.max_temp_files, max_temp_files, soft_nofile));
-        if let Some(warning) = fd_budget_warning(self.max_temp_files, max_temp_files, soft_nofile) {
+        if let Some(warning) = fd_budget_warning(self.max_temp_files, max_temp_files, spill_nofile)
+        {
             warn!("{warning}");
         }
         if self.write_index {
             info!("Write index: enabled");
         }
-        let input_is_stream = fgumi_bam_io::is_stream_input(&self.input);
+        let input_is_stream = self.input.iter().any(fgumi_bam_io::is_stream_input);
         let read_buffer =
             effective_read_buffer(self.read_buffer, effective_memory, input_is_stream);
         info!(
@@ -1389,7 +1507,11 @@ impl Sort {
             self.write_index,
             "sort",
         )?;
-        staged.validate_input(&self.input)?;
+        if let [input] = self.input.as_slice() {
+            staged.validate_input(input)?;
+        } else {
+            staged.validate_inputs(&self.input)?;
+        }
         let spec = self.build_sort_chain_spec(
             staged.sink(),
             resolved_tmp_dirs,
@@ -1399,7 +1521,13 @@ impl Sort {
         );
         let built = build_for(spec)?;
         let slot = built.sort_stats_slot.clone();
-        built.run()?;
+        built.run().map_err(|error| {
+            if self.input.len() > 1 && is_key_lane_error(&error) {
+                error.context(several_inputs_key_lane_advice("--key-types"))
+            } else {
+                error
+            }
+        })?;
         staged.finish(&slot.and_then(|s| *s.lock()).unwrap_or_default())?;
         info!("Output: {}", output.display());
         Ok(())
@@ -1416,10 +1544,13 @@ impl Sort {
 
         let cell_tag = self.parse_cell_tag()?;
 
+        let [input] = self.input.as_slice() else {
+            bail!("--verify requires exactly one input");
+        };
         let timer = OperationTimer::new("Verifying BAM sort order");
 
         debug!("Starting Sort Verification");
-        info!("Input: {}", self.input.display());
+        info!("Input: {}", input.display());
         info!("Expected order: {:?}", self.order);
         if let Some(ct) = cell_tag {
             let ct_bytes = *ct;
@@ -1429,7 +1560,7 @@ impl Sort {
         // One open yields both the header and the records: the header is parsed
         // through a tee and the consumed bytes replayed. Reading the path twice
         // is what used to make `--verify` reject a pipe.
-        let (raw_reader, header) = open_raw_bam_record_reader_with_header(&self.input)?;
+        let (raw_reader, header) = open_raw_bam_record_reader_with_header(input)?;
 
         let (total_records, violations, first_violation) = match self.order {
             SortOrderArg::Coordinate => {
@@ -2312,7 +2443,7 @@ mod tests {
 
         let run = |st: Option<usize>, mt: Option<usize>, out: PathBuf| {
             let mut sort = make_sort(SortOrderArg::Coordinate);
-            sort.input = input.clone();
+            sort.input = vec![input.clone()];
             sort.output = Some(out.clone());
             sort.threads = 2;
             sort.sort_threads = st;
@@ -2336,7 +2467,7 @@ mod tests {
             deadlock: crate::commands::common::DeadlockTimeoutOptions {
                 deadlock_timeout: crate::commands::common::DEFAULT_DEADLOCK_TIMEOUT_SECS,
             },
-            input: PathBuf::from("test.bam"),
+            input: vec![PathBuf::from("test.bam")],
             output: None,
             check_crc: false,
             no_check_crc: false,
@@ -2836,7 +2967,7 @@ mod tests {
         builder.write_bam(&input)?;
 
         let mut sort = make_sort(SortOrderArg::TemplateCoordinate);
-        sort.input = input;
+        sort.input = vec![input];
         sort.output = Some(output.clone());
         sort.execute("test")?;
 

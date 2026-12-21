@@ -73,9 +73,9 @@ enum InputFront {
 }
 
 impl InputFront {
-    fn of(input: crate::pipeline::steps::source::InputSource) -> Self {
+    fn of(input: crate::pipeline::steps::source::InputSource) -> Result<Self> {
         use crate::pipeline::steps::source::InputSource;
-        match input {
+        Ok(match input {
             InputSource::Bam { reader, header } => {
                 InputFront::Records(RecordFront::Bgzf(reader), header)
             }
@@ -84,7 +84,12 @@ impl InputFront {
                 InputFront::Records(RecordFront::Cram(reader, label), header)
             }
             InputSource::Sam { reader, header } => InputFront::Sam(reader, header),
-        }
+            InputSource::SplicedBam { .. } => {
+                bail!(
+                    "multiple alignment inputs are supported only by a chain that starts by sorting"
+                )
+            }
+        })
     }
 }
 
@@ -1087,15 +1092,16 @@ impl<'a> ChainBuilder<'a> {
         })
     }
 
-    /// Whether the retained, already-classified single alignment source is
-    /// CRAM. Called before `add_source` consumes the pending reader.
+    /// Whether the retained, already-classified alignment source is CRAM, or
+    /// has a CRAM among its inputs. Called before `add_source` consumes the pending reader.
     pub(crate) fn source_is_cram(&self) -> bool {
         self.pending_source.as_ref().is_some_and(|source| {
             #[cfg(feature = "cram")]
             if let PendingSource::Single(input) = source {
+                use crate::pipeline::steps::source::InputSource;
                 return matches!(
                     input.as_ref(),
-                    crate::pipeline::steps::source::InputSource::Cram { .. }
+                    InputSource::Cram { .. } | InputSource::SplicedBam { has_cram: true, .. }
                 );
             }
             let _ = source;
@@ -1110,7 +1116,7 @@ impl<'a> ChainBuilder<'a> {
     /// opened once here; the header parse and the positional reads both use
     /// that open file, so they cannot come from two different files.
     ///
-    /// Everything else — stdin, FIFOs, SAM, plain gzip — keeps the sequential
+    /// Everything else — multiple inputs, stdin, FIFOs, SAM, plain gzip — keeps the sequential
     /// reader, and this is the one place that says so: an explicit
     /// `Fixed(n>1)` it cannot honour warns here (`Auto` falls back silently).
     /// A missing or unreadable file is left to [`Self::open_source`] to report.
@@ -1118,6 +1124,17 @@ impl<'a> ChainBuilder<'a> {
         if spec.read_streams == fgumi_bam_io::ReadStreams::Fixed(1)
             || !matches!(spec.stages.as_slice(), [Stage::Sort, ..])
         {
+            return None;
+        }
+        if matches!(spec.source, SourceSpec::AlignmentFiles { .. }) {
+            if let fgumi_bam_io::ReadStreams::Fixed(n) = spec.read_streams
+                && n > 1
+            {
+                log::warn!(
+                    "--read-streams={n} is not supported for multiple alignment inputs; \
+                     reading the inputs sequentially (the setting still applies to spill reads)"
+                );
+            }
             return None;
         }
         let (SourceSpec::Bam(path) | SourceSpec::Sam(path)) = &spec.source else {
@@ -1149,15 +1166,19 @@ impl<'a> ChainBuilder<'a> {
         }
     }
 
-    /// The read buffer the BAM/SAM source is read through: the spec's
-    /// [`ChainSpec::read_buffer`] when the source is a stream
-    /// ([`fgumi_bam_io::is_stream_input`]: stdin, a FIFO), and `0` for a regular
-    /// file (which the native input path or the sequential file reader reads,
-    /// and which no writer waits on) or any other source.
+    /// The read buffer the alignment source is read through: the spec's
+    /// [`ChainSpec::read_buffer`] when any alignment input is a stream
+    /// ([`fgumi_bam_io::is_stream_input`]: stdin, a FIFO), and `0` when all are
+    /// regular files (which no writer waits on) or for any other source.
     fn source_read_buffer(spec: &ChainSpec) -> usize {
         match &spec.source {
             SourceSpec::Bam(path) | SourceSpec::Sam(path)
                 if spec.read_buffer > 0 && fgumi_bam_io::is_stream_input(path) =>
+            {
+                spec.read_buffer
+            }
+            SourceSpec::AlignmentFiles { paths }
+                if paths.iter().any(fgumi_bam_io::is_stream_input) =>
             {
                 spec.read_buffer
             }
@@ -1167,6 +1188,9 @@ impl<'a> ChainBuilder<'a> {
 
     /// Open the input source and extract the header. For `Bam`/`Sam` specs,
     /// opens the file and wraps it in [`PendingSource::Single`]. For
+    /// `AlignmentFiles`, prepares a reconciled header and a tagged block source
+    /// ([`InputSource::SplicedBam`](crate::pipeline::steps::source::InputSource::SplicedBam)),
+    /// also wrapped in [`PendingSource::Single`]. For
     /// `PairedBams`, opens both inputs, resolves the dict path, builds the
     /// merged output header via `build_output_header`, and wraps them in
     /// [`PendingSource::Paired`]. For `Fastqs`, builds the FASTQ header from the
@@ -1213,6 +1237,9 @@ impl<'a> ChainBuilder<'a> {
                 let input = input.map_err(|e| anyhow!("open input: {e}"))?;
                 let header = input.header().clone();
                 Ok((header, Some(PendingSource::Single(Box::new(input)))))
+            }
+            SourceSpec::AlignmentFiles { paths } => {
+                Self::open_alignment_sources(paths, spec.verify_crc, read_buffer, spec.async_reader)
             }
             SourceSpec::PairedBams { unmapped, mapped, reference } => {
                 // Validate inputs exist (stdin exempt for both).
@@ -1288,6 +1315,29 @@ impl<'a> ChainBuilder<'a> {
                 Ok(((**header).clone(), Some(PendingSource::RecordStream(rx))))
             }
         }
+    }
+
+    /// Prepare independent alignment inputs as one stream of BGZF blocks tagged
+    /// by input
+    /// ([`InputSource::SplicedBam`](crate::pipeline::steps::source::InputSource::SplicedBam)).
+    /// It feeds the same arena ingest as a single BAM; the tags let the boundary
+    /// scan require each input to end on a record boundary. `async_reader`
+    /// prefetches the input being read, unless `read_buffer` buffers it.
+    fn open_alignment_sources(
+        paths: &[std::path::PathBuf],
+        verify_crc: bool,
+        read_buffer: usize,
+        async_reader: bool,
+    ) -> Result<(Header, Option<PendingSource>)> {
+        let input = crate::pipeline::steps::source::spliced_alignment::PreparedInputs::new(
+            paths,
+            verify_crc,
+            read_buffer,
+        )?
+        .with_async_reader(async_reader)
+        .into_source()?;
+        let header = input.header().clone();
+        Ok((header, Some(PendingSource::Single(Box::new(input)))))
     }
 
     /// Open the decompressed FASTQ readers and detect the input quality encoding
@@ -1602,6 +1652,23 @@ impl<'a> ChainBuilder<'a> {
                             );
                         }
                     }
+                    InputSource::SplicedBam { blocks, .. } => {
+                        // Validated to start with a sort, whose arena front's
+                        // boundary scan checks each input's end by block tag.
+                        ensure!(
+                            sort_is_first_intermediate,
+                            "multiple alignment inputs are supported only by a chain that starts \
+                             by sorting"
+                        );
+                        let read_step = fgumi_pipeline_io::ReadBgzfBlocks::from_block_source(
+                            blocks,
+                            self.tuning.blocks_per_batch,
+                            self.tuning.per_step_byte_limit,
+                        );
+                        let tail = self.pipeline.append_source(read_step);
+                        self.current_tail = Some(tail);
+                        self.chain_tail_kind = ChainTailKind::BgzfBlockArena;
+                    }
                     #[cfg(feature = "cram")]
                     InputSource::Cram { reader, label, .. } => {
                         // CRAM slices decode on the pool into record-aligned
@@ -1726,7 +1793,7 @@ impl<'a> ChainBuilder<'a> {
 
                 // Unmapped preamble: always BAM or CRAM (guaranteed by open_source).
                 let queryname = crate::pipeline::steps::boundaries::state::BatchCut::Queryname;
-                let unmapped_decoded = match InputFront::of(unmapped) {
+                let unmapped_decoded = match InputFront::of(unmapped)? {
                     InputFront::Records(front, header) => self.build_bam_decode_preamble(
                         front,
                         header,
@@ -1745,7 +1812,7 @@ impl<'a> ChainBuilder<'a> {
                 let unmapped_tail = self.append_queryname_grouper(unmapped_decoded);
 
                 // Mapped preamble: BAM, CRAM or SAM.
-                let mapped_decoded = match InputFront::of(mapped) {
+                let mapped_decoded = match InputFront::of(mapped)? {
                     InputFront::Records(front, header) => {
                         self.build_bam_decode_preamble(front, header, group_key_config, queryname)
                     }
@@ -1892,7 +1959,8 @@ impl<'a> ChainBuilder<'a> {
 
     /// Resolve the input path used for log messages. For `PairedBams`,
     /// returns the mapped path (the user-facing "main" input). For
-    /// `Fastqs`, returns the first path (R1). The result is for display only —
+    /// `Fastqs`, returns the first path (R1); for `AlignmentFiles`, a description
+    /// naming the input count rather than one file. The result is for display only —
     /// the actual source reader(s) are created by [`Self::add_source`] from
     /// the full [`SourceSpec`].
     ///
@@ -1903,6 +1971,9 @@ impl<'a> ChainBuilder<'a> {
     fn resolve_log_input_path(&self) -> std::path::PathBuf {
         match &self.spec.source {
             SourceSpec::Bam(p) | SourceSpec::Sam(p) => p.clone(),
+            SourceSpec::AlignmentFiles { paths } => {
+                std::path::PathBuf::from(format!("<{} alignment inputs>", paths.len()))
+            }
             SourceSpec::PairedBams { mapped, .. } => mapped.clone(),
             SourceSpec::Fastqs { paths, .. } => paths.first().cloned().unwrap_or_default(),
             SourceSpec::InterleavedFastq { path, .. } => path.clone(),
@@ -4891,7 +4962,17 @@ impl<'a> ChainBuilder<'a> {
         // (`with_consolidation` in the core) on every Phase-1 head.
         let resolved_max_temp_files = match sort.max_temp_files {
             crate::commands::common::MaxTempFiles::Auto => {
-                fgumi_sort::temp_file_limit_from_nofile(fgumi_sort::soft_nofile())
+                let reserved = match &self.spec.source {
+                    SourceSpec::AlignmentFiles { paths } => {
+                        crate::pipeline::steps::source::spliced_alignment::stream_handle_reservation(
+                            paths,
+                        )
+                    }
+                    _ => 0,
+                };
+                let available =
+                    fgumi_sort::soft_nofile().map(|limit| limit.saturating_sub(reserved));
+                fgumi_sort::temp_file_limit_from_nofile(available)
             }
             crate::commands::common::MaxTempFiles::Fixed(n) => n,
         };
@@ -4931,6 +5012,18 @@ impl<'a> ChainBuilder<'a> {
             verify_crc: self.spec.verify_crc,
             byte_limit: self.tuning.per_step_byte_limit,
             diagnostics: self.sort_diagnostics(),
+            input_labels: match &self.spec.source {
+                SourceSpec::AlignmentFiles { paths } => Some(
+                    paths
+                        .iter()
+                        .enumerate()
+                        .map(|(i, path)| {
+                            crate::pipeline::steps::source::spliced_alignment::input_label(i, path)
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            },
         };
         self.note_io_detached(&settings);
         let input = SortInput {
@@ -5423,7 +5516,8 @@ impl<'a> ChainBuilder<'a> {
                 // `BgzfDecompress` (which also honors `spec.verify_crc`) is
                 // never on this path.
                 let inflate = InflateToArena::new_with_crc(byte_limit, s.verify_crc)
-                    .with_phase_cap(phase1_cap.clone());
+                    .with_phase_cap(phase1_cap.clone())
+                    .with_input_labels(s.input_labels.clone());
                 // Phase-1 count sizes the per-run radix / comparator rayon
                 // pools (`bounded_sort_pool`, `qname-sort`,
                 // `sort_coordinate_refs`).
@@ -5440,6 +5534,7 @@ impl<'a> ChainBuilder<'a> {
                     placement: extract_placement,
                     ledger: Arc::clone(&ledger),
                     memory_limit: total_memory,
+                    input_labels: s.input_labels.clone(),
                 };
                 let t = pipeline.append_step(read_blocks, tail);
                 let t = pipeline.append_step(inflate, t);
@@ -8663,6 +8758,9 @@ struct SortSettings {
     byte_limit: u64,
     /// The sort's diagnostic environment overrides.
     diagnostics: SortDiagnostics,
+    /// The inputs of a multi-input sort, named (by source index) in the
+    /// inflate and boundary scan's errors; `None` for a single input.
+    input_labels: Option<Arc<[String]>>,
 }
 
 /// The raw values of the sort's diagnostic environment overrides, read when
@@ -9101,6 +9199,9 @@ struct SplitFront {
     ledger: Arc<fgumi_pipeline_io::sort::RunLedger>,
     /// The in-memory budget a run's records and refs share.
     memory_limit: usize,
+    /// The inputs of a multi-input sort, by source index, named in the boundary
+    /// scan's errors; `None` for a single input.
+    input_labels: Option<Arc<[String]>>,
 }
 
 /// Append the split arena front for the order `X` after `InflateToArena`:
@@ -9113,12 +9214,20 @@ fn append_split<X: fgumi_pipeline_io::sort::ArenaKeyExtractor>(
     front: SplitFront,
 ) -> (StepIdx, BranchIdx) {
     use fgumi_pipeline_io::sort::{ExtractKeys, FindRecordBoundaries, SortRun};
-    let SplitFront { sort_threads, byte_limit, sort_stats, cap, placement, ledger, memory_limit } =
-        front;
-    let t = pipeline.append_step(
-        FindRecordBoundaries::<X>::new(seed, byte_limit).with_run_ledger(Arc::clone(&ledger)),
-        tail,
-    );
+    let SplitFront {
+        sort_threads,
+        byte_limit,
+        sort_stats,
+        cap,
+        placement,
+        ledger,
+        memory_limit,
+        input_labels,
+    } = front;
+    let boundaries = FindRecordBoundaries::<X>::new(seed, byte_limit)
+        .with_run_ledger(Arc::clone(&ledger))
+        .with_input_labels(input_labels);
+    let t = pipeline.append_step(boundaries, tail);
     let t = pipeline.append_step(
         ExtractKeys::<X>::new(byte_limit).with_phase_cap(cap.clone()).with_placement(placement),
         t,
@@ -12116,6 +12225,51 @@ mod tests {
         assert!(bai.exists(), "the input's name at the sidecar path is not removed");
     }
 
+    /// A derived `.bai` that is any one of a multi-input sort's inputs is
+    /// refused, naming that input, and none of the inputs is touched.
+    #[rstest::rstest]
+    #[case::first_input(0)]
+    #[case::middle_input(1)]
+    #[case::last_input(2)]
+    fn derived_bai_naming_one_of_several_inputs_is_refused(#[case] aliased: usize) {
+        use crate::commands::sort::SortOrderArg;
+        let tmp = tempfile::tempdir().unwrap();
+        let (header, records) = fgumi_pipeline_io::sort::testing::tie_heavy_records(30, 7);
+        let out = tmp.path().join("out.bam");
+        let bai = fgumi_bam_io::bai_sidecar_path(&out);
+        let mut inputs: Vec<_> = (0..3).map(|i| tmp.path().join(format!("in{i}.bam"))).collect();
+        inputs[aliased].clone_from(&bai);
+        for input in &inputs {
+            let mut writer = fgumi_bam_io::create_raw_bam_writer(input, &header, 1, 1).unwrap();
+            for record in &records {
+                writer.write_raw_record(record.as_ref()).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let read_all = || inputs.iter().map(|p| std::fs::read(p).unwrap()).collect::<Vec<_>>();
+        let before = read_all();
+        let mut spec = sort_chain_spec(tmp.path(), inputs[0].clone(), vec![Stage::Sort]);
+        spec.source = SourceSpec::alignment_files(inputs.clone()).unwrap();
+        spec.stage_opts.sort.as_mut().unwrap().order = SortOrderArg::Coordinate;
+        spec.sink = SinkSpec::BamWithIndex(out);
+        let mut chain = ChainBuilder::new(&spec).unwrap();
+        let built = (|| -> Result<()> {
+            chain.add_source()?;
+            chain.add_stage(Stage::Sort, StagePosition::Terminal)?;
+            chain.add_sink()
+        })();
+        let err = built.expect_err("the index is an input").to_string();
+        let path = bai.display();
+        assert_eq!(
+            err,
+            format!(
+                "the .bai index '{path}' is the same file as the chain input '{path}'; \
+                 choose a different path"
+            )
+        );
+        assert_eq!(read_all(), before, "the inputs are untouched");
+    }
+
     /// A derived `.bai` that is a UMI list the correct stage reads (named so,
     /// or a hard link to it) is refused before the index is requested, so the
     /// build never removes the list as a stale sidecar.
@@ -12810,6 +12964,7 @@ mod tests {
             verify_crc: false,
             byte_limit: chain.tuning.per_step_byte_limit,
             diagnostics: SortDiagnostics::default(),
+            input_labels: None,
         }
     }
 

@@ -374,6 +374,61 @@ mod with_cram {
         }
     }
 
+    /// `--ref` is used when any of several inputs is CRAM, wherever it is listed
+    /// and whether it is a file or a stream; with none, it is rejected.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::cram_first(["cram", "bam"], None)]
+    #[case::cram_second(["bam", "cram"], None)]
+    #[case::cram_stream_first(["cram-fifo", "bam"], None)]
+    #[case::cram_stream_second(["bam", "cram-fifo"], None)]
+    #[case::bam_stream(["bam", "bam-fifo"], Some("--ref requires --methylation-mode"))]
+    #[case::no_cram(["bam", "bam"], Some("--ref requires --methylation-mode"))]
+    fn runall_reference_with_several_inputs(#[case] kinds: [&str; 2], #[case] error: Option<&str>) {
+        let dir = tempfile::tempdir().unwrap();
+        let (sam, fa, _) = write_inputs_with(dir.path(), 3);
+        let bam = dir.path().join("input.bam");
+        let cram = dir.path().join("input.cram");
+        for path in [&bam, &cram] {
+            sort(&sam, path, "template-coordinate", &fa);
+        }
+        let mut producers = Vec::new();
+        let inputs = kinds.map(|kind| {
+            let file = if kind.starts_with("cram") { &cram } else { &bam };
+            if !kind.ends_with("-fifo") {
+                return file.clone();
+            }
+            let fifo = dir.path().join(kind);
+            assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            let copy = ["-c", "cat \"$1\" > \"$2\"", "sh", utf8_path(file), utf8_path(&fifo)];
+            producers.push(Command::new("sh").args(copy).spawn().unwrap());
+            fifo
+        });
+        let output = dir.path().join("out.bam");
+        let result = fgumi_command()
+            .args(["runall", "--start-from", "sort", "--stop-after", "sort"])
+            .args(["-i", utf8_path(&inputs[0]), "-i", utf8_path(&inputs[1])])
+            .args(["-o", utf8_path(&output), "--ref", utf8_path(&fa)])
+            .output()
+            .unwrap();
+        // A rejected run may never have opened its FIFO.
+        for mut producer in producers {
+            let _ = producer.kill();
+            producer.wait().unwrap();
+        }
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.success(), error.is_none(), "{stderr}");
+        if let Some(error) = error {
+            assert!(stderr.contains(error), "{stderr}");
+        } else {
+            let expected = dir.path().join("expected.bam");
+            let (bam, expected_path) = (utf8_path(&bam), utf8_path(&expected));
+            let order = "template-coordinate";
+            fgumi(&["sort", "-i", bam, "-i", bam, "-o", expected_path, "--order", order], &fa);
+            assert_eq!(bam_records(&output, true), bam_records(&expected, true));
+        }
+    }
+
     #[test]
     fn sort_writes_cram_with_crai_and_reads_it_back() {
         let dir = tempfile::tempdir().unwrap();

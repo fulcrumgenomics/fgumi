@@ -79,7 +79,7 @@ impl OutputCompressor {
         } else {
             (self.assemble_output_bytes(), None)
         };
-        Ok(BgzfBlock { batch_serial, bytes: bytes.into(), uncompressed_size, index })
+        Ok(BgzfBlock { source: 0, batch_serial, bytes: bytes.into(), uncompressed_size, index })
     }
 
     /// Drain the compressor's physical BGZF blocks into one byte buffer.

@@ -67,6 +67,7 @@ fn block(
         is_last_of_run: true,
         run_seq,
         seal,
+        source: 0,
         index_stride: 1,
     }
 }
@@ -1602,4 +1603,185 @@ fn final_spill_with_a_partial_tail_is_truncated_bam() {
 #[case::residual(RunSeal::Residual, false, true)]
 fn run_seal_predicates(#[case] seal: RunSeal, #[case] spills: bool, #[case] is_final: bool) {
     assert_eq!((seal.spills(), seal.is_final()), (spills, is_final));
+}
+
+// ── Input boundaries of a multi-input stream ────────────────────────────────
+
+/// One run in one arena: each `(source, bytes)` becomes a contiguous block,
+/// the last ending the run under `seal`.
+fn tagged_run(
+    blocks: &[(u32, Vec<u8>)],
+    first_ordinal: u64,
+    run_seq: u32,
+    seal: RunSeal,
+    prefix: usize,
+) -> Vec<InflatedBlock> {
+    let data: Vec<u8> = blocks.iter().flat_map(|(_, b)| b.iter().copied()).collect();
+    let (arena, mut at) = arena_with(prefix, &data);
+    let mut out = Vec::new();
+    for (i, (source, bytes)) in blocks.iter().enumerate() {
+        let mut b = block(&arena, first_ordinal + i as u64, at, bytes.len(), run_seq, seal);
+        b.is_last_of_run = i + 1 == blocks.len();
+        b.source = *source;
+        at += bytes.len() as u64;
+        out.push(b);
+    }
+    out
+}
+
+/// `body(i)` with a `B:C` array tag of `n` elements appended, framed, and cut
+/// just before the array's payload: the `n` bytes that follow complete it.
+fn framed_missing_bc_payload(i: usize, n: usize) -> Vec<u8> {
+    let mut body = body(i);
+    body.extend_from_slice(b"XBBC");
+    body.extend_from_slice(&u32::try_from(n).unwrap().to_le_bytes());
+    let mut framed = u32::try_from(body.len() + n).unwrap().to_le_bytes().to_vec();
+    framed.extend_from_slice(&body);
+    framed
+}
+
+fn labels() -> Arc<[String]> {
+    ["input 1 (a.bam)", "input 2 (b.bam)", "input 3 (c.bam)"].map(String::from).into()
+}
+
+/// The input layouts, as `(source, block bytes)` runs; each inner `Vec` is one
+/// run, every run but the last sealed to spill.
+fn layout(name: &str) -> Vec<Vec<(u32, Vec<u8>)>> {
+    let next = frames(&[body(5)]);
+    match name {
+        "complete_then_complete" => {
+            vec![vec![(0, [bam_header(), frames(&[body(0), body(1)])].concat()), (1, next)]]
+        }
+        "record_straddles_blocks_same_source" => {
+            let all = frames(&[body(0), body(1)]);
+            let cut = all.len() - 20;
+            vec![vec![
+                (0, [bam_header(), all[..cut].to_vec()].concat()),
+                (0, all[cut..].to_vec()),
+                (1, next),
+            ]]
+        }
+        "interior_empty_block_same_source" => vec![vec![
+            (0, [bam_header(), frames(&[body(0)])].concat()),
+            (0, Vec::new()),
+            (0, frames(&[body(1)])),
+            (1, next),
+        ]],
+        "header_only_middle_input" => {
+            vec![vec![(0, [bam_header(), frames(&[body(0)])].concat()), (2, next)]]
+        }
+        "bc_array_completed_by_next_input" => {
+            let partial = framed_missing_bc_payload(4, next.len());
+            vec![vec![
+                (0, [bam_header(), frames(&[body(0), body(1)]), partial].concat()),
+                (1, next),
+            ]]
+        }
+        "truncated_core" => {
+            let all = frames(&[body(0), body(1)]);
+            vec![vec![
+                (0, [bam_header(), all[..all.len() - body(1).len() + 10].to_vec()].concat()),
+                (1, next),
+            ]]
+        }
+        "truncated_length_prefix" => {
+            let mut a = [bam_header(), frames(&[body(0)])].concat();
+            a.extend_from_slice(&[0x40, 0x00]);
+            vec![vec![(0, a), (1, next)]]
+        }
+        "tail_in_carry_across_spill_seal" => {
+            let all = frames(&[body(0), body(1)]);
+            vec![
+                vec![(0, [bam_header(), all[..all.len() - 20].to_vec()].concat())],
+                vec![(1, [all[all.len() - 20..].to_vec(), next].concat())],
+            ]
+        }
+        "spill_seal_at_input_boundary" => {
+            vec![vec![(0, [bam_header(), frames(&[body(0)])].concat())], vec![(1, next)]]
+        }
+        "malformed_record" => {
+            let malformed = [8u32.to_le_bytes().to_vec(), vec![0; 8]].concat();
+            vec![vec![(0, [bam_header(), frames(&[body(0)])].concat()), (1, malformed)]]
+        }
+        "truncated_last_input" => {
+            let all = frames(&[body(5), body(6)]);
+            vec![vec![
+                (0, [bam_header(), frames(&[body(0)])].concat()),
+                (1, all[..all.len() - 5].to_vec()),
+            ]]
+        }
+        other => panic!("unknown layout {other}"),
+    }
+}
+
+/// Run `layout` through the boundary scan, tagged as laid out or (`tags =
+/// false`) as one untagged input; returns the records found or the error.
+fn scan_layout(name: &str, tags: bool) -> io::Result<u64> {
+    let mut step = FindTemplateBoundaries::new(seed(), 1 << 20).with_input_labels(Some(labels()));
+    let runs = layout(name);
+    let (mut ordinal, mut found) = (0, 0);
+    for (seq, run) in runs.iter().enumerate() {
+        let seal = if seq + 1 == runs.len() { RunSeal::Residual } else { RunSeal::Spill };
+        let prefix = if seq == 0 { 0 } else { FRONT_REGION };
+        let run: Vec<_> = run.iter().map(|(s, b)| (if tags { *s } else { 0 }, b.clone())).collect();
+        for b in tagged_run(&run, ordinal, u32::try_from(seq).unwrap(), seal, prefix) {
+            ordinal += 1;
+            found += step.ingest_block(&b)?;
+        }
+    }
+    Ok(found)
+}
+
+/// Each input's records must end where it does: a record left incomplete at an
+/// input's end is an error naming that input, not completed by the bytes of the
+/// next one. Complete inputs, records straddling blocks of one input, empty
+/// blocks and inputs with no records are unaffected.
+#[rstest::rstest]
+#[case::complete_then_complete("complete_then_complete", Ok(3))]
+#[case::record_straddles_blocks_same_source("record_straddles_blocks_same_source", Ok(3))]
+#[case::interior_empty_block_same_source("interior_empty_block_same_source", Ok(3))]
+#[case::header_only_middle_input("header_only_middle_input", Ok(2))]
+#[case::spill_seal_at_input_boundary("spill_seal_at_input_boundary", Ok(2))]
+#[case::bc_array_completed_by_next_input(
+    "bc_array_completed_by_next_input",
+    Err("input 1 (a.bam): truncated BAM: the final record is incomplete (")
+)]
+#[case::truncated_core("truncated_core", Err("input 1 (a.bam): truncated BAM"))]
+#[case::truncated_length_prefix(
+    "truncated_length_prefix",
+    Err(
+        "input 1 (a.bam): truncated BAM: the final record is incomplete (2 trailing byte(s) do not form a complete record) where input 2 (b.bam) begins"
+    )
+)]
+#[case::tail_in_carry_across_spill_seal(
+    "tail_in_carry_across_spill_seal",
+    Err(
+        "input 1 (a.bam): truncated BAM: the final record is incomplete (51 trailing byte(s) do not form a complete record) where input 2 (b.bam) begins"
+    )
+)]
+#[case::truncated_last_input(
+    "truncated_last_input",
+    Err("input 2 (b.bam): truncated BAM: final record incomplete at end of input")
+)]
+#[case::malformed_record(
+    "malformed_record",
+    Err("input 2 (b.bam): FindTemplateBoundaries: block_size 8 is shorter than a BAM record")
+)]
+fn an_input_must_end_on_a_record_boundary(#[case] name: &str, #[case] expected: Result<u64, &str>) {
+    match (scan_layout(name, true), expected) {
+        (Ok(found), Ok(n)) => assert_eq!(found, n),
+        (Err(err), Err(text)) => {
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().starts_with(text), "{err}");
+        }
+        (got, want) => panic!("{name}: got {got:?}, want {want:?}"),
+    }
+}
+
+/// The cut-array layout is a real hazard, not a malformed stream: read as one
+/// untagged input its bytes are three valid records, so only the input tags can
+/// tell the scan that the third record crosses an input boundary.
+#[test]
+fn the_cut_array_layout_is_valid_bytes_without_input_tags() {
+    assert_eq!(scan_layout("bc_array_completed_by_next_input", false).unwrap(), 3);
 }

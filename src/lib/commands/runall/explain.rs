@@ -747,6 +747,14 @@ impl CommandBuilder {
         self.set(long, &[path.as_os_str()]);
     }
 
+    /// Adds the flag once per path, for a flag that repeats.
+    fn add_paths(&mut self, long: &str, paths: &[PathBuf]) {
+        let flag = format!("--{long}");
+        for path in paths {
+            self.options.push((flag.clone(), vec![path.clone().into_os_string()]));
+        }
+    }
+
     fn set_str(&mut self, long: &str, value: &str) {
         self.set(long, &[OsStr::new(value)]);
     }
@@ -832,7 +840,8 @@ fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
     let mut boundary_notes = Vec::new();
     let stages = &plan.spec.stages;
     let last = stages.len().saturating_sub(1);
-    let mut input: Option<PathBuf> = run.input.clone();
+    // Only the first command can read several: a sort of repeated `--input`s.
+    let mut input: Vec<PathBuf> = run.input.clone();
     let mut seen_realign = false;
     let mut align_needs_work_dir = false;
 
@@ -842,7 +851,7 @@ fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
         let own_level = boundary.as_ref().and_then(|b| b.compression_level);
         let block = match stage {
             Stage::Extract => {
-                simple_block(&mut cx, "extract", Tool::Extract, None, &output, own_level, |_, _| {
+                simple_block(&mut cx, "extract", Tool::Extract, &[], &output, own_level, |_, _| {
                     Ok(())
                 })
             }
@@ -850,7 +859,7 @@ fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
                 &mut cx,
                 "correct",
                 Tool::Correct,
-                input.as_deref(),
+                &input,
                 &output,
                 own_level,
                 |cx, b| {
@@ -867,20 +876,22 @@ fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
                 },
             ),
             Stage::Align => {
-                align_block(&mut cx, input.as_deref(), &output, own_level).map(|align| {
-                    align_needs_work_dir = align.needs_work_dir;
-                    if let Some(copy) = align.input_copy {
-                        intermediates.push((copy, "input"));
-                    }
-                    blocks.extend(align.setup);
-                    align.block
-                })
+                align_block(&mut cx, input.first().map(PathBuf::as_path), &output, own_level).map(
+                    |align| {
+                        align_needs_work_dir = align.needs_work_dir;
+                        if let Some(copy) = align.input_copy {
+                            intermediates.push((copy, "input"));
+                        }
+                        blocks.extend(align.setup);
+                        align.block
+                    },
+                )
             }
             Stage::Zipper => simple_block(
                 &mut cx,
                 "zipper",
                 Tool::Zipper,
-                input.as_deref(),
+                &input,
                 &output,
                 own_level,
                 |cx, b| {
@@ -912,42 +923,26 @@ fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
                         .flag_value();
                     ("sort".to_string(), order)
                 };
-                simple_block(
-                    &mut cx,
-                    &title,
-                    Tool::Sort,
-                    input.as_deref(),
-                    &output,
-                    own_level,
-                    |cx, b| {
-                        b.set_str("order", order);
-                        // A fused sort cannot size itself (`auto`): runall uses
-                        // the standalone default instead.
-                        let typed_auto =
-                            cx.typed.stage_value("sort::max-memory").is_some_and(|v| {
-                                crate::commands::common::parse_memory(&v.to_string_lossy())
-                                    .is_ok_and(|m| m == crate::commands::common::MemoryLimit::Auto)
-                            });
-                        let fused_value =
-                            cx.plan.spec.stage_opts.sort.as_ref().map(|s| s.max_memory);
-                        if typed_auto
-                            && fused_value
-                                .is_some_and(|m| m != crate::commands::common::MemoryLimit::Auto)
-                        {
-                            b.set_str("max-memory", crate::commands::sort::DEFAULT_SORT_MAX_MEMORY);
-                        }
-                        Ok(())
-                    },
-                )
+                simple_block(&mut cx, &title, Tool::Sort, &input, &output, own_level, |cx, b| {
+                    b.set_str("order", order);
+                    // A fused sort cannot size itself (`auto`): runall uses
+                    // the standalone default instead.
+                    let typed_auto = cx.typed.stage_value("sort::max-memory").is_some_and(|v| {
+                        crate::commands::common::parse_memory(&v.to_string_lossy())
+                            .is_ok_and(|m| m == crate::commands::common::MemoryLimit::Auto)
+                    });
+                    let fused_value = cx.plan.spec.stage_opts.sort.as_ref().map(|s| s.max_memory);
+                    if typed_auto
+                        && fused_value
+                            .is_some_and(|m| m != crate::commands::common::MemoryLimit::Auto)
+                    {
+                        b.set_str("max-memory", crate::commands::sort::DEFAULT_SORT_MAX_MEMORY);
+                    }
+                    Ok(())
+                })
             }
-            Stage::Group => simple_block(
-                &mut cx,
-                "group",
-                Tool::Group,
-                input.as_deref(),
-                &output,
-                own_level,
-                |cx, b| {
+            Stage::Group => {
+                simple_block(&mut cx, "group", Tool::Group, &input, &output, own_level, |cx, b| {
                     let group = cx.plan.spec.stage_opts.group.as_ref();
                     if group.is_some_and(|g| g.realign_window)
                         && !cx.typed.stage_typed(Tool::Group, "realign-window")
@@ -960,17 +955,17 @@ fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
                         b.set_path("metrics", prefix);
                     }
                     Ok(())
-                },
-            ),
+                })
+            }
             #[cfg(feature = "consensus")]
             Stage::Simplex | Stage::Duplex | Stage::Codec => {
-                consensus_block(&mut cx, stage, input.as_deref(), &output, own_level)
+                consensus_block(&mut cx, stage, &input, &output, own_level)
             }
             Stage::Filter => simple_block(
                 &mut cx,
                 "filter",
                 Tool::Filter,
-                input.as_deref(),
+                &input,
                 &output,
                 own_level,
                 |cx, b| {
@@ -1000,7 +995,7 @@ fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
                     &mut cx,
                     "realign",
                     Tool::Realign,
-                    input.as_deref(),
+                    &input,
                     &output,
                     own_level,
                     |cx, b| {
@@ -1022,14 +1017,8 @@ fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
                     },
                 )
             }
-            Stage::Dedup => simple_block(
-                &mut cx,
-                "dedup",
-                Tool::Dedup,
-                input.as_deref(),
-                &output,
-                own_level,
-                |cx, b| {
+            Stage::Dedup => {
+                simple_block(&mut cx, "dedup", Tool::Dedup, &input, &output, own_level, |cx, b| {
                     let dedup = cx.plan.spec.stage_opts.dedup.as_ref();
                     if !cx.typed.stage_typed(Tool::Dedup, "metrics")
                         && let Some(metrics) = dedup.and_then(|d| d.metrics.as_ref())
@@ -1043,8 +1032,8 @@ fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
                         b.set_path("family-size-histogram", histogram);
                     }
                     Ok(())
-                },
-            ),
+                })
+            }
             #[cfg(not(feature = "consensus"))]
             Stage::Simplex | Stage::Duplex | Stage::Codec => {
                 bail!("Stage {stage:?} requires building fgumi with the `consensus` feature")
@@ -1066,7 +1055,7 @@ fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
                 intermediates.push((boundary.path.clone(), stage_name(stage)));
             }
             boundary_notes.extend(boundary.note);
-            input = Some(boundary.path);
+            input = vec![boundary.path];
         }
     }
 
@@ -1086,22 +1075,20 @@ fn stage_label(stage: Stage, block: &Block) -> String {
     }
 }
 
-/// A block with one `fgumi` command: `--input` (when the tool reads one),
+/// A block with one `fgumi` command: an `--input` per file the tool reads,
 /// `--output`, then what `extra` adds, the typed per-stage flags, and the
 /// top-level flags.
 fn simple_block(
     cx: &mut Context<'_>,
     title: &str,
     tool: Tool,
-    input: Option<&Path>,
+    input: &[PathBuf],
     output: &Path,
     own_level: Option<u32>,
     extra: impl FnOnce(&Context<'_>, &mut CommandBuilder) -> Result<()>,
 ) -> Result<Block> {
     let mut builder = CommandBuilder::new(tool);
-    if let Some(input) = input {
-        builder.set_path("input", input);
-    }
+    builder.add_paths("input", input);
     // Zipper's `--unmapped` and `--reference` follow `--input`.
     if tool == Tool::Zipper {
         extra(cx, &mut builder)?;
@@ -1121,7 +1108,7 @@ fn simple_block(
 fn consensus_block(
     cx: &mut Context<'_>,
     stage: Stage,
-    input: Option<&Path>,
+    input: &[PathBuf],
     output: &Path,
     own_level: Option<u32>,
 ) -> Result<Block> {
@@ -2194,6 +2181,16 @@ mod tests {
         vec![
             ("sort", vec![vec!["sort", "--input", "in.bam", "--output", "out.sort.bam",
                 "--order", "template-coordinate", "--max-memory", "768M"]]),
+            ("group", vec![vec!["group", "--input", "out.sort.bam", "--output", "out.bam",
+                "--strategy", "adjacency"]]),
+        ]
+    )]
+    #[case::several_sort_inputs(
+        vec!["--start-from", "sort", "--stop-after", "group", "-i", "a.bam", "-i", "b.bam",
+            "-o", "out.bam", "--group::strategy", "adjacency"],
+        vec![
+            ("sort", vec![vec!["sort", "--input", "a.bam", "--input", "b.bam",
+                "--output", "out.sort.bam", "--order", "template-coordinate"]]),
             ("group", vec![vec!["group", "--input", "out.sort.bam", "--output", "out.bam",
                 "--strategy", "adjacency"]]),
         ]
