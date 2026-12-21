@@ -263,8 +263,8 @@ pub fn run_fused_single_thread(
     let mut steps = steps;
     // Honour `--queue-memory-total` here as the scheduled path does. The fused
     // transports keep each step's profiled byte bound (see
-    // `ErasedStep::build_fused_output_set`), so without this the user's budget
-    // would be silently ignored in favour of the per-step defaults. These
+    // `ErasedStep::build_fused_output_set`), so without this a budget smaller
+    // than the per-step defaults would be silently ignored. These
     // contexts are local to this call, so the budget cannot be applied by
     // `Pipeline::run` on its behalf.
     if let Some(total) = queue_memory_total {
@@ -960,15 +960,15 @@ mod tests {
             "the fused transport starts at the profile's declared bound"
         );
 
-        // 64 MiB over one queue → 64 MiB per queue, well above the 1 MiB floor,
-        // and distinct from the profile default so the assert cannot pass by
-        // accident.
-        let total = 64 * 1024 * 1024;
+        // The budget is a ceiling: 2 MiB over one queue is below the profile
+        // default (so the queue shrinks to it, and the assert cannot pass by
+        // accident) and above the 1 MiB floor.
+        let total = 2 * 1024 * 1024;
         crate::builder::apply_initial_queue_budget(&contexts.bounded_queues, total);
         assert_eq!(
             contexts.bounded_queues[0].handle.limit_bytes(),
             total,
-            "the user's budget must override the per-step default on the fused path"
+            "the user's budget must cap the per-step default on the fused path"
         );
     }
 

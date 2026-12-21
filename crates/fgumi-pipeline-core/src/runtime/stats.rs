@@ -127,10 +127,10 @@ pub struct StepStats {
     /// Items this step held and later pushed: a push into one of its
     /// byte-bounded output edges was refused back to the step, and a later
     /// successful push into that edge (or a reorder stash insert that accepted
-    /// the item) released it. A refusal is either the transport's (budget
-    /// reached) or, on an ordered branch, the reorder stash cap's. A transport
-    /// refusal that the reorder stage turns into a stash insert is an accepted
-    /// push and is not a hold. Measured at the `ByteBoundedQueue` transport
+    /// the item) released it. Only a direct branch refuses (budget reached): an
+    /// ordered branch accepts every push, a transport refusal it turns into a
+    /// stash insert is not a hold, and its bound shows as admission holds
+    /// instead (`StatsSnapshot::admission`). Measured at the `ByteBoundedQueue` transport
     /// while stats are on, so it counts every holding step — whatever slot type
     /// it uses and whether its retry reports `NoProgress` or `Contention` — and
     /// nothing that is not a refusal (an admission-cap refusal, a Serial lock)
@@ -329,6 +329,9 @@ pub struct PipelineStats {
     pipeline_start_coarse_ns: u64,
     /// Which of the two anchors [`Self::elapsed_ns`] reads.
     timing: TimingResolution,
+    /// Ordered-edge admission totals over the run's gates (see
+    /// [`crate::ordered_admission`]), folded in by `Pipeline::run` at the end.
+    admission: parking_lot::Mutex<crate::ordered_admission::AdmissionCounts>,
 }
 
 impl PipelineStats {
@@ -365,7 +368,16 @@ impl PipelineStats {
             pipeline_start: Instant::now(),
             pipeline_start_coarse_ns: coarse_now_ns(),
             timing: TimingResolution::Precise,
+            admission: parking_lot::Mutex::default(),
         }
+    }
+
+    /// Add one ordered edge's admission counters to the run's totals.
+    pub fn record_admission(&self, c: crate::ordered_admission::AdmissionCounts) {
+        let mut a = self.admission.lock();
+        a.holds += c.holds;
+        a.wakes += c.wakes;
+        a.missed_wakes += c.missed_wakes;
     }
 
     /// Time dispatches and busy sections on the `timing` clock (the default
@@ -711,6 +723,7 @@ impl PipelineStats {
             worker_waits,
             detached_park_outcomes,
             timing: self.timing,
+            admission: *self.admission.lock(),
         }
     }
 
@@ -795,6 +808,9 @@ pub struct StatsSnapshot {
     /// The clock the busy and progress times were taken on. The report says so
     /// when it is [`TimingResolution::Coarse`].
     pub timing: TimingResolution,
+    /// Ordered-edge admission totals: pops the gates turned away, the wakes
+    /// their releases delivered, and wakes missed (expected 0).
+    pub admission: crate::ordered_admission::AdmissionCounts,
 }
 
 /// Occupancy classification refined from the histogram's [`RawOccupancy`](crate::runtime::metrics::RawOccupancy) plus
@@ -1211,6 +1227,12 @@ impl fmt::Display for StatsSnapshot {
         let total_cpu_ns: u64 = self.steps.iter().map(|(_, s)| s.total_run_ns).sum();
         self.write_steps(f, total_cpu_ns)?;
         self.write_wakes(f)?;
+        let a = self.admission;
+        writeln!(
+            f,
+            "  ordered-edge admission: holds={} wakes={} missed_wakes={}",
+            a.holds, a.wakes, a.missed_wakes
+        )?;
         self.write_utilization(f, total_cpu_ns)?;
         // Per-edge throughput / occupancy / latency + the bottleneck verdict
         // (both only when instrumented).

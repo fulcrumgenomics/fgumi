@@ -901,12 +901,14 @@ impl Sort {
     ///   hardcoded `QueueMemoryOptions::default()` of 768 MiB. This aligns the
     ///   queue default with the sorter's own default rather than leaving the two
     ///   at different units.
-    /// - A large or `auto` `--max-memory` does not balloon queue memory: raising
-    ///   the queue *total* does not raise the per-stage backpressure high-water
-    ///   marks (512 MiB / 256 MiB — see [`QueueMemoryOptions`] and issue #765),
-    ///   which is what actually bounds in-flight queue bytes. A budget *below*
-    ///   those marks tightens them (the point of a small `--max-memory`); a budget
-    ///   above them leaves them alone.
+    /// - A large or `auto` `--max-memory` does not balloon queue memory: the
+    ///   queue budget is a ceiling (see [`QueueMemoryOptions`]). At startup,
+    ///   each budgeted queue gets `min(declared limit, share)`, where share
+    ///   is `max(total budget / budgeted queue count, 1 MiB)`, independently of
+    ///   whether the budget exceeds the sum of the declared limits. The floor
+    ///   never grows a queue declared below 1 MiB, but can make the combined
+    ///   limits exceed a very small budget. Fixed-limit queues keep their
+    ///   declared limits and are excluded from the split.
     #[must_use]
     pub fn queue_memory_options(&self) -> QueueMemoryOptions {
         crate::commands::common::sort_chain_runtime(
