@@ -231,8 +231,8 @@ consensus callers. `simplex`, `duplex` and `codec` drop it, unless `--allow-unma
 the molecule has no fully mapped pair. Two results can differ from fgbio's:
 
 - The consensus `RX` is built only from fully mapped pairs, where the consensus read has any.
-- With a third `--min-reads` value of 0, `duplex` calls a molecule whose second strand has reads at
-  one end only if the molecule also has a fully mapped pair, and rejects it otherwise.
+- With a third `--min-reads` value of 0, `duplex` calls a molecule in which a strand has reads
+  left at one end only if the molecule also has a fully mapped pair, and rejects it otherwise.
 
 See [Caveats](consensus-calling.md#caveats).
 
