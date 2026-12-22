@@ -2416,8 +2416,6 @@ impl DuplexConsensusCaller {
             ba_r1_consensus.is_some(),
             ba_r2_consensus.is_some()
         );
-        let one_end_only =
-            |r1s: &[&RawRecord], r2s: &[&RawRecord]| r1s.is_empty() != r2s.is_empty();
         let has_mapped_pair =
             a_records.iter().chain(&b_records).any(|r| crate::is_mapped_pair(r.flags()));
         match (ab_r1_consensus, ab_r2_consensus, ba_r1_consensus, ba_r2_consensus) {
@@ -2606,7 +2604,7 @@ impl DuplexConsensusCaller {
                     }
                 }
             }
-            (None, None, Some(ref r1_b), Some(ref r2_b)) => {
+            (None, None, Some(ref r1_b), Some(ref r2_b)) if a_records.is_empty() => {
                 // Only BA strand - check if single-strand consensus is allowed.
                 //
                 // Each consensus read is built from the input reads of the same end, as in
@@ -2680,15 +2678,13 @@ impl DuplexConsensusCaller {
                     }
                 }
             }
-            // The molecule has a mapped pair and its other strand has reads at one end only, which
-            // is called from both strands.
+            // Each end is called from whichever strands still have reads there, as fgbio does. A
+            // strand can lose one end to alignment filtering or to an unmapped mate.
             (ref r1_a, ref r2_a, ref r1_b, ref r2_b)
                 if min_yx_reads == 0
                     && has_mapped_pair
-                    && ((r1_a.is_some() && r2_a.is_some() && one_end_only(&ba_r1s, &ba_r2s))
-                        || (r1_b.is_some()
-                            && r2_b.is_some()
-                            && one_end_only(&ab_r1s, &ab_r2s))) =>
+                    && (r1_a.is_some() || r2_b.is_some())
+                    && (r2_a.is_some() || r1_b.is_some()) =>
             {
                 let call = |ab: &Option<VanillaConsensusRead>,
                             ba: &Option<VanillaConsensusRead>| {

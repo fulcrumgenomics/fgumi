@@ -104,7 +104,9 @@ Any consensus base with quality below the minimum threshold is masked to `N`.
   MI, are dropped before consensus calling and are neither counted in the statistics nor written
   to `--rejects`. A molecule with no fully mapped pair keeps all its reads.
 - In `duplex`, a third `--min-reads` value of 0 also calls a molecule that has a fully mapped
-  pair and whose other strand has reads at one end only, from half-mapped pairs. That end is
-  called from both strands and the other end from one strand, whose depths and errors are written
-  to the `a*` tags as in fgbio. fgbio calls one-end molecules too, but for any molecule, including
-  one made only of half-mapped pairs. Without a fully mapped pair, such a molecule is rejected.
+  pair and in which a strand has reads left at one end only. A strand can lose an end to
+  half-mapped pairs, or to alignment filtering when the strands disagree about an indel. Each end
+  is called from the strands that have reads there, and an end called from one strand has that
+  strand's depths and errors in the `a*` tags, as in fgbio. fgbio calls such molecules too, but
+  for any molecule, including one made only of half-mapped pairs. Without a fully mapped pair,
+  such a molecule is rejected.
