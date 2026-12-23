@@ -209,7 +209,7 @@ fn render_metric_page(metric: &ParsedMetric) -> String {
         md.push('\n');
     }
 
-    md
+    crate::generate_docs::normalize_markdown(&md)
 }
 
 /// Render the metrics index page.
@@ -227,7 +227,7 @@ fn render_metrics_index(metrics: &[ParsedMetric]) -> String {
     }
 
     md.push('\n');
-    md
+    crate::generate_docs::normalize_markdown(&md)
 }
 
 /// Convert a `CamelCase` struct name to a kebab-case slug.
@@ -245,6 +245,31 @@ fn name_to_slug(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::rustdoc_reference("[`crate::ProcessingMetrics`]", "`crate::ProcessingMetrics`")]
+    #[case::inline_link(
+        "[`crate::ProcessingMetrics`](api.html)",
+        "[`crate::ProcessingMetrics`](api.html)"
+    )]
+    #[case::reference_link(
+        "[`crate::ProcessingMetrics`]\n\n[`crate::ProcessingMetrics`]: api.html",
+        "[`crate::ProcessingMetrics`]\n\n[`crate::ProcessingMetrics`]: api.html"
+    )]
+    #[case::code_span("``[`crate::ProcessingMetrics`]``", "``[`crate::ProcessingMetrics`]``")]
+    #[case::collapsed_reference("[`crate::ProcessingMetrics`][]", "[`crate::ProcessingMetrics`][]")]
+    #[case::adjacent_code(
+        "[`crate::ProcessingMetrics`]`value`",
+        r"\[`crate::ProcessingMetrics`\]`value`"
+    )]
+    #[case::nested_link(
+        "[outer [`crate::ProcessingMetrics`]](api.html)",
+        "[outer [`crate::ProcessingMetrics`]](api.html)"
+    )]
+    fn test_generated_metric_markdown(#[case] input: &str, #[case] expected: &str) {
+        let metric = ParsedMetric { name: "Example".into(), doc: input.into(), fields: vec![] };
+        assert_eq!(render_metric_page(&metric), format!("# Example\n\n{expected}\n\n"));
+    }
 
     #[test]
     fn test_name_to_slug() {
