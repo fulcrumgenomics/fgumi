@@ -193,7 +193,7 @@ pub(crate) fn build_group_process_step(
         "GroupProcess",
         limit_bytes,
         move |item: BatchedRawPositionGroups| -> io::Result<BatchedProcessedPositionGroups> {
-            let BatchedRawPositionGroups { batch_serial, groups } = item;
+            let BatchedRawPositionGroups { batch_serial, groups, .. } = item;
             let mut processed_batch: Vec<ProcessedPositionGroup> = Vec::with_capacity(groups.len());
 
             // Every strategy builds one assigner for the whole batch, on the run's shared

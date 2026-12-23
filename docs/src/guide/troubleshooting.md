@@ -15,7 +15,7 @@ Input BAM must be template-coordinate sorted (header must advertise
 SO:unsorted, GO:query, and SS:template-coordinate).
 ```
 
-**Cause.** `fgumi group`, `fgumi dedup`, and `fgumi downsample` require template-coordinate order, and the input is in some other order.
+**Cause.** `fgumi group`, `fgumi dedup`, and `fgumi downsample` require template-coordinate order, and the input is in some other order. `fgumi dedup` also stops with `input is not in template-coordinate sort order, although its header says so` when the header claims that order but the records are not in it.
 
 **Fix.** Sort with fgumi (not samtools — see below):
 

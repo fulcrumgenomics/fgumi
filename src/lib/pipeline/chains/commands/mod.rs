@@ -12,6 +12,7 @@ pub mod codec;
 pub mod copy_umi;
 pub mod correct;
 pub mod dedup;
+pub(crate) mod dedup_order;
 #[cfg(feature = "consensus")]
 pub mod duplex;
 pub mod extract;
