@@ -2,13 +2,20 @@
 //! `StepKind::Detached` (its own dedicated thread, off the pool) when built
 //! via [`WriteBgzfFile::with_detached`] — used only on the standalone-sort
 //! terminal (lever 2, legacy "N + 2"). Receives pre-compressed `BgzfBlock`s
-//! from `BgzfCompress` and writes them directly to disk.
+//! from `BgzfCompress` and writes them directly to disk. With an inline BAI
+//! indexer attached ([`WriteBgzfFile::with_bai_index`] or
+//! [`WriteBgzfFile::with_bai_index_from_header`]) it joins each block's index
+//! manifest against its own compressed offset and writes the `.bai` sidecar
+//! once the stream has finished cleanly.
 
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
-use fgumi_bam_io::{BaiBuilder, OutputSink, close_buffered, open_output_writer, write_bai_index};
+use fgumi_bam_io::{
+    BAI_MAX_REFERENCE_LENGTH, BaiBuilder, OutputSink, bai_reference_too_long, close_buffered,
+    is_stdout_path, open_output_writer, write_bai_index, write_bai_index_with_mode,
+};
 use fgumi_bgzf::{BGZF_EOF, BGZF_MAX_BLOCK_SIZE, InlineBgzfCompressor};
 use noodles::sam::Header;
 use parking_lot::Mutex;
@@ -31,6 +38,9 @@ pub struct WriteBgzfFile {
     /// Shared with the [`DeferredOpen`] of a sink built by [`Self::deferred`],
     /// which moves it from `Unopened` to `Open`.
     state: Arc<Mutex<SinkState>>,
+    /// The output path, checked and named by
+    /// [`Self::with_bai_index_from_header`].
+    path: PathBuf,
     name: &'static str,
     /// When `Some`, advertise `StepKind::Detached` so the framework drives this
     /// sink on its own dedicated driver thread (off the work-stealing pool) in the
@@ -49,9 +59,19 @@ pub struct WriteBgzfFile {
 #[allow(clippy::large_enum_variant)]
 enum SinkState {
     /// Built by [`WriteBgzfFile::deferred`]; the file does not exist until
-    /// [`DeferredOpen::open`] runs. Holds the inline BAI indexer
-    /// [`WriteBgzfFile::with_bai_index`] asked for, attached when it opens.
-    Unopened(Option<BaiRequest>),
+    /// [`DeferredOpen::open`] runs.
+    Unopened {
+        /// The index requested (by either method) before the open, or from
+        /// its `on_created`, which [`DeferredOpen::open_then`] attaches when it
+        /// installs the open writer.
+        bai: Option<BaiRequest>,
+        /// The length of the longest reference in the eager header the open
+        /// will write, or `None` for a header resolved at run time.
+        longest_ref: Option<usize>,
+        /// Whether [`DeferredOpen::open_then`] has created (truncated) the
+        /// file: the sink is still unopened only while `on_created` runs.
+        created: bool,
+    },
     /// The file is open and its header written (or pending on a handle).
     Open(WriterState),
     /// The stream was finished (EOF written) or abandoned.
@@ -64,7 +84,7 @@ impl SinkState {
     fn as_mut(&mut self) -> Option<&mut WriterState> {
         match self {
             Self::Open(state) => Some(state),
-            Self::Unopened(_) | Self::Closed => None,
+            Self::Unopened { .. } | Self::Closed => None,
         }
     }
 
@@ -90,37 +110,92 @@ struct WriterState {
     /// attribute each joined block's constituent BGZF blocks to their
     /// physical (compressed) file offsets for inline BAI indexing.
     coffset: u64,
-    /// Present only when [`WriteBgzfFile::with_bai_index`] was called. `None`
-    /// for every writer that doesn't build an inline index.
+    /// Present only when [`WriteBgzfFile::with_bai_index`] or
+    /// [`WriteBgzfFile::with_bai_index_from_header`] was called. `None` for
+    /// every writer that doesn't build an inline index.
     bai: Option<BaiSink>,
+    /// The number of reference sequences in the header this writer wrote, or
+    /// `None` while that header is pending on a handle.
+    header_refs: Option<usize>,
+    /// The length of the longest reference in the header this writer wrote
+    /// (`0` with no reference, or while that header is pending).
+    longest_ref: usize,
 }
 
 /// Per-writer inline BAI indexing state: the [`BaiBuilder`] accumulating
 /// resolved chunks, the running physical block-number watermark (continuing
 /// across batches so block numbers stay globally unique and monotonic), the
-/// reference count to build the final index with, and the sidecar path to
-/// write it to.
+/// reference count to build the final index with (the caller's, from
+/// [`WriteBgzfFile::with_bai_index`]; or the written header's, from
+/// [`WriteBgzfFile::with_bai_index_from_header`], filled in when a pending
+/// header is written), and the sidecar path to write it to.
 struct BaiSink {
     bai: BaiBuilder,
     next_block_no: u64,
     num_refs: usize,
     sidecar_path: PathBuf,
+    /// The permission bits of the earlier index removed from `sidecar_path`
+    /// for this one, which the new index is written with; `None` (no earlier
+    /// index, or not Unix) writes it with a new file's.
+    mode: Option<u32>,
 }
 
-impl BaiSink {
-    /// A fresh indexer for `num_refs` references, written to `sidecar_path`.
-    fn new(sidecar_path: PathBuf, num_refs: usize) -> Self {
-        Self { bai: BaiBuilder::new(), next_block_no: 0, num_refs, sidecar_path }
-    }
+#[cfg(test)]
+thread_local! {
+    /// Run (once) by the next [`WriteBgzfFile::with_bai_index_from_header`]
+    /// on this thread just before it takes the sink's lock: a test's stand-in
+    /// for an open racing the request.
+    static BEFORE_INDEX_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// The inline BAI indexer a deferred sink attaches when its file is opened:
-/// the sidecar path and the reference count, as [`WriteBgzfFile::with_bai_index`]
-/// takes them.
+/// An inline BAI index requested of a deferred sink that is not open yet.
 #[derive(Clone)]
 struct BaiRequest {
     sidecar_path: PathBuf,
-    num_refs: usize,
+    /// The caller's reference count ([`WriteBgzfFile::with_bai_index`]), or
+    /// `None` to count the references of the header the sink writes
+    /// ([`WriteBgzfFile::with_bai_index_from_header`]).
+    num_refs: Option<usize>,
+    /// Whether an earlier index at `sidecar_path` was already removed for
+    /// this request.
+    old_removed: bool,
+    /// The permission bits of that earlier index, if there was one.
+    old_mode: Option<u32>,
+}
+
+impl BaiRequest {
+    /// A request for `sidecar_path` whose earlier index is not removed yet.
+    fn new(sidecar_path: PathBuf, num_refs: Option<usize>) -> Self {
+        Self { sidecar_path, num_refs, old_removed: false, old_mode: None }
+    }
+
+    /// Remove the earlier index at the sidecar path, unless already done,
+    /// keeping its permission bits for the new one.
+    fn remove_old_sidecar(&mut self) -> io::Result<()> {
+        if !self.old_removed {
+            self.old_mode = remove_old_sidecar(&self.sidecar_path)?;
+            self.old_removed = true;
+        }
+        Ok(())
+    }
+}
+
+impl WriterState {
+    /// Attach a fresh inline BAI indexer writing to `sidecar_path`, counting
+    /// `num_refs` references, or with `None` the references of the header
+    /// this writer wrote, and written with the permission bits `mode` (see
+    /// [`BaiSink::mode`]).
+    fn attach_bai(&mut self, sidecar_path: PathBuf, num_refs: Option<usize>, mode: Option<u32>) {
+        let num_refs = num_refs.unwrap_or(self.header_refs.unwrap_or(0));
+        self.bai = Some(BaiSink {
+            bai: BaiBuilder::new(),
+            next_block_no: 0,
+            num_refs,
+            sidecar_path,
+            mode,
+        });
+    }
 }
 
 /// Transform applied to the aligner's runtime-resolved header before it is
@@ -158,6 +233,199 @@ struct PendingHeader {
     transform: Option<ResolvedHeaderTransform>,
 }
 
+/// Remove an earlier run's index at `sidecar`, if any, before the BAM it
+/// would sit beside is created (truncated), so an interrupted run never leaves
+/// it beside a new BAM. [`check_indexable`] has already refused a sidecar that
+/// is not a regular file or that is the output. Returns the removed index's
+/// permission bits (`None` when there was none, or off Unix), so the new
+/// index can keep them, as overwriting it in place would have.
+fn remove_old_sidecar(sidecar: &Path) -> io::Result<Option<u32>> {
+    let mode = permission_bits(sidecar);
+    match std::fs::remove_file(sidecar) {
+        Ok(()) => Ok(mode),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io::Error::other(format!(
+            "failed to remove the old index {}: {e}",
+            sidecar.display()
+        ))),
+    }
+}
+
+/// The `0o777` permission bits of the file at `path`, if it exists.
+#[cfg(unix)]
+fn permission_bits(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777)
+}
+
+/// Off Unix there are no permission bits to keep.
+#[cfg(not(unix))]
+fn permission_bits(_path: &Path) -> Option<u32> {
+    None
+}
+
+/// The directory `path` would be created in (`.` for a bare file name).
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
+/// `path` with every symlink and `.`/`..` resolved, or, when it does not
+/// exist, its resolved directory joined with its file name; `None` when
+/// neither resolves.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok().or_else(|| {
+        let name = path.file_name()?;
+        std::fs::canonicalize(parent_dir(path)).ok().map(|dir| dir.join(name))
+    })
+}
+
+/// Whether `a` and `b` name the same file. On Unix: the same device and
+/// inode when both exist (which also catches a hard link), else the same
+/// resolved path (which catches a lexical or symlinked-directory alias of a
+/// path that does not exist yet). Elsewhere, where there is no inode to
+/// compare: the same resolved path, which misses a hard link.
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    if a == b {
+        return true;
+    }
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        // Two names of one file either both resolve to it or neither does.
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) => false,
+        (Err(_), Err(_)) => same_resolved_path(a, b),
+    }
+}
+
+/// Off Unix: the same path, or the same resolved path (see the Unix
+/// version's doc).
+#[cfg(not(unix))]
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || same_resolved_path(a, b)
+}
+
+/// Whether `a` and `b` both resolve ([`resolved`]) to the same path.
+fn same_resolved_path(a: &Path, b: &Path) -> bool {
+    matches!((resolved(a), resolved(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// The identity of a file: its device and inode on Unix; elsewhere, where
+/// there is no inode to compare, its resolved path.
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(not(unix))]
+type FileId = PathBuf;
+
+/// A created output, buffered, and the identity of the file created (`None`
+/// for stdout, which creates none).
+type CreatedOutput = (BufWriter<Box<dyn OutputSink>>, Option<FileId>);
+
+/// The identity of the file `file` holds open (created at `path`).
+#[cfg(unix)]
+fn open_file_id(file: &std::fs::File, _path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt as _;
+    file.metadata().ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Off Unix: the resolved path the file was created at.
+#[cfg(not(unix))]
+fn open_file_id(_file: &std::fs::File, path: &Path) -> Option<FileId> {
+    resolved(path)
+}
+
+/// The identity of the file at `path` (following symlinks), if it exists.
+#[cfg(unix)]
+fn path_file_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Off Unix: the resolved path of an existing `path`.
+#[cfg(not(unix))]
+fn path_file_id(path: &Path) -> Option<FileId> {
+    std::fs::canonicalize(path).ok()
+}
+
+/// The error for a sidecar that is the output.
+fn same_file_error(sidecar: &Path, output: &Path) -> io::Error {
+    io::Error::other(format!(
+        "the index {} and the output {} are the same file",
+        sidecar.display(),
+        output.display()
+    ))
+}
+
+/// Refuse to index `output` when its header's longest reference, `longest`
+/// bp, is longer than a `.bai` can index, in the post-hoc indexer's words
+/// ([`bai_reference_too_long`]).
+fn check_bai_reference_length(longest: usize, output: &Path) -> io::Result<()> {
+    if longest > BAI_MAX_REFERENCE_LENGTH {
+        return Err(io::Error::other(bai_reference_too_long(output)));
+    }
+    Ok(())
+}
+
+/// The length of the longest reference in `header` (`0` with none).
+fn longest_ref(header: &Header) -> usize {
+    header.reference_sequences().values().map(|r| r.length().get()).max().unwrap_or(0)
+}
+
+/// Refuse a `sidecar` that exists and is not a regular file (a FIFO, a
+/// device, a directory, a socket, or a symlink to one). Reads metadata only.
+fn check_sidecar_is_not_special(sidecar: &Path) -> io::Result<()> {
+    if std::fs::metadata(sidecar).is_ok_and(|m| !m.is_file()) {
+        return Err(io::Error::other(format!(
+            "the index path {} exists and is not a regular file",
+            sidecar.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `output` can carry an inline BAI index written to `sidecar`
+/// (metadata is read; nothing is opened, so a FIFO never blocks). Refuses stdout (`-`, `/dev/stdout`) as the output or the
+/// sidecar, an existing `output` that is not a regular file (a FIFO, a device
+/// such as `/dev/null`, a directory, a socket, a symlink to any of them), a
+/// `sidecar` that is the output (by device and inode, or by resolved path for
+/// one that does not exist yet), an existing `sidecar` that is not a regular
+/// file, and a `sidecar` whose directory does not exist. An output that does
+/// not exist yet is accepted.
+fn check_indexable(output: &Path, sidecar: &Path) -> io::Result<()> {
+    // First: a `/dev/stdout` redirected to a file is a regular file by metadata.
+    if is_stdout_path(output) {
+        return Err(io::Error::other(
+            "an inline BAI index needs a regular file, but the output is stdout",
+        ));
+    }
+    if is_stdout_path(sidecar) {
+        return Err(io::Error::other(format!(
+            "the index path {} is stdout, not a regular file",
+            sidecar.display()
+        )));
+    }
+    if std::fs::metadata(output).is_ok_and(|m| !m.is_file()) {
+        return Err(io::Error::other(format!(
+            "an inline BAI index needs a regular file, but {} is not one",
+            output.display()
+        )));
+    }
+    if same_file(sidecar, output) {
+        return Err(same_file_error(sidecar, output));
+    }
+    check_sidecar_is_not_special(sidecar)?;
+    if !std::fs::metadata(parent_dir(sidecar)).is_ok_and(|m| m.is_dir()) {
+        return Err(io::Error::other(format!(
+            "the directory of the index {} does not exist or is not a directory",
+            sidecar.display()
+        )));
+    }
+    Ok(())
+}
+
 impl WriteBgzfFile {
     /// Open `path`, BGZF-compress and write the BAM header bytes, return
     /// the sink ready to receive `BgzfBlock`s.
@@ -179,7 +447,7 @@ impl WriteBgzfFile {
         compression_level: u32,
     ) -> io::Result<Self> {
         let state = Self::open_eager(path.as_ref(), header, compression_level)?;
-        Ok(Self::with_state(SinkState::Open(state)))
+        Ok(Self::with_state(path.as_ref().to_path_buf(), SinkState::Open(state)))
     }
 
     /// Build the sink without touching `path`: the file is created, and the
@@ -190,8 +458,10 @@ impl WriteBgzfFile {
     /// until the whole assembly has succeeded. Running the sink before its
     /// `DeferredOpen` is opened is an error, never a silent no-op; dropping an
     /// unopened `DeferredOpen` leaves nothing on disk. Inline BAI indexing
-    /// ([`Self::with_bai_index`]) is attached when the file is opened, its
-    /// offsets starting after the header written then.
+    /// on a deferred sink is requested with
+    /// [`Self::with_bai_index_from_header`], or with [`Self::with_bai_index`]
+    /// (the caller's reference count; an eager header only), and attached
+    /// when the file is opened.
     #[must_use]
     pub fn deferred(path: PathBuf, header: Header, compression_level: u32) -> (Self, DeferredOpen) {
         Self::deferred_from(path, SinkHeader::Eager(Box::new(header)), compression_level)
@@ -210,7 +480,14 @@ impl WriteBgzfFile {
         header: SinkHeader,
         compression_level: u32,
     ) -> (Self, DeferredOpen) {
-        let sink = Self::with_state(SinkState::Unopened(None));
+        let longest_ref = match &header {
+            SinkHeader::Eager(header) => Some(longest_ref(header)),
+            SinkHeader::Deferred { .. } => None,
+        };
+        let sink = Self::with_state(
+            path.clone(),
+            SinkState::Unopened { bai: None, longest_ref, created: false },
+        );
         let open =
             DeferredOpen { state: Arc::downgrade(&sink.state), path, header, compression_level };
         (sink, open)
@@ -226,9 +503,10 @@ impl WriteBgzfFile {
         self
     }
 
-    fn with_state(state: SinkState) -> Self {
+    fn with_state(path: PathBuf, state: SinkState) -> Self {
         Self {
             state: Arc::new(Mutex::new(state)),
+            path,
             name: "WriteBgzfFile",
             detached_group: None,
             sticky: true,
@@ -250,6 +528,60 @@ impl WriteBgzfFile {
         Ok(BufWriter::with_capacity(256 * 1024, sink))
     }
 
+    /// [`Self::create_output`], with the identity of the file it created
+    /// (`None` for stdout, which creates no file).
+    fn create_output_identified(path: &Path) -> io::Result<CreatedOutput> {
+        if is_stdout_path(path) {
+            return Ok((Self::create_output(path)?, None));
+        }
+        fgumi_bam_io::reject_cram_output(path)
+            .map_err(|e| io::Error::other(format!("open_output_writer: {e:#}")))?;
+        let file = std::fs::File::create(path).map_err(|e| {
+            io::Error::other(format!(
+                "open_output_writer: Failed to create output BAM: {}: {e}",
+                path.display()
+            ))
+        })?;
+        let id = open_file_id(&file, path);
+        let sink: Box<dyn OutputSink> = Box::new(fgumi_bam_io::output::OutputFile::from(file));
+        Ok((BufWriter::with_capacity(256 * 1024, sink), id))
+    }
+
+    /// [`Self::create_output`] for an indexed output, removing `request`'s
+    /// old sidecar after the BAM is opened and before it is truncated: an
+    /// index of an earlier run's BAM never sits beside the new one, even if
+    /// the process dies between the two, and a BAM that cannot be opened
+    /// keeps its index. An output that does not exist yet has no BAM for its
+    /// sidecar to index, so the sidecar is removed before the BAM is created.
+    /// Returns the identity of the opened file, as
+    /// [`Self::create_output_identified`] does.
+    fn create_output_removing(path: &Path, request: &mut BaiRequest) -> io::Result<CreatedOutput> {
+        let open_error = |e: io::Error| {
+            io::Error::other(format!(
+                "open_output_writer: Failed to create output BAM: {}: {e}",
+                path.display()
+            ))
+        };
+        fgumi_bam_io::reject_cram_output(path)
+            .map_err(|e| io::Error::other(format!("open_output_writer: {e:#}")))?;
+        // Not truncated: the BAM keeps its bytes until its old sidecar is gone.
+        match std::fs::OpenOptions::new().write(true).open(path) {
+            Ok(file) => {
+                request.remove_old_sidecar()?;
+                file.set_len(0).map_err(open_error)?;
+                let id = open_file_id(&file, path);
+                let sink: Box<dyn OutputSink> =
+                    Box::new(fgumi_bam_io::output::OutputFile::from(file));
+                Ok((BufWriter::with_capacity(256 * 1024, sink), id))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                request.remove_old_sidecar()?;
+                Self::create_output_identified(path)
+            }
+            Err(e) => Err(open_error(e)),
+        }
+    }
+
     /// Write the BGZF-compressed BAM `header` to the freshly created `out`.
     fn write_eager_header(
         mut out: BufWriter<Box<dyn OutputSink>>,
@@ -268,7 +600,14 @@ impl WriteBgzfFile {
         let coffset = header_blocks.len() as u64;
         out.write_all(&header_blocks)?;
 
-        Ok(WriterState { out, pending_header: None, coffset, bai: None })
+        Ok(WriterState {
+            out,
+            pending_header: None,
+            coffset,
+            bai: None,
+            header_refs: Some(header.reference_sequences().len()),
+            longest_ref: longest_ref(header),
+        })
     }
 
     /// Run this sink on a dedicated `StepKind::Detached` driver thread (in the
@@ -292,14 +631,16 @@ impl WriteBgzfFile {
     /// compressed offset, and the resulting `.bai` is written to
     /// `sidecar_path` once the BGZF stream is drained and finished.
     ///
-    /// Requires an eager header ([`Self::new`], or [`Self::deferred`] /
+    /// Requires an eager header: [`Self::new`], or [`Self::deferred`] /
     /// [`Self::deferred_from`] with a [`SinkHeader::Eager`] header, whose
-    /// indexer is attached when its [`DeferredOpen`] writes the header) — a
-    /// deferred-header writer ([`Self::new_with_handle`]) has not yet written
-    /// its header (and so has no fixed `coffset` starting point) when this is
-    /// called, and joining a manifest against a `coffset` that later shifts
-    /// underneath it would produce a `.bai` with wrong virtual offsets.
-    /// Deferred-header inline indexing is unsupported for now.
+    /// request is attached (as one made with
+    /// [`Self::with_bai_index_from_header`] is, its old sidecar removed) when
+    /// its [`DeferredOpen`] opens the file. `num_refs` is the caller's count,
+    /// which a header resolved at run time need not match, so a
+    /// deferred-header writer ([`Self::new_with_handle`]) panics, and a
+    /// [`SinkHeader::Deferred`] deferred sink fails to open.
+    /// [`Self::with_bai_index_from_header`] indexes those sinks instead,
+    /// counting the references of the header the sink writes.
     ///
     /// # Precondition: the record stream MUST already be coordinate-sorted
     ///
@@ -324,29 +665,150 @@ impl WriteBgzfFile {
     ///
     /// # Panics
     ///
-    /// Panics if `state.pending_header` is `Some` (i.e. this was built via
+    /// Panics if an index was already requested or attached (by either
+    /// method), if `state.pending_header` is `Some` (i.e. this was built via
     /// [`Self::new_with_handle`]), or if the sink's stream was already
-    /// finished. On a deferred sink with a [`SinkHeader::Deferred`] header,
-    /// opening its [`DeferredOpen`] fails instead.
+    /// finished.
     #[must_use]
     pub fn with_bai_index(self, sidecar_path: PathBuf, num_refs: usize) -> Self {
         {
             let mut guard = self.state.lock();
+            let indexed = match &*guard {
+                SinkState::Unopened { bai, .. } => bai.is_some(),
+                SinkState::Open(state) => state.bai.is_some(),
+                SinkState::Closed => false,
+            };
+            assert!(
+                !indexed,
+                "with_bai_index: an inline BAI index was already requested for {}",
+                self.path.display()
+            );
             match &mut *guard {
+                // Attached when the file is opened (`DeferredOpen::open_then`).
+                SinkState::Unopened { bai, .. } => {
+                    *bai = Some(BaiRequest::new(sidecar_path, Some(num_refs)));
+                }
                 SinkState::Open(state) => {
                     assert!(
                         state.pending_header.is_none(),
                         "with_bai_index requires the eager-header constructor (deferred-header inline indexing is unsupported)"
                     );
-                    state.bai = Some(BaiSink::new(sidecar_path, num_refs));
-                }
-                SinkState::Unopened(request) => {
-                    *request = Some(BaiRequest { sidecar_path, num_refs });
+                    state.attach_bai(sidecar_path, Some(num_refs), None);
                 }
                 SinkState::Closed => panic!("with_bai_index on a finished sink"),
             }
         }
         self
+    }
+
+    /// Attach an inline BAI indexer, as [`Self::with_bai_index`] does, whose
+    /// reference count is that of the header this sink writes. Valid on every
+    /// constructor: before or after a deferred sink's [`DeferredOpen`] is
+    /// opened, and while the header is still pending on a handle.
+    ///
+    /// On an unopened deferred sink the request waits until
+    /// [`DeferredOpen::open_then`] creates the file and attaches it; on an open
+    /// sink it is attached at once. Either way the `.bai` is joined against
+    /// this sink's own compressed offset, which starts after the header's
+    /// real compressed length once the header is written; no block is joined
+    /// before then.
+    ///
+    /// The record stream must be coordinate-sorted, as for
+    /// [`Self::with_bai_index`] (see its precondition).
+    ///
+    /// The target is checked here, reading metadata only, and again by
+    /// [`DeferredOpen::open_then`] just before it creates the file. An
+    /// existing regular file at `sidecar_path` is removed before the BAM is
+    /// created or truncated at the open (for an open sink, whose BAM was
+    /// truncated when it was built, or one whose open is running its
+    /// `on_created`, at once), so an earlier run's index never sits beside a
+    /// new BAM; the new index is written only once the stream finishes
+    /// cleanly, with the permission bits of the earlier index it replaced (a
+    /// new file's when there was none). A header with a reference longer than a `.bai` can
+    /// index (2^29 bp) is refused as soon as it is known: here for a header
+    /// known at build time, or when a pending header resolves, before it is
+    /// written. Every block reaching an indexing sink with records must carry
+    /// its index manifest (the compressor must be built to index), or the run
+    /// fails.
+    ///
+    /// Not checked: a `/dev/fd/N` (or other alias) output that resolves to a
+    /// regular file is accepted (refusing such aliases is the command layer's
+    /// job).
+    ///
+    /// # Errors
+    ///
+    /// - the output is stdout (`-` or `/dev/stdout`), or `sidecar_path` is;
+    /// - the output exists and is not a regular file (a FIFO, a device such as
+    ///   `/dev/null`, a directory, a socket, or a symlink to one);
+    /// - `sidecar_path` is the output (the same device and inode, or for a
+    ///   path that does not exist yet the same resolved path);
+    /// - `sidecar_path` exists and is not a regular file;
+    /// - the directory of `sidecar_path` does not exist;
+    /// - the header is known and has a reference longer than 2^29 bp (on an
+    ///   open sink, or during its open's `on_created`, whose BAM is already
+    ///   truncated, after an old sidecar is removed);
+    /// - an index was already requested or attached (by either method);
+    /// - on an open sink, or during its open's `on_created`, an old sidecar
+    ///   could not be removed;
+    /// - the stream is already finished.
+    pub fn with_bai_index_from_header(self, sidecar_path: PathBuf) -> io::Result<Self> {
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_INDEX_LOCK.with_borrow_mut(Option::take) {
+            hook();
+        }
+        {
+            let mut guard = self.state.lock();
+            // Under the lock `DeferredOpen::open_then` holds while it creates
+            // the file, so an open cannot land between this check and the
+            // removal of an old sidecar below (through an output that was a
+            // dangling symlink to the sidecar, say, which would put the new
+            // BAM at the sidecar's path).
+            check_indexable(&self.path, &sidecar_path)?;
+            match &mut *guard {
+                SinkState::Unopened { bai, longest_ref, created } => {
+                    if bai.is_some() {
+                        return Err(self.already_requested());
+                    }
+                    let mut request = BaiRequest::new(sidecar_path, None);
+                    if *created {
+                        // Requested from the open's `on_created`: the BAM was
+                        // just created (truncated), so, as on an open sink,
+                        // the old sidecar goes even if the request is refused.
+                        request.remove_old_sidecar()?;
+                    }
+                    if let Some(longest) = *longest_ref {
+                        check_bai_reference_length(longest, &self.path)?;
+                    }
+                    *bai = Some(request);
+                }
+                SinkState::Open(state) => {
+                    if state.bai.is_some() {
+                        return Err(self.already_requested());
+                    }
+                    // The BAM was created (truncated) when the sink was built,
+                    // so the old sidecar goes even if the request is refused.
+                    let mode = remove_old_sidecar(&sidecar_path)?;
+                    // A pending header is checked when it is written.
+                    check_bai_reference_length(state.longest_ref, &self.path)?;
+                    state.attach_bai(sidecar_path, None, mode);
+                }
+                SinkState::Closed => {
+                    return Err(io::Error::other(format!(
+                        "cannot index {}: its stream is already finished",
+                        self.path.display()
+                    )));
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    /// The error for a second index request on this sink.
+    fn already_requested(&self) -> io::Error {
+        io::Error::other(format!(
+            "an inline BAI index was already requested for {}",
+            self.path.display()
+        ))
     }
 
     /// Open `path` and return the sink with the BAM header write
@@ -370,7 +832,7 @@ impl WriteBgzfFile {
         transform: Option<ResolvedHeaderTransform>,
     ) -> io::Result<Self> {
         let state = Self::open_pending(path.as_ref(), handle, compression_level, transform)?;
-        Ok(Self::with_state(SinkState::Open(state)))
+        Ok(Self::with_state(path.as_ref().to_path_buf(), SinkState::Open(state)))
     }
 
     /// Open `path` and leave the BAM header pending on `handle`.
@@ -395,10 +857,14 @@ impl WriteBgzfFile {
             pending_header: Some(PendingHeader { handle, compression_level, transform }),
             coffset: 0,
             bai: None,
+            header_refs: None,
+            longest_ref: 0,
         }
     }
 
-    fn try_write_pending_header(state: &mut WriterState) -> io::Result<bool> {
+    /// Write `state`'s pending header, if its handle has resolved; `output`
+    /// names the BAM in an error.
+    fn try_write_pending_header(state: &mut WriterState, output: &Path) -> io::Result<bool> {
         let Some(pending) = state.pending_header.as_ref() else {
             return Ok(true);
         };
@@ -411,6 +877,12 @@ impl WriteBgzfFile {
             return Ok(false);
         };
         let level = pending.compression_level;
+        let longest = longest_ref(&header_clone);
+        // An index attached while the header was pending refuses a reference
+        // it cannot index now, before any byte is written.
+        if state.bai.is_some() {
+            check_bai_reference_length(longest, output)?;
+        }
 
         let mut header_bytes = Vec::new();
         fgumi_bam_io::write_bam_header(&mut header_bytes, &header_clone)
@@ -419,15 +891,26 @@ impl WriteBgzfFile {
         hc.write_all(&header_bytes)?;
         hc.flush()?;
         // As in `new`: measure the header's compressed length via a `Vec`
-        // first so `state.coffset` stays correct for a future fused
-        // deferred-header + inline-index path (today `with_bai_index` asserts
-        // against a pending header, so this is currently dead weight — but
-        // cheap and correct to keep in sync).
+        // first, so `state.coffset` starts after the header's real compressed
+        // length before any block is joined into an inline index
+        // (`with_bai_index_from_header` may be attached while the header is
+        // pending; `try_run` joins no block until this returns `true`).
         let mut header_blocks = Vec::new();
         hc.write_blocks_to(&mut header_blocks)?;
         state.coffset += header_blocks.len() as u64;
         external_wait(|| state.out.write_all(&header_blocks))?;
 
+        let refs = header_clone.reference_sequences().len();
+        state.header_refs = Some(refs);
+        state.longest_ref = longest;
+        // The index attached while the header was pending counts the header
+        // just written. Only `with_bai_index_from_header` can have attached it:
+        // `with_bai_index` asserts the header is not pending, and a deferred
+        // open refuses its request on a runtime header, so a caller's
+        // explicit count is never overwritten here.
+        if let Some(sink) = state.bai.as_mut() {
+            sink.num_refs = refs;
+        }
         state.pending_header = None;
         Ok(true)
     }
@@ -446,7 +929,9 @@ pub enum SinkHeader {
 }
 
 /// The pending file creation of a sink built by [`WriteBgzfFile::deferred`]
-/// or [`WriteBgzfFile::deferred_from`].
+/// or [`WriteBgzfFile::deferred_from`], and of the inline index requested on
+/// it before the open ([`WriteBgzfFile::with_bai_index_from_header`]), which
+/// waits in the sink's shared state until [`Self::open_then`] attaches it.
 pub struct DeferredOpen {
     /// Weak so that opening after the sink was dropped creates no file.
     state: Weak<Mutex<SinkState>>,
@@ -462,17 +947,45 @@ impl DeferredOpen {
         &self.path
     }
 
+    /// The sidecar the sink will write, when an index was requested (by
+    /// either method) and the sink is still unopened and alive.
+    #[must_use]
+    pub fn index_path(&self) -> Option<PathBuf> {
+        let state = self.state.upgrade()?;
+        let guard = state.lock();
+        match &*guard {
+            SinkState::Unopened { bai, .. } => bai.as_ref().map(|r| r.sidecar_path.clone()),
+            SinkState::Open(_) | SinkState::Closed => None,
+        }
+    }
+
     /// Create the file and write its BAM header (or, for a runtime header,
-    /// leave it pending on the handle), readying the sink to run. An inline
-    /// BAI indexer the sink asked for ([`WriteBgzfFile::with_bai_index`]) is
-    /// attached here, its offsets starting after the header.
+    /// leave it pending on the handle), readying the sink to run. An index
+    /// requested before the open is attached to the opened writer: the target
+    /// is re-checked before it is created (it may have become a FIFO, say,
+    /// since the request), an old regular-file sidecar is removed before the
+    /// file is created, and once it is created the sidecar is checked again
+    /// against it by device and inode.
     ///
     /// # Errors
     ///
     /// Returns I/O errors from path open or header write, or an error without
     /// touching the path if the sink has already been dropped (nothing could
-    /// ever write to or finish the file) or asked for an inline BAI index on a
-    /// runtime header (which has no fixed starting offset).
+    /// ever write to or finish the file) or, with an index requested, if the
+    /// target can no longer carry one, an old sidecar cannot be removed, or
+    /// the index counts the caller's references
+    /// ([`WriteBgzfFile::with_bai_index`]) but the header is resolved at run
+    /// time.
+    /// With an index requested, the old sidecar has already been removed when
+    /// the file cannot be created, so an earlier run's BAM at the path is left
+    /// without its index. Fails after creating the file if the created file
+    /// turns out to be the sidecar, if the sidecar path is by then something
+    /// other than a regular file (a FIFO made since the request, say), checked
+    /// in that order before any old sidecar is removed, if the sink was
+    /// dropped during
+    /// [`Self::open_then`]'s `on_created`, or if the old sidecar of an index
+    /// requested during `on_created` cannot be removed (or that index counts
+    /// the caller's references on a header resolved at run time).
     pub fn open(self) -> io::Result<()> {
         self.open_then(|_| {})
     }
@@ -480,36 +993,120 @@ impl DeferredOpen {
     /// [`Self::open`], calling `on_created` with the path as soon as the file
     /// is created, before its header is written. A caller that removes the
     /// files it created when a build fails records the path there, so a
-    /// header write that fails leaves no partial file behind. `on_created` is
-    /// not called when the file cannot be created (or the sink was dropped).
-    /// An inline BAI index `on_created` requests is attached as one requested
-    /// before the open is; on a runtime header it fails the open, after the
-    /// file was created (and reported).
+    /// header write (or the check that the file is not the sidecar) that fails
+    /// leaves no partial file behind. When the created file is the sidecar,
+    /// the open also removes it at the sidecar's path, so a file reached
+    /// through an alias of the output (a dangling symlink, say) is not left
+    /// behind once the caller removes the path. `on_created` is not called when the file
+    /// cannot be created, the sink was dropped, the target was refused for an
+    /// inline index, or an old sidecar could not be removed.
+    ///
+    /// `on_created` runs with neither the sink's state lock nor a strong
+    /// reference to its state held, so it may call back into the sink or drop
+    /// it. An index requested during `on_created` (by either method) is
+    /// attached to the opened writer; as for a request on an open sink, its
+    /// old sidecar is removed then, after the BAM was created (by
+    /// [`WriteBgzfFile::with_bai_index_from_header`] itself, so even one it
+    /// refuses leaves no earlier index beside the truncated BAM). If the sink was dropped
+    /// during `on_created`, no writer is installed and the open fails, leaving
+    /// the created file (which the caller was told of) empty.
     ///
     /// # Errors
     ///
     /// As [`Self::open`].
     pub fn open_then(self, on_created: impl FnOnce(&Path)) -> io::Result<()> {
-        let Some(state) = self.state.upgrade() else {
-            return Err(io::Error::other(format!(
+        let dropped = || {
+            io::Error::other(format!(
                 "cannot open {}: its WriteBgzfFile sink was dropped",
                 self.path.display()
-            )));
+            ))
+        };
+        let Some(state) = self.state.upgrade() else {
+            return Err(dropped());
         };
         let runtime_header = matches!(self.header, SinkHeader::Deferred { .. });
-        let refuse_index = || {
+        // A caller's reference count cannot index a header resolved at run
+        // time (`with_bai_index`).
+        let refuse_counted = || {
             io::Error::other(format!(
                 "cannot open {}: inline BAI indexing requires an eager header",
                 self.path.display()
             ))
         };
-        // Refuse a request made before the open without touching the path.
-        if runtime_header && Self::pending_request(&state.lock()).is_some() {
-            return Err(refuse_index());
-        }
-        let out = WriteBgzfFile::create_output(&self.path)?;
-        // Not under the lock: `on_created` may itself request an index.
+        // Held until the file is created, so an index request cannot land
+        // between reading it here and creating the file; one made later (in
+        // `on_created`) is picked up below.
+        let (out, created_id) = {
+            let mut guard = state.lock();
+            let out = if let SinkState::Unopened { bai: Some(request), .. } = &mut *guard {
+                if runtime_header && request.num_refs.is_some() {
+                    return Err(refuse_counted());
+                }
+                // Re-check the target just before creating it: it may have
+                // changed since the request (opening a FIFO for writing would
+                // block here). This also refuses a sidecar that is the output,
+                // before anything is removed.
+                check_indexable(&self.path, &request.sidecar_path)?;
+                WriteBgzfFile::create_output_removing(&self.path, request)?
+            } else {
+                WriteBgzfFile::create_output_identified(&self.path)?
+            };
+            if let SinkState::Unopened { created, .. } = &mut *guard {
+                *created = true;
+            }
+            out
+        };
+        // Neither the lock nor a strong reference is held across `on_created`:
+        // the sink's `Drop` takes the same (non-reentrant) lock, and a callback
+        // that drops the sink must leave it dropped.
+        drop(state);
         on_created(&self.path);
+        let Some(state) = self.state.upgrade() else {
+            // Dropped in `on_created`: nothing could ever write to or finish
+            // the file, so install no writer.
+            return Err(dropped());
+        };
+        let mut guard = state.lock();
+        let mut request = match &mut *guard {
+            SinkState::Unopened { bai, .. } => bai.take(),
+            SinkState::Open(_) | SinkState::Closed => None,
+        };
+        if let Some(request) = &mut request {
+            // Checked before anything is removed. The pre-open check cannot
+            // see every alias of a path that did not exist (a dangling
+            // symlink, say, or a link made since), and a request made in
+            // `on_created` had none: now that the file exists, compare device
+            // and inode, of the paths and of the file this open created.
+            let sidecar_is_created =
+                created_id.is_some() && path_file_id(&request.sidecar_path) == created_id;
+            if sidecar_is_created || same_file(&self.path, &request.sidecar_path) {
+                // The caller removes the output path; the created file may
+                // live at the sidecar's path (the output a symlink to it), so
+                // remove that name too, but only while it still names the file
+                // this open created (it holds nothing yet: it was just created,
+                // empty). A file the paths were redirected to in `on_created`
+                // is not this open's to remove.
+                drop(out);
+                if sidecar_is_created {
+                    let _ = std::fs::remove_file(&request.sidecar_path);
+                }
+                return Err(same_file_error(&request.sidecar_path, &self.path));
+            }
+            // The whole target is checked again before anything is removed: a
+            // request made in `on_created` had no check of its own, so a stdout
+            // sidecar (`-`, which names a file in the working directory once
+            // opened as a path) or a FIFO (or other non-file) made at the
+            // sidecar path since the pre-open check is neither removed nor
+            // published over.
+            check_indexable(&self.path, &request.sidecar_path)?;
+            // Requested in `on_created`, after the BAM was created
+            // (truncated): as for a request on an open sink, remove the old
+            // sidecar now (a no-op for one removed before the BAM was).
+            request.remove_old_sidecar()?;
+            if runtime_header && request.num_refs.is_some() {
+                return Err(refuse_counted());
+            }
+        }
         let mut writer = match self.header {
             SinkHeader::Eager(header) => {
                 WriteBgzfFile::write_eager_header(out, &header, self.compression_level)?
@@ -518,24 +1115,11 @@ impl DeferredOpen {
                 WriteBgzfFile::pending_state(out, handle, self.compression_level, transform)
             }
         };
-        // Read the request again under the lock that installs the writer, so
-        // one made by `on_created` is attached (or refused), not dropped.
-        let mut guard = state.lock();
-        let bai = Self::pending_request(&guard);
-        if runtime_header && bai.is_some() {
-            return Err(refuse_index());
+        if let Some(request) = request {
+            writer.attach_bai(request.sidecar_path, request.num_refs, request.old_mode);
         }
-        writer.bai = bai.map(|request| BaiSink::new(request.sidecar_path, request.num_refs));
         *guard = SinkState::Open(writer);
         Ok(())
-    }
-
-    /// The inline BAI index requested of a sink that is still unopened.
-    fn pending_request(state: &SinkState) -> Option<BaiRequest> {
-        match state {
-            SinkState::Unopened(request) => request.clone(),
-            SinkState::Open(_) | SinkState::Closed => None,
-        }
     }
 }
 
@@ -580,15 +1164,21 @@ impl Step for WriteBgzfFile {
         let state = match &mut *guard {
             SinkState::Open(state) => state,
             SinkState::Closed => return Ok(StepOutcome::Finished),
-            SinkState::Unopened(_) => {
+            SinkState::Unopened { .. } => {
                 return Err(io::Error::other(
                     "WriteBgzfFile: run before its DeferredOpen was opened",
                 ));
             }
         };
 
-        let header_ready = Self::try_write_pending_header(state)?;
+        let header_ready = Self::try_write_pending_header(state, &self.path)?;
         if header_ready && let Some(block) = ctx.input.pop() {
+            if state.bai.is_some() && block.index.is_none() && block.uncompressed_size > 0 {
+                return Err(io::Error::other(format!(
+                    "WriteBgzfFile: a block with records reached the indexing sink for {} without its index manifest",
+                    self.path.display()
+                )));
+            }
             // Join this block's manifest into the inline BAI builder, using
             // this writer's own cumulative compressed offset, BEFORE writing
             // the block's bytes — `state.coffset` at this point is exactly the
@@ -597,6 +1187,10 @@ impl Step for WriteBgzfFile {
             if let Some(sink) = state.bai.as_mut()
                 && let Some(manifest) = &block.index
             {
+                debug_assert!(
+                    state.pending_header.is_none(),
+                    "the join reads `coffset` only after the header is written"
+                );
                 let base = sink.next_block_no;
                 let mut off = state.coffset; // read by value; no borrow overlap with `sink`
                 for (j, &clen) in manifest.phys_comp_len.iter().enumerate() {
@@ -634,7 +1228,7 @@ impl Step for WriteBgzfFile {
         if ctx.input.is_drained() {
             // The header can be published after the probe above and before
             // this drain observation, so probe again before calling it missing.
-            if !header_ready && !Self::try_write_pending_header(state)? {
+            if !header_ready && !Self::try_write_pending_header(state, &self.path)? {
                 return Err(io::Error::other(
                     "WriteBgzfFile: input drained before HeaderHandle was resolved",
                 ));
@@ -660,8 +1254,11 @@ impl WriteBgzfFile {
         })?;
         if let Some(sink) = state.bai {
             let index = sink.bai.build(sink.num_refs).map_err(io::Error::other)?;
-            external_wait(|| write_bai_index(&sink.sidecar_path, &index))
-                .map_err(io::Error::other)?;
+            external_wait(|| match sink.mode {
+                Some(mode) => write_bai_index_with_mode(&sink.sidecar_path, &index, mode),
+                None => write_bai_index(&sink.sidecar_path, &index),
+            })
+            .map_err(io::Error::other)?;
             log::info!("Wrote BAM index: {}", sink.sidecar_path.display());
         }
         Ok(())
@@ -705,6 +1302,8 @@ mod tests {
             pending_header: None,
             coffset: 0,
             bai,
+            header_refs: None,
+            longest_ref: 0,
         }
     }
 
@@ -726,7 +1325,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sidecar_path = dir.path().join("out.bam.bai");
         let probe = CloseProbe::failing_close();
-        let bai = BaiSink { bai: BaiBuilder::new(), next_block_no: 0, num_refs: 0, sidecar_path };
+        let bai = BaiSink {
+            bai: BaiBuilder::new(),
+            next_block_no: 0,
+            num_refs: 0,
+            sidecar_path,
+            mode: None,
+        };
         let state = probe_state(&probe, Some(bai));
 
         let err = WriteBgzfFile::finish_stream(state).expect_err("close error must surface");
@@ -855,57 +1460,6 @@ mod tests {
         let err = open.open().expect_err("the sink is gone");
         assert!(err.to_string().contains("sink was dropped"), "{err}");
         assert!(!path.exists());
-    }
-
-    /// A deferred sink with a runtime header has no fixed starting offset to
-    /// index from: opening it with an inline BAI index requested fails
-    /// without creating the file.
-    #[test]
-    fn deferred_runtime_header_with_bai_index_refuses_to_open() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("out.bam");
-        let header = SinkHeader::Deferred { handle: HeaderHandle::new(), transform: None };
-        let (sink, open) = WriteBgzfFile::deferred_from(path.clone(), header, 1);
-        let sink = sink.with_bai_index(fgumi_bam_io::bai_sidecar_path(&path), 1);
-        let err = open.open().expect_err("no fixed starting offset");
-        assert!(err.to_string().contains("inline BAI indexing requires an eager header"), "{err}");
-        assert!(!path.exists());
-        drop(sink);
-    }
-
-    /// An inline BAI index requested from inside `on_created` is not lost:
-    /// an eager header attaches it, and a runtime header (no fixed starting
-    /// offset) fails the open, as a request made before the open does.
-    #[rstest::rstest]
-    #[case::eager_header_attaches(false)]
-    #[case::runtime_header_refuses(true)]
-    fn deferred_bai_index_requested_in_on_created(#[case] runtime_header: bool) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("out.bam");
-        let header = if runtime_header {
-            SinkHeader::Deferred { handle: HeaderHandle::new(), transform: None }
-        } else {
-            SinkHeader::Eager(Box::new(empty_header()))
-        };
-        let (sink, open) = WriteBgzfFile::deferred_from(path.clone(), header, 1);
-        let mut slot = Some(sink);
-        let result = open.open_then(|p| {
-            let sink = slot.take().expect("the sink is held until the callback");
-            slot = Some(sink.with_bai_index(fgumi_bam_io::bai_sidecar_path(p), 0));
-        });
-        let sink = slot.expect("the callback put the sink back");
-        if runtime_header {
-            let err = result.expect_err("no fixed starting offset");
-            assert!(
-                err.to_string().contains("inline BAI indexing requires an eager header"),
-                "{err}"
-            );
-        } else {
-            result.unwrap();
-            let mut guard = sink.state.lock();
-            let state = guard.as_mut().expect("an opened sink holds an open writer");
-            assert!(state.bai.is_some(), "the index requested during the open is attached");
-        }
     }
 
     /// Running a deferred sink whose `DeferredOpen` was never opened is an
@@ -1416,8 +1970,9 @@ mod tests {
     /// synthetic compressed bytes are not valid BGZF — validity of the BGZF
     /// stream is not under test here, only that the manifest offsets join
     /// correctly into a parseable `.bai`. A deferred sink (`deferred`) asks
-    /// for the index before its file exists and must join from the same
-    /// starting offset, the header its `DeferredOpen` writes.
+    /// for the index ([`WriteBgzfFile::with_bai_index_from_header`], counting
+    /// its header's one reference) before its file exists and must join from
+    /// the same starting offset, the header its `DeferredOpen` writes.
     #[rstest::rstest]
     #[allow(clippy::too_many_lines)] // inline test Step + exhaustive offset assertions
     fn inline_index_writes_valid_bai_with_straddling_record(#[values(false, true)] deferred: bool) {
@@ -1473,8 +2028,9 @@ mod tests {
         let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
         let bai_path = fgumi_bam_io::bai_sidecar_path(&path);
         let sink = if deferred {
-            let (sink, open) = WriteBgzfFile::deferred(path.to_path_buf(), empty_header(), 1);
-            let sink = sink.with_bai_index(bai_path.clone(), 1);
+            let header = super::index_tests::header_with_refs(1);
+            let (sink, open) = WriteBgzfFile::deferred(path.to_path_buf(), header, 1);
+            let sink = sink.with_bai_index_from_header(bai_path.clone()).unwrap();
             open.open().unwrap();
             sink
         } else {
@@ -1666,7 +2222,7 @@ mod tests {
             let mut guard = step.state.lock();
             let state = guard.as_mut().expect("state present");
             assert!(state.pending_header.is_some(), "handle still pending");
-            let wrote = WriteBgzfFile::try_write_pending_header(state).unwrap();
+            let wrote = WriteBgzfFile::try_write_pending_header(state, &path).unwrap();
             assert!(!wrote, "unresolved handle should yield without writing");
             assert!(state.pending_header.is_some(), "still pending after no-op probe");
         }
@@ -1677,7 +2233,7 @@ mod tests {
         {
             let mut guard = step.state.lock();
             let state = guard.as_mut().expect("state present");
-            let wrote = WriteBgzfFile::try_write_pending_header(state).unwrap();
+            let wrote = WriteBgzfFile::try_write_pending_header(state, &path).unwrap();
             assert!(wrote, "resolved handle should write");
             assert!(state.pending_header.is_none(), "pending slot cleared");
             state.out.flush().unwrap();
@@ -1711,7 +2267,7 @@ mod tests {
         {
             let mut guard = step.state.lock();
             let state = guard.as_mut().expect("state present");
-            assert!(!WriteBgzfFile::try_write_pending_header(state).unwrap());
+            assert!(!WriteBgzfFile::try_write_pending_header(state, &path).unwrap());
         }
         assert!(seen.lock().unwrap().is_none(), "transform must not run before resolution");
 
@@ -1722,7 +2278,10 @@ mod tests {
         {
             let mut guard = step.state.lock();
             let state = guard.as_mut().expect("state present");
-            assert!(WriteBgzfFile::try_write_pending_header(state).unwrap(), "resolved -> written");
+            assert!(
+                WriteBgzfFile::try_write_pending_header(state, &path).unwrap(),
+                "resolved -> written"
+            );
             state.out.flush().unwrap();
         }
 
@@ -1745,7 +2304,7 @@ mod tests {
         handle.poison(io::Error::new(io::ErrorKind::BrokenPipe, "aligner died")).unwrap();
         let mut guard = step.state.lock();
         let state = guard.as_mut().expect("state present");
-        let err = WriteBgzfFile::try_write_pending_header(state).expect_err("poison");
+        let err = WriteBgzfFile::try_write_pending_header(state, &path).expect_err("poison");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(err.to_string(), "aligner died");
     }
@@ -1783,3 +2342,6 @@ mod tests {
         assert_eq!(bytes.len(), 0, "Drop with unresolved handle must skip EOF — see Drop doc");
     }
 }
+
+#[cfg(test)]
+mod index_tests;

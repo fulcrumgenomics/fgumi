@@ -434,6 +434,23 @@ const STAR_INDEX_FILES: &[&str] = &[
     CHR_NAME_LENGTH_FILE,
 ];
 
+/// Every regular file in the STAR genome directory `index`, sorted, each of
+/// which STAR may read when it loads the genome: the [`STAR_INDEX_FILES`] every
+/// genome holds, and any annotation files (`sjdbList.out.tab`,
+/// `exonInfo.tab`, ...) it was built with. Empty when the directory cannot be
+/// read, which [`check_index`] reports when the options are resolved.
+pub(super) fn index_files(index: &Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(index) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.is_file())
+        .collect();
+    files.sort();
+    files
+}
+
 /// Check that `index` is a STAR genome directory and names the same sequences,
 /// with the same lengths and in the same order, as the sequence dictionary
 /// beside `reference`. STAR's genomic `@SQ` lines come from `chrName.txt` and

@@ -1102,6 +1102,22 @@ fn indexing_bam_writer_from_sink(
     Ok(writer)
 }
 
+/// The longest reference sequence, in bp, that a `.bai` can index (BAI's
+/// 2^29 limit); a longer one needs a CSI.
+pub const BAI_MAX_REFERENCE_LENGTH: usize = 1 << 29;
+
+/// The error text for a BAM at `bam_path` that cannot have a `.bai` because a
+/// reference sequence in its header is longer than
+/// [`BAI_MAX_REFERENCE_LENGTH`]. Shared by [`write_bai_sidecar`] and the
+/// pipeline's inline indexer so both refuse in the same words.
+#[must_use]
+pub fn bai_reference_too_long(bam_path: &Path) -> String {
+    format!(
+        "Cannot write a BAI for {}: a reference sequence is longer than 2^29 bp",
+        bam_path.display()
+    )
+}
+
 /// Build a BAI index for a finished coordinate-sorted BAM and write it to the
 /// conventional `<bam_path>.bai` sidecar, returning the path written.
 ///
@@ -1127,10 +1143,7 @@ pub fn write_bai_sidecar<P: AsRef<Path>>(bam_path: P) -> Result<PathBuf> {
         noodles::bam::Index::Bai(index) => index,
         // noodles returns a CSI only when a reference sequence is longer than BAI's
         // 2^29 limit, which a `.bai` sidecar cannot represent.
-        noodles::bam::Index::Csi(_) => anyhow::bail!(
-            "Cannot write a BAI for {}: a reference sequence is longer than 2^29 bp",
-            bam_path.display()
-        ),
+        noodles::bam::Index::Csi(_) => anyhow::bail!(bai_reference_too_long(bam_path)),
     };
 
     let index_path = bai_sidecar_path(bam_path);
@@ -1157,13 +1170,34 @@ pub fn write_bai_sidecar<P: AsRef<Path>>(bam_path: P) -> Result<PathBuf> {
 /// queries). The data is not synced before the rename, so this does not hold
 /// across a host crash or power loss (see [`persist_after_close`](crate::persist_after_close)).
 pub fn write_bai_index<P: AsRef<Path>>(path: P, index: &bai::Index) -> Result<()> {
-    write_bai_index_with(path.as_ref(), index, |file| OutputFile::from(file).close())
+    write_bai_index_with(path.as_ref(), index, None, |file| OutputFile::from(file).close())
 }
 
-/// [`write_bai_index`] with the temp's close supplied. Production always passes
-/// a checked [`OutputFile`] close; the parameter exists so tests can make the
-/// close fail.
-fn write_bai_index_with<F>(path_ref: &Path, index: &bai::Index, close: F) -> Result<()>
+/// [`write_bai_index`], giving the written index the permission bits `mode`
+/// (Unix only; ignored elsewhere) instead of those a `File::create` of `path`
+/// would leave. For a caller that removed an earlier index at `path` before
+/// writing this one and keeps that index's mode, as overwriting it would.
+///
+/// # Errors
+/// As [`write_bai_index`].
+pub fn write_bai_index_with_mode<P: AsRef<Path>>(
+    path: P,
+    index: &bai::Index,
+    mode: u32,
+) -> Result<()> {
+    write_bai_index_with(path.as_ref(), index, Some(mode), |file| OutputFile::from(file).close())
+}
+
+/// [`write_bai_index`] with the index's permission bits (`None`: those a
+/// `File::create` would leave) and the temp's close supplied. Production
+/// always passes a checked [`OutputFile`] close; the parameter exists so tests
+/// can make the close fail.
+fn write_bai_index_with<F>(
+    path_ref: &Path,
+    index: &bai::Index,
+    mode: Option<u32>,
+    close: F,
+) -> Result<()>
 where
     F: FnOnce(File) -> io::Result<()>,
 {
@@ -1192,8 +1226,11 @@ where
     // Re-stamp the temp to the mode `File::create` would produce before the
     // rename: `NamedTempFile` is owner-only (`0o600`), so the persisted `.bai`
     // sidecar would otherwise be `0600` while the BAM it indexes is `0644`.
-    crate::fs_mode::restamp_for_persist(tmp.as_file(), path_ref)
-        .with_context(|| format!("Failed to set mode on index temp for: {}", path_ref.display()))?;
+    match mode {
+        Some(mode) => crate::fs_mode::stamp_mode(tmp.as_file(), mode),
+        None => crate::fs_mode::restamp_for_persist(tmp.as_file(), path_ref),
+    }
+    .with_context(|| format!("Failed to set mode on index temp for: {}", path_ref.display()))?;
     // Close the temp before the rename, so a close error
     // fails the write rather than leaving a renamed but incomplete index.
     crate::output::persist_after_close(tmp, path_ref, close)
@@ -2407,7 +2444,7 @@ mod tests {
     fn write_bai_index_close_error_leaves_no_index() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let path = dir.path().join("out.bam.bai");
-        let err = write_bai_index_with(&path, &bai::Index::default(), |_| {
+        let err = write_bai_index_with(&path, &bai::Index::default(), None, |_| {
             assert!(!path.exists(), "the temp must be closed before it is renamed");
             Err(io::Error::other(CLOSE_ERROR))
         })
