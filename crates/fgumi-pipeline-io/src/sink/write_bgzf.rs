@@ -272,6 +272,27 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
+/// The most symlinks followed resolving an output's final name, the usual
+/// kernel limit.
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Fail, with the error creating it would give, when `output`, which does not
+/// exist, cannot be created because the directory it would go in is missing:
+/// its own (`missing/../out.bam`) or, for a dangling symlink, that of the
+/// name its links end at. Final-name links are followed here; the kernel
+/// resolves the directories. Reads metadata only.
+fn check_creatable(output: &Path) -> io::Result<()> {
+    let mut name = output.to_path_buf();
+    for _ in 0..=MAX_SYMLINK_HOPS {
+        match std::fs::read_link(&name) {
+            // `join` keeps an absolute target as is.
+            Ok(target) => name = parent_dir(&name).join(target),
+            Err(_) => return std::fs::metadata(parent_dir(&name)).map(|_| ()),
+        }
+    }
+    Err(io::Error::other("too many levels of symbolic links"))
+}
+
 /// `path` with every symlink and `.`/`..` resolved, or, when it does not
 /// exist, its resolved directory joined with its file name; `None` when
 /// neither resolves.
@@ -552,7 +573,10 @@ impl WriteBgzfFile {
     /// index of an earlier run's BAM never sits beside the new one, even if
     /// the process dies between the two, and a BAM that cannot be opened
     /// keeps its index. An output that does not exist yet has no BAM for its
-    /// sidecar to index, so the sidecar is removed before the BAM is created.
+    /// sidecar to index, so the sidecar is removed before the BAM is created,
+    /// unless the directory it would be created in is missing
+    /// ([`check_creatable`]): that open fails with the sidecar kept, as
+    /// `missing/../out.bam` may sit beside an earlier BAM and its index.
     /// Returns the identity of the opened file, as
     /// [`Self::create_output_identified`] does.
     fn create_output_removing(path: &Path, request: &mut BaiRequest) -> io::Result<CreatedOutput> {
@@ -575,6 +599,7 @@ impl WriteBgzfFile {
                 Ok((BufWriter::with_capacity(256 * 1024, sink), id))
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                check_creatable(path).map_err(open_error)?;
                 request.remove_old_sidecar()?;
                 Self::create_output_identified(path)
             }
@@ -976,9 +1001,10 @@ impl DeferredOpen {
     /// the index counts the caller's references
     /// ([`WriteBgzfFile::with_bai_index`]) but the header is resolved at run
     /// time.
-    /// With an index requested, the old sidecar has already been removed when
-    /// the file cannot be created, so an earlier run's BAM at the path is left
-    /// without its index. Fails after creating the file if the created file
+    /// With an index requested, an old sidecar is kept when an existing BAM
+    /// cannot be opened or the directory a new one would go in is missing; when
+    /// creating a new file fails for another reason, it has already been
+    /// removed. Fails after creating the file if the created file
     /// turns out to be the sidecar, if the sidecar path is by then something
     /// other than a regular file (a FIFO made since the request, say), checked
     /// in that order before any old sidecar is removed, if the sink was
@@ -997,7 +1023,8 @@ impl DeferredOpen {
     /// leaves no partial file behind. When the created file is the sidecar,
     /// the open also removes it at the sidecar's path, so a file reached
     /// through an alias of the output (a dangling symlink, say) is not left
-    /// behind once the caller removes the path. `on_created` is not called when the file
+    /// behind once the caller removes the path; if that removal fails, the
+    /// error names the sidecar left behind. `on_created` is not called when the file
     /// cannot be created, the sink was dropped, the target was refused for an
     /// inline index, or an old sidecar could not be removed.
     ///
@@ -1087,10 +1114,18 @@ impl DeferredOpen {
                 // empty). A file the paths were redirected to in `on_created`
                 // is not this open's to remove.
                 drop(out);
-                if sidecar_is_created {
-                    let _ = std::fs::remove_file(&request.sidecar_path);
+                let refusal = same_file_error(&request.sidecar_path, &self.path);
+                if sidecar_is_created
+                    && let Err(e) = std::fs::remove_file(&request.sidecar_path)
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    // A file is left at the index path: say so.
+                    return Err(io::Error::other(format!(
+                        "{refusal}, and failed to remove {}: {e}",
+                        request.sidecar_path.display()
+                    )));
                 }
-                return Err(same_file_error(&request.sidecar_path, &self.path));
+                return Err(refusal);
             }
             // The whole target is checked again before anything is removed: a
             // request made in `on_created` had no check of its own, so a stdout

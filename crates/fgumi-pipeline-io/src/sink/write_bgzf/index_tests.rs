@@ -1720,6 +1720,215 @@ fn bam_that_cannot_be_opened_keeps_its_sidecar() {
     assert_eq!(std::fs::read(&sidecar).unwrap(), SIDECAR_SENTINEL, "its index is kept");
 }
 
+/// An output that does not exist, and whose directory is missing (its own, or
+/// that of the name its symlinks end at), cannot be created, so the open fails
+/// before the old sidecar is removed. A real directory followed by `..`, or a
+/// dangling symlink into an existing directory, opens. Catches:
+/// `missing/../out.bam` losing the index of the BAM beside it.
+#[rstest]
+#[case::through_a_missing_directory("missing/../out.bam", None, Some(io::ErrorKind::NotFound))]
+#[case::through_a_file("plain/../out.bam", None, Some(io::ErrorKind::NotADirectory))]
+#[case::link_into_a_missing_directory(
+    "link.bam",
+    Some("missing/real.bam"),
+    Some(io::ErrorKind::NotFound)
+)]
+#[case::link_chain_into_a_missing_directory(
+    "directory/chain.bam",
+    Some("missing/real.bam"),
+    Some(io::ErrorKind::NotFound)
+)]
+#[case::through_a_directory("directory/../new.bam", None, None)]
+#[case::link_into_a_directory("link.bam", Some("directory/real.bam"), None)]
+#[case::link_chain_into_a_directory("directory/chain.bam", Some("directory/real.bam"), None)]
+fn output_that_cannot_be_created_keeps_the_sidecar(
+    #[case] output: &str,
+    #[case] link_target: Option<&str>,
+    #[case] refused: Option<io::ErrorKind>,
+) {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::write(d.join("plain"), b"plain").unwrap();
+    std::fs::create_dir(d.join("directory")).unwrap();
+    std::fs::write(d.join("out.bam"), BAM_SENTINEL).unwrap();
+    if let Some(target) = link_target {
+        // Relative links, each resolved from its own directory.
+        symlink(target, d.join("link.bam")).unwrap();
+        symlink("../link.bam", d.join("directory/chain.bam")).unwrap();
+    }
+    let output = d.join(output);
+    let sidecar = d.join("out.bam.bai");
+    std::fs::write(&sidecar, SIDECAR_SENTINEL).unwrap();
+
+    let header = SinkHeader::Eager(Box::new(header_with_refs(3)));
+    let (sink, open) = WriteBgzfFile::deferred_from(output.clone(), header, 1);
+    let sink = sink.with_bai_index_from_header(sidecar.clone()).unwrap();
+    let mut created = false;
+    let result = open.open_then(|_| created = true);
+    drop(sink);
+
+    if let Some(kind) = refused {
+        let os_error = std::fs::File::open(&output).expect_err("the output does not resolve");
+        assert_eq!(os_error.kind(), kind);
+        let expected = format!(
+            "open_output_writer: Failed to create output BAM: {}: {os_error}",
+            output.display()
+        );
+        assert_eq!(result.expect_err("the output cannot be created").to_string(), expected);
+        assert_eq!(std::fs::read(&sidecar).unwrap(), SIDECAR_SENTINEL, "the index is kept");
+    } else {
+        result.expect("the output can be created");
+        assert!(!sidecar.exists(), "the old index is removed");
+        assert!(output.is_file(), "the output was created");
+    }
+    assert_eq!(created, refused.is_none(), "whether the output was reported created");
+    assert_eq!(std::fs::read(d.join("out.bam")).unwrap(), BAM_SENTINEL, "the other BAM");
+}
+
+/// How an output and its sidecar are linked before the index is requested.
+#[derive(Clone, Copy, Debug)]
+enum Linked {
+    /// `out.bam.bai -> out.bam`.
+    SidecarSymlinksToOutput,
+    /// `out.bam -> real.bam`, with `out.bam.bai` a hard link to that symlink.
+    SidecarHardLinksToOutputSymlink,
+    /// `out.bam -> data/real.bam` and `out.bam.bai -> data`.
+    SidecarSymlinksToOutputDirectory,
+    /// `out.bam -> out.bam.bai -> real.bam`.
+    SidecarInTheOutputsChain,
+    /// `out.bam -> OUT.BAM.BAI`, an existing file, on a case-insensitive
+    /// volume.
+    CaseInsensitiveAlias,
+}
+
+/// A sidecar that is linked to the existing output, either way round, is
+/// refused at the request with every name and the BAM left as they were.
+#[rstest]
+#[case::sidecar_symlinks_to_output(Linked::SidecarSymlinksToOutput, R3)]
+#[case::sidecar_hard_links_to_output_symlink(Linked::SidecarHardLinksToOutputSymlink, R3)]
+#[case::sidecar_symlinks_to_output_directory(Linked::SidecarSymlinksToOutputDirectory, R4)]
+#[case::sidecar_in_the_outputs_chain(Linked::SidecarInTheOutputsChain, R3)]
+#[case::case_insensitive_alias(Linked::CaseInsensitiveAlias, R3)]
+fn sidecar_linked_to_the_output_is_refused(#[case] linked: Linked, #[case] expected: &str) {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let output = d.join("out.bam");
+    let sidecar = d.join("out.bam.bai");
+    let bam = match linked {
+        Linked::SidecarSymlinksToOutput => output.clone(),
+        Linked::SidecarSymlinksToOutputDirectory => {
+            std::fs::create_dir(d.join("data")).unwrap();
+            d.join("data/real.bam")
+        }
+        Linked::CaseInsensitiveAlias => d.join("OUT.BAM.BAI"),
+        _ => d.join("real.bam"),
+    };
+    std::fs::write(&bam, BAM_SENTINEL).unwrap();
+    match linked {
+        Linked::SidecarSymlinksToOutput => symlink("out.bam", &sidecar).unwrap(),
+        Linked::SidecarHardLinksToOutputSymlink => {
+            symlink("real.bam", &output).unwrap();
+            std::fs::hard_link(&output, &sidecar).unwrap();
+        }
+        Linked::SidecarSymlinksToOutputDirectory => {
+            symlink("data/real.bam", &output).unwrap();
+            symlink("data", &sidecar).unwrap();
+        }
+        Linked::SidecarInTheOutputsChain => {
+            symlink("out.bam.bai", &output).unwrap();
+            symlink("real.bam", &sidecar).unwrap();
+        }
+        Linked::CaseInsensitiveAlias => {
+            if !sidecar.exists() {
+                println!("SKIP case_insensitive_alias: {} is case-sensitive", d.display());
+                return;
+            }
+            symlink("OUT.BAM.BAI", &output).unwrap();
+        }
+    }
+    let links = || (std::fs::read_link(&output).ok(), std::fs::read_link(&sidecar).ok());
+    let before = links();
+
+    let header = SinkHeader::Eager(Box::new(header_with_refs(3)));
+    let (sink, _open) = WriteBgzfFile::deferred_from(output.clone(), header, 1);
+    let err = sink.with_bai_index_from_header(sidecar.clone()).err().expect("refused");
+
+    assert_eq!(err.to_string(), expand(expected, &output, &sidecar), "{linked:?}");
+    assert_eq!(links(), before, "{linked:?}: the links are left as they were");
+    assert!(sidecar.symlink_metadata().is_ok(), "{linked:?}: the sidecar's name is kept");
+    assert_eq!(std::fs::read(&bam).unwrap(), BAM_SENTINEL, "{linked:?}: the BAM is untouched");
+}
+
+/// An old sidecar that is a symlink elsewhere is unlinked at the open, not
+/// followed: a file it points at keeps its bytes.
+#[rstest]
+#[case::to_a_file(true)]
+#[case::dangling(false)]
+fn symlinked_old_sidecar_is_unlinked_not_followed(#[case] target_exists: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let bam = dir.path().join("out.bam");
+    let sidecar = dir.path().join("out.bam.bai");
+    let other = dir.path().join("other.bai");
+    std::fs::write(&bam, BAM_SENTINEL).unwrap();
+    if target_exists {
+        std::fs::write(&other, SIDECAR_SENTINEL).unwrap();
+    }
+    std::os::unix::fs::symlink("other.bai", &sidecar).unwrap();
+    let header = SinkHeader::Eager(Box::new(header_with_refs(3)));
+    let (sink, open) = WriteBgzfFile::deferred_from(bam, header, 1);
+    let sink = sink.with_bai_index_from_header(sidecar.clone()).unwrap();
+    open.open().unwrap();
+    drop(sink);
+
+    assert!(sidecar.symlink_metadata().is_err(), "the link is gone");
+    let left = std::fs::read(&other).ok();
+    assert_eq!(left.as_deref(), target_exists.then_some(SIDECAR_SENTINEL), "its target");
+}
+
+/// A created output that turns out to be its sidecar, whose name then cannot
+/// be removed (its directory became read-only), is refused with the removal's
+/// error too, as a file is left at the index path.
+#[test]
+fn collision_that_cannot_be_cleaned_up_names_the_sidecar_left() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.bam");
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    let sidecar = locked.join("out.bam.bai");
+    std::os::unix::fs::symlink(&sidecar, &output).unwrap();
+    let set_mode = |mode| {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let header = SinkHeader::Eager(Box::new(header_with_refs(3)));
+    let (sink, open) = WriteBgzfFile::deferred_from(output.clone(), header, 1);
+    let sink = sink.with_bai_index_from_header(sidecar.clone()).expect("not yet the same file");
+    let mut as_root = false;
+    let result = open.open_then(|_| {
+        set_mode(0o555);
+        as_root = std::fs::write(locked.join("probe"), b"").is_ok();
+    });
+    set_mode(0o755);
+    drop(sink);
+    if as_root {
+        println!(
+            "SKIP collision_that_cannot_be_cleaned_up_names_the_sidecar_left: running as root"
+        );
+        return;
+    }
+
+    let expected = format!(
+        "{}, and failed to remove {}: {}",
+        expand(R3, &output, &sidecar),
+        sidecar.display(),
+        io::Error::from_raw_os_error(13)
+    );
+    assert_eq!(result.expect_err("the created file is the sidecar").to_string(), expected);
+    assert!(sidecar.exists(), "the file is left at the sidecar's path");
+}
+
 /// How the file a deferred open creates becomes its own sidecar.
 #[derive(Clone, Copy, Debug)]
 enum AliasMadeByTheOpen {
