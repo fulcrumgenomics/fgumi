@@ -128,11 +128,12 @@ pub fn cigar_to_string_from_raw(bam: &[u8]) -> String {
     result
 }
 
-/// Write a SAM-style CIGAR (from a raw BAM record) into `out`, byte-for-byte
-/// identical to [`cigar_to_string_from_raw`] but allocation-free: `out` is
-/// cleared and reused, the op lengths are formatted in place (no per-op
-/// `to_string`), and the CIGAR ops are read without the intermediate
-/// `get_cigar_ops` `Vec`. `out` ends empty for a record with no CIGAR.
+/// Write a SAM-style CIGAR (from a raw BAM record) into `out`, allocation-free: `out` is cleared
+/// and reused, the op lengths are formatted in place (no per-op `to_string`), and the CIGAR ops are
+/// read without the intermediate `get_cigar_ops` `Vec`. `out` ends empty for a record with no
+/// CIGAR. For every record of at least 14 bytes the text is that of
+/// [`cigar_to_string_from_raw`]; a shorter record makes that function (through
+/// [`get_cigar_ops`], which reads bytes 8 and 12-13) panic, while this one leaves `out` empty.
 ///
 /// The saving over `cigar_to_string_from_raw` is per call: it drops the
 /// intermediate `get_cigar_ops` `Vec<u32>` and the per-op `u32::to_string()`
@@ -145,18 +146,75 @@ pub fn cigar_to_string_from_raw(bam: &[u8]) -> String {
 /// # Panics
 ///
 /// Panics if a CIGAR operation has an invalid type (>= 9), matching
-/// [`cigar_to_string_from_raw`].
+/// [`cigar_to_string_from_raw`]; [`try_cigar_to_bytes_into`] returns it instead. A CIGAR that
+/// runs past the end of the record, or a record shorter than its 32-byte fixed fields, leaves
+/// `out` empty (as [`cigar_to_string_from_raw`] gives an empty string for such a record of 14 to
+/// 31 bytes).
 pub fn cigar_to_bytes_into(out: &mut Vec<u8>, bam: &[u8]) {
+    match try_cigar_to_bytes_into(out, bam) {
+        Ok(())
+        | Err(InvalidCigar::Truncated { .. } | InvalidCigar::ShorterThanFixedFields { .. }) => {}
+        Err(InvalidCigar::OpType(op_type)) => panic!("invalid CIGAR op type: {op_type}"),
+    }
+}
+
+/// Why a record's CIGAR could not be read ([`try_cigar_to_bytes_into`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidCigar {
+    /// A CIGAR operation has this type, which is not one of `MIDNSHP=X` (0-8).
+    OpType(u32),
+    /// The record is shorter than its read name and its `n_cigar_op` CIGAR operations.
+    Truncated {
+        /// The number of CIGAR operations the record declares.
+        n_cigar_op: usize,
+    },
+    /// The record is shorter than its 32-byte fixed fields, so it declares no CIGAR to read.
+    ShorterThanFixedFields {
+        /// The length of the record in bytes.
+        len: usize,
+    },
+}
+
+impl std::fmt::Display for InvalidCigar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OpType(op_type) => write!(f, "a CIGAR operation of invalid type {op_type}"),
+            Self::Truncated { n_cigar_op } => write!(
+                f,
+                "a CIGAR of {n_cigar_op} operation(s) that runs past the end of the record"
+            ),
+            Self::ShorterThanFixedFields { len } => {
+                write!(f, "a record of {len} byte(s), shorter than its 32-byte fixed fields")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InvalidCigar {}
+
+/// [`cigar_to_bytes_into`], failing closed on a malformed CIGAR (with `out` left empty) rather
+/// than panicking or writing nothing: for a record from the input, whose CIGAR nothing has
+/// checked.
+///
+/// # Errors
+///
+/// Returns [`InvalidCigar::OpType`] with the type of the first CIGAR operation that is not one
+/// of `MIDNSHP=X`, [`InvalidCigar::ShorterThanFixedFields`] if the record is shorter than its
+/// 32-byte fixed fields, and [`InvalidCigar::Truncated`] if it is shorter than its read name and
+/// CIGAR.
+pub fn try_cigar_to_bytes_into(out: &mut Vec<u8>, bam: &[u8]) -> Result<(), InvalidCigar> {
+    use crate::fields::MIN_BAM_RECORD_LEN;
+
     out.clear();
+    if bam.len() < MIN_BAM_RECORD_LEN {
+        return Err(InvalidCigar::ShorterThanFixedFields { len: bam.len() });
+    }
     let l_read_name = l_read_name(bam) as usize;
     let n_cigar_op = n_cigar_op(bam) as usize;
-    if n_cigar_op == 0 {
-        return;
-    }
-    let cigar_start = 32 + l_read_name;
+    let cigar_start = MIN_BAM_RECORD_LEN + l_read_name;
     let cigar_end = cigar_start + n_cigar_op * 4;
     if cigar_end > bam.len() {
-        return;
+        return Err(InvalidCigar::Truncated { n_cigar_op });
     }
     // A u32 op length is at most 10 decimal digits.
     let mut digits = [0u8; 10];
@@ -164,7 +222,10 @@ pub fn cigar_to_bytes_into(out: &mut Vec<u8>, bam: &[u8]) {
         let op = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
         let op_len = op >> 4;
         let op_type = (op & 0xF) as usize;
-        assert!(op_type < CIGAR_OP_CHARS.len(), "invalid CIGAR op type: {op_type}");
+        if op_type >= CIGAR_OP_CHARS.len() {
+            out.clear();
+            return Err(InvalidCigar::OpType(op & 0xF));
+        }
         if op_len == 0 {
             out.push(b'0');
         } else {
@@ -179,6 +240,7 @@ pub fn cigar_to_bytes_into(out: &mut Vec<u8>, bam: &[u8]) {
         }
         out.push(CIGAR_OP_CHARS[op_type]);
     }
+    Ok(())
 }
 
 /// Calculate reference-consuming length from CIGAR operations.
@@ -2644,6 +2706,103 @@ mod tests {
                 "cigar_to_bytes_into must equal cigar_to_string_from_raw for ops {ops:?}"
             );
         }
+    }
+
+    #[rstest]
+    #[case::match_op(&[encode_op(0, 2)], b"2M")]
+    #[case::insertion(&[encode_op(1, 2)], b"2I")]
+    #[case::deletion(&[encode_op(2, 2)], b"2D")]
+    #[case::skip(&[encode_op(3, 2)], b"2N")]
+    #[case::soft_clip(&[encode_op(4, 2)], b"2S")]
+    #[case::hard_clip(&[encode_op(5, 2)], b"2H")]
+    #[case::pad(&[encode_op(6, 2)], b"2P")]
+    #[case::sequence_match(&[encode_op(7, 2)], b"2=")]
+    #[case::sequence_mismatch(&[encode_op(8, 2)], b"2X")]
+    #[case::empty(&[], b"")]
+    #[case::zero_length(&[encode_op(0, 0)], b"0M")]
+    #[case::multi_op(&[encode_op(0, 1234), encode_op(1, 2)], b"1234M2I")]
+    fn try_cigar_to_bytes_into_preserves_output(
+        #[case] ops: &[u32],
+        #[case] expected: &[u8],
+    ) -> Result<(), InvalidCigar> {
+        let rec = make_bam_bytes(0, 0, 0, b"r1", ops, 100, -1, -1, &[]);
+        let mut out = b"stale".to_vec();
+        try_cigar_to_bytes_into(&mut out, &rec)?;
+        assert_eq!(out, expected);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::opcode_9(9, "a CIGAR operation of invalid type 9")]
+    #[case::opcode_10(10, "a CIGAR operation of invalid type 10")]
+    #[case::opcode_11(11, "a CIGAR operation of invalid type 11")]
+    #[case::opcode_12(12, "a CIGAR operation of invalid type 12")]
+    #[case::opcode_13(13, "a CIGAR operation of invalid type 13")]
+    #[case::opcode_14(14, "a CIGAR operation of invalid type 14")]
+    #[case::opcode_15(15, "a CIGAR operation of invalid type 15")]
+    fn try_cigar_to_bytes_into_rejects_unsupported_opcode(
+        #[case] opcode: u32,
+        #[case] expected_error: &str,
+        #[values(false, true)] valid_prefix: bool,
+    ) {
+        let mut ops = Vec::new();
+        if valid_prefix {
+            ops.push(encode_op(0, 2));
+        }
+        ops.push(encode_op(opcode, 100));
+        let rec = make_bam_bytes(0, 0, 0, b"r1", &ops, 100, -1, -1, &[]);
+        let mut out = b"stale".to_vec();
+        let err = try_cigar_to_bytes_into(&mut out, &rec).unwrap_err();
+        assert_eq!(err, InvalidCigar::OpType(opcode));
+        assert_eq!(err.to_string(), expected_error);
+        assert!(out.is_empty(), "an error must not leave a stale or partial CIGAR");
+    }
+
+    #[rstest]
+    #[case::empty_record(0, 0, 0, "a record of 0 byte(s), shorter than its 32-byte fixed fields")]
+    #[case::shorter_than_cigar_count(
+        13,
+        0,
+        0,
+        "a record of 13 byte(s), shorter than its 32-byte fixed fields"
+    )]
+    #[case::readable_fields_but_short_core(
+        14,
+        0,
+        0,
+        "a record of 14 byte(s), shorter than its 32-byte fixed fields"
+    )]
+    #[case::short_core(31, 0, 0, "a record of 31 byte(s), shorter than its 32-byte fixed fields")]
+    #[case::missing_read_name_without_cigar(
+        32,
+        10,
+        0,
+        "a CIGAR of 0 operation(s) that runs past the end of the record"
+    )]
+    #[case::truncated_cigar(
+        38,
+        3,
+        2,
+        "a CIGAR of 2 operation(s) that runs past the end of the record"
+    )]
+    fn try_cigar_to_bytes_into_rejects_short_or_truncated_record(
+        #[case] len: usize,
+        #[case] name_len: u8,
+        #[case] cigar_count: u16,
+        #[case] expected_error: &str,
+    ) {
+        let mut bam = vec![0; len];
+        if len >= 32 {
+            bam[8] = name_len;
+            bam[12..14].copy_from_slice(&cigar_count.to_le_bytes());
+        }
+        let mut out = b"stale".to_vec();
+        let result = try_cigar_to_bytes_into(&mut out, &bam);
+        assert_eq!(result.err().map(|err| err.to_string()).as_deref(), Some(expected_error));
+        assert!(out.is_empty());
+        out.extend_from_slice(b"stale");
+        cigar_to_bytes_into(&mut out, &bam);
+        assert!(out.is_empty(), "the infallible wrapper must preserve empty output");
     }
 
     #[test]
