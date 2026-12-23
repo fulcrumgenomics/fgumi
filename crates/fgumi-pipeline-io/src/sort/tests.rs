@@ -43,6 +43,8 @@ use fgumi_pipeline_core::{
     step::{Step, StepCtx, StepKind, StepOutcome, StepProfile},
 };
 
+mod gate;
+
 // ── In-memory source / sink test steps ──────────────────────────────────────
 
 /// `Exclusive` source that drains a `Vec<RecordBatch>` one batch per `try_run` call.
@@ -314,6 +316,9 @@ struct ChainCaps {
     /// Make the block source a `Serial` reader-affinity step (worker 0), as
     /// production's input reader is.
     reader_source: bool,
+    /// The memory hand-off gate the merge publishes to, as a chain's
+    /// upstream sort (`None`: ungated).
+    gate_main: Option<crate::sort::GateMain>,
 }
 
 /// What a test chain's taps and sinks collect while it runs; read back by
@@ -353,23 +358,32 @@ impl ChainTaps {
     }
 }
 
-/// Everything below a phase-1 front, shared by both fronts: the boundary tap,
-/// the spill split (`SpillGather` → `SpillBlockCompress` → `SpillWrite`), the
-/// merge supply and the merge into `sink`. The merge holds `class_table`, the
-/// one the front's queryname state windowed every key against, as production
-/// wires it.
+/// A sort's spill and merge steps below its front, as [`sort_stage`] wires
+/// them: the merge's output chain and the taps the steps fill.
+struct SortStage<'b, T: Send + fgumi_pipeline_core::HeapSize + 'static> {
+    /// The merge's output (branch 0; branch 1 runs `MergeWork`).
+    out: Chain<'b, Single<T>>,
+    boundaries: Arc<Mutex<Vec<u64>>>,
+    spill_stats: Arc<SpillRunStats>,
+    merge_stats: Arc<Mutex<Option<fgumi_sort::SortStats>>>,
+}
+
+/// Everything below a phase-1 front up to and including the merge, shared
+/// by both fronts: the boundary tap, the spill split (`SpillGather` →
+/// `SpillBlockCompress` → `SpillWrite`), the merge supply and the
+/// `SortMerge<O>`. The merge holds `class_table`, the one the front's
+/// queryname state windowed every key against, as production wires it.
 #[allow(clippy::too_many_arguments)]
-fn attach_spill_and_merge(
-    front: Chain<'_, Single<SortChunkEvent>>,
+fn sort_stage<'b, O: MergeOutput>(
+    front: Chain<'b, Single<SortChunkEvent>>,
     class_table: &Arc<fgumi_sort::QnClassTable>,
     sort_order: SortOrder,
     output_byte_limit: u64,
     threads: usize,
-    sink: MergeSink,
     supply: SupplyTuning,
     (codec, compression): SpillFormat,
     caps: &ChainCaps,
-) -> Result<ChainTaps> {
+) -> Result<SortStage<'b, O::Item>> {
     use fgumi_sort::TmpDirAllocator;
 
     let dir = tempfile::TempDir::new()?;
@@ -379,8 +393,6 @@ fn attach_spill_and_merge(
     let boundaries = Arc::new(Mutex::new(Vec::new()));
     let spill_stats = Arc::new(SpillRunStats::default());
     let merge_stats: Arc<Mutex<Option<fgumi_sort::SortStats>>> = Arc::new(Mutex::new(None));
-    let batches: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
-    let blocks: Arc<Mutex<Vec<crate::types::DecompressedBlock>>> = Arc::new(Mutex::new(Vec::new()));
 
     let tap = SpillBoundaryTap {
         boundaries: Arc::clone(&boundaries),
@@ -408,36 +420,67 @@ fn attach_spill_and_merge(
             decompress.with_step_cap(caps.phase2.clone().map(fgumi_pipeline_core::StepCap::from)),
         )
         .into_sink_marker();
-    match sink {
-        MergeSink::Batches(kind) => crate::sort::merge_job::serial_merge_output(
-            fan.b1.chain(
-                SortMerge::<RecordBatchOutput>::with_target_batch_count(
-                    sort_order,
-                    output_byte_limit,
-                    256,
-                )
+    let out = crate::sort::merge_job::serial_merge_output(
+        fan.b1.chain(gate_merge(
+            SortMerge::<O>::with_target_batch_count(sort_order, output_byte_limit, 256)
                 .with_stats_slot(Arc::clone(&merge_stats))
                 .with_merge_demand(demand)
                 .with_class_table(Arc::clone(class_table)),
-            ),
-        )
-        .chain(VecSink { received: Arc::clone(&batches), kind, progress: None })
-        .into_sink_marker(),
-        MergeSink::Blocks(kind) => crate::sort::merge_job::serial_merge_output(
-            fan.b1.chain(
-                SortMerge::<BlockOutput>::with_target_batch_count(
-                    sort_order,
-                    output_byte_limit,
-                    256,
-                )
-                .with_stats_slot(Arc::clone(&merge_stats))
-                .with_merge_demand(demand)
-                .with_class_table(Arc::clone(class_table)),
-            ),
-        )
-        .chain(BlockSink { received: Arc::clone(&blocks), kind })
-        .into_sink_marker(),
-    }
+            caps,
+        )),
+    );
+    Ok(SortStage { out, boundaries, spill_stats, merge_stats })
+}
+
+/// Everything below a phase-1 front, shared by both fronts: the steps of
+/// [`sort_stage`], and the merge into `sink`.
+#[allow(clippy::too_many_arguments)]
+fn attach_spill_and_merge(
+    front: Chain<'_, Single<SortChunkEvent>>,
+    class_table: &Arc<fgumi_sort::QnClassTable>,
+    sort_order: SortOrder,
+    output_byte_limit: u64,
+    threads: usize,
+    sink: MergeSink,
+    supply: SupplyTuning,
+    spill: SpillFormat,
+    caps: &ChainCaps,
+) -> Result<ChainTaps> {
+    let batches: Arc<Mutex<Vec<RecordBatch>>> = Arc::new(Mutex::new(Vec::new()));
+    let blocks: Arc<Mutex<Vec<crate::types::DecompressedBlock>>> = Arc::new(Mutex::new(Vec::new()));
+    let (boundaries, spill_stats, merge_stats) = match sink {
+        MergeSink::Batches(kind) => {
+            let stage = sort_stage::<RecordBatchOutput>(
+                front,
+                class_table,
+                sort_order,
+                output_byte_limit,
+                threads,
+                supply,
+                spill,
+                caps,
+            )?;
+            stage
+                .out
+                .chain(VecSink { received: Arc::clone(&batches), kind, progress: None })
+                .into_sink_marker();
+            (stage.boundaries, stage.spill_stats, stage.merge_stats)
+        }
+        MergeSink::Blocks(kind) => {
+            let stage = sort_stage::<BlockOutput>(
+                front,
+                class_table,
+                sort_order,
+                output_byte_limit,
+                threads,
+                supply,
+                spill,
+                caps,
+            )?;
+            stage.out.chain(BlockSink { received: Arc::clone(&blocks), kind }).into_sink_marker();
+            (stage.boundaries, stage.spill_stats, stage.merge_stats)
+        }
+    };
     Ok(ChainTaps {
         class_table: Arc::clone(class_table),
         boundaries,
@@ -446,6 +489,14 @@ fn attach_spill_and_merge(
         batches,
         blocks,
     })
+}
+
+/// `merge` publishing to `caps`' hand-off gate, when it has one.
+fn gate_merge<O: MergeOutput>(merge: SortMerge<O>, caps: &ChainCaps) -> SortMerge<O> {
+    match &caps.gate_main {
+        Some(main) => merge.with_memory_gate_main(main.clone()),
+        None => merge,
+    }
 }
 
 /// Drive the record-input front: `VecSource` → `SortBuffer` → the spill and

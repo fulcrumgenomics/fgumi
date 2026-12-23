@@ -1069,6 +1069,18 @@ fn run_merge<O: MergeOutput>(run: MergeRun) -> Result<ItemsRecords, PipelineErro
 where
     O::Item: ItemRecords,
 {
+    run_merge_with::<O>(run, |merge| merge)
+}
+
+/// [`run_merge`] with `configure` applied to the merge before it is joined
+/// to its `MergeWork`.
+fn run_merge_with<O: MergeOutput>(
+    run: MergeRun,
+    configure: impl FnOnce(SortMerge<O>) -> SortMerge<O> + Send + 'static,
+) -> Result<ItemsRecords, PipelineError>
+where
+    O::Item: ItemRecords,
+{
     within_watchdog(move || {
         let received = Arc::new(parking_lot::Mutex::new(Vec::<O::Item>::new()));
         let (target, limit) = run.batch;
@@ -1084,7 +1096,7 @@ where
         if let Some(limit) = run.job_edge {
             merge = merge.with_job_edge_limit(limit);
         }
-        let (merge, work) = merge.with_pooled_gather(run.threads, None);
+        let (merge, work) = configure(merge).with_pooled_gather(run.threads, None);
         let builder = Pipeline::builder();
         let fan = builder
             .chain(crate::sort::tests::Phase2EventSource::new(run.events, limit))
@@ -2517,4 +2529,399 @@ fn worker_ranges_reuse_recycled_buffers() {
         .and_then(|(n, _)| n.parse().ok())
         .unwrap_or_else(|| panic!("no reuse count in {buffers:?}"));
     assert!(reused > 0, "no range reused a buffer: {buffers:?}");
+}
+
+// ── The memory hand-off gate ────────────────────────────────────────────────
+
+/// A gate over the `range_mode` fixture's 256 MiB merge memory, whose serial
+/// read-ahead is `clamp(256 MiB / 16, 64 MiB, 512 MiB) = 64 MiB`.
+fn merge_gate() -> (Arc<crate::sort::MemoryGate>, crate::sort::GateMain) {
+    let gate = crate::sort::MemoryGate::new(256 << 20);
+    let main = crate::sort::GateMain::new(&gate, 256 << 20);
+    (gate, main)
+}
+
+/// The leaves of a gated merge case.
+#[derive(Clone, Copy, Debug)]
+enum GateLeaves {
+    /// Three spill runs, no residual.
+    Runs,
+    /// Three spill runs and a residual chunk.
+    RunsAndResidual,
+    /// One in-memory chunk, no run.
+    OneChunk,
+    /// No event at all.
+    Empty,
+}
+
+/// The mode the planner published for a gated merge case.
+#[derive(Clone, Copy, Debug)]
+enum GateMode {
+    Range,
+    Serial(fn() -> SerialReason),
+    Unset,
+}
+
+/// A gated main sort's merge publishes its hold when it leaves setup and
+/// `0` when it finishes, and emits exactly what the same merge emits with no
+/// gate. The gate's budget and the merge budget are 256 MiB, so the serial
+/// read-ahead is `R = 64 MiB`; an all-on-disk serial merge of three runs
+/// holds its ceiling, `R` plus 3 carried 64 KiB frames plus 3 x 8 decoded
+/// 64 KiB blocks = 67,264 KiB, and one of no run `R` alone. Columns: leaves,
+/// published mode, pool threads, whether the in-memory fast path fans its
+/// gather across the pool, the expected history in KiB (`None`: the range
+/// fit's `mem`, then 0).
+#[rstest::rstest]
+#[case::range(GateLeaves::Runs, GateMode::Range, 4, false, None)]
+#[case::serial_every_run_on_disk(
+    GateLeaves::Runs, GateMode::Serial(|| SerialReason::ForcedByEnv), 4, false, Some(vec![67_264, 0])
+)]
+#[case::serial_with_a_residual(
+    GateLeaves::RunsAndResidual,
+    GateMode::Serial(|| SerialReason::ResidualInMemory { chunks: 1 }),
+    4,
+    false,
+    Some(vec![262_144, 0])
+)]
+#[case::in_memory_serial_gather(
+    GateLeaves::OneChunk, GateMode::Serial(|| SerialReason::NoSpill), 1, false, Some(vec![262_144, 0])
+)]
+#[case::in_memory_pooled_gather(
+    GateLeaves::OneChunk, GateMode::Serial(|| SerialReason::NoSpill), 4, true, Some(vec![262_144, 0])
+)]
+#[case::empty_input(GateLeaves::Empty, GateMode::Unset, 4, false, Some(vec![65_536, 0]))]
+#[case::no_planner(GateLeaves::OneChunk, GateMode::Unset, 4, false, Some(vec![262_144, 0]))]
+fn merge_publishes_its_hold_then_releases(
+    #[case] leaves: GateLeaves,
+    #[case] mode: GateMode,
+    #[case] threads: usize,
+    #[case] pooled_gather: bool,
+    #[case] expected_kib: Option<Vec<u64>>,
+) {
+    let inputs = match leaves {
+        GateLeaves::Runs => RangeInputs::<RawCoordinateKey>::generate(3, 1200, 0, true),
+        GateLeaves::RunsAndResidual => RangeInputs::generate(3, 1200, 500, true),
+        GateLeaves::OneChunk => RangeInputs::generate(0, 0, 3000, true),
+        GateLeaves::Empty => RangeInputs::generate(0, 0, 0, true),
+    };
+    let published = match mode {
+        GateMode::Range => Some(range_mode(threads)),
+        GateMode::Serial(reason) => Some(MergeMode::Serial(reason())),
+        GateMode::Unset => None,
+    };
+    let run = |gate: Option<crate::sort::GateMain>| {
+        let dir = tempfile::tempdir().unwrap();
+        let slots = inputs.write_runs(dir.path());
+        if !matches!(mode, GateMode::Range) {
+            for slot in &slots {
+                stash_whole_run(slot);
+            }
+        }
+        let events =
+            if matches!(leaves, GateLeaves::Empty) { Vec::new() } else { inputs.events(&slots) };
+        let supply = match &published {
+            Some(mode) => supply_with(mode.clone()),
+            None => SpillSupply::new(),
+        };
+        run_merge_with::<RecordBatchOutput>(
+            MergeRun {
+                events,
+                supply,
+                order: SortOrder::Coordinate,
+                threads,
+                sizing: Some(RANGE_SIZING),
+                batch: RANGE_BATCH,
+                sort_stats: false,
+                claim: None,
+                job_edge: None,
+            },
+            move |merge| {
+                let merge = if pooled_gather { merge.with_fast_path_min_records(0) } else { merge };
+                match gate {
+                    Some(gate) => merge.with_memory_gate_main(gate),
+                    None => merge,
+                }
+            },
+        )
+        .expect("merge")
+    };
+    let ungated = run(None);
+    let (gate, main) = merge_gate();
+    let gated = run(Some(main));
+    assert_eq!(gated, ungated);
+    let expected: Vec<u64> = if let Some(kib) = expected_kib {
+        kib.iter().map(|k| k << 10).collect()
+    } else {
+        let Some(MergeMode::Range { fit, .. }) = &published else { unreachable!() };
+        vec![fit.mem, 0]
+    };
+    assert_eq!(gate.published_for_test(), expected);
+    assert_eq!(gate.held(), 0);
+}
+
+/// Driven dispatch by dispatch, a gated serial merge over two stashed runs
+/// publishes its hold before it emits any batch, and releases in exactly the
+/// dispatch that returns `Finished`, never earlier.
+#[test]
+fn the_hold_is_published_before_the_first_batch_and_released_at_finish() {
+    use fgumi_pipeline_core::step::InputHandle as _;
+    use fgumi_pipeline_core::testing::StepProbe;
+
+    let inputs = RangeInputs::<RawCoordinateKey>::generate(2, 300, 0, true);
+    let dir = tempfile::tempdir().unwrap();
+    let slots = inputs.write_runs(dir.path());
+    for slot in &slots {
+        stash_whole_run(slot);
+    }
+    let supply = supply_with(MergeMode::Serial(SerialReason::ForcedByEnv));
+    let (gate, main) = merge_gate();
+    let mut step =
+        SortMerge::<RecordBatchOutput>::with_target_batch_count(SortOrder::Coordinate, 1 << 20, 64)
+            .with_spill_supply(&supply)
+            .with_memory_gate_main(main);
+    let mut probe = StepProbe::new(&step);
+    let out = probe.take_output::<RecordBatch>(0);
+    for event in inputs.events(&slots) {
+        probe.push_input(event);
+    }
+    probe.close_input();
+    let mut popped = 0usize;
+    let mut history = Vec::new();
+    for _ in 0..10_000 {
+        let before = gate.published_for_test();
+        let outcome = probe.try_run(&mut step).expect("try_run");
+        let mut emitted = 0usize;
+        while out.pop().is_some() {
+            emitted += 1;
+        }
+        assert!(emitted == 0 || !gate.published_for_test().is_empty(), "a batch before the hold");
+        assert!(before.len() <= gate.published_for_test().len());
+        popped += emitted;
+        history.push((outcome, popped, gate.published_for_test()));
+        if outcome == StepOutcome::Finished {
+            break;
+        }
+    }
+    // Two runs at a 256 MiB merge budget: R = 64 MiB, + 2 carried 64 KiB
+    // frames + 2 x 8 decoded 64 KiB blocks = 66,688 KiB.
+    let hold = vec![66_688u64 << 10];
+    let released = vec![66_688u64 << 10, 0];
+    let (last, rest) = history.split_last().expect("one dispatch at least");
+    assert_eq!(last.0, StepOutcome::Finished, "the merge finished");
+    assert_eq!(last.2, released);
+    assert!(rest.iter().all(|(_, _, h)| *h == hold), "{rest:?}");
+    assert!(popped > 1, "the merge emitted several batches: {popped}");
+}
+
+/// How a gated merge case fails.
+#[derive(Clone, Copy, Debug)]
+enum GateFailure {
+    /// `AllAnnounced` promises a slot that never arrives.
+    SetupIncompleteAtDrain,
+    /// Told to range-merge with no inbox to run its jobs.
+    ToldRangeWithoutAnInbox,
+    /// A range job fails on a truncated spill run.
+    RangeJobError,
+}
+
+/// A merge that fails publishes nothing more and never releases: a setup
+/// that never completes, or a range transition that fails, publishes
+/// nothing; a range merge whose job fails keeps its hold. The existing error
+/// still surfaces.
+#[rstest::rstest]
+#[case::setup_incomplete_at_drain(GateFailure::SetupIncompleteAtDrain)]
+#[case::told_range_without_an_inbox(GateFailure::ToldRangeWithoutAnInbox)]
+#[case::range_job_error(GateFailure::RangeJobError)]
+fn a_merge_that_fails_releases_nothing(#[case] failure: GateFailure) {
+    let (gate, main) = merge_gate();
+    let expected = match failure {
+        GateFailure::SetupIncompleteAtDrain => {
+            let events = vec![SortPhase2Event::AllAnnounced {
+                slot_count: 1,
+                memory_chunk_count: 0,
+                total_records: 0,
+            }];
+            let err = run_merge_with::<RecordBatchOutput>(
+                MergeRun {
+                    events,
+                    supply: SpillSupply::new(),
+                    order: SortOrder::Coordinate,
+                    threads: 2,
+                    sizing: None,
+                    batch: RANGE_BATCH,
+                    sort_stats: false,
+                    claim: None,
+                    job_edge: None,
+                },
+                move |merge| merge.with_memory_gate_main(main),
+            )
+            .expect_err("an incomplete setup fails");
+            assert!(err.to_string().contains("setup incomplete at input drain"), "{err}");
+            Vec::new()
+        }
+        GateFailure::ToldRangeWithoutAnInbox => {
+            use fgumi_pipeline_core::testing::StepProbe;
+            let inputs = RangeInputs::<RawCoordinateKey>::generate(1, 100, 0, false);
+            let dir = tempfile::tempdir().unwrap();
+            let slots = inputs.write_runs(dir.path());
+            let supply = supply_with(range_mode(1));
+            let mut step = SortMerge::<RecordBatchOutput>::new(SortOrder::Coordinate, RANGE_LIMIT)
+                .with_spill_supply(&supply)
+                .with_memory_gate_main(main);
+            let probe = StepProbe::new(&step);
+            for event in inputs.events(&slots) {
+                probe.push_input(event);
+            }
+            let err = probe.try_run(&mut step).expect_err("range mode without an inbox fails");
+            assert!(err.to_string().contains("told to range-merge but cannot"), "{err}");
+            Vec::new()
+        }
+        GateFailure::RangeJobError => {
+            let inputs = RangeInputs::<RawCoordinateKey>::generate(3, 1200, 0, true);
+            let dir = tempfile::tempdir().unwrap();
+            let slots = inputs.write_runs(dir.path());
+            let path = dir.path().join("run-1.zsp");
+            let len = std::fs::metadata(&path).unwrap().len();
+            std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(len / 2).unwrap();
+            let mode = range_mode(4);
+            let err = run_merge_with::<BlockOutput>(
+                MergeRun {
+                    events: inputs.events(&slots),
+                    supply: supply_with(mode.clone()),
+                    order: SortOrder::Coordinate,
+                    threads: 4,
+                    sizing: Some(RANGE_SIZING),
+                    batch: RANGE_BATCH,
+                    sort_stats: false,
+                    claim: None,
+                    job_edge: None,
+                },
+                move |merge| merge.with_memory_gate_main(main),
+            )
+            .expect_err("a failed range job fails the sort");
+            assert!(err.to_string().contains("spill slot 1 truncated"), "{err}");
+            let MergeMode::Range { fit, .. } = mode else { unreachable!() };
+            vec![fit.mem]
+        }
+    };
+    assert_eq!(gate.published_for_test(), expected);
+    assert_eq!(gate.held(), expected.last().copied().unwrap_or(256 << 20));
+}
+
+/// The hand-off itself, stepped so every read lands at a known point: a
+/// gated serial merge over three stashed runs (all on disk) feeds a
+/// downstream queryname `SortBuffer` that sizes its runs from the gate. The
+/// two steps run on one thread, dispatch by dispatch: each batch the merge
+/// emits before it finishes reaches the downstream sort while the merge
+/// holds its hold, and the batches left when it finishes reach it after the
+/// release. The merge budget is 256 MiB, so the hold is the serial ceiling
+/// over three runs, 67,264 KiB (`R = 64 MiB`, plus 3 carried 64 KiB frames
+/// and 3 x 8 decoded 64 KiB blocks); the gate's budget is 64 KiB more, so
+/// the hold leaves the downstream sort 64 KiB per run, above its 16 KiB
+/// early limit and below its own 1 MiB limit: the gate, not the sort's
+/// limit, binds. The release raises it to the sort's 1 MiB.
+#[test]
+fn a_downstream_sort_sees_each_hand_off() {
+    use fgumi_pipeline_core::step::InputHandle as _;
+    use fgumi_pipeline_core::testing::StepProbe;
+
+    const HOLD: u64 = 67_264 << 10;
+    const BUDGET: u64 = HOLD + (64 << 10);
+    const EARLY: u64 = 16 << 10;
+    const DOWN_LIMIT: u64 = 1 << 20;
+
+    let inputs = RangeInputs::<RawCoordinateKey>::generate(3, 1200, 0, true);
+    let dir = tempfile::tempdir().unwrap();
+    let slots = inputs.write_runs(dir.path());
+    for slot in &slots {
+        stash_whole_run(slot);
+    }
+    let supply = supply_with(MergeMode::Serial(SerialReason::ForcedByEnv));
+    let gate = crate::sort::MemoryGate::new(BUDGET);
+    let main = crate::sort::GateMain::new(&gate, 256 << 20);
+    let reader = crate::sort::GateReader::new(
+        &gate,
+        std::num::NonZeroU32::new(1).expect("one downstream sort"),
+        EARLY,
+        "downstream",
+    );
+    let mut merge =
+        SortMerge::<RecordBatchOutput>::with_target_batch_count(SortOrder::Coordinate, 1 << 20, 64)
+            .with_spill_supply(&supply)
+            .with_memory_gate_main(main);
+    let mut merge_probe = StepProbe::new(&merge);
+    let merged = merge_probe.take_output::<RecordBatch>(0);
+    for event in inputs.events(&slots) {
+        merge_probe.push_input(event);
+    }
+    merge_probe.close_input();
+    let config = crate::sort::SortBufferConfig {
+        sort_order: SortOrder::Queryname(fgumi_sort::QuerynameComparator::Lexicographic),
+        memory_limit: usize::try_from(DOWN_LIMIT).expect("fits"),
+        sort_threads: 1,
+        cell_tag: None,
+        key_types: fgumi_sort::KeyTypesSpec::Auto,
+    };
+    let mut down = crate::sort::SortBuffer::new(config, &noodles::sam::Header::default(), 1 << 30)
+        .expect("downstream SortBuffer")
+        .with_memory_gate_reader(reader.clone());
+    let mut down_probe = StepProbe::new(&down);
+    let chunks = down_probe.take_output::<crate::sort::protocol::SortChunkEvent>(0);
+    let drain_down = |down: &mut crate::sort::SortBuffer,
+                      probe: &mut StepProbe<crate::sort::SortBuffer>| {
+        for _ in 0..10_000 {
+            let outcome = probe.try_run(down).expect("downstream try_run");
+            if probe.input_is_empty() && outcome != StepOutcome::Progress {
+                return outcome;
+            }
+        }
+        panic!("the downstream sort never settled");
+    };
+    // Step the merge. The batches of its first four dispatches (32 of 57)
+    // reach the downstream sort as they are emitted, while the merge holds;
+    // the rest wait, as behind a slow edge, until the merge has finished.
+    let mut waiting = Vec::new();
+    for dispatch in 0..10_000 {
+        let outcome = merge_probe.try_run(&mut merge).expect("merge try_run");
+        if outcome != StepOutcome::Finished {
+            assert_eq!(gate.published_for_test(), vec![HOLD], "held from the first dispatch");
+        }
+        let batches = std::iter::from_fn(|| merged.pop());
+        if dispatch < 4 {
+            for batch in batches {
+                down_probe.push_input(batch);
+            }
+            drain_down(&mut down, &mut down_probe);
+        } else {
+            waiting.extend(batches);
+        }
+        if outcome == StepOutcome::Finished {
+            break;
+        }
+    }
+    // The dispatch that finished also released.
+    assert_eq!(gate.published_for_test(), vec![HOLD, 0]);
+    let held_reads = reader.reads_for_test();
+    for batch in waiting {
+        down_probe.push_input(batch);
+        drain_down(&mut down, &mut down_probe);
+    }
+    down_probe.close_input();
+    assert_eq!(drain_down(&mut down, &mut down_probe), StepOutcome::Finished);
+    // While the merge held: its first batch started the first run, and
+    // four more runs started at 64 KiB seals, every one at `M - hold`.
+    assert_eq!(held_reads, vec![(HOLD, 64 << 10); 5]);
+    // After the release: the open run sealed at its 64 KiB, and the next run
+    // read the release and the sort's own limit; the final seal reads nothing.
+    let mut expected = held_reads;
+    expected.push((0, DOWN_LIMIT));
+    assert_eq!(reader.reads_for_test(), expected);
+    let records: usize = std::iter::from_fn(|| chunks.pop())
+        .map(|event| match event {
+            crate::sort::protocol::SortChunkEvent::Spill { chunk, .. }
+            | crate::sort::protocol::SortChunkEvent::Residual { chunk, .. } => chunk.len(),
+            crate::sort::protocol::SortChunkEvent::AllAnnounced { .. } => 0,
+        })
+        .sum();
+    assert_eq!(records, 3 * 1200);
 }
