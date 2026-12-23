@@ -33,7 +33,7 @@ use rayon::ThreadPool;
 use crate::arena_pool::ArenaPool;
 use crate::inline::{
     CbKey32, InMemoryChunk, RecordBuffer, TemplateKey, TemplateKey24, TemplateKey40,
-    TemplateLaneKey, TemplateRecordBuffer, TertKey32,
+    TemplateLaneKey, TemplateRecordBuffer, TertKey32, TidLayout,
 };
 use crate::keys::RawCoordinateKey;
 use crate::memory_probe::force_mi_collect;
@@ -356,6 +356,7 @@ impl TemplateBuffer {
         lib_lookup: &LibraryLookup,
         cell_tag: Option<SamTag>,
         cb_hasher: &ahash::RandomState,
+        layout: TidLayout,
     ) -> Vec<(TemplateKey, RawRecord)> {
         use rayon::prelude::*;
         with_template_buffer!(self, b => b
@@ -363,7 +364,8 @@ impl TemplateBuffer {
             .par_iter()
             .map(|r| {
                 let bam_bytes = b.get_record(r);
-                let full = extract_template_key_inline(bam_bytes, lib_lookup, cell_tag, cb_hasher);
+                let full =
+                    extract_template_key_inline(bam_bytes, lib_lookup, cell_tag, cb_hasher, layout);
                 (full, RawRecord::from(bam_bytes.to_vec()))
             })
             .collect::<Vec<_>>())
@@ -381,9 +383,10 @@ impl TemplateBuffer {
         lib_lookup: &LibraryLookup,
         cell_tag: Option<SamTag>,
         cb_hasher: &ahash::RandomState,
+        layout: TidLayout,
     ) -> InMemoryChunk<TemplateKey> {
         with_template_buffer!(self, b => b.drain_into_full_key_chunk(|body| {
-            extract_template_key_inline(body, lib_lookup, cell_tag, cb_hasher)
+            extract_template_key_inline(body, lib_lookup, cell_tag, cb_hasher, layout)
         }))
     }
 }
@@ -439,6 +442,8 @@ pub struct TemplateChunkSorter {
     cell_tag: Option<SamTag>,
     /// `--key-types` spec; selects which optional lanes may be dropped.
     key_types: KeyTypesSpec,
+    /// How keys pack tids, from the header's reference count.
+    layout: TidLayout,
     total_records: u64,
 }
 
@@ -456,7 +461,7 @@ impl TemplateChunkSorter {
     ///
     /// Returns an error if the rayon sort pool cannot be built.
     pub fn new(memory_limit: usize, seed: TemplateKeySeed, sort_threads: usize) -> Result<Self> {
-        let (lib_lookup, cell_tag, cb_hasher, key_types) = seed.into_parts();
+        let (lib_lookup, cell_tag, cb_hasher, key_types, layout) = seed.into_parts();
         let ref_bytes = std::mem::size_of::<crate::inline::TemplateRecordRef<TemplateKey40>>();
         let data_bytes_per_record =
             crate::inline::TEMPLATE_HEADER_SIZE + EST_BAM_BYTES_PER_TEMPLATE_RECORD;
@@ -472,6 +477,7 @@ impl TemplateChunkSorter {
             cb_hasher,
             cell_tag,
             key_types,
+            layout,
         ))
     }
 
@@ -488,6 +494,7 @@ impl TemplateChunkSorter {
         cb_hasher: ahash::RandomState,
         cell_tag: Option<SamTag>,
         key_types: KeyTypesSpec,
+        layout: TidLayout,
     ) -> Self {
         Self {
             state: None,
@@ -499,6 +506,7 @@ impl TemplateChunkSorter {
             cb_hasher,
             cell_tag,
             key_types,
+            layout,
             total_records: 0,
         }
     }
@@ -529,6 +537,7 @@ impl TemplateChunkSorter {
             &self.lib_lookup,
             self.cell_tag,
             &self.cb_hasher,
+            self.layout,
         );
 
         let memory_usage = if let Some(state) = self.state.as_mut() {
@@ -544,7 +553,7 @@ impl TemplateChunkSorter {
             // matching narrowed-key buffer. Buffer the record BEFORE committing
             // `self.state`, so a `push_full` error leaves the sorter unprovisioned
             // rather than holding a first_key/variant from a never-buffered record.
-            let variant = select_template_variant(Some(&key), self.key_types);
+            let variant = select_template_variant(Some(&key), self.key_types, self.layout);
             let mut buffer = TemplateBuffer::from_variant(
                 variant,
                 self.estimated_records,
@@ -580,9 +589,10 @@ impl TemplateChunkSorter {
         let lib_lookup = &self.lib_lookup;
         let cell_tag = self.cell_tag;
         let cb_hasher = &self.cb_hasher;
-        let chunk = self
-            .rayon_pool
-            .install(|| state.buffer.drain_into_full_key_chunk(lib_lookup, cell_tag, cb_hasher));
+        let layout = self.layout;
+        let chunk = self.rayon_pool.install(|| {
+            state.buffer.drain_into_full_key_chunk(lib_lookup, cell_tag, cb_hasher, layout)
+        });
         force_mi_collect();
         chunk
     }
@@ -606,9 +616,10 @@ impl TemplateChunkSorter {
         let lib_lookup = &self.lib_lookup;
         let cell_tag = self.cell_tag;
         let cb_hasher = &self.cb_hasher;
+        let layout = self.layout;
         let chunk = self
             .rayon_pool
-            .install(|| buffer_ref.materialize_full(lib_lookup, cell_tag, cb_hasher));
+            .install(|| buffer_ref.materialize_full(lib_lookup, cell_tag, cb_hasher, layout));
         state.buffer.clear();
         force_mi_collect();
         chunk

@@ -169,7 +169,7 @@ fn test_merge_ported_template_coordinate_sort() {
     raw_reader.skip_header().expect("skip header");
     let (total, violations, first) = fgumi_sort::verify_sort_order(
         raw_reader,
-        |bam| extract_template_key_inline(bam, &lib, None, &hasher),
+        |bam| extract_template_key_inline(bam, &lib, None, &hasher, fgumi_sort::TidLayout::Narrow),
         |cur: &fgumi_sort::TemplateKey, prev: &fgumi_sort::TemplateKey| {
             cur.core_cmp(prev) == std::cmp::Ordering::Less
         },

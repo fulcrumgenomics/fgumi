@@ -17,7 +17,7 @@ use fgumi_bam_io::{DecodedRecord, Grouper, MemoryEstimate};
 use fgumi_metrics::TemplateFilterCounts;
 use fgumi_raw_bam;
 use fgumi_raw_bam::{RawRecord, raw_record_to_record_buf};
-use fgumi_sort::{LibraryLookup, TemplateKey, cb_hasher, extract_template_key_inline};
+use fgumi_sort::{LibraryLookup, TemplateKey, TidLayout, cb_hasher, extract_template_key_inline};
 
 // ============================================================================
 // BatchWeight Implementations
@@ -388,6 +388,9 @@ impl MemoryEstimate for RawPositionGroup {
 struct OrderVerifier {
     /// Read-group -> library-ordinal lookup, built once from the BAM header.
     lib_lookup: LibraryLookup,
+    /// How the key packs reference ids, chosen from the header's reference count as the
+    /// sorter chooses it.
+    layout: TidLayout,
     /// Deterministic (fixed-seed) hasher for the cell-barcode lane, matching the
     /// sorter's; constructed once and reused so key extraction is allocation-free
     /// per record.
@@ -407,6 +410,7 @@ impl OrderVerifier {
     fn from_header(header: &noodles::sam::Header) -> Self {
         Self {
             lib_lookup: LibraryLookup::from_header(header),
+            layout: TidLayout::for_header(header),
             cb_hasher: cb_hasher(),
             prev_key: None,
             prev_name: Vec::new(),
@@ -425,6 +429,7 @@ impl OrderVerifier {
             &self.lib_lookup,
             Some(Self::CELL_TAG),
             &self.cb_hasher,
+            self.layout,
         );
         let name = fgumi_raw_bam::RawRecordView::new(bam).read_name();
         if let Some(prev) = self.prev_key.as_ref()
@@ -1484,7 +1489,13 @@ mod tests {
         lib: &LibraryLookup,
         hasher: &ahash::RandomState,
     ) -> TemplateKey {
-        extract_template_key_inline(rec.record(), lib, Some(fgumi_raw_bam::SamTag::CB), hasher)
+        extract_template_key_inline(
+            rec.record(),
+            lib,
+            Some(fgumi_raw_bam::SamTag::CB),
+            hasher,
+            TidLayout::Narrow,
+        )
     }
 
     proptest::proptest! {

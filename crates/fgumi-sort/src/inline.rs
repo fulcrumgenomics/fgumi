@@ -608,6 +608,48 @@ pub fn extract_coordinate_key_inline(bam: &[u8], nref: u32) -> u64 {
 // Template-Coordinate Support
 // ============================================================================
 
+/// How a [`TemplateKey`] packs its two reference ids, chosen from the header's reference count
+/// with [`TidLayout::for_refs`]. Every key compared in one sort, merge or order check must use
+/// the same layout, so each derives it from the header it keys records against.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TidLayout {
+    /// Each tid in a 16-bit lane of `primary` (`tid1`, `tid2`, then `pos1`); `secondary` holds
+    /// `pos2`, the strands and the library; `cb_hash` holds the cell-barcode hash. For headers
+    /// with at most [`TidLayout::NARROW_MAX_REFS`] references.
+    Narrow,
+    /// `tid1` and `tid2` in the two 32-bit halves of `primary`; `secondary` holds `pos1` and
+    /// `pos2`; `cb_hash` holds the strands, the library and the top 46 bits of the cell-barcode
+    /// hash. For larger headers. Dropping the hash's low 18 bits is deliberate: it only orders
+    /// cells. Two barcodes collide with odds of about 2^-46 per pair, so about n^2 / 2^47 for n
+    /// distinct barcodes (about 7e-5 for a million). Colliding cells compare equal on this lane,
+    /// so at a shared coordinate their templates interleave by MI and name instead of forming
+    /// one run per cell. A position grouper that closes a group whenever the full cell hash
+    /// changes then splits such a cell's templates across groups, which can give one molecule
+    /// more than one MI. The `cb_hash` lane then always varies, so a sort keeps it (see
+    /// [`select_template_variant`](crate::template_key::select_template_variant)).
+    Wide,
+}
+
+impl TidLayout {
+    /// The most reference sequences the narrow layout keys: tids 0 to 65,534 fit a 16-bit lane,
+    /// and `0xFFFF` is reserved for the unmapped-mate sentinel (`i32::MAX`).
+    pub const NARROW_MAX_REFS: usize = 0xFFFF;
+
+    /// The layout for a header with `n_refs` reference sequences: [`TidLayout::Narrow`] up to
+    /// [`TidLayout::NARROW_MAX_REFS`], else [`TidLayout::Wide`].
+    #[must_use]
+    pub const fn for_refs(n_refs: usize) -> Self {
+        if n_refs <= Self::NARROW_MAX_REFS { Self::Narrow } else { Self::Wide }
+    }
+
+    /// The layout for records keyed against `header`: [`TidLayout::for_refs`] of its reference
+    /// count. Every key compared in one sort, merge or order check derives it this way.
+    #[must_use]
+    pub fn for_header(header: &noodles::sam::Header) -> Self {
+        Self::for_refs(header.reference_sequences().len())
+    }
+}
+
 /// Extended key for template-coordinate sorting.
 ///
 /// Template-coordinate requires comparing multiple fields:
@@ -627,15 +669,19 @@ pub fn extract_coordinate_key_inline(bam: &[u8], nref: u32) -> u64 {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct TemplateKey {
-    /// Packed: (tid1 << 48) | (tid2 << 32) | pos1
-    /// Comparison order matches samtools: tid1, tid2, pos1
+    /// [`TidLayout::Narrow`]: (tid1 << 48) | (tid2 << 32) | pos1.
+    /// [`TidLayout::Wide`]: (tid1 << 32) | tid2.
+    /// Comparison order matches samtools: tid1, tid2, pos1.
     pub primary: u64,
-    /// Packed: (pos2 << 32) | (!neg1 << 17) | (!neg2 << 16) | library
-    /// neg flags inverted so reverse (neg=true) sorts before forward (neg=false);
-    /// the library ordinal occupies the low 16 bits, after the strands.
+    /// [`TidLayout::Narrow`]: (pos2 << 32) | (!neg1 << 17) | (!neg2 << 16) | library.
+    /// [`TidLayout::Wide`]: (pos1 << 32) | pos2.
+    /// In either layout the neg flags are inverted so reverse (neg=true) sorts before
+    /// forward (neg=false), and the library ordinal follows the strands; under
+    /// [`TidLayout::Wide`] both live in `cb_hash`.
     pub secondary: u64,
-    /// Hash of the CB (cellular barcode) tag value, compared after library.
-    /// 0 when no cell tag is present or `cell_tag` is disabled.
+    /// [`TidLayout::Narrow`]: hash of the CB (cellular barcode) tag value, compared after
+    /// library; 0 when no cell tag is present or `cell_tag` is disabled.
+    /// [`TidLayout::Wide`]: (!neg1 << 63) | (!neg2 << 62) | (library << 46) | (hash >> 18).
     pub cb_hash: u64,
     /// Packed: (`mi_value` << 1) | !`mi_suffix`; zero when the record has no MI.
     pub tertiary: u64,
@@ -645,10 +691,17 @@ pub struct TemplateKey {
 }
 
 impl TemplateKey {
-    /// Create a new template key from extracted fields.
+    /// Create a new template key from extracted fields, packed in `layout`.
+    ///
+    /// The key orders by (tid1, tid2, pos1, pos2, strands, library, CB, MI, name, `is_upper`),
+    /// with `i32::MAX` as a tid (unmapped mate) after every contig and a negative tid sharing
+    /// contig 0's lane. Under [`TidLayout::Narrow`] tids must be below
+    /// [`TidLayout::NARROW_MAX_REFS`]: a larger tid is truncated to its low 16 bits and sorts
+    /// out of place. Under [`TidLayout::Wide`] every tid keys in order.
     #[allow(clippy::too_many_arguments, clippy::cast_sign_loss)]
     #[must_use]
     pub fn new(
+        layout: TidLayout,
         tid1: i32,
         pos1: i32,
         neg1: bool,
@@ -661,27 +714,63 @@ impl TemplateKey {
         name_hash: u64,
         is_upper: bool,
     ) -> Self {
-        // Handle i32::MAX specially (indicates unmapped mate)
-        let tid1_packed = if tid1 == i32::MAX { 0xFFFF_u64 } else { (tid1.max(0) as u64) & 0xFFFF };
-        let tid2_packed = if tid2 == i32::MAX { 0xFFFF_u64 } else { (tid2.max(0) as u64) & 0xFFFF };
         // Convert signed positions to unsigned preserving sort order (XOR with sign bit).
         // This ensures negative positions sort correctly before positive ones.
         // i32::MAX maps to 0xFFFFFFFF which sorts last (used for unmapped mate sentinel).
         let pos1_packed = u64::from((pos1 as u32) ^ 0x8000_0000) & 0xFFFF_FFFF;
         let pos2_packed = u64::from((pos2 as u32) ^ 0x8000_0000) & 0xFFFF_FFFF;
-
-        // Pack primary: tid1 (bits 63-48), tid2 (bits 47-32), pos1 (bits 31-0)
-        // This ensures comparison order matches samtools: tid1, tid2, pos1
-        let p1 = (tid1_packed << 48) | (tid2_packed << 32) | pos1_packed;
-
-        let p2 = Self::pack_secondary(pos2_packed, neg1, neg2, library);
         let p3 = Self::pack_tertiary(mi);
 
         // Pack name_hash and is_upper: hash in upper 63 bits, is_upper in bit 0
         // This ensures same-name records group together, with is_upper=false before is_upper=true
         let p4 = (name_hash << 1) | u64::from(is_upper);
 
-        Self { primary: p1, secondary: p2, cb_hash, tertiary: p3, name_hash_upper: p4 }
+        match layout {
+            TidLayout::Narrow => {
+                // Pack primary: tid1 (bits 63-48), tid2 (bits 47-32), pos1 (bits 31-0)
+                // This ensures comparison order matches samtools: tid1, tid2, pos1
+                let p1 = (Self::pack_narrow_tid(tid1) << 48)
+                    | (Self::pack_narrow_tid(tid2) << 32)
+                    | pos1_packed;
+                let p2 = Self::pack_secondary(pos2_packed, neg1, neg2, library);
+                Self { primary: p1, secondary: p2, cb_hash, tertiary: p3, name_hash_upper: p4 }
+            }
+            TidLayout::Wide => Self {
+                // tid1 (bits 63-32), tid2 (bits 31-0); then pos1, pos2; then the strands and
+                // library ahead of the cell-barcode hash, keeping samtools' comparison order.
+                primary: (Self::pack_wide_tid(tid1) << 32) | Self::pack_wide_tid(tid2),
+                secondary: (pos1_packed << 32) | pos2_packed,
+                cb_hash: Self::pack_wide_cb(neg1, neg2, library, cb_hash),
+                tertiary: p3,
+                name_hash_upper: p4,
+            },
+        }
+    }
+
+    /// Pack one narrow 16-bit tid lane: `i32::MAX` (unmapped mate) -> `0xFFFF`, negative -> 0,
+    /// otherwise the tid's low 16 bits.
+    #[inline]
+    #[allow(clippy::cast_sign_loss)]
+    fn pack_narrow_tid(tid: i32) -> u64 {
+        if tid == i32::MAX { 0xFFFF_u64 } else { (tid.max(0) as u64) & 0xFFFF }
+    }
+
+    /// Pack one wide 32-bit tid lane: negative -> 0, otherwise the tid. `i32::MAX` (unmapped
+    /// mate) is above every real tid, so it needs no special case.
+    #[inline]
+    fn pack_wide_tid(tid: i32) -> u64 {
+        u64::from(tid.max(0).cast_unsigned())
+    }
+
+    /// Pack the wide layout's `cb_hash` lane: !neg1 (bit 63), !neg2 (bit 62), the
+    /// library ordinal (bits 61-46) and the top 46 bits of the cell-barcode hash, so
+    /// strands and library are compared before the barcode, as in the narrow layout.
+    #[inline]
+    fn pack_wide_cb(neg1: bool, neg2: bool, library: u32, cb_hash: u64) -> u64 {
+        (u64::from(!neg1) << 63)
+            | (u64::from(!neg2) << 62)
+            | ((u64::from(library) & 0xFFFF) << 46)
+            | (cb_hash >> 18)
     }
 
     /// Pack the `secondary` lane: pos2 (bits 63-32), !neg1 (bit 17), !neg2
@@ -710,24 +799,30 @@ impl TemplateKey {
         ((mi.0 & Self::MAX_MI_VALUE) << 1) | u64::from(!mi.1)
     }
 
-    /// Create a key for completely unmapped records.
+    /// Create a key for completely unmapped records, packed in `layout`.
     ///
-    /// `primary` is all ones and `secondary` carries the unmapped-mate sentinel
-    /// (pos2 all ones, forward strands) so these sort after every mapped key.
-    /// `library` and `mi` are packed identically to [`TemplateKey::new`] so a
-    /// fully-unmapped read realizes the same library and MI as its mapped,
-    /// same-template peers (#375).
+    /// The tid and position lanes are all ones and the strands forward, so these
+    /// sort after every mapped key. `library` and `mi` are packed identically to
+    /// [`TemplateKey::new`] so a fully-unmapped read realizes the same library and
+    /// MI as its mapped, same-template peers (#375).
     #[must_use]
     pub fn unmapped(
+        layout: TidLayout,
         name_hash: u64,
         cb_hash: u64,
         library: u32,
         mi: (u64, bool),
         is_read2: bool,
     ) -> Self {
+        let (secondary, cb_hash) = match layout {
+            TidLayout::Narrow => {
+                (Self::pack_secondary(0xFFFF_FFFF, false, false, library), cb_hash)
+            }
+            TidLayout::Wide => (u64::MAX, Self::pack_wide_cb(false, false, library, cb_hash)),
+        };
         Self {
             primary: u64::MAX,
-            secondary: Self::pack_secondary(0xFFFF_FFFF, false, false, library),
+            secondary,
             cb_hash,
             tertiary: Self::pack_tertiary(mi),
             name_hash_upper: (name_hash << 1) | u64::from(is_read2),
@@ -896,9 +991,9 @@ impl RawSortKey for TemplateKey {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct TemplateKey24 {
-    /// Packed coordinate primary lane (tid1<<48 | tid2<<32 | pos1).
+    /// [`TemplateKey::primary`], packed per [`TidLayout`].
     pub primary: u64,
-    /// Packed secondary lane (pos2<<32 | !neg1<<17 | !neg2<<16 | library).
+    /// [`TemplateKey::secondary`], packed per [`TidLayout`].
     pub secondary: u64,
     /// Packed (`name_hash`<<1 | `is_upper`).
     pub name_hash_upper: u64,
@@ -977,9 +1072,9 @@ impl Ord for TemplateKey24 {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct TemplateKey32 {
-    /// Packed coordinate primary lane (tid1<<48 | tid2<<32 | pos1).
+    /// [`TemplateKey::primary`], packed per [`TidLayout`].
     pub primary: u64,
-    /// Packed secondary lane (pos2<<32 | !neg1<<17 | !neg2<<16 | library).
+    /// [`TemplateKey::secondary`], packed per [`TidLayout`].
     pub secondary: u64,
     /// The single retained optional lane (`cb_hash` or tertiary).
     pub opt: u64,
@@ -2385,6 +2480,37 @@ mod tests {
         assert_eq!(got, expected, "radix_sort_template_refs is not a stable sort");
     }
 
+    /// [`TemplateKey::new`] under [`TidLayout::Narrow`].
+    #[allow(clippy::too_many_arguments)]
+    fn narrow_key(
+        tid1: i32,
+        pos1: i32,
+        neg1: bool,
+        tid2: i32,
+        pos2: i32,
+        neg2: bool,
+        cb_hash: u64,
+        library: u32,
+        mi: (u64, bool),
+        name_hash: u64,
+        is_upper: bool,
+    ) -> TemplateKey {
+        TemplateKey::new(
+            TidLayout::Narrow,
+            tid1,
+            pos1,
+            neg1,
+            tid2,
+            pos2,
+            neg2,
+            cb_hash,
+            library,
+            mi,
+            name_hash,
+            is_upper,
+        )
+    }
+
     #[test]
     fn test_packed_coord_key_ordering() {
         // Lower tid should come first
@@ -2411,27 +2537,24 @@ mod tests {
 
     #[test]
     fn test_template_key_ordering() {
-        let k1 = TemplateKey::new(0, 100, false, 0, 200, false, 0, 0, (1, true), 0, false);
-        let k2 = TemplateKey::new(0, 100, false, 0, 200, false, 0, 0, (2, true), 0, false);
+        let k1 = narrow_key(0, 100, false, 0, 200, false, 0, 0, (1, true), 0, false);
+        let k2 = narrow_key(0, 100, false, 0, 200, false, 0, 0, (2, true), 0, false);
         assert!(k1 < k2);
 
         // /A suffix should come before /B
-        let ka = TemplateKey::new(0, 100, false, 0, 200, false, 0, 0, (1, true), 0, false);
-        let kb = TemplateKey::new(0, 100, false, 0, 200, false, 0, 0, (1, false), 0, false);
+        let ka = narrow_key(0, 100, false, 0, 200, false, 0, 0, (1, true), 0, false);
+        let kb = narrow_key(0, 100, false, 0, 200, false, 0, 0, (1, false), 0, false);
         assert!(ka < kb);
 
         // Same name hash: is_upper=false should come before is_upper=true
-        let lower = TemplateKey::new(0, 100, false, 0, 200, false, 0, 0, (1, true), 12345, false);
-        let upper = TemplateKey::new(0, 100, false, 0, 200, false, 0, 0, (1, true), 12345, true);
+        let lower = narrow_key(0, 100, false, 0, 200, false, 0, 0, (1, true), 12345, false);
+        let upper = narrow_key(0, 100, false, 0, 200, false, 0, 0, (1, true), 12345, true);
         assert!(lower < upper, "is_upper=false should sort before is_upper=true");
 
         // Different name hashes should group separately
-        let first_hash_lo =
-            TemplateKey::new(0, 100, false, 0, 200, false, 0, 0, (1, true), 100, false);
-        let first_hash_hi =
-            TemplateKey::new(0, 100, false, 0, 200, false, 0, 0, (1, true), 100, true);
-        let second_hash =
-            TemplateKey::new(0, 100, false, 0, 200, false, 0, 0, (1, true), 200, false);
+        let first_hash_lo = narrow_key(0, 100, false, 0, 200, false, 0, 0, (1, true), 100, false);
+        let first_hash_hi = narrow_key(0, 100, false, 0, 200, false, 0, 0, (1, true), 100, true);
+        let second_hash = narrow_key(0, 100, false, 0, 200, false, 0, 0, (1, true), 200, false);
         // first_hash records should come before second_hash records
         assert!(first_hash_lo < second_hash);
         assert!(first_hash_hi < second_hash);
@@ -2692,7 +2815,7 @@ mod tests {
     fn test_radix_sort_template_refs_stability() {
         // Test that template radix sort is stable for equal keys
         // Create refs with identical TemplateKey but different offsets to track order
-        let key = TemplateKey::new(0, 100, false, 0, 200, false, 0, 0, (1, true), 12345, false);
+        let key = narrow_key(0, 100, false, 0, 200, false, 0, 0, (1, true), 12345, false);
 
         let mut refs: Vec<TemplateRecordRef<TemplateKey>> = (0..500)
             .map(|i| TemplateRecordRef {
@@ -2726,7 +2849,7 @@ mod tests {
             .map(|i| {
                 // Create groups of 100 with same key (different lib_name_hash for each group)
                 let group = i / 100;
-                let key = TemplateKey::new(
+                let key = narrow_key(
                     0,
                     100,
                     false,
@@ -2785,8 +2908,7 @@ mod tests {
         let refs: Vec<TemplateRecordRef<TemplateKey>> = (0..n)
             .map(|i| {
                 let hash = (i as u64).wrapping_mul(2_654_435_761) % 1009;
-                let key =
-                    TemplateKey::new(0, 100, false, 0, 200, false, 0, 0, (1, true), hash, false);
+                let key = narrow_key(0, 100, false, 0, 200, false, 0, 0, (1, true), hash, false);
                 TemplateRecordRef { key, offset: i as u64, len: 10, padding: 0 }
             })
             .collect();
@@ -2815,7 +2937,7 @@ mod tests {
         let mut buffer = TemplateRecordBuffer::with_capacity(100, 10000);
 
         // Add records with identical keys - they should maintain insertion order after sort
-        let key = TemplateKey::new(0, 100, false, 0, 200, false, 0, 0, (1, true), 12345, false);
+        let key = narrow_key(0, 100, false, 0, 200, false, 0, 0, (1, true), 12345, false);
 
         // Create distinct records (different sequence bytes) with same sort key
         for i in 0..100u8 {
@@ -2870,16 +2992,16 @@ mod tests {
     #[test]
     fn test_template_key_cb_hash_ordering() {
         // Same position but different cb_hash — lower hash sorts first
-        let k1 = TemplateKey::new(0, 100, false, 0, 200, false, 10, 0, (1, true), 0, false);
-        let k2 = TemplateKey::new(0, 100, false, 0, 200, false, 20, 0, (1, true), 0, false);
+        let k1 = narrow_key(0, 100, false, 0, 200, false, 10, 0, (1, true), 0, false);
+        let k2 = narrow_key(0, 100, false, 0, 200, false, 20, 0, (1, true), 0, false);
         assert!(k1 < k2, "lower cb_hash should sort before higher cb_hash");
     }
 
     #[test]
     fn test_template_key_cb_hash_zero_sorts_first() {
         // cb_hash=0 (no CB) should sort before non-zero cb_hash
-        let k_no_cb = TemplateKey::new(0, 100, false, 0, 200, false, 0, 0, (1, true), 0, false);
-        let k_cb = TemplateKey::new(0, 100, false, 0, 200, false, 42, 0, (1, true), 0, false);
+        let k_no_cb = narrow_key(0, 100, false, 0, 200, false, 0, 0, (1, true), 0, false);
+        let k_cb = narrow_key(0, 100, false, 0, 200, false, 42, 0, (1, true), 0, false);
         assert!(k_no_cb < k_cb, "cb_hash=0 should sort before non-zero cb_hash");
     }
 
@@ -2887,16 +3009,15 @@ mod tests {
     fn test_template_key_cb_hash_between_secondary_and_tertiary() {
         // Verify cb_hash is compared AFTER secondary but BEFORE tertiary.
         // Same primary+secondary, different cb_hash and tertiary values
-        let k1 = TemplateKey::new(0, 100, false, 0, 200, false, 10, 0, (1, true), 0, false);
-        let k2 = TemplateKey::new(0, 100, false, 0, 200, false, 20, 0, (0, true), 0, false);
+        let k1 = narrow_key(0, 100, false, 0, 200, false, 10, 0, (1, true), 0, false);
+        let k2 = narrow_key(0, 100, false, 0, 200, false, 20, 0, (0, true), 0, false);
         // k1 has lower cb_hash, so it should sort first regardless of tertiary
         assert!(k1 < k2, "cb_hash should be compared before tertiary (MI)");
     }
 
     #[test]
     fn test_template_key_serialization_with_cb_hash() {
-        let key =
-            TemplateKey::new(1, 500, true, 2, 600, false, 0xDEAD_BEEF, 3, (7, true), 999, false);
+        let key = narrow_key(1, 500, true, 2, 600, false, 0xDEAD_BEEF, 3, (7, true), 999, false);
         let bytes = key.to_bytes();
         assert_eq!(bytes.len(), 40);
         let roundtrip = TemplateKey::from_bytes(&bytes);
@@ -2906,7 +3027,7 @@ mod tests {
 
     #[test]
     fn test_template_key_unmapped_with_cb_hash() {
-        let key = TemplateKey::unmapped(12345, 0xCAFE, 0, (0, true), false);
+        let key = TemplateKey::unmapped(TidLayout::Narrow, 12345, 0xCAFE, 0, (0, true), false);
         assert_eq!(key.primary, u64::MAX);
         assert_eq!(key.secondary, 0xFFFF_FFFF_0003_0000, "sentinel pos2, forward strands");
         assert_eq!(key.cb_hash, 0xCAFE, "unmapped should preserve cb_hash");
@@ -2918,17 +3039,46 @@ mod tests {
     /// and MI as its mapped, same-library peers (#375).
     #[test]
     fn test_template_key_unmapped_packs_library_and_mi() {
-        let unmapped = TemplateKey::unmapped(1, 0, 3, (7, true), false);
+        let unmapped = TemplateKey::unmapped(TidLayout::Narrow, 1, 0, 3, (7, true), false);
         assert_eq!(unmapped.secondary & 0xFFFF, 3, "library ordinal occupies secondary low-16");
         // Same library + MI fed to `new` (unmapped-mate sentinels, forward
         // strands) must produce the same secondary and tertiary.
         let mapped =
-            TemplateKey::new(0, 100, false, i32::MAX, i32::MAX, false, 0, 3, (7, true), 1, false);
+            narrow_key(0, 100, false, i32::MAX, i32::MAX, false, 0, 3, (7, true), 1, false);
         assert_eq!(
             (unmapped.secondary, unmapped.tertiary),
             (mapped.secondary, mapped.tertiary),
             "unmapped must pack library/MI identically to TemplateKey::new"
         );
+    }
+
+    /// Under the wide layout a fully-unmapped read packs its library and MI exactly as its
+    /// mapped peer with an unmapped mate does, so they realize the same library and MI (#375),
+    /// and it sorts after that peer.
+    #[test]
+    fn test_template_key_unmapped_packs_library_and_mi_wide() {
+        let unmapped = TemplateKey::unmapped(TidLayout::Wide, 1, 0, 3, (7, true), false);
+        assert_eq!((unmapped.cb_hash >> 46) & 0xFFFF, 3, "library ordinal in cb_hash bits 61-46");
+        let mapped = TemplateKey::new(
+            TidLayout::Wide,
+            0,
+            100,
+            false,
+            i32::MAX,
+            i32::MAX,
+            false,
+            0,
+            3,
+            (7, true),
+            1,
+            false,
+        );
+        assert_eq!(
+            (unmapped.cb_hash, unmapped.tertiary),
+            (mapped.cb_hash, mapped.tertiary),
+            "unmapped and mapped reads must pack library and MI identically"
+        );
+        assert!(mapped < unmapped, "a fully unmapped read sorts after every mapped read");
     }
 
     /// Library is compared after the strands and before CB, MI, and name — the
@@ -2938,24 +3088,24 @@ mod tests {
     /// a reverse strand still wins over a smaller library.
     #[rstest::rstest]
     #[case::library_before_cb(
-        TemplateKey::new(0, 100, false, 0, 200, false, 99, 1, (0, true), 0, false),
-        TemplateKey::new(0, 100, false, 0, 200, false, 1, 2, (0, true), 0, false)
+        narrow_key(0, 100, false, 0, 200, false, 99, 1, (0, true), 0, false),
+        narrow_key(0, 100, false, 0, 200, false, 1, 2, (0, true), 0, false)
     )]
     #[case::library_before_mi(
-        TemplateKey::new(0, 100, false, 0, 200, false, 0, 1, (99, true), 0, false),
-        TemplateKey::new(0, 100, false, 0, 200, false, 0, 2, (1, true), 0, false)
+        narrow_key(0, 100, false, 0, 200, false, 0, 1, (99, true), 0, false),
+        narrow_key(0, 100, false, 0, 200, false, 0, 2, (1, true), 0, false)
     )]
     #[case::library_before_name(
-        TemplateKey::new(0, 100, false, 0, 200, false, 0, 1, (0, true), 99, false),
-        TemplateKey::new(0, 100, false, 0, 200, false, 0, 2, (0, true), 1, false)
+        narrow_key(0, 100, false, 0, 200, false, 0, 1, (0, true), 99, false),
+        narrow_key(0, 100, false, 0, 200, false, 0, 2, (0, true), 1, false)
     )]
     #[case::neg1_before_library(
-        TemplateKey::new(0, 100, true, 0, 200, false, 0, 2, (0, true), 0, false),
-        TemplateKey::new(0, 100, false, 0, 200, false, 0, 1, (0, true), 0, false)
+        narrow_key(0, 100, true, 0, 200, false, 0, 2, (0, true), 0, false),
+        narrow_key(0, 100, false, 0, 200, false, 0, 1, (0, true), 0, false)
     )]
     #[case::neg2_before_library(
-        TemplateKey::new(0, 100, false, 0, 200, true, 0, 2, (0, true), 0, false),
-        TemplateKey::new(0, 100, false, 0, 200, false, 0, 1, (0, true), 0, false)
+        narrow_key(0, 100, false, 0, 200, true, 0, 2, (0, true), 0, false),
+        narrow_key(0, 100, false, 0, 200, false, 0, 1, (0, true), 0, false)
     )]
     fn test_template_key_library_field_order(
         #[case] lower: TemplateKey,
@@ -2967,13 +3117,13 @@ mod tests {
 
     #[test]
     fn test_template_key_core_cmp_includes_cb_hash() {
-        let k1 = TemplateKey::new(0, 100, false, 0, 200, false, 10, 0, (1, true), 0, false);
-        let k2 = TemplateKey::new(0, 100, false, 0, 200, false, 20, 0, (1, true), 0, false);
+        let k1 = narrow_key(0, 100, false, 0, 200, false, 10, 0, (1, true), 0, false);
+        let k2 = narrow_key(0, 100, false, 0, 200, false, 20, 0, (1, true), 0, false);
         assert_eq!(k1.core_cmp(&k2), std::cmp::Ordering::Less, "core_cmp should include cb_hash");
 
         // Same cb_hash, different name_hash — core_cmp should be Equal
-        let k3 = TemplateKey::new(0, 100, false, 0, 200, false, 10, 0, (1, true), 100, false);
-        let k4 = TemplateKey::new(0, 100, false, 0, 200, false, 10, 0, (1, true), 200, false);
+        let k3 = narrow_key(0, 100, false, 0, 200, false, 10, 0, (1, true), 100, false);
+        let k4 = narrow_key(0, 100, false, 0, 200, false, 10, 0, (1, true), 200, false);
         assert_eq!(k3.core_cmp(&k4), std::cmp::Ordering::Equal, "core_cmp should ignore name_hash");
     }
 
@@ -3783,5 +3933,130 @@ mod tests {
                 assert_eq!(piece.capacity(), piece.len(), "a piece holds no spare capacity");
             }
         }
+    }
+
+    /// One end of a pair as `TemplateKey::new` takes it: (tid, pos, reverse).
+    type KeyEnd = (i32, i32, bool);
+
+    /// The rest of `TemplateKey::new`'s fields: (CB hash, library, MI, name hash, is-upper).
+    type KeyRest = (u64, u32, (u64, bool), u64, bool);
+
+    /// Every lane of a key: (primary, secondary, `cb_hash`, tertiary, `name_hash_upper`).
+    type Lanes = (u64, u64, u64, u64, u64);
+
+    fn key_in(layout: TidLayout, end1: KeyEnd, end2: KeyEnd, rest: KeyRest) -> TemplateKey {
+        let ((tid1, pos1, neg1), (tid2, pos2, neg2)) = (end1, end2);
+        let (cb_hash, library, mi, name_hash, is_upper) = rest;
+        TemplateKey::new(
+            layout, tid1, pos1, neg1, tid2, pos2, neg2, cb_hash, library, mi, name_hash, is_upper,
+        )
+    }
+
+    /// Every lane of both layouts, pinned. Narrow keys are the layout fgumi has always written.
+    #[rstest::rstest]
+    #[case::narrow_same_contig(
+        TidLayout::Narrow, (0, 100, false), (0, 250, true), (0, 0, (0, true), 7, false),
+        (0x0000_0000_8000_0064, 0x8000_00fa_0002_0000, 0, 0, 0x0e)
+    )]
+    #[case::narrow_last_tid_with_cb(
+        TidLayout::Narrow, (1, 5_000, false), (65_534, -5, true), (0xDEAD_BEEF, 3, (5, false), 11, true),
+        (0x0001_fffe_8000_1388, 0x7fff_fffb_0002_0003, 0xdead_beef, 0x0b, 0x17)
+    )]
+    #[case::narrow_unmapped_mate(
+        TidLayout::Narrow, (3, 77, false), (i32::MAX, i32::MAX, false), (0, 0, (0, true), 17, true),
+        (0x0003_ffff_8000_004d, 0xffff_ffff_0003_0000, 0, 0, 0x23)
+    )]
+    #[case::wide_large_tids(
+        TidLayout::Wide, (70_000, 100, true), (i32::MAX - 1, 250, false), (1 << 18, 3, (5, true), 7, false),
+        (0x0001_1170_7fff_fffe, 0x8000_0064_8000_00fa, 0x4000_c000_0000_0001, 0x0a, 0x0e)
+    )]
+    #[case::wide_unmapped_mate(
+        TidLayout::Wide, (3, 77, false), (i32::MAX, i32::MAX, false), (0, 0, (0, true), 17, true),
+        (0x0000_0003_7fff_ffff, 0x8000_004d_ffff_ffff, 0xc000_0000_0000_0000, 0, 0x23)
+    )]
+    fn template_key_lanes(
+        #[case] layout: TidLayout,
+        #[case] end1: KeyEnd,
+        #[case] end2: KeyEnd,
+        #[case] rest: KeyRest,
+        #[case] expected: Lanes,
+    ) {
+        let k = key_in(layout, end1, end2, rest);
+        assert_eq!((k.primary, k.secondary, k.cb_hash, k.tertiary, k.name_hash_upper), expected);
+    }
+
+    #[rstest::rstest]
+    #[case::no_refs(0, TidLayout::Narrow)]
+    #[case::at_narrow_max(65_535, TidLayout::Narrow)]
+    #[case::one_past_narrow_max(65_536, TidLayout::Wide)]
+    #[case::seventy_thousand(70_000, TidLayout::Wide)]
+    fn tid_layout_for_refs(#[case] n_refs: usize, #[case] layout: TidLayout) {
+        assert_eq!(TidLayout::for_refs(n_refs), layout);
+    }
+
+    /// The order a key must give: (tid1, tid2, pos1, pos2, !neg1, !neg2, library, CB, then a
+    /// unique index that is also the name hash). Under the wide layout the CB lane compares
+    /// only the hash's top 46 bits.
+    type FieldOrder = (i32, i32, i32, i32, bool, bool, u32, u64, u64);
+
+    /// Keys sort exactly as their fields do, over tids at both ends of each layout's range,
+    /// positions at the extremes, both strands, libraries and CB hashes; and a fully unmapped
+    /// key sorts after all of them.
+    #[rstest::rstest]
+    #[case::narrow(TidLayout::Narrow, &[0, 1, 255, 256, 65_533, 65_534])]
+    #[case::wide(TidLayout::Wide, &[0, 1, 65_534, 65_535, 65_536, 70_000, i32::MAX - 1])]
+    fn template_keys_sort_by_their_fields(#[case] layout: TidLayout, #[case] tids: &[i32]) {
+        let positions = [i32::MIN, -7, 0, 5, i32::MAX - 1];
+        let cbs = [0, 1 << 18, u64::MAX];
+        let cb_order = |cb: u64| if layout == TidLayout::Wide { cb >> 18 } else { cb };
+        let tid2s: Vec<i32> = tids.iter().copied().chain([i32::MAX]).collect();
+        let mut keyed: Vec<(FieldOrder, TemplateKey)> = Vec::new();
+        for &tid1 in tids {
+            for &tid2 in &tid2s {
+                for &pos1 in &positions {
+                    for &pos2 in &positions {
+                        for strands in 0..4u8 {
+                            let (neg1, neg2) = (strands & 1 != 0, strands & 2 != 0);
+                            for library in [0, 1, 0xFFFF] {
+                                for &cb in &cbs {
+                                    let i = keyed.len() as u64;
+                                    let key = key_in(
+                                        layout,
+                                        (tid1, pos1, neg1),
+                                        (tid2, pos2, neg2),
+                                        (cb, library, (0, true), i, false),
+                                    );
+                                    let order = (
+                                        tid1,
+                                        tid2,
+                                        pos1,
+                                        pos2,
+                                        !neg1,
+                                        !neg2,
+                                        library,
+                                        cb_order(cb),
+                                        i,
+                                    );
+                                    keyed.push((order, key));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut by_order: Vec<u64> = {
+            let mut v: Vec<FieldOrder> = keyed.iter().map(|(o, _)| *o).collect();
+            v.sort_unstable();
+            v.iter().map(|o| o.8).collect()
+        };
+        let unmapped = keyed.len() as u64;
+        by_order.push(unmapped);
+        let mut by_key: Vec<(TemplateKey, u64)> = keyed.iter().map(|(o, k)| (*k, o.8)).collect();
+        by_key.push((TemplateKey::unmapped(layout, unmapped, 0, 0, (0, true), false), unmapped));
+        by_key.sort_unstable();
+        let by_key: Vec<u64> = by_key.into_iter().map(|(_, i)| i).collect();
+        let first_diff = by_key.iter().zip(&by_order).position(|(a, b)| a != b);
+        assert_eq!(first_diff, None, "keys order differently from their fields");
     }
 }
