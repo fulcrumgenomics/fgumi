@@ -271,6 +271,11 @@ leave a stale `SO` tag when more than one consensus-calling thread is used. If y
 relying on fgbio's rejects header carrying the input's sort order, sort the rejects BAM
 explicitly after the fact.
 
+### `MD` on a Soft-Masked Reference
+
+`filter` and `clip` write uppercase reference bases in `MD`, the only case SAM allows. fgbio copies the
+FASTA's case, so `MD` differs between the two in soft-masked (lowercase) sequence.
+
 ### Records With No Bases
 
 A record can carry no bases (`SEQ` `*`), as `bwa mem -a` writes secondary alignments. `filter` and

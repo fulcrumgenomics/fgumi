@@ -899,8 +899,7 @@ mod tests {
 
     #[test]
     fn test_reference_case_preserved() -> Result<()> {
-        // Test that FASTA case is preserved (important for MD tag generation)
-        // fgbio preserves case in reference sequences for proper MD tag output
+        // Test that FASTA case is preserved
         use crate::sam::builder::create_test_fasta;
 
         let file = create_test_fasta(&[("chr1", "AcGtNnAaCcGgTt")])?; // Mixed case sequence
