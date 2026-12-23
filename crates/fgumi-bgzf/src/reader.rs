@@ -254,15 +254,32 @@ pub fn read_raw_blocks<R: Read + ?Sized>(
     reader: &mut R,
     max_blocks: usize,
 ) -> io::Result<Vec<RawBgzfBlock>> {
+    read_raw_blocks_noting_eof(reader, max_blocks, &mut false)
+}
+
+/// Read a batch as [`read_raw_blocks`] does, and set `last_was_eof` to whether the last
+/// block read was an EOF marker.
+///
+/// `last_was_eof` is left as it is when no block is read, so a caller that passes the same
+/// flag to every call knows at end of input whether the stream ended with a marker.
+///
+/// # Errors
+///
+/// Returns an error if reading or validation fails.
+pub fn read_raw_blocks_noting_eof<R: Read + ?Sized>(
+    reader: &mut R,
+    max_blocks: usize,
+    last_was_eof: &mut bool,
+) -> io::Result<Vec<RawBgzfBlock>> {
     let mut blocks = Vec::with_capacity(max_blocks);
     while blocks.len() < max_blocks {
-        match read_raw_block(reader)? {
-            // Skip EOF marker blocks without counting them against `max_blocks`,
-            // so a batch that reads only markers before a later real block still
-            // returns that block instead of spuriously reporting EOF.
-            Some(block) if block.is_eof() => {}
-            Some(block) => blocks.push(block),
-            None => break,
+        let Some(block) = read_raw_block(reader)? else { break };
+        *last_was_eof = block.is_eof();
+        // Skip EOF marker blocks without counting them against `max_blocks`,
+        // so a batch that reads only markers before a later real block still
+        // returns that block instead of spuriously reporting EOF.
+        if !*last_was_eof {
+            blocks.push(block);
         }
     }
     Ok(blocks)
@@ -1325,6 +1342,45 @@ mod tests {
         let mut reader = Cursor::new(Vec::<u8>::new());
         let result = read_raw_block(&mut reader).expect("reading raw BGZF block should succeed");
         assert!(result.is_none());
+    }
+
+    /// The flag follows the last block of the stream, whatever the batch size, so a marker
+    /// between two real blocks does not count.
+    #[rstest]
+    #[case::ends_with_marker(&[false, true], true)]
+    #[case::no_marker(&[false, false], false)]
+    #[case::marker_only_in_the_middle(&[false, true, false], false)]
+    #[case::empty_stream(&[], false)]
+    fn test_read_raw_blocks_noting_eof_follows_the_last_block(
+        #[case] is_marker: &[bool],
+        #[case] expected: bool,
+        #[values(1, 2, 16)] max_blocks: usize,
+    ) {
+        use crate::writer::InlineBgzfCompressor;
+
+        let mut compressor = InlineBgzfCompressor::new(6);
+        compressor.write_all(b"payload").expect("write payload");
+        compressor.flush().expect("flush compressor");
+        let real_block = compressor.take_blocks().remove(0).data;
+        let stream: Vec<u8> = is_marker
+            .iter()
+            .flat_map(|&marker| if marker { BGZF_EOF.to_vec() } else { real_block.clone() })
+            .collect();
+
+        let mut reader = Cursor::new(stream);
+        let mut last_was_eof = false;
+        let mut real_blocks = 0;
+        loop {
+            let batch = read_raw_blocks_noting_eof(&mut reader, max_blocks, &mut last_was_eof)
+                .expect("frame the stream");
+            if batch.is_empty() {
+                break;
+            }
+            real_blocks += batch.len();
+        }
+
+        assert_eq!(real_blocks, is_marker.iter().filter(|&&marker| !marker).count());
+        assert_eq!(last_was_eof, expected);
     }
 
     /// A run of EOF markers longer than `max_blocks` must not make

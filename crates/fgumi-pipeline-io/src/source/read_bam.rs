@@ -11,7 +11,7 @@ use std::io;
 use std::path::Path;
 
 use fgumi_bam_io::PipelineReaderOpts;
-use fgumi_bgzf::reader::read_raw_blocks;
+use fgumi_bgzf::reader::read_raw_blocks_noting_eof;
 use noodles::sam::Header;
 
 use crate::types::BgzfBlock;
@@ -45,6 +45,8 @@ pub struct ReadBgzfBlocks {
     pending: VecDeque<BgzfBlock>,
     held: HeldSlot<Unpushed<BgzfBlock>>,
     output_byte_limit: u64,
+    /// Whether the last block read was a BGZF EOF marker.
+    last_was_eof: bool,
     finished: bool,
 }
 
@@ -62,6 +64,7 @@ impl ReadBgzfBlocks {
             pending: VecDeque::new(),
             held: HeldSlot::new(),
             output_byte_limit,
+            last_was_eof: false,
             finished: false,
         }
     }
@@ -128,10 +131,19 @@ impl Step for ReadBgzfBlocks {
                 .expect("ReadBgzfBlocks: try_run called after the source reported Finished");
             // A read from a pipe whose writer is slow (an aligner still
             // loading its index) blocks on the outside world (#1068).
-            external_wait(|| read_raw_blocks(reader.as_mut(), self.blocks_per_batch))?
+            external_wait(|| {
+                read_raw_blocks_noting_eof(
+                    reader.as_mut(),
+                    self.blocks_per_batch,
+                    &mut self.last_was_eof,
+                )
+            })?
         };
 
         if raw_blocks.is_empty() {
+            if !self.last_was_eof {
+                log::warn!("The input BAM has no BGZF end-of-file marker, so it may be truncated");
+            }
             self.finished = true;
             // Release the reader (and its 2 MiB BufReader) as soon as the stream
             // is drained rather than holding it for the rest of the run.
