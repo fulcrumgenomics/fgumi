@@ -399,10 +399,10 @@ struct OrderVerifier {
     prev_name: Vec<u8>,
 }
 
-impl OrderVerifier {
-    /// The cell-barcode tag `fgumi sort --order template-coordinate` keys on.
-    const CELL_TAG: fgumi_raw_bam::SamTag = fgumi_raw_bam::SamTag::CB;
+/// The cell-barcode tag `fgumi sort --order template-coordinate` keys on.
+pub(crate) const ORDER_CELL_TAG: fgumi_raw_bam::SamTag = fgumi_raw_bam::SamTag::CB;
 
+impl OrderVerifier {
     /// Build a verifier from the input BAM header (for library-ordinal mapping).
     fn from_header(header: &noodles::sam::Header) -> Self {
         Self {
@@ -423,7 +423,7 @@ impl OrderVerifier {
         let key = extract_template_key_inline(
             bam,
             &self.lib_lookup,
-            Some(Self::CELL_TAG),
+            Some(ORDER_CELL_TAG),
             &self.cb_hasher,
         );
         let name = fgumi_raw_bam::RawRecordView::new(bam).read_name();
@@ -592,6 +592,15 @@ impl RecordPositionGrouper {
         Ok(())
     }
 
+    /// The raw bytes of the first record of the group still being accumulated.
+    ///
+    /// Groups are contiguous runs of the input, so this is the first record of
+    /// the group that follows every group emitted so far.
+    #[must_use]
+    pub(crate) fn pending_first_record(&self) -> Option<&[u8]> {
+        self.current_records.first().map(DecodedRecord::raw_bytes)
+    }
+
     /// Feed a single record to the grouper, returning a completed group if the record
     /// starts a new position. Equivalent to `add_records(vec![decoded])` but avoids the
     /// per-call allocation — useful in streaming hot loops.
@@ -621,12 +630,16 @@ impl RecordPositionGrouper {
         // unfiltered, such a record enters position grouping and — when its key
         // differs from a neighboring group's — breaks the streaming grouper's
         // contiguity assumption, splitting one molecule across groups and inflating
-        // the reported molecule count (issue #901). The `UNKNOWN_REF` skip is
-        // retained for records that resolve to a name-only key for other reasons.
+        // the reported molecule count (issue #901). Name-only keys are still
+        // skipped, but terminal fully-unmapped keys must reach ordinary filtering.
         if !self.include_secondary_supplementary {
             let record = decoded.record();
             let is_secondary_or_supplementary = record.is_secondary() || record.is_supplementary();
-            if is_secondary_or_supplementary || decoded.key.ref_id1 == GroupKey::UNKNOWN_REF {
+            // A fully unmapped primary has terminal coordinates but a known
+            // strand lane; retain it for the command's ordinary unmapped filter.
+            let name_only = decoded.key.ref_id1 == GroupKey::UNKNOWN_REF
+                && decoded.key.strand1 == GroupKey::UNKNOWN_STRAND;
+            if is_secondary_or_supplementary || name_only {
                 return Ok(None);
             }
         }
@@ -652,10 +665,11 @@ impl RecordPositionGrouper {
                 }) =>
             {
                 // Different position but same template (name_hash + QNAME match with
-                // previous record). This happens for paired reads with unmapped mates
-                // in template-coordinate sorted input: R1 is mapped at some position
-                // while R2 is unmapped (position -1:0), but they're adjacent by QNAME.
-                // Keep them in the same group so they form a complete template.
+                // previous record). Records of one template can key differently: a
+                // secondary/supplementary without `tc` and a mate with an unresolved
+                // CIGAR have name-only keys, an unmapped mate without `MC` is keyed at
+                // its mate's alignment start rather than its 5' position, and the RG or
+                // CB may differ. Keep them in one group so the template stays whole.
                 self.current_records.push(decoded);
                 Ok(None)
             }
@@ -791,7 +805,8 @@ fn group_by_name_and_build<T>(
 }
 
 /// Groups records by `name_hash` (QNAME) and builds a [`Template`] from each group.
-/// Records must be grouped by QNAME (guaranteed by template-coordinate sort order).
+/// Records must be grouped by QNAME, as `fgumi sort` and samtools write them;
+/// `--verify` does not check this, since it ignores ties broken by name alone.
 ///
 /// Designed to run in the parallel Process step after [`RecordPositionGrouper`]
 /// emits [`RawPositionGroup`]s.
@@ -1341,6 +1356,26 @@ mod tests {
         DecodedRecord::from_raw_bytes(b.build(), key)
     }
 
+    #[rstest]
+    #[case::terminal_unmapped(
+        GroupKey::single(GroupKey::UNKNOWN_REF, GroupKey::UNKNOWN_POS, 0, 0, 0, 1),
+        raw_flags::UNMAPPED,
+        1
+    )]
+    #[case::name_only_mapped(GroupKey::default(), 0, 0)]
+    #[case::name_only_secondary(GroupKey::default(), raw_flags::SECONDARY, 0)]
+    fn default_grouper_distinguishes_terminal_and_name_only_keys(
+        #[case] key: GroupKey,
+        #[case] flag: u16,
+        #[case] expected_records: usize,
+    ) {
+        let mut grouper = RecordPositionGrouper::new();
+        let record = make_sec_supp_decoded(flag, b"read", key);
+        let mut groups = grouper.add_records(vec![record]).unwrap();
+        groups.extend(grouper.finish().unwrap());
+        assert_eq!(groups.iter().map(|group| group.records.len()).sum::<usize>(), expected_records);
+    }
+
     /// Helper: a mapped, forward, unpaired record at `(tid, pos0)` (0-based),
     /// with a distinct read name/`name_hash` per `idx`. Used by the `--verify`
     /// tests, whose template-coordinate order is driven purely by `(tid, pos0)`.
@@ -1814,9 +1849,10 @@ mod tests {
 
     #[test]
     fn test_record_position_grouper_coalesces_unmapped_mate_by_name_hash() {
-        // In template-coordinate sort, a mapped R1 and its unmapped R2 are adjacent.
-        // R1 gets GroupKey::single(5, 100, ...) and R2 gets GroupKey::single(-1, 0, ...).
-        // They should stay in the same group because they share name_hash.
+        // In template-coordinate sort, a mapped R1 and its unmapped R2 are adjacent,
+        // but their position keys can differ (e.g. without MC, or with CB on one mate).
+        // The two hand-built keys stand in for that: the records should stay in the
+        // same group because they share a read name.
         let mut grouper = RecordPositionGrouper::new();
         let name_hash = 12345_u64;
 
@@ -2014,7 +2050,7 @@ mod tests {
     }
 
     /// `fgumi dedup` builds this grouper with `with_secondary_supplementary()`,
-    /// which disables the `UNKNOWN_REF` early return in `process_record`. Paired
+    /// which disables the name-only early return in `process_record`. Paired
     /// secondary/supplementary reads therefore reach validation carrying a
     /// default-shaped key, and must not be rejected for lacking an MC tag.
     #[rstest]

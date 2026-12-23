@@ -1560,6 +1560,780 @@ fn test_dedup_include_unmapped(
     );
 }
 
+/// Pass-throughs stay MI-free and sort before an equal-coordinate mapped neighbor.
+#[rstest]
+#[case::neighbor(true, false, true, Some("AAAA"), &[("name-4", None, 133), ("fragment", Some("0"), 0)])]
+#[case::neighbor_stale_mi(true, true, true, Some("AAAA"), &[("name-4", None, 133), ("fragment", Some("0"), 0)])]
+#[case::alone(false, false, true, Some("AAAA"), &[("name-4", None, 133)])]
+#[case::missing_umi(true, false, false, None, &[("name-4", None, 0), ("fragment", Some("0"), 0)])]
+#[case::ns_in_umi(true, false, false, Some("NAAA"), &[("name-4", None, 0), ("fragment", Some("0"), 0)])]
+fn test_dedup_passthrough_preserves_mi_order(
+    #[case] with_neighbor: bool,
+    #[case] stale_mi: bool,
+    #[case] unmapped: bool,
+    #[case] umi: Option<&str>,
+    #[case] expected_records: &[(&str, Option<&str>, u16)],
+    #[values(1, 4)] threads: usize,
+) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.bam");
+    let output = dir.path().join("dedup.bam");
+    let mut records = Vec::new();
+    if with_neighbor {
+        let mut builder = SamBuilder::new();
+        builder
+            .read_name(b"fragment")
+            .sequence(&[b'A'; 20])
+            .qualities(&[40; 20])
+            .flags(0)
+            .ref_id(0)
+            .pos(99)
+            .mapq(60)
+            .cigar_ops(&[20 << 4])
+            .add_string_tag(SamTag::RX, b"AAAA");
+        records.push(builder.build());
+    }
+    let mut builder = SamBuilder::new();
+    builder
+        .read_name(b"name-4")
+        .sequence(&[b'A'; 20])
+        .qualities(&[40; 20])
+        .flags(if unmapped { flags::PAIRED | flags::LAST_SEGMENT | flags::UNMAPPED } else { 0 })
+        .ref_id(0)
+        .pos(99)
+        .mate_ref_id(0)
+        .mate_pos(99)
+        .mapq(if unmapped { 0 } else { 60 })
+        .add_string_tag(SamTag::MC, b"20M");
+    if !unmapped {
+        builder.cigar_ops(&[20 << 4]);
+    }
+    if let Some(umi) = umi {
+        builder.add_string_tag(SamTag::RX, umi.as_bytes());
+    }
+    if stale_mi {
+        builder.add_string_tag(SamTag::MI, b"99");
+    }
+    records.push(builder.build());
+    create_sorted_bam(&input, records);
+    assert_bam_sorted(&input, "template-coordinate", Some("mi"));
+
+    MarkDuplicates::try_parse_from([
+        "dedup",
+        "-i",
+        input.to_str().unwrap(),
+        "-o",
+        output.to_str().unwrap(),
+        "--strategy",
+        "identity",
+        if unmapped { "--include-unmapped" } else { "--include-invalid-umis" },
+        "--threads",
+        &threads.to_string(),
+    ])
+    .unwrap()
+    .execute("test")
+    .unwrap();
+    assert_bam_sorted(&output, "template-coordinate", Some("mi"));
+
+    let mut reader = bam::io::Reader::new(fs::File::open(&output).unwrap());
+    let header = reader.read_header().unwrap();
+    let records: Vec<_> = reader.record_bufs(&header).map(Result::unwrap).collect();
+    let observed: Vec<_> = records
+        .iter()
+        .map(|record| {
+            let mi = match record.data().get(&Tag::from(SamTag::MI)) {
+                Some(Value::String(value)) => Some(value.to_string()),
+                None => None,
+                other => panic!("unexpected MI tag: {other:?}"),
+            };
+            (record.name().unwrap().to_string(), mi, record.flags().bits())
+        })
+        .collect();
+    let expected: Vec<_> = expected_records
+        .iter()
+        .map(|(name, mi, flags)| (name.to_string(), mi.map(str::to_string), *flags))
+        .collect();
+    assert_eq!(observed, expected);
+}
+
+/// Grouping-key equality must not move a pass-through across a true sort coordinate.
+#[rstest]
+#[case::empty_accepted_first((99, 199), &[], 0, ("RG1", "RG1", None, None), false)]
+#[case::empty_passthrough_first((199, 99), &[], 0, ("RG1", "RG1", None, None), true)]
+#[case::empty_equal_coordinate((99, 99), &[], 0, ("RG1", "RG1", None, None), true)]
+#[case::ordinary_accepted_first((99, 199), &[20 << 4], 0, ("RG1", "RG1", None, None), false)]
+#[case::ordinary_passthrough_first((199, 99), &[20 << 4], 0, ("RG1", "RG1", None, None), true)]
+#[case::ordinary_equal_coordinate((99, 99), &[20 << 4], 0, ("RG1", "RG1", None, None), true)]
+#[case::fully_unmapped((0, 0), &[(1 << 4) | 4, 19 << 4], flags::UNMAPPED, ("RG1", "RG1", Some("AAAAAAAA"), Some("AAAAAAAA")), false)]
+#[case::fully_unmapped_reverse((0, 0), &[(1 << 4) | 4, 19 << 4], flags::UNMAPPED | flags::REVERSE, ("RG1", "RG1", None, None), false)]
+#[case::fully_unmapped_paired((0, 0), &[(1 << 4) | 4, 19 << 4], flags::PAIRED | flags::UNMAPPED | flags::MATE_UNMAPPED | flags::FIRST_SEGMENT, ("RG1", "RG1", None, None), false)]
+#[case::empty_library_before_mi((99, 99), &[], 0, ("RG1", "RG2", None, None), false)]
+#[case::empty_library_inverse((99, 99), &[], 0, ("RG2", "RG1", None, None), true)]
+#[case::empty_cell_before_mi((99, 99), &[], 0, ("RG1", "RG1", Some("AAAAAAAA"), Some("TTTTTTTT")), false)]
+#[case::empty_cell_inverse((99, 99), &[], 0, ("RG1", "RG1", Some("TTTTTTTT"), Some("AAAAAAAA")), true)]
+fn test_dedup_passthrough_true_sort_coordinates(
+    #[case] positions: (i32, i32),
+    #[case] cigar: &[u32],
+    #[case] passthrough_flags: u16,
+    #[case] metadata: (&str, &str, Option<&str>, Option<&str>),
+    #[case] passthrough_first: bool,
+    #[values(1, 4)] threads: usize,
+    #[values(false, true)] verify: bool,
+) {
+    let (accepted_pos, passthrough_pos) = positions;
+    let (accepted_rg, passthrough_rg, accepted_cb, passthrough_cb) = metadata;
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.bam");
+    let output = dir.path().join("dedup.bam");
+    let metrics_path = dir.path().join("metrics.tsv");
+    let header = create_multi_library_header("chr1", 10000);
+    let unmapped = passthrough_flags & flags::UNMAPPED != 0;
+    let mut accepted = SamBuilder::new();
+    accepted
+        .read_name(b"fragment")
+        .sequence(&[b'A'; 20])
+        .qualities(&[40; 20])
+        .flags(flags::DUPLICATE)
+        .ref_id(0)
+        .pos(accepted_pos)
+        .mapq(60)
+        .cigar_ops(cigar)
+        .add_string_tag(SamTag::RX, b"AAAA")
+        .add_string_tag(SamTag::RG, accepted_rg.as_bytes())
+        .add_string_tag(SamTag::MI, b"88");
+    if let Some(cb) = accepted_cb {
+        accepted.add_string_tag(SamTag::CB, cb.as_bytes());
+    }
+    let mut passthrough = SamBuilder::new();
+    passthrough
+        .read_name(b"name-4")
+        .sequence(&[b'A'; 20])
+        .qualities(&[40; 20])
+        .flags(passthrough_flags | flags::DUPLICATE)
+        .ref_id(0)
+        .pos(passthrough_pos)
+        .mapq(if unmapped { 0 } else { 60 })
+        .cigar_ops(if unmapped { &[] } else { cigar })
+        .add_string_tag(SamTag::RG, passthrough_rg.as_bytes());
+    if unmapped {
+        passthrough.add_string_tag(SamTag::RX, b"AAAA");
+    }
+    if let Some(cb) = passthrough_cb {
+        passthrough.add_string_tag(SamTag::CB, cb.as_bytes());
+    }
+    passthrough.add_string_tag(SamTag::MI, b"99");
+    let records = vec![accepted.build(), passthrough.build()];
+    let mut expected: Vec<_> = records.iter().map(to_record_buf).collect();
+    *expected[0].flags_mut() = noodles::sam::alignment::record::Flags::empty();
+    expected[0].data_mut().insert(Tag::from(SamTag::MI), Value::String("0".into()));
+    *expected[1].flags_mut() = noodles::sam::alignment::record::Flags::from(passthrough_flags);
+    expected[1].data_mut().remove(&Tag::from(SamTag::MI));
+    if passthrough_first {
+        expected.swap(0, 1);
+    }
+    let sorted = sort_default_keytypes(dir.path(), &header, &records);
+    fs::rename(sorted, &input).unwrap();
+    assert_bam_sorted(&input, "template-coordinate", Some("mi,cb"));
+
+    let mut args = vec![
+        "dedup",
+        "-i",
+        input.to_str().unwrap(),
+        "-o",
+        output.to_str().unwrap(),
+        "--strategy",
+        "identity",
+        "--metrics",
+        metrics_path.to_str().unwrap(),
+        if unmapped { "--include-unmapped" } else { "--include-invalid-umis" },
+    ];
+    let threads = threads.to_string();
+    args.extend(["--threads", &threads]);
+    if verify {
+        args.push("--verify");
+    }
+    MarkDuplicates::try_parse_from(args).unwrap().execute("test").unwrap();
+    assert_eq!(read_deduped_records(&output), expected);
+    assert_bam_sorted(&output, "template-coordinate", Some("mi,cb"));
+
+    let rows: Vec<DeduplicationMetrics> = DelimFile::default().read_tsv(&metrics_path).unwrap();
+    let all = rows.iter().find(|row| row.library == "All Reads").unwrap();
+    assert_eq!(
+        (all.total_reads, all.total_templates, all.unique_reads, all.unique_templates),
+        (2, 2, 2, 2)
+    );
+    assert_eq!(
+        (all.duplicate_reads, all.duplicate_templates, all.passthrough_templates),
+        (0, 0, 1)
+    );
+    assert_eq!(
+        (all.passthrough_unmapped, all.passthrough_missing_umi),
+        (u64::from(unmapped), u64::from(!unmapped))
+    );
+}
+
+/// An equal canonical coordinate can span distinct resolved/fallback groups.
+#[rstest]
+#[case::empty_accepted((&[][..], &[20 << 4][..]))]
+#[case::empty_passthrough((&[20 << 4][..], &[][..]))]
+fn test_dedup_mixed_cigar_group_boundary(
+    #[case] cigars: (&[u32], &[u32]),
+    #[values(false, true)] stale_mi: bool,
+    #[values(1, 4)] threads: usize,
+) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.bam");
+    let output = dir.path().join("output.bam");
+    let records: Vec<_> =
+        [("accepted", cigars.0, Some("AAAA"), "88"), ("pass", cigars.1, None, "99")]
+            .into_iter()
+            .map(|(name, cigar, umi, mi)| {
+                let mut builder = SamBuilder::new();
+                builder
+                    .read_name(name.as_bytes())
+                    .sequence(&[b'A'; 20])
+                    .qualities(&[40; 20])
+                    .flags(flags::DUPLICATE)
+                    .ref_id(0)
+                    .pos(99)
+                    .mapq(60)
+                    .cigar_ops(cigar);
+                if let Some(umi) = umi {
+                    builder.add_string_tag(SamTag::RX, umi.as_bytes());
+                }
+                if stale_mi {
+                    builder.add_string_tag(SamTag::MI, mi.as_bytes());
+                }
+                builder.build()
+            })
+            .collect();
+    let mut expected: Vec<_> = records.iter().map(to_record_buf).collect();
+    for record in &mut expected {
+        *record.flags_mut() = noodles::sam::alignment::record::Flags::empty();
+    }
+    expected[0].data_mut().insert(Tag::from(SamTag::MI), Value::String("0".into()));
+    expected[1].data_mut().remove(&Tag::from(SamTag::MI));
+    expected.swap(0, 1);
+    // Name/segment ties are intentionally unconstrained by canonical verification.
+    write_bam_tc_header_unsorted(&input, &records);
+    assert_bam_sorted(&input, "template-coordinate", Some("mi,cb"));
+    dedup_verify_result(
+        &input,
+        &output,
+        &["--strategy", "identity", "--include-invalid-umis", "--threads", &threads.to_string()],
+    )
+    .unwrap();
+    assert_eq!(read_deduped_records(&output), expected);
+    assert_bam_sorted(&output, "template-coordinate", Some("mi,cb"));
+}
+
+/// A pair with a cell barcode on R1 only has two sort keys. It is written whole at
+/// R2's barcode-free one, ahead of a later group's records at R1's key: for an
+/// MI-free pair, which sorts before R1, that breaks strict order.
+#[rstest]
+#[case::later_passthrough(false, None, false)]
+#[case::later_molecule(true, Some("1"), true)]
+fn test_dedup_one_mate_cell_barcode_order(
+    #[case] later_umi: bool,
+    #[case] later_mi: Option<&str>,
+    #[case] output_is_sorted: bool,
+    #[values(1, 4)] threads: usize,
+) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.bam");
+    let output = dir.path().join("output.bam");
+    let mate = |name: &str, first: bool, cell: bool, umi: bool| {
+        let mut builder = SamBuilder::new();
+        builder
+            .read_name(name.as_bytes())
+            .sequence(&[b'A'; 20])
+            .qualities(&[40; 20])
+            .flags(
+                flags::PAIRED
+                    | if first {
+                        flags::FIRST_SEGMENT | flags::MATE_REVERSE
+                    } else {
+                        flags::LAST_SEGMENT | flags::REVERSE
+                    },
+            )
+            .ref_id(0)
+            .pos(if first { 99 } else { 199 })
+            .mapq(60)
+            .cigar_ops(&[20 << 4])
+            .mate_ref_id(0)
+            .mate_pos(if first { 199 } else { 99 })
+            .template_length(if first { 120 } else { -120 })
+            .add_string_tag(SamTag::MC, b"20M");
+        if cell {
+            builder.add_string_tag(SamTag::CB, b"ACGTACGT");
+        }
+        if umi {
+            builder.add_string_tag(SamTag::RX, b"AAAA");
+        }
+        builder.build()
+    };
+    // Canonical input: R2's barcode-free key sorts first; the rest tie.
+    let records = vec![
+        mate("one-mate-cell", false, false, true),
+        mate("one-mate-cell", true, true, true),
+        mate("later", true, true, later_umi),
+        mate("later", false, true, later_umi),
+    ];
+    let mut expected: Vec<_> = records.iter().map(to_record_buf).collect();
+    for (index, record) in expected.iter_mut().enumerate() {
+        let mi = if index < 2 { Some("0") } else { later_mi };
+        if let Some(mi) = mi {
+            record.data_mut().insert(Tag::from(SamTag::MI), Value::String(mi.into()));
+        }
+    }
+    write_bam_tc_header_unsorted(&input, &records);
+    assert_bam_sorted(&input, "template-coordinate", Some("mi,cb"));
+    dedup_verify_result(
+        &input,
+        &output,
+        &["--strategy", "identity", "--include-invalid-umis", "--threads", &threads.to_string()],
+    )
+    .unwrap();
+    assert_eq!(read_deduped_records(&output), expected);
+    if output_is_sorted {
+        assert_bam_sorted(&output, "template-coordinate", Some("mi,cb"));
+    }
+}
+
+/// A molecule and a tying pass-through on either side of a batch boundary: 63
+/// UMI-free pairs fill the first 64-group batch, so the molecule's group is its
+/// last. A molecule with one sort key waits for the pass-through; a pair with a
+/// cell barcode on R1 only is written whole at R2's key instead.
+#[rstest]
+#[case::molecule_waits(false)]
+#[case::molecule_stays_whole(true)]
+fn test_dedup_order_across_a_batch_boundary(
+    #[case] one_mate_cell: bool,
+    #[values(1, 4)] threads: usize,
+) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.bam");
+    let output = dir.path().join("output.bam");
+    let mate = |name: &str, start: i32, first: bool, cell: bool, umi: bool| {
+        let mut builder = SamBuilder::new();
+        builder
+            .read_name(name.as_bytes())
+            .sequence(&[b'A'; 20])
+            .qualities(&[40; 20])
+            .flags(
+                flags::PAIRED
+                    | if first {
+                        flags::FIRST_SEGMENT | flags::MATE_REVERSE
+                    } else {
+                        flags::LAST_SEGMENT | flags::REVERSE
+                    },
+            )
+            .ref_id(0)
+            .pos(if first { start } else { start + 100 })
+            .mapq(60)
+            .cigar_ops(&[20 << 4])
+            .mate_ref_id(0)
+            .mate_pos(if first { start + 100 } else { start })
+            .template_length(if first { 120 } else { -120 })
+            .add_string_tag(SamTag::MC, b"20M");
+        if cell {
+            builder.add_string_tag(SamTag::CB, b"ACGTACGT");
+        }
+        if umi {
+            builder.add_string_tag(SamTag::RX, b"AAAA");
+        }
+        builder.build()
+    };
+    let mut records: Vec<_> = (0..63)
+        .flat_map(|start| {
+            let name = format!("filler-{start}");
+            [true, false].map(|first| mate(&name, start, first, false, false))
+        })
+        .collect();
+    let molecule_records = if one_mate_cell {
+        records.extend([
+            mate("one-mate-cell", 99, false, false, true),
+            mate("one-mate-cell", 99, true, true, true),
+            mate("later", 99, true, true, false),
+            mate("later", 99, false, true, false),
+        ]);
+        2
+    } else {
+        // A read without a CIGAR and an ordinary one tie, in different groups.
+        let fragment = |name: &str, cigar: &[u32], umi: bool| {
+            let mut builder = SamBuilder::new();
+            builder
+                .read_name(name.as_bytes())
+                .sequence(&[b'A'; 20])
+                .qualities(&[40; 20])
+                .flags(0)
+                .ref_id(0)
+                .pos(99)
+                .mapq(60)
+                .cigar_ops(cigar);
+            if umi {
+                builder.add_string_tag(SamTag::RX, b"AAAA");
+            }
+            builder.build()
+        };
+        records.extend([fragment("no-cigar", &[], true), fragment("later", &[20 << 4], false)]);
+        1
+    };
+    let mut expected: Vec<_> = records.iter().map(to_record_buf).collect();
+    for record in &mut expected[126..126 + molecule_records] {
+        record.data_mut().insert(Tag::from(SamTag::MI), Value::String("0".into()));
+    }
+    if !one_mate_cell {
+        expected.swap(126, 127);
+    }
+    write_bam_tc_header_unsorted(&input, &records);
+    assert_bam_sorted(&input, "template-coordinate", Some("mi,cb"));
+    dedup_verify_result(
+        &input,
+        &output,
+        &["--strategy", "identity", "--include-invalid-umis", "--threads", &threads.to_string()],
+    )
+    .unwrap();
+    assert_eq!(read_deduped_records(&output), expected);
+    if !one_mate_cell {
+        assert_bam_sorted(&output, "template-coordinate", Some("mi,cb"));
+    }
+}
+
+/// A header with read group `named` in `LB:unknown` and `absent` with no `LB`:
+/// one library to `dedup`, two to the sort, which puts `absent` first.
+fn library_named_unknown_header() -> noodles::sam::Header {
+    use noodles::sam::header::record::value::map::read_group::tag as rg_tag;
+    use noodles::sam::header::record::value::{Map, map::ReadGroup};
+
+    let mut header = create_minimal_header("chr1", 10000);
+    let named = Map::<ReadGroup>::builder().insert(rg_tag::LIBRARY, "unknown").build().unwrap();
+    header.read_groups_mut().insert("named".into(), named);
+    header.read_groups_mut().insert("absent".into(), Map::<ReadGroup>::default());
+    header
+}
+
+/// A pair at `chr1:100-219` for `test_dedup_keeps_molecules_whole`.
+struct KeyedPair {
+    name: &'static str,
+    read_group: &'static str,
+    umi: &'static str,
+    /// Whether R1 is at the left end, else R2.
+    left_first: bool,
+    /// Whether the left read has a cell barcode; the right read never does.
+    left_cell: bool,
+    qual: u8,
+}
+
+impl KeyedPair {
+    const fn new(name: &'static str, read_group: &'static str, umi: &'static str) -> Self {
+        Self { name, read_group, umi, left_first: true, left_cell: false, qual: 40 }
+    }
+
+    fn records(&self) -> [RawRecord; 2] {
+        [true, false].map(|left| {
+            let segment =
+                if left == self.left_first { flags::FIRST_SEGMENT } else { flags::LAST_SEGMENT };
+            let strands = if left { flags::MATE_REVERSE } else { flags::REVERSE };
+            let mut builder = SamBuilder::new();
+            builder
+                .read_name(self.name.as_bytes())
+                .sequence(&[b'A'; 20])
+                .qualities(&[self.qual; 20])
+                .flags(flags::PAIRED | segment | strands)
+                .ref_id(0)
+                .pos(if left { 99 } else { 199 })
+                .mapq(60)
+                .cigar_ops(&[20 << 4])
+                .mate_ref_id(0)
+                .mate_pos(if left { 199 } else { 99 })
+                .template_length(if left { 120 } else { -120 })
+                .add_string_tag(SamTag::MC, b"20M")
+                .add_string_tag(SamTag::RX, self.umi.as_bytes())
+                .add_string_tag(SamTag::RG, self.read_group.as_bytes());
+            if left && self.left_cell {
+                builder.add_string_tag(SamTag::CB, b"ACGTACGT");
+            }
+            builder.build()
+        })
+    }
+}
+
+/// Consensus callers read a molecule as consecutive records, so records with one
+/// `MI`, and both strands of a duplex molecule, stay together even when their
+/// sort keys differ and another molecule sorts between them. Removing duplicates
+/// can leave such a molecule with one key, which then orders it.
+#[rstest]
+#[case::two_libraries(
+    &[
+        KeyedPair::new("t1", "absent", "AAAA"),
+        KeyedPair::new("t2", "absent", "CCCC"),
+        KeyedPair::new("t3", "named", "AAAA"),
+        KeyedPair::new("t4", "named", "CCCC"),
+    ],
+    &["--strategy", "identity"],
+    &["t1", "t1", "t3", "t3", "t2", "t2", "t4", "t4"],
+    false
+)]
+#[case::one_mate_cell_barcode(
+    &[
+        KeyedPair { left_cell: true, ..KeyedPair::new("split", "absent", "AAAA") },
+        KeyedPair::new("other", "absent", "CCCC"),
+    ],
+    &["--strategy", "identity"],
+    &["split", "split", "other", "other"],
+    false
+)]
+#[case::duplex_strands_in_two_libraries(
+    &[
+        KeyedPair::new("t1", "absent", "AAAA-CCCC"),
+        KeyedPair::new("t2", "absent", "GGGG-TTTT"),
+        KeyedPair { left_first: false, ..KeyedPair::new("t3", "named", "CCCC-AAAA") },
+        KeyedPair { left_first: false, ..KeyedPair::new("t4", "named", "TTTT-GGGG") },
+    ],
+    &["--strategy", "paired"],
+    &["t1", "t1", "t3", "t3", "t2", "t2", "t4", "t4"],
+    false
+)]
+#[case::duplicates_removed(
+    &[
+        KeyedPair { qual: 30, ..KeyedPair::new("t1", "absent", "AAAA") },
+        KeyedPair::new("t2", "absent", "CCCC"),
+        KeyedPair::new("t3", "named", "AAAA"),
+        KeyedPair { qual: 30, ..KeyedPair::new("t4", "named", "CCCC") },
+    ],
+    &["--strategy", "identity", "--remove-duplicates"],
+    &["t2", "t2", "t3", "t3"],
+    true
+)]
+fn test_dedup_keeps_molecules_whole(
+    #[case] pairs: &[KeyedPair],
+    #[case] args: &[&str],
+    #[case] expected_names: &[&str],
+    #[case] output_is_sorted: bool,
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let output = dir.path().join("output.bam");
+    let records: Vec<_> = pairs.iter().flat_map(KeyedPair::records).collect();
+    let input = sort_default_keytypes(dir.path(), &library_named_unknown_header(), &records);
+    dedup_verify_result(&input, &output, &[args, &["--threads", threads]].concat()).unwrap();
+
+    let (names, mis): (Vec<_>, Vec<_>) = read_deduped_records(&output)
+        .iter()
+        .map(|record| {
+            let Some(Value::String(mi)) = record.data().get(&Tag::from(SamTag::MI)) else {
+                panic!("every record has a string MI: {record:?}");
+            };
+            (record.name().unwrap().to_string(), mi.to_string())
+        })
+        .unzip();
+    assert_eq!(names, expected_names);
+    let molecules: Vec<_> = mis.iter().map(|mi| mi.split('/').next().unwrap()).collect();
+    let runs: Vec<_> = molecules.chunk_by(|a, b| a == b).map(|run| run[0]).collect();
+    assert_eq!(runs.len(), 2, "each of the two molecules is one run: {mis:?}");
+    if output_is_sorted {
+        assert_bam_sorted(&output, "template-coordinate", Some("mi,cb"));
+    }
+}
+
+/// Dedup groups an `LB:unknown` read group with one that has no `LB`, but the
+/// sort orders them as two libraries, so molecule order alone would misorder them.
+#[rstest]
+fn test_dedup_library_named_unknown_order(#[values(1, 4)] threads: usize) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.bam");
+    let output = dir.path().join("output.bam");
+    let header = library_named_unknown_header();
+
+    // `left_first` picks which segment lies at the left end. The pair whose R1
+    // is on the reverse strand gets the lower molecule ID.
+    let pair = |name: &str, rg: &str, left_first: bool| {
+        [true, false].map(|left| {
+            let segment =
+                if left == left_first { flags::FIRST_SEGMENT } else { flags::LAST_SEGMENT };
+            let mut builder = SamBuilder::new();
+            builder
+                .read_name(name.as_bytes())
+                .sequence(&[b'A'; 20])
+                .qualities(&[40; 20])
+                .flags(
+                    flags::PAIRED
+                        | segment
+                        | if left { flags::MATE_REVERSE } else { flags::REVERSE },
+                )
+                .ref_id(0)
+                .pos(if left { 99 } else { 199 })
+                .mapq(60)
+                .cigar_ops(&[20 << 4])
+                .mate_ref_id(0)
+                .mate_pos(if left { 199 } else { 99 })
+                .template_length(if left { 120 } else { -120 })
+                .add_string_tag(SamTag::MC, b"20M")
+                .add_string_tag(SamTag::RX, b"AAAA")
+                .add_string_tag(SamTag::RG, rg.as_bytes());
+            builder.build()
+        })
+    };
+    let records = [pair("first", "absent", true), pair("second", "named", false)].concat();
+    let mut writer = bam::io::Writer::new(fs::File::create(&input).unwrap());
+    writer.write_header(&header).unwrap();
+    for record in &records {
+        writer.write_alignment_record(&header, &to_record_buf(record)).unwrap();
+    }
+    writer.try_finish().unwrap();
+    assert_bam_sorted(&input, "template-coordinate", Some("mi,cb"));
+
+    dedup_verify_result(
+        &input,
+        &output,
+        &["--strategy", "identity", "--threads", &threads.to_string()],
+    )
+    .unwrap();
+
+    let mut expected: Vec<_> = records.iter().map(to_record_buf).collect();
+    for (record, mi) in expected.iter_mut().zip(["1", "1", "0", "0"]) {
+        record.data_mut().insert(Tag::from(SamTag::MI), Value::String(mi.into()));
+    }
+    // Dedup writes R1 before R2; the two tie in template-coordinate order.
+    expected.swap(2, 3);
+    assert_eq!(read_deduped_records(&output), expected);
+    assert_bam_sorted(&output, "template-coordinate", Some("mi,cb"));
+}
+
+/// Ordering a fallback group must not reassign its MIs or change its families.
+#[rstest]
+#[case::empty_cigar(&[], &["1", "0", "0"], &[0, 0, flags::DUPLICATE], 1)]
+#[case::ordinary_cigar(&[20 << 4], &["0", "1", "1"], &[0, 0, flags::DUPLICATE], 1)]
+fn test_dedup_fallback_order_preserves_families(
+    #[case] cigar: &[u32],
+    #[case] expected_mis: &[&str],
+    #[case] expected_flags: &[u16],
+    #[case] expected_duplicates: u64,
+    #[values(1, 4)] threads: usize,
+) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.bam");
+    let output = dir.path().join("output.bam");
+    let metrics = dir.path().join("metrics.tsv");
+    let records: Vec<_> = [
+        ("early", 49, Some("CCCC"), 30),
+        ("representative", 99, Some("AAAA"), 40),
+        ("representative-duplicate", 99, Some("AAAA"), 30),
+        ("pass", 299, None, 30),
+    ]
+    .into_iter()
+    .map(|(name, pos, umi, qual)| {
+        let mut builder = SamBuilder::new();
+        builder
+            .read_name(name.as_bytes())
+            .sequence(&[b'A'; 20])
+            .qualities(&[qual; 20])
+            .flags(0)
+            .ref_id(0)
+            .pos(pos)
+            .mapq(60)
+            .cigar_ops(cigar);
+        if let Some(umi) = umi {
+            builder.add_string_tag(SamTag::RX, umi.as_bytes());
+        }
+        builder.build()
+    })
+    .collect();
+    let mut expected: Vec<_> = records.iter().map(to_record_buf).collect();
+    for ((record, mi), flag) in expected.iter_mut().zip(expected_mis).zip(expected_flags) {
+        record.data_mut().insert(Tag::from(SamTag::MI), Value::String((*mi).into()));
+        *record.flags_mut() = noodles::sam::alignment::record::Flags::from(*flag);
+    }
+    create_sorted_bam(&input, records);
+    assert_bam_sorted(&input, "template-coordinate", Some("mi,cb"));
+    dedup_verify_result(
+        &input,
+        &output,
+        &[
+            "--strategy",
+            "identity",
+            "--include-invalid-umis",
+            "--threads",
+            &threads.to_string(),
+            "--metrics",
+            metrics.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(read_deduped_records(&output), expected);
+    assert_bam_sorted(&output, "template-coordinate", Some("mi,cb"));
+    let rows: Vec<DeduplicationMetrics> = DelimFile::default().read_tsv(&metrics).unwrap();
+    let all = rows.iter().find(|row| row.library == "All Reads").unwrap();
+    assert_eq!((all.total_reads, all.total_templates, all.passthrough_missing_umi), (4, 4, 1));
+    assert_eq!(
+        (all.duplicate_reads, all.duplicate_templates),
+        (expected_duplicates, expected_duplicates)
+    );
+    assert_eq!(
+        (all.unique_reads, all.unique_templates),
+        (4 - expected_duplicates, 4 - expected_duplicates)
+    );
+}
+
+/// Verification permits name/segment interleaving at an equal true coordinate.
+#[rstest]
+#[case::interleaved(&[0, 2, 1, 3], 2)]
+#[case::qname_grouped(&[0, 1, 2, 3], 2)]
+fn test_dedup_unresolved_interleaved_templates(
+    #[case] input_order: &[usize],
+    #[case] expected_templates: u64,
+    #[values(1, 4)] threads: usize,
+    #[values(false, true)] placed: bool,
+) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.bam");
+    let output = dir.path().join("output.bam");
+    let metrics = dir.path().join("metrics.tsv");
+    let records: Vec<_> = [b"first".as_slice(), b"second".as_slice()]
+        .into_iter()
+        .flat_map(|name| {
+            [flags::FIRST_SEGMENT, flags::LAST_SEGMENT].into_iter().map(move |segment| {
+                let mut builder = SamBuilder::new();
+                builder
+                    .read_name(name)
+                    .sequence(&[b'A'; 20])
+                    .qualities(&[30; 20])
+                    .ref_id(if placed { 0 } else { -1 })
+                    .pos(if placed { 0 } else { -1 })
+                    .flags(flags::PAIRED | flags::UNMAPPED | flags::MATE_UNMAPPED | segment);
+                builder.build()
+            })
+        })
+        .collect();
+    let interleaved: Vec<_> = input_order.iter().map(|&index| records[index].clone()).collect();
+    write_bam_tc_header_unsorted(&input, &interleaved);
+    assert_bam_sorted(&input, "template-coordinate", Some("mi,cb"));
+    dedup_verify_result(
+        &input,
+        &output,
+        &[
+            "--include-unmapped",
+            "--threads",
+            &threads.to_string(),
+            "--metrics",
+            metrics.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        read_deduped_records(&output),
+        records.iter().map(to_record_buf).collect::<Vec<_>>()
+    );
+    assert_bam_sorted(&output, "template-coordinate", Some("mi,cb"));
+    let rows: Vec<DeduplicationMetrics> = DelimFile::default().read_tsv(&metrics).unwrap();
+    let all = rows.iter().find(|row| row.library == "All Reads").unwrap();
+    assert_eq!(
+        (all.total_reads, all.total_templates, all.passthrough_templates),
+        (4, expected_templates, expected_templates)
+    );
+}
+
 /// `(queryname, segment)` naming one record of a template: segment 2 for R2, else 1.
 type RecordIdentity = (String, u8);
 

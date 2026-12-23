@@ -8266,9 +8266,10 @@ impl<'a> ChainBuilder<'a> {
     /// `GroupByPosition::with_secondary_supplementary` →
     /// `ProcessOrdered` (dedup + metrics accumulation) →
     /// `MiAssign` (serial MI counter) →
-    /// `ProcessWithWorkerState` (serialize records with MI tags) — **Terminal only**.
+    /// `ProcessWithWorkerState` (serialize records with MI tags) →
+    /// `DedupOrder` (template-coordinate output order) — **both Terminal only**.
     ///
-    /// For [`StagePosition::Terminal`], all four steps are appended and the
+    /// For [`StagePosition::Terminal`], all five steps are appended and the
     /// chain tail is [`DecompressedBlock`] (bytes ready for `BgzfCompress`).
     ///
     /// For [`StagePosition::Intermediate`], only the first three steps are
@@ -8300,6 +8301,7 @@ impl<'a> ChainBuilder<'a> {
         use crate::pipeline::chains::commands::dedup::{
             DedupFinalizeHook, build_mi_assign_step, build_process_step, build_serialize_step,
         };
+        use crate::pipeline::chains::commands::dedup_order::{DedupOrder, OrderKeys};
         use crate::pipeline::steps::group::position::GroupByPosition;
         use crate::sam::SamTag;
         use crate::sam::is_template_coordinate_sorted;
@@ -8407,6 +8409,11 @@ impl<'a> ChainBuilder<'a> {
         let accumulators_for_process = Arc::clone(&accumulators);
 
         let assigner_pool = stage_assigner_pool(num_threads);
+        // Output-order keys, resolved against the same header decode uses.
+        let order_keys =
+            Arc::new(OrderKeys::new(self.pending_header_handle.clone().unwrap_or_else(|| {
+                crate::pipeline::core::header::HeaderHandle::from_header(self.header.clone())
+            })));
 
         // ── Step factories (see chains::commands::dedup) ──────────────────
         let process_step = build_process_step(
@@ -8424,6 +8431,7 @@ impl<'a> ChainBuilder<'a> {
             },
             accumulators_for_process,
             assigner_pool,
+            Arc::clone(&order_keys),
         );
         // Duplication ladder recorder (`--duplication-ladder`).
         // `Some` only when the flag is set; shared (via `Arc`) between the serial
@@ -8442,13 +8450,15 @@ impl<'a> ChainBuilder<'a> {
             dedup.remove_duplicates,
             assign_tag_bytes,
             Arc::clone(&self.progress_records),
+            order_keys,
         );
 
         // Wire the dedup-specific steps. With --verify, the position grouper
         // strictly checks template-coordinate order as records stream through the
         // serial step.
         let mut group_by_position =
-            GroupByPosition::with_secondary_supplementary(self.tuning.per_step_byte_limit);
+            GroupByPosition::with_secondary_supplementary(self.tuning.per_step_byte_limit)
+                .tracking_next_group_start();
         if dedup.verify {
             group_by_position = match &self.pending_header_handle {
                 Some(header) => group_by_position.verifying_runtime(header.clone()),
@@ -8459,6 +8469,8 @@ impl<'a> ChainBuilder<'a> {
         let tail = self.pipeline.append_step(process_step, tail);
         let tail = self.pipeline.append_step(mi_assign_step, tail);
         let tail = self.pipeline.append_step(serialize_step, tail);
+        let tail =
+            self.pipeline.append_step(DedupOrder::new(self.tuning.per_step_byte_limit), tail);
         self.current_tail = Some(tail);
 
         // Dedup has the same drain-bound shape as terminal `group` (a serial

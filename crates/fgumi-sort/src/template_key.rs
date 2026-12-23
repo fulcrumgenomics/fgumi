@@ -557,12 +557,7 @@ pub fn extract_template_key_inline(
 
     // Single-pass extraction of all aux tags (MI, RG, cell barcode, MC)
     let aux = fgumi_raw_bam::extract_template_aux_tags(bam_bytes, cell_tag);
-    // A present MI is stored one higher than its value, so that MI 0 packs to a non-zero lane: an absent MI packs
-    // to zero and sorts first (as samtools' empty MI does), and auto `--key-types` keeps the MI lane whenever the
-    // first record carries any MI.
-    let mi = aux
-        .mi
-        .map_or((0, true), |(value, is_a)| (value.min(TemplateKey::MAX_MI_VALUE - 1) + 1, is_a));
+    let mi = TemplateKey::mi_field(aux.mi);
     let library = lib_lookup.ordinal_from_rg(aux.rg);
     let cb_hash = aux.cell.map_or(0u64, |cb_bytes| cb_hasher.hash_one(cb_bytes));
 
