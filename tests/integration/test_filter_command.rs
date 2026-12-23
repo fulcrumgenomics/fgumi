@@ -613,6 +613,79 @@ fn test_filter_template_errors_on_missing_base_qualities_after_failed_read(
     );
 }
 
+/// On stdin `filter` finds out what its input is from the bytes. A BAM that was compressed again
+/// with gzip keeps its BGZF blocks inside the gzip member, so one without the BGZF EOF marker is
+/// warned about, as `stdin`. SAM, and BAM bytes that gzip holds without BGZF framing, have no
+/// marker to miss. Plain BAM, from a file and on stdin, is the `missing_eof_marker` axis of
+/// `test_input_source_matrix`.
+#[rstest]
+#[case::sam("input.sam", false)]
+#[case::gzipped_unframed_bam("gzip_unframed.bam", false)]
+#[case::gzipped_bam("gzip_bgzf.bam", false)]
+#[case::gzipped_bam_without_marker("gzip_bgzf_no_marker.bam", true)]
+fn test_filter_warns_when_the_bgzf_eof_marker_is_missing(
+    #[case] input_name: &str,
+    #[case] warns: bool,
+) {
+    use noodles::sam::alignment::RecordBuf;
+    use noodles::sam::alignment::record::data::field::Tag;
+
+    let gzip = |bytes: &[u8]| {
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gzip, bytes).unwrap();
+        gzip.finish().unwrap()
+    };
+    let temp_dir = TempDir::new().unwrap();
+    let ref_path = create_test_reference(temp_dir.path());
+    let bam_path = temp_dir.path().join("input.bam");
+    write_filter_consensus_bam(&bam_path);
+    create_consensus_sam(&temp_dir.path().join("input.sam"), filter_consensus_records());
+    let no_marker_path = temp_dir.path().join("no_marker.bam");
+    crate::helpers::write_without_bgzf_eof(&bam_path, &no_marker_path);
+    let bam_bytes = fs::read(&bam_path).unwrap();
+    let mut unframed = Vec::new();
+    std::io::copy(&mut noodles::bgzf::io::Reader::new(&bam_bytes[..]), &mut unframed).unwrap();
+    fs::write(temp_dir.path().join("gzip_unframed.bam"), gzip(&unframed)).unwrap();
+    fs::write(temp_dir.path().join("gzip_bgzf.bam"), gzip(&bam_bytes)).unwrap();
+    let no_marker = gzip(&fs::read(&no_marker_path).unwrap());
+    fs::write(temp_dir.path().join("gzip_bgzf_no_marker.bam"), no_marker).unwrap();
+
+    let input = temp_dir.path().join(input_name);
+    let output_bam = temp_dir.path().join("output.bam");
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_fgumi"));
+    command.arg("filter").arg("--input").arg("-");
+    command.arg("--output").arg(&output_bam).arg("--ref").arg(&ref_path);
+    command.args(["--min-reads", "1", "--max-no-call-fraction", "1.0"]);
+    command.stdin(fs::File::open(&input).unwrap());
+    let output = command.output().expect("failed to spawn fgumi");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    crate::helpers::assert_missing_eof_marker_warning(
+        &stderr,
+        warns.then_some("stdin"),
+        input_name,
+    );
+    // Nothing is masked here, so each record comes out as it went in, in order, apart from the
+    // alignment tags `filter` regenerates from `--ref`. Compared as SAM text because SAM input
+    // does not keep the BAM integer width of a tag.
+    let (header, expected) = crate::helpers::read_bam_output(&bam_path);
+    let (_, mut records) = crate::helpers::read_bam_output(&output_bam);
+    for record in &mut records {
+        for tag in [SamTag::NM, SamTag::UQ, SamTag::MD].map(Tag::from) {
+            assert!(record.data_mut().remove(&tag).is_some(), "{tag:?} not regenerated");
+        }
+    }
+    let to_sam = |records: &[RecordBuf]| {
+        let mut writer = noodles::sam::io::Writer::new(Vec::new());
+        for record in records {
+            writer.write_alignment_record(&header, record).expect("write SAM record");
+        }
+        String::from_utf8(writer.into_inner()).expect("SAM is UTF-8")
+    };
+    assert_eq!(to_sam(&records), to_sam(&expected));
+}
+
 //////////////////////////////////////////////////////////////////////////////
 // Worker-count-independence tests: filter always runs on the declarative chain
 // builder (the legacy single-threaded path is retired), so a no-`--threads` run

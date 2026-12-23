@@ -31,6 +31,11 @@
 //! why [`every_command_output_depends_on_its_input`] drains each fixture and
 //! demands the output change: it is the assertion that keeps the other three
 //! honest.
+//!
+//! The fifth axis, `missing_eof_marker`, is about what a command says rather
+//! than what it writes: a BAM without the BGZF end-of-file marker must be
+//! warned about, whichever reader the command uses. See
+//! [`declared_missing_eof_marker_warning_holds`].
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -76,6 +81,18 @@ struct IoContract {
     /// reader behaved. Declaring `Required` here puts that failure mode under
     /// test — see [`every_command_output_depends_on_its_input`].
     output_depends_on_input: Support,
+    /// Whether a BAM input that lacks the BGZF end-of-file marker must be warned
+    /// about, once, naming the input.
+    ///
+    /// A BAM cut at a block boundary that is also a record boundary reads as a
+    /// shorter, valid BAM, so the command exits zero over part of its input and
+    /// only this warning says so. The check lives where an input is opened, not
+    /// in the commands, and this axis is what notices a command that opens its
+    /// first input some other way — see
+    /// [`declared_missing_eof_marker_warning_holds`]. A command's second input
+    /// (`zipper -u`, `compare`'s second file) is covered in
+    /// `test_missing_eof_marker`.
+    missing_eof_marker: Support,
 }
 
 /// The contract for every command the binary advertises.
@@ -90,6 +107,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: Required,
         stdout: Required,
         output_depends_on_input: Required,
+        missing_eof_marker: NotApplicable("reads FASTQ; only BAM input is checked for the marker"),
     },
     IoContract {
         command: "correct",
@@ -97,6 +115,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: Required,
         stdout: Required,
         output_depends_on_input: Required,
+        missing_eof_marker: Required,
     },
     IoContract {
         command: "fastq",
@@ -104,6 +123,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: Required,
         stdout: Required,
         output_depends_on_input: Required,
+        missing_eof_marker: Required,
     },
     IoContract {
         command: "zipper",
@@ -114,6 +134,7 @@ const CONTRACTS: &[IoContract] = &[
             "emits one output template per uBAM template, and the uBAM arrives on `-u`; an \
              empty `-i` yields the same templates, unmapped",
         ),
+        missing_eof_marker: Required,
     },
     IoContract {
         command: "sort",
@@ -121,6 +142,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: Required,
         stdout: Required,
         output_depends_on_input: Required,
+        missing_eof_marker: Required,
     },
     IoContract {
         command: "merge",
@@ -128,6 +150,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: NotApplicable("merges N pre-sorted inputs named in a list file"),
         stdout: Required,
         output_depends_on_input: Required,
+        missing_eof_marker: Required,
     },
     IoContract {
         command: "group",
@@ -135,6 +158,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: Required,
         stdout: Required,
         output_depends_on_input: Required,
+        missing_eof_marker: Required,
     },
     IoContract {
         command: "dedup",
@@ -142,6 +166,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: Required,
         stdout: Required,
         output_depends_on_input: Required,
+        missing_eof_marker: Required,
     },
     #[cfg(feature = "consensus")]
     IoContract {
@@ -150,6 +175,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: Required,
         stdout: Required,
         output_depends_on_input: Required,
+        missing_eof_marker: Required,
     },
     #[cfg(feature = "consensus")]
     IoContract {
@@ -158,6 +184,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: Required,
         stdout: Required,
         output_depends_on_input: Required,
+        missing_eof_marker: Required,
     },
     #[cfg(feature = "consensus")]
     IoContract {
@@ -166,6 +193,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: Required,
         stdout: Required,
         output_depends_on_input: Required,
+        missing_eof_marker: Required,
     },
     IoContract {
         command: "filter",
@@ -173,6 +201,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: Required,
         stdout: Required,
         output_depends_on_input: Required,
+        missing_eof_marker: Required,
     },
     IoContract {
         command: "realign",
@@ -180,6 +209,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: Required,
         stdout: Required,
         output_depends_on_input: Required,
+        missing_eof_marker: Required,
     },
     IoContract {
         command: "clip",
@@ -187,6 +217,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: Required,
         stdout: Required,
         output_depends_on_input: Required,
+        missing_eof_marker: Required,
     },
     IoContract {
         command: "retag",
@@ -194,6 +225,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: Required,
         stdout: Required,
         output_depends_on_input: Required,
+        missing_eof_marker: Required,
     },
     IoContract {
         command: "copy-umi",
@@ -201,6 +233,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: Required,
         stdout: Required,
         output_depends_on_input: Required,
+        missing_eof_marker: Required,
     },
     IoContract {
         command: "runall",
@@ -217,6 +250,9 @@ const CONTRACTS: &[IoContract] = &[
              is not invoked here",
         ),
         output_depends_on_input: NotApplicable("declares no axis this harness invokes"),
+        missing_eof_marker: NotApplicable(
+            "not invoked by this harness; it opens its input as the stage it starts from does",
+        ),
     },
     #[cfg(feature = "consensus")]
     IoContract {
@@ -225,6 +261,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: Required,
         stdout: NotApplicable("`-o` names a prefix for several metrics files, not one stream"),
         output_depends_on_input: Required,
+        missing_eof_marker: Required,
     },
     #[cfg(feature = "consensus")]
     IoContract {
@@ -233,6 +270,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: Required,
         stdout: NotApplicable("`-o` names a prefix for several metrics files, not one stream"),
         output_depends_on_input: Required,
+        missing_eof_marker: Required,
     },
     IoContract {
         command: "review",
@@ -240,6 +278,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: NotApplicable("does random access against a BAI index"),
         stdout: NotApplicable("`-o` names a prefix for a directory of BAMs and their indexes"),
         output_depends_on_input: NotApplicable("declares no axis this harness invokes"),
+        missing_eof_marker: NotApplicable("reads its inputs by index, never to their end"),
     },
     IoContract {
         command: "downsample",
@@ -247,6 +286,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: Required,
         stdout: Required,
         output_depends_on_input: Required,
+        missing_eof_marker: Required,
     },
     #[cfg(feature = "compare")]
     IoContract {
@@ -255,6 +295,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: NotApplicable("compares two named files against each other"),
         stdout: NotApplicable("writes its report to stdout already and takes no `--output`"),
         output_depends_on_input: Required,
+        missing_eof_marker: Required,
     },
     #[cfg(feature = "simulate")]
     IoContract {
@@ -263,6 +304,7 @@ const CONTRACTS: &[IoContract] = &[
         stdin: NotApplicable("generates data rather than reading it"),
         stdout: NotApplicable("takes several named outputs, not one stream"),
         output_depends_on_input: NotApplicable("generates data rather than reading it"),
+        missing_eof_marker: NotApplicable("generates data rather than reading it"),
     },
 ];
 
@@ -310,7 +352,8 @@ fn advertised_commands() -> Vec<String> {
 ///
 /// This is the test that makes the rest of the file exhaustive: a new command
 /// fails here until someone states its position on every axis [`IoContract`]
-/// carries — SAM, stdin, stdout, and whether its output depends on its input.
+/// carries — SAM, stdin, stdout, whether its output depends on its input, and
+/// whether it warns about an input with no end-of-file marker.
 #[test]
 fn every_command_declares_an_io_contract() {
     let advertised: Vec<String> = advertised_commands()
@@ -325,8 +368,8 @@ fn every_command_declares_an_io_contract() {
     assert!(
         undeclared.is_empty(),
         "these commands are advertised by `fgumi --help` but declare no I/O contract in \
-         CONTRACTS: {undeclared:?}. Add an entry stating each command's stance on all four \
-         axes: sam, stdin, stdout, and output_depends_on_input."
+         CONTRACTS: {undeclared:?}. Add an entry stating each command's stance on every \
+         axis: sam, stdin, stdout, output_depends_on_input, and missing_eof_marker."
     );
 
     let stale: Vec<&&str> =
@@ -753,6 +796,66 @@ fn for_each_command_requiring(
         "{} command(s) failed:\n\n{}",
         failures.len(),
         failures.join("\n\n")
+    );
+}
+
+/// Every command declaring `missing_eof_marker: Required` must warn exactly
+/// once, naming the input, when its BAM input has no BGZF end-of-file marker —
+/// from a named file and, where the command reads stdin, from stdin — and must
+/// not warn about the complete fixture.
+///
+/// The marker is all that tells a BAM cut between two blocks and two records
+/// from a complete one: the command reads the records that are there and exits
+/// zero. The fixture here has only its marker removed, so it loses no record.
+/// The check is made by the functions that open an input (`normalize_to_bgzf`,
+/// `open_seekable_bgzf`, `open_stream_by_content`), so a command that opens its
+/// input some other way would say nothing, and would fail here.
+#[test]
+fn declared_missing_eof_marker_warning_holds() {
+    use crate::helpers::{check_missing_eof_marker_warning, write_without_bgzf_eof};
+
+    for_each_command_requiring(
+        |c| c.missing_eof_marker,
+        |command, fixture, dir| {
+            let cut = dir.join("no_marker.bam");
+            write_without_bgzf_eof(&fixture.bam, &cut);
+            // `merge` names its inputs in a list file.
+            let cut_input = if command == "merge" {
+                let list = dir.join("no_marker.list");
+                std::fs::write(&list, format!("{}\n", cut.display())).expect("write BAM list");
+                list
+            } else {
+                cut.clone()
+            };
+            let complete_input = fixture.input_for(command, false).to_path_buf();
+            let reads_stdin = CONTRACTS.iter().any(|c| c.command == command && c.stdin == Required);
+
+            // (run tag, input argument, bytes piped to stdin, input the warning names)
+            let mut runs = vec![
+                ("eof-complete", complete_input.display().to_string(), None, None),
+                (
+                    "eof-file",
+                    cut_input.display().to_string(),
+                    None,
+                    Some(cut.display().to_string()),
+                ),
+            ];
+            if reads_stdin {
+                runs.push(("eof-stdin", "-".to_string(), Some(&cut), Some("stdin".to_string())));
+            }
+
+            for (run_tag, input, pipe, named) in runs {
+                let run =
+                    run_command(command, &input, dir, fixture, pipe.map(PathBuf::as_path), run_tag);
+                let stderr = String::from_utf8_lossy(&run.stderr);
+                if !run.status.success() {
+                    return Err(format!("{command} ({run_tag}): failed:\n{stderr}"));
+                }
+                check_missing_eof_marker_warning(&stderr, named.as_deref())
+                    .map_err(|failure| format!("{command} ({run_tag}): {failure}:\n{stderr}"))?;
+            }
+            Ok(())
+        },
     );
 }
 

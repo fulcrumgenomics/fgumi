@@ -1565,3 +1565,55 @@ fn rejects_a_damaged_gzip_input(
     assert!(run.stderr.contains(&named), "{named}\n{}", run.stderr);
     assert!(!output.exists());
 }
+
+/// Each input's end-of-file marker is checked and dropped before the sort
+/// reads its blocks, so the blocks the sort sees never end with one. Complete
+/// inputs of any format must not be reported as missing it.
+#[rstest]
+#[case::two_bams(false, false)]
+#[case::sam_then_bam(true, false)]
+#[case::bam_then_sam(false, true)]
+fn complete_inputs_are_not_reported_as_missing_an_eof_marker(
+    #[case] a_sam: bool,
+    #[case] b_sam: bool,
+) {
+    let dir = TempDir::new().unwrap();
+    let a = dir.path().join(if a_sam { "a.sam" } else { "a.bam" });
+    let b = dir.path().join(if b_sam { "b.sam" } else { "b.bam" });
+    let a_records = [mapped("a1", 30, ""), mapped("a2", 10, "")];
+    let b_records = [mapped("b1", 20, "")];
+    write_alignment(&a, HEADER, &a_records, a_sam);
+    write_alignment(&b, HEADER, &b_records, b_sam);
+    let output = dir.path().join("out.bam");
+
+    let run = run_cli(&sort_args(&[&a, &b], &output, "coordinate"), Stdio::null());
+
+    assert!(run.success, "{}", run.stderr);
+    crate::helpers::assert_missing_eof_marker_warning(&run.stderr, None, "complete inputs");
+    assert_eq!(names(&output), ["a2", "b1", "a1"]);
+}
+
+/// An input without its end-of-file marker fails the sort, named by position
+/// and path. That error is the report: no warning is printed ahead of it, and
+/// no output is published.
+#[rstest]
+#[case::first_input(0)]
+#[case::second_input(1)]
+fn an_input_without_an_eof_marker_fails_naming_it(#[case] cut: usize) {
+    let dir = TempDir::new().unwrap();
+    let paths = [dir.path().join("a.bam"), dir.path().join("b.bam")];
+    write_alignment(&paths[0], HEADER, &[mapped("a1", 30, "")], false);
+    write_alignment(&paths[1], HEADER, &[mapped("b1", 20, "")], false);
+    let whole = dir.path().join("whole.bam");
+    fs::rename(&paths[cut], &whole).unwrap();
+    crate::helpers::write_without_bgzf_eof(&whole, &paths[cut]);
+    let output = dir.path().join("out.bam");
+
+    let run = run_cli(&sort_args(&[&paths[0], &paths[1]], &output, "coordinate"), Stdio::null());
+
+    assert!(!run.success, "an input without its marker must fail the sort:\n{}", run.stderr);
+    let expected = format!("input {} ({}): missing BGZF EOF marker", cut + 1, paths[cut].display());
+    assert!(run.stderr.contains(&expected), "expected `{expected}` in:\n{}", run.stderr);
+    crate::helpers::assert_missing_eof_marker_warning(&run.stderr, None, "the error stands alone");
+    assert!(!output.exists(), "no output is published");
+}

@@ -1101,7 +1101,8 @@ impl Zipper {
     /// confusing "invalid flags / lexical parse error" as the SAM text parser
     /// misreads the binary BGZF stream.
     ///
-    /// `label` names the input in log lines and errors.
+    /// `label` names the input in log lines and errors. Readers below get the
+    /// path itself, which tells stdin from a file called `stdin`.
     ///
     /// # Errors
     ///
@@ -1124,13 +1125,14 @@ impl Zipper {
         // framing is nearly free at `CompressionLevel::NONE`. It also means this
         // path does not need to know which format arrived.
         let normalized =
-            fgumi_bam_io::sam_input::normalize_to_bgzf(Box::new(buffered), Path::new(label))?;
+            fgumi_bam_io::sam_input::normalize_to_bgzf(Box::new(buffered), &self.input)
+                .with_context(|| format!("Failed to read mapped input from {label}"))?;
 
         let bgzf = make_bgzf_reader(normalized, self.threads);
         let mut bam_reader = noodles::bam::io::Reader::from(bgzf);
-        // `normalize_to_bgzf` above names `label` in its errors; noodles does not,
-        // so without this a header fault here reads as if it came from `--unmapped`
-        // rather than from the mapped stream.
+        // The errors above name `label`; noodles does not, so without this a header
+        // fault here reads as if it came from `--unmapped` rather than from the
+        // mapped stream.
         let header = bam_reader
             .read_header()
             .with_context(|| format!("Failed to read mapped BAM header from {label}"))?;

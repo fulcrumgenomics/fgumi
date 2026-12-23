@@ -23,6 +23,26 @@ SO:unsorted, GO:query, and SS:template-coordinate).
 fgumi sort -i input.bam -o sorted.bam --order template-coordinate
 ```
 
+## "no BGZF end-of-file marker, so the input may be truncated"
+
+**Cause.** A complete BAM ends with an empty BGZF block. A BAM without one was probably cut short, for example by a job that was killed or a copy that did not finish. fgumi warns once and names the input (`stdin` for standard input). What happens next depends on where the cut fell:
+
+- Between two blocks and also between two records, as is usual for a BAM that samtools wrote: the BAM is otherwise valid, so fgumi processes the records that are there and exits zero. The warning is the only sign that records are missing.
+- Partway through a record, which is where a block often ends in a BAM that fgumi wrote: the command usually goes on to fail with a truncated-record or unexpected-end-of-file error.
+
+A missing marker does not prove that records are missing: some tools do not write one. Check that the input is complete before using the output.
+
+fgumi checks every BAM that a command reads as BGZF from start to end: a file, standard input or a named pipe, each input of `fgumi merge`, and a BAM that was compressed again with `gzip`. These are not checked:
+
+- SAM, CRAM, and BAM bytes that plain `gzip` holds without BGZF blocks, which have no such marker.
+- FASTQ, even when it is BGZF-compressed and so has one.
+- The BAMs `fgumi review` reads through an index.
+- The output of an aligner that `fgumi runall` or `fgumi realign` runs.
+
+`fgumi sort`, and `fgumi runall --start-from sort`, with more than one `--input` do not warn: they fail with `missing BGZF EOF marker`, naming the input.
+
+**Fix.** Check the file with `samtools quickcheck`, then write or copy it again.
+
 ## `samtools sort` output gives wrong grouping or dedup results
 
 **Cause.** `fgumi zipper` writes a `tc` tag on secondary/supplementary reads so they sort and deduplicate correctly. `samtools sort --template-coordinate` ignores the `tc` tag, so its output orders those reads incorrectly for `fgumi group`/`dedup`.
