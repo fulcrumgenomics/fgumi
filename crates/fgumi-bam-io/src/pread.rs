@@ -1902,6 +1902,10 @@ mod tests {
     /// thread, and their errors are the stream's. Catches: an open or format
     /// sniff on the caller's thread (a FIFO opened out of its producer's
     /// order deadlocks), and an open error lost or turned into a panic.
+    /// Keep the writer open until a format error is observed: an EOF-only
+    /// rendezvous can miss its wakeup on Darwin. `sam_input` separately tests
+    /// the No-records diagnostic in `empty_fifo_points_upstream` and
+    /// `empty_gzip_member_is_routed_by_source`.
     #[cfg(unix)]
     #[test]
     fn open_normalized_opens_on_the_pump_thread_and_reports_open_errors() {
@@ -1911,15 +1915,23 @@ mod tests {
         // No writer yet: opening it for reading would block this thread.
         let src = SequentialSource::open_normalized(&fifo).unwrap();
         assert!(!src.ready_at(0), "nothing written yet");
+        let (release_writer, wait_for_error) = std::sync::mpsc::channel();
         let writer = std::thread::spawn({
             let fifo = fifo.clone();
-            move || drop(std::fs::OpenOptions::new().write(true).open(fifo).unwrap())
+            move || {
+                let mut writer = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
+                writer.write_all(b"not a BAM or SAM input\n").unwrap();
+                // Also release the writer if an assertion drops the sender.
+                let _ = wait_for_error.recv();
+                drop(writer);
+            }
         });
-        writer.join().unwrap();
         eventually(|| src.ready_at(0));
         let err = src.read_at(&mut [0u8; 16], 0).unwrap_err();
-        assert!(err.to_string().contains("No records read from"), "{err}");
+        assert!(err.to_string().starts_with("Input is neither BAM nor SAM:"), "{err}");
         assert!(src.stream_error().is_some());
+        release_writer.send(()).unwrap();
+        writer.join().unwrap();
 
         let missing = dir.path().join("missing.bam");
         let src = SequentialSource::open_normalized(&missing).unwrap();
