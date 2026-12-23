@@ -23,6 +23,12 @@ SO:unsorted, GO:query, and SS:template-coordinate).
 fgumi sort -i input.bam -o sorted.bam --order template-coordinate
 ```
 
+## "The input BAM has no BGZF end-of-file marker"
+
+**Cause.** A complete BAM ends with an empty BGZF block. A BAM without one was probably cut short, for example by a job that was killed or a copy that did not finish. fgumi reads what is there and warns.
+
+**Fix.** Check the file with `samtools quickcheck`, then write or copy it again.
+
 ## `samtools sort` output gives wrong grouping or dedup results
 
 **Cause.** `fgumi zipper` writes a `tc` tag on secondary/supplementary reads so they sort and deduplicate correctly. `samtools sort --template-coordinate` ignores the `tc` tag, so its output orders those reads incorrectly for `fgumi group`/`dedup`.

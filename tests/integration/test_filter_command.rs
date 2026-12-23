@@ -613,6 +613,49 @@ fn test_filter_template_errors_on_missing_base_qualities_after_failed_read(
     );
 }
 
+/// A BAM cut at a block boundary has no BGZF EOF marker and is otherwise valid, so `filter`
+/// reads it to the end and warns. SAM and gzipped BAM input have no marker to miss.
+#[rstest]
+#[case::complete_bam("input.bam", false)]
+#[case::bam_without_marker("no_marker.bam", true)]
+#[case::sam("input.sam", false)]
+#[case::gzipped_bam("gzip.bam", false)]
+fn test_filter_warns_when_the_bgzf_eof_marker_is_missing(
+    #[case] input_name: &str,
+    #[case] warns: bool,
+    #[values(false, true)] stdin: bool,
+) {
+    let temp_dir = TempDir::new().unwrap();
+    let ref_path = create_test_reference(temp_dir.path());
+    let bam_path = temp_dir.path().join("input.bam");
+    write_filter_consensus_bam(&bam_path);
+    create_consensus_sam(&temp_dir.path().join("input.sam"), filter_consensus_records());
+    let bam_bytes = fs::read(&bam_path).unwrap();
+    let without_marker = bam_bytes.strip_suffix(&fgumi_bgzf::BGZF_EOF).expect("EOF marker");
+    fs::write(temp_dir.path().join("no_marker.bam"), without_marker).unwrap();
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut plain = Vec::new();
+    std::io::copy(&mut noodles::bgzf::io::Reader::new(&bam_bytes[..]), &mut plain).unwrap();
+    std::io::Write::write_all(&mut gzip, &plain).unwrap();
+    fs::write(temp_dir.path().join("gzip.bam"), gzip.finish().unwrap()).unwrap();
+
+    let input = temp_dir.path().join(input_name);
+    let output_bam = temp_dir.path().join("output.bam");
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_fgumi"));
+    command.arg("filter").arg("--input").arg(if stdin { Path::new("-") } else { &input });
+    command.arg("--output").arg(&output_bam).arg("--ref").arg(&ref_path);
+    command.args(["--min-reads", "1", "--max-no-call-fraction", "1.0"]);
+    command.stdin(fs::File::open(&input).unwrap());
+    let output = command.output().expect("failed to spawn fgumi");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stderr.contains("no BGZF end-of-file marker"), warns, "{stderr}");
+    let mut reader = bam::io::Reader::new(fs::File::open(&output_bam).unwrap());
+    reader.read_header().unwrap();
+    assert_eq!(reader.records().count(), 2);
+}
+
 //////////////////////////////////////////////////////////////////////////////
 // Worker-count-independence tests: filter always runs on the declarative chain
 // builder (the legacy single-threaded path is retired), so a no-`--threads` run
