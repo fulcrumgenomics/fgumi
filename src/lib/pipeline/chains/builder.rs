@@ -2968,6 +2968,34 @@ impl<'a> ChainBuilder<'a> {
         self.pipeline.append_step(write, tail)
     }
 
+    /// Refuse a `.bai` the output header cannot be indexed into (a reference
+    /// longer than 2^29 bp) as soon as the header is known, before any stage
+    /// creates state (a sort's temp directories) or the sink creates the
+    /// output.
+    ///
+    /// Only for a chain whose sink writes the source header carried through:
+    /// the standalone sort ([`ChainSpec::is_sort_terminal`]), which changes only
+    /// `@HD SO` and `@PG`, with an eager header. Any other chain may replace its
+    /// header (a consensus stage drops `@SQ`) or resolve it at run time (an
+    /// aligner), so its source header is not the one indexed; it is left to
+    /// the sink, which checks the header it writes when the index is
+    /// requested of it ([`Self::wire_output_writer`]).
+    ///
+    /// # Errors
+    ///
+    /// [`fgumi_bam_io::BaiReferenceTooLong`] for such a header.
+    pub(crate) fn check_bai_addressable(&self) -> Result<()> {
+        let carries_source_header =
+            self.spec.is_sort_terminal() && self.pending_header_handle.is_none();
+        if carries_source_header
+            && let Some((crate::pipeline::chains::sink_spec::IndexKind::Bai, _)) =
+                self.spec.sink.index()
+        {
+            fgumi_bam_io::ensure_bai_addressable(&self.header, self.spec.sink.output_path())?;
+        }
+        Ok(())
+    }
+
     /// Add the output sink step(s) to the pipeline.
     ///
     /// Appends `BgzfCompress` + `WriteBgzfFile` (or the CRAM chain) through
