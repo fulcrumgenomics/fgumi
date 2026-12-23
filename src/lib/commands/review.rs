@@ -56,7 +56,7 @@ fn to_mi(record: &RawRecord) -> Result<&str> {
 fn format_genotype_string(
     alleles: &[noodles::vcf::variant::record_buf::samples::sample::value::genotype::Allele],
     reference: &str,
-    alternates: &[String],
+    alternates: &[Option<String>],
 ) -> String {
     use noodles::vcf::variant::record::samples::series::value::genotype::Phasing;
 
@@ -65,7 +65,7 @@ fn format_genotype_string(
         .map(|allele| match allele.position() {
             None => ".".to_string(),
             Some(0) => reference.to_string(),
-            Some(i) => alternates.get(i - 1).cloned().unwrap_or_else(|| ".".to_string()),
+            Some(i) => alternates.get(i - 1).cloned().flatten().unwrap_or_else(|| ".".to_string()),
         })
         .collect();
 
@@ -532,7 +532,7 @@ impl Review {
             let alternate_bases = record.alternate_bases();
             let is_snp = record.reference_bases().len() == 1
                 && !alternate_bases.as_ref().is_empty()
-                && alternate_bases.as_ref().iter().all(|alt| alt.len() == 1);
+                && alternate_bases.as_ref().iter().flatten().all(|alt| alt.len() == 1);
             if !is_snp {
                 continue;
             }
@@ -2599,6 +2599,8 @@ chr1\t5\t.\tA\tC\t.\tPASS\t.\n";
     #[case::phased_multiallelic(&[(Some(1), true), (Some(2), true)], "A", &["C", "G"], "C|G")]
     // A missing allele renders as `.`.
     #[case::missing_allele(&[(None, false), (Some(1), false)], "A", &["T"], "./T")]
+    // A `.` in the ALT list renders as `.`.
+    #[case::missing_alternate(&[(Some(1), false), (Some(2), false)], "A", &["T", "."], "T/.")]
     fn test_format_genotype_string_matches_htsjdk(
         #[case] alleles: &[(Option<usize>, bool)],
         #[case] reference: &str,
@@ -2614,7 +2616,8 @@ chr1\t5\t.\tA\tC\t.\tPASS\t.\n";
                 Allele::new(position, if phased { Phasing::Phased } else { Phasing::Unphased })
             })
             .collect();
-        let alternates: Vec<String> = alternates.iter().map(|s| (*s).to_string()).collect();
+        let alternates: Vec<Option<String>> =
+            alternates.iter().map(|&alt| (alt != ".").then(|| alt.to_string())).collect();
 
         assert_eq!(format_genotype_string(&genotype, reference, &alternates), expected);
     }
