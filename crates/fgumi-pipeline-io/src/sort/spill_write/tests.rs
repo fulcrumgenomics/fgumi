@@ -279,6 +279,26 @@ fn profile_defaults_to_a_pool_scheduled_serial_writer() {
     assert_eq!(w.affinity(), Affinity::Writer);
 }
 
+/// `with_fixed_output_limit` moves the output queue out of the queue budget;
+/// the default keeps today's budgeted queue, and nothing else in the profile
+/// moves.
+#[rstest]
+#[case::budgeted(false, QueueSpec::ByteBounded { limit_bytes: 1 << 20 })]
+#[case::fixed(true, QueueSpec::FixedByteBounded { limit_bytes: 1 << 20 })]
+fn with_fixed_output_limit_sets_the_output_queues(
+    #[case] fixed: bool,
+    #[case] expected: QueueSpec,
+) {
+    let (default, _default_dir) = make_writer(SpillCodec::Zstd);
+    let (w, _dir) = make_writer(SpillCodec::Zstd);
+    let (profile, default) = (w.with_fixed_output_limit(fixed).profile(), default.profile());
+    assert_eq!(profile.output_queues, vec![expected]);
+    assert_eq!(
+        (profile.name, profile.kind, profile.sticky, profile.branch_ordering),
+        (default.name, default.kind, default.sticky, default.branch_ordering)
+    );
+}
+
 #[test]
 fn with_detached_flips_only_the_step_kind() {
     let (w, _dir) = make_writer(SpillCodec::Zstd);

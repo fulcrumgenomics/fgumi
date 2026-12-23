@@ -145,6 +145,66 @@ pub fn fits_nofile_budget(soft: Option<u64>, limit: usize) -> bool {
     u64::try_from(limit).is_ok_and(|limit| limit <= soft.saturating_sub(FD_RESERVE))
 }
 
+/// The consolidation limits of the sorts of one chain that share one
+/// descriptor budget: `main` for the upstream sort (when there is one),
+/// `downstream` for each of the sorts fed by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedTempFileLimits {
+    /// The upstream sort's limit, `None` when the chain has no upstream sort.
+    pub main: Option<usize>,
+    /// Each downstream sort's limit.
+    pub downstream: usize,
+}
+
+/// Split the descriptors left of `soft` after `reserve` between one optional
+/// upstream sort and `downstream` (at least 1) sorts.
+///
+/// The budget `D` is `soft − reserve` (saturating; [`FALLBACK_MAX_TEMP_FILES`]
+/// when `soft` is `None`). With an upstream sort it takes `D / 2` and the
+/// downstream sorts share the other half equally; without one they share all
+/// of `D`. Each share is clamped to the same floor and ceiling as
+/// [`temp_file_limit_from_nofile`], so a share raised to the floor can exceed
+/// its part of the budget (see [`shared_temp_file_peak`]).
+#[must_use]
+pub fn shared_temp_file_limits(
+    soft: Option<u64>,
+    reserve: u64,
+    has_main: bool,
+    downstream: usize,
+) -> SharedTempFileLimits {
+    let budget = soft.map_or(FALLBACK_MAX_TEMP_FILES, |soft| {
+        usize::try_from(soft.saturating_sub(reserve)).unwrap_or(usize::MAX)
+    });
+    let clamp = |n: usize| n.clamp(MIN_TEMP_FILES, MAX_DERIVED_TEMP_FILES);
+    let downstream = downstream.max(1);
+    if has_main {
+        let half = budget / 2;
+        SharedTempFileLimits { main: Some(clamp(half)), downstream: clamp(half / downstream) }
+    } else {
+        SharedTempFileLimits { main: None, downstream: clamp(budget / downstream) }
+    }
+}
+
+impl SharedTempFileLimits {
+    /// A conservative descriptor peak with `downstream` downstream sorts:
+    /// every sort's runs open at once. Serial-merge supply steps can retain
+    /// their file handles until the pipeline finishes, even when final merges
+    /// run in sequence. A share raised to the floor can make this exceed the
+    /// budget the limits were split from.
+    #[must_use]
+    pub fn peak(&self, downstream: usize) -> usize {
+        self.main.unwrap_or(0).saturating_add(self.downstream.saturating_mul(downstream))
+    }
+}
+
+/// A conservative descriptor peak when every sort uses `limit`: the sum of
+/// all sorts' limits (see [`SharedTempFileLimits::peak`]). `has_main` is whether
+/// the chain has an upstream sort.
+#[must_use]
+pub fn shared_temp_file_peak(limit: usize, has_main: bool, downstream: usize) -> usize {
+    SharedTempFileLimits { main: has_main.then_some(limit), downstream: limit }.peak(downstream)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,26 +270,22 @@ mod tests {
         );
     }
 
-    /// An explicit limit is checked against the budget on the same terms as a
-    /// derived one. This is the case that matters in practice: callers that pin
-    /// a large limit are the ones who can overrun the budget.
-    #[test]
-    fn test_fits_nofile_budget_rejects_an_oversized_explicit_limit() {
-        assert!(!fits_nofile_budget(Some(1024), usize::MAX));
-    }
-
-    /// `fits_nofile_budget` is also the merge path's check, where the count is
-    /// an input-file count rather than a spill-file limit. A handful of inputs
-    /// must always pass, or every ordinary `fgumi merge` would warn.
-    #[test]
-    fn test_fits_nofile_budget_accepts_an_ordinary_merge_width() {
-        assert!(fits_nofile_budget(Some(1024), 8));
-    }
-
-    /// An unreadable budget admits everything, so a non-Unix host never warns.
-    #[test]
-    fn test_fits_nofile_budget_admits_everything_without_a_budget() {
-        assert!(fits_nofile_budget(None, usize::MAX));
+    /// `fits_nofile_budget` judges any count against the budget:
+    /// - an explicit limit on the same terms as a derived one (callers that pin a large limit
+    ///   are the ones who can overrun the budget);
+    /// - the merge path's input-file count, where a handful of inputs must pass or every
+    ///   ordinary `fgumi merge` would warn;
+    /// - with no readable budget, everything, so a non-Unix host never warns.
+    #[rstest]
+    #[case::oversized_explicit_limit(Some(1024), usize::MAX, false)]
+    #[case::ordinary_merge_width(Some(1024), 8, true)]
+    #[case::no_budget(None, usize::MAX, true)]
+    fn test_fits_nofile_budget(
+        #[case] soft: Option<u64>,
+        #[case] limit: usize,
+        #[case] fits: bool,
+    ) {
+        assert_eq!(fits_nofile_budget(soft, limit), fits);
     }
 
     /// An unreadable budget yields the portable fallback rather than a derived
@@ -237,5 +293,91 @@ mod tests {
     #[test]
     fn test_temp_file_limit_from_nofile_falls_back_without_a_budget() {
         assert_eq!(temp_file_limit_from_nofile(None), FALLBACK_MAX_TEMP_FILES);
+    }
+
+    /// The reserve the shared-budget tests split around (a fused chain's).
+    const CHAIN_RESERVE: u64 = 64;
+
+    /// The split: main takes half of what the reserve leaves and the
+    /// downstream sorts share the other half, or all of it with no main sort;
+    /// every share is clamped to the floor and the ceiling.
+    #[rstest]
+    #[case::linux_default_side_only(Some(1024), true, 1, Some(480), 480)]
+    #[case::linux_default_side_and_trailing(Some(1024), true, 2, Some(480), 240)]
+    #[case::macos_default_side_only(Some(256), true, 1, Some(96), 96)]
+    #[case::macos_default_side_and_trailing(Some(256), true, 2, Some(96), 48)]
+    #[case::no_main_two_downstream(Some(1024), false, 2, None, 480)]
+    #[case::no_main_one_downstream(Some(1024), false, 1, None, 960)]
+    #[case::below_the_floor(Some(80), true, 1, Some(16), 16)]
+    #[case::unlimited(Some(u64::MAX), true, 1, Some(1024), 1024)]
+    #[case::soft_below_the_reserve(Some(10), true, 2, Some(16), 16)]
+    #[case::no_soft_limit_read(None, true, 1, Some(32), 32)]
+    fn shared_limits_follow_the_rule(
+        #[case] soft: Option<u64>,
+        #[case] has_main: bool,
+        #[case] downstream: usize,
+        #[case] main: Option<usize>,
+        #[case] each_downstream: usize,
+    ) {
+        assert_eq!(
+            shared_temp_file_limits(soft, CHAIN_RESERVE, has_main, downstream),
+            SharedTempFileLimits { main, downstream: each_downstream }
+        );
+    }
+
+    /// The conservative peak counts every sort's retained descriptors.
+    #[rstest]
+    #[case::side_only(480, true, 1, 960)]
+    #[case::side_and_trailing(240, true, 2, 720)]
+    #[case::no_main(480, false, 2, 960)]
+    #[case::three_sorts(100, true, 2, 300)]
+    #[case::odd_limit(101, true, 1, 202)]
+    #[case::floor(16, true, 1, 32)]
+    #[case::saturated(usize::MAX, true, 2, usize::MAX)]
+    fn shared_peak_follows_the_rule(
+        #[case] limit: usize,
+        #[case] has_main: bool,
+        #[case] downstream: usize,
+        #[case] peak: usize,
+    ) {
+        assert_eq!(shared_temp_file_peak(limit, has_main, downstream), peak);
+    }
+
+    /// The peak of split limits, including the floored shares that overrun
+    /// a small budget (`ulimit -n 80` leaves 16: main 16 + 2 x 16 retained).
+    #[rstest]
+    #[case::side_only(Some(480), 480, 1, 960)]
+    #[case::side_and_trailing(Some(480), 240, 2, 960)]
+    #[case::floored_side_and_trailing(Some(16), 16, 2, 48)]
+    #[case::no_main(None, 480, 2, 960)]
+    fn split_peak_follows_the_rule(
+        #[case] main: Option<usize>,
+        #[case] each: usize,
+        #[case] downstream: usize,
+        #[case] peak: usize,
+    ) {
+        assert_eq!(SharedTempFileLimits { main, downstream: each }.peak(downstream), peak);
+    }
+
+    /// Whatever the rule returns fits the conservative peak, computed from
+    /// each sort's own limit, unless a share was raised to the floor.
+    #[rstest]
+    fn auto_limits_fit_their_budget(
+        #[values(256, 1024, 4096)] soft: u64,
+        #[values(1, 2)] downstream: usize,
+        #[values(true, false)] has_main: bool,
+    ) {
+        let limits = shared_temp_file_limits(Some(soft), CHAIN_RESERVE, has_main, downstream);
+        let main = limits.main.unwrap_or(0);
+        assert_eq!(limits.main.is_some(), has_main);
+        let raised =
+            limits.main.is_some_and(|m| m == MIN_TEMP_FILES) || limits.downstream == MIN_TEMP_FILES;
+        let retained = main + limits.downstream * downstream;
+        assert_eq!(limits.peak(downstream), retained);
+        let budget = usize::try_from(soft - CHAIN_RESERVE).unwrap();
+        assert!(
+            raised || limits.peak(downstream) <= budget,
+            "{limits:?}: retained peak {retained} over {budget}"
+        );
     }
 }
