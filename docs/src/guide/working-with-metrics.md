@@ -119,7 +119,7 @@ The duplex-metrics output files include:
 | `<prefix>.duplex_yield_metrics.txt` | Summary QC metrics at subsampling levels (5%–100%) |
 | `<prefix>.umi_counts.txt` | UMI observation frequencies |
 | `<prefix>.duplex_umi_counts.txt` | Duplex UMI pair frequencies (optional, `--duplex-umi-counts`) |
-| `<prefix>.duplex_qc.pdf` | QC plots (requires R with ggplot2) |
+| `<prefix>.duplex_qc.pdf` | QC plots (see below) |
 
 ## Simplex Metrics
 
@@ -145,7 +145,12 @@ The simplex-metrics output files include:
 | `<prefix>.family_sizes.txt` | Family size distribution (CS and SS) |
 | `<prefix>.simplex_yield_metrics.txt` | Summary QC metrics at subsampling levels (5%–100%) |
 | `<prefix>.umi_counts.txt` | UMI observation frequencies |
-| `<prefix>.simplex_qc.pdf` | QC plots (requires R with ggplot2) |
+| `<prefix>.simplex_qc.pdf` | QC plots |
+
+Both commands draw the QC plots themselves, with or without `--threads`; the inline `--metrics`
+option of `simplex`, `duplex` and `codec` writes the metrics files but no plots. The plots are a
+convenience on top of the metrics files: if they cannot be drawn (for example, there is nothing
+to plot), a warning is logged, no PDF is left behind, and the command still succeeds.
 
 Yield metrics are computed at multiple subsampling fractions (5%, 10%, …, 100%), allowing you to
 assess how yield scales with sequencing depth without re-running the full pipeline.

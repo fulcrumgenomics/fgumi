@@ -291,6 +291,10 @@ pub(crate) enum MetricsThresholds {
 /// `reorder.submit`, so `reorder.finish()` returns `None` for that path — the
 /// same hook handles both cases uniformly.
 pub(crate) struct ConsensusMetricsFinalizeHook {
+    /// The sample description to title the QC PDF with, or `None` to write no PDF. Only the
+    /// standalone `simplex-metrics` and `duplex-metrics` commands draw one; inline `--metrics`
+    /// writes the TSVs alone.
+    pub(crate) pdf_description: Option<String>,
     pub(crate) accumulators: Arc<PerThreadAccumulator<ConsensusMetricsSlot>>,
     pub(crate) output_prefix: PathBuf,
     pub(crate) intervals: Vec<Interval>,
@@ -305,6 +309,7 @@ pub(crate) struct ConsensusMetricsFinalizeHook {
 impl FinalizeHook for ConsensusMetricsFinalizeHook {
     fn finalize(self: Box<Self>) -> anyhow::Result<()> {
         let ConsensusMetricsFinalizeHook {
+            pdf_description,
             accumulators,
             output_prefix,
             intervals,
@@ -350,15 +355,25 @@ impl FinalizeHook for ConsensusMetricsFinalizeHook {
         }
 
         match thresholds {
-            MetricsThresholds::Simplex { min_reads } => {
-                write_simplex_metrics_files(&acc, &output_prefix, min_reads)
-            }
-            MetricsThresholds::Duplex { min_ab_reads, min_ba_reads } => {
-                write_duplex_metrics_files(&acc, &output_prefix, min_ab_reads, min_ba_reads)
-            }
+            MetricsThresholds::Simplex { min_reads } => write_simplex_metrics_files(
+                &acc,
+                &output_prefix,
+                min_reads,
+                pdf_description.as_deref(),
+            ),
+            MetricsThresholds::Duplex { min_ab_reads, min_ba_reads } => write_duplex_metrics_files(
+                &acc,
+                &output_prefix,
+                min_ab_reads,
+                min_ba_reads,
+                pdf_description.as_deref(),
+            ),
         }
     }
 }
+
+/// The QC PDF titles' sample description when the user gives none.
+pub(crate) const DEFAULT_PDF_DESCRIPTION: &str = "Sample";
 
 /// Non-capturing fallback constructor for `ConsensusMetricsFinalizeHook`'s
 /// `Duplex` `into_slots_with` `init` argument — see the SAFETY-style comment
@@ -378,6 +393,8 @@ pub(crate) struct SimplexMetricsPaths {
     pub(crate) umi_counts: PathBuf,
     /// `<prefix>.simplex_yield_metrics.txt`
     pub(crate) yield_metrics: PathBuf,
+    /// `<prefix>.simplex_qc.pdf`, written only by `simplex-metrics`
+    pub(crate) qc_pdf: PathBuf,
 }
 
 impl SimplexMetricsPaths {
@@ -391,8 +408,170 @@ impl SimplexMetricsPaths {
             family_sizes: append_suffix(prefix, "family_sizes.txt")?,
             umi_counts: append_suffix(prefix, "umi_counts.txt")?,
             yield_metrics: append_suffix(prefix, "simplex_yield_metrics.txt")?,
+            qc_pdf: append_suffix(prefix, "simplex_qc.pdf")?,
         })
     }
+
+    /// Reject an input BAM or `--intervals` file that one of these outputs names, and two of
+    /// these outputs that name one file (see [`reject_aliases`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `input` or `intervals` and an output refer to the same file, or two
+    /// outputs do.
+    pub(crate) fn reject_aliases(
+        &self,
+        input: Option<&Path>,
+        intervals: Option<&Path>,
+    ) -> Result<()> {
+        let Self { family_sizes, umi_counts, yield_metrics, qc_pdf } = self;
+        reject_aliases(input, intervals, &[family_sizes, umi_counts, yield_metrics, qc_pdf])
+    }
+}
+
+/// Reject an input BAM or `--intervals` file that one of `outputs` names (by
+/// [`reject_writes_aliasing_inputs`](crate::commands::common::reject_writes_aliasing_inputs),
+/// so a hard link or symlink is caught), and two `outputs` that name one file (see
+/// [`reject_outputs_naming_one_file`]). The inputs are read before any metrics file or the QC
+/// PDF is written, so a run that succeeded would overwrite an input, and of two outputs on one
+/// file the later write would replace the earlier.
+///
+/// # Errors
+///
+/// Returns an error naming the output and the input if they refer to the same file, or naming
+/// both outputs if two do.
+fn reject_aliases(
+    input: Option<&Path>,
+    intervals: Option<&Path>,
+    outputs: &[&PathBuf],
+) -> Result<()> {
+    let inputs: Vec<(&Path, &str)> = [(input, "--input"), (intervals, "--intervals")]
+        .into_iter()
+        .filter_map(|(path, flag)| path.map(|path| (path, flag)))
+        .collect();
+    let labelled: Vec<(&Path, &str)> =
+        outputs.iter().map(|output| (output.as_path(), "--output")).collect();
+    crate::commands::common::reject_writes_aliasing_inputs(&inputs, &labelled)?;
+    reject_outputs_naming_one_file(outputs)
+}
+
+/// Reject two of `outputs` that name one file. They share a prefix and differ by suffix, so
+/// only a link already at one name can make them alias. Each output is compared by where a
+/// write to it lands (see [`write_destination`]), by
+/// [`paths_refer_to_same_file`](crate::commands::common::paths_refer_to_same_file): a symlink
+/// at one name onto another is caught even when its target does not exist yet, and a hard
+/// link once the target exists (`dev`+`ino`). A symlink onto a case-folded name is caught
+/// whether or not either file exists yet, when the directory both land in ignores case (see
+/// [`names_one_file_ignoring_case`]). The null device is exempt, as in
+/// [`reject_output_collisions`](crate::commands::common::reject_output_collisions): it
+/// discards every write, so outputs linked to it cannot replace each other.
+///
+/// # Errors
+///
+/// Returns an error naming both outputs if two refer to the same file.
+fn reject_outputs_naming_one_file(outputs: &[&PathBuf]) -> Result<()> {
+    use crate::commands::common::{is_null_device, paths_refer_to_same_file};
+    let destinations: Vec<PathBuf> =
+        outputs.iter().map(|output| write_destination(output)).collect();
+    for (i, (output, destination)) in outputs.iter().zip(&destinations).enumerate() {
+        if is_null_device(destination) {
+            continue;
+        }
+        let prior = outputs[..i].iter().zip(&destinations[..i]).find(|(_, prior)| {
+            paths_refer_to_same_file(prior, destination)
+                || names_one_file_ignoring_case(prior, destination)
+        });
+        if let Some((prior, _)) = prior {
+            anyhow::bail!(
+                "--output names {} and {} as one file (a link at one name onto the other), so \
+                 the later write would replace the earlier; remove the link or choose another \
+                 --output prefix",
+                prior.display(),
+                output.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether write destinations `a` and `b` name one file because their names differ only in
+/// case and the directory they land in ignores case. This holds whether or not either file
+/// exists yet, which [`paths_refer_to_same_file`](crate::commands::common::paths_refer_to_same_file)
+/// cannot tell: before the files exist it compares names as spelled.
+///
+/// The names are compared lower-cased, and only when both are UTF-8. The two directories must
+/// be one directory (`dev`+`ino`, since both exist when the run can write there), which
+/// [`directory_ignores_case`] then asks the filesystem about.
+fn names_one_file_ignoring_case(a: &Path, b: &Path) -> bool {
+    use crate::commands::common::paths_refer_to_same_file;
+    let (Some(name_a), Some(name_b)) =
+        (a.file_name().and_then(|n| n.to_str()), b.file_name().and_then(|n| n.to_str()))
+    else {
+        return false;
+    };
+    if name_a.to_lowercase() != name_b.to_lowercase() {
+        return false;
+    }
+    let directory = |path: &Path| match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let (dir_a, dir_b) = (directory(a), directory(b));
+    paths_refer_to_same_file(&dir_a, &dir_b) && directory_ignores_case(&dir_a)
+}
+
+/// Whether the filesystem holding `dir` treats names that differ only in case as one name.
+///
+/// Asked by experiment, in `dir` itself: create a uniquely named probe file there, stat its
+/// name upper-cased, and compare `dev`+`ino` (on unix; elsewhere, existence). The probe is
+/// removed when it drops. Probing `dir` rather than flipping the case of a component of its
+/// own path matters because case sensitivity is a property of the filesystem holding the
+/// entries (and on Linux, of the directory: ext4 `casefold`), and `dir` may be a mount point
+/// whose own name lives on a different filesystem. This is only reached for two outputs whose
+/// names already differ only in case, so an ordinary run never creates the probe. A directory
+/// the probe cannot be created in reads as case-sensitive: no output that does not exist yet
+/// can be created there either, and two that already exist are compared by `dev`+`ino`.
+fn directory_ignores_case(dir: &Path) -> bool {
+    let Ok(probe) = tempfile::Builder::new().prefix(".fgumi-case-probe-").tempfile_in(dir) else {
+        return false;
+    };
+    let Some(name) = probe.path().file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let flipped = dir.join(name.to_uppercase());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (probe.as_file().metadata(), std::fs::metadata(&flipped)) {
+            (Ok(created), Ok(found)) => {
+                created.dev() == found.dev() && created.ino() == found.ino()
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        flipped.exists()
+    }
+}
+
+/// The most symlinks [`write_destination`] follows, the usual kernel limit: past it, opening
+/// the path fails anyway.
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Where a write to `path` lands: `path` with each symlink at its name followed to its target,
+/// whether or not that target exists yet (a write creates it). A relative target is taken from
+/// the link's own directory, as the kernel does.
+fn write_destination(path: &Path) -> PathBuf {
+    let mut path = path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let Ok(target) = std::fs::read_link(&path) else { break };
+        path = match path.parent() {
+            Some(parent) => parent.join(target),
+            None => target,
+        };
+    }
+    path
 }
 
 /// The canonical files `write_simplex_metrics_files` emits for `output_prefix`.
@@ -405,7 +584,8 @@ impl SimplexMetricsPaths {
 ///
 /// Returns an error if `output_prefix` does not name a file (see [`append_suffix`]).
 pub(crate) fn simplex_metrics_paths(output_prefix: &Path) -> Result<Vec<PathBuf>> {
-    let SimplexMetricsPaths { family_sizes, umi_counts, yield_metrics } =
+    // Inline `--metrics` writes no QC PDF, so the PDF is not among its outputs.
+    let SimplexMetricsPaths { family_sizes, umi_counts, yield_metrics, qc_pdf: _ } =
         SimplexMetricsPaths::new(output_prefix)?;
     Ok(vec![family_sizes, umi_counts, yield_metrics])
 }
@@ -424,6 +604,8 @@ pub(crate) struct DuplexMetricsPaths {
     pub(crate) duplex_umi_counts: PathBuf,
     /// `<prefix>.duplex_yield_metrics.txt`
     pub(crate) yield_metrics: PathBuf,
+    /// `<prefix>.duplex_qc.pdf`, written only by `duplex-metrics`
+    pub(crate) qc_pdf: PathBuf,
 }
 
 impl DuplexMetricsPaths {
@@ -439,7 +621,38 @@ impl DuplexMetricsPaths {
             umi_counts: append_suffix(prefix, "umi_counts.txt")?,
             duplex_umi_counts: append_suffix(prefix, "duplex_umi_counts.txt")?,
             yield_metrics: append_suffix(prefix, "duplex_yield_metrics.txt")?,
+            qc_pdf: append_suffix(prefix, "duplex_qc.pdf")?,
         })
+    }
+
+    /// Reject an input BAM or `--intervals` file that one of these outputs names, and two of
+    /// these outputs that name one file (see [`reject_aliases`]). `duplex_umi_counts.txt` is
+    /// checked only when it is written (`with_duplex_umi_counts`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `input` or `intervals` and an output refer to the same file, or two
+    /// outputs do.
+    pub(crate) fn reject_aliases(
+        &self,
+        input: Option<&Path>,
+        intervals: Option<&Path>,
+        with_duplex_umi_counts: bool,
+    ) -> Result<()> {
+        let Self {
+            family_sizes,
+            duplex_family_sizes,
+            umi_counts,
+            duplex_umi_counts,
+            yield_metrics,
+            qc_pdf,
+        } = self;
+        let mut outputs =
+            vec![family_sizes, duplex_family_sizes, umi_counts, yield_metrics, qc_pdf];
+        if with_duplex_umi_counts {
+            outputs.push(duplex_umi_counts);
+        }
+        reject_aliases(input, intervals, &outputs)
     }
 }
 
@@ -460,13 +673,17 @@ pub(crate) fn duplex_metrics_paths(output_prefix: &Path) -> Result<Vec<PathBuf>>
         umi_counts,
         duplex_umi_counts,
         yield_metrics,
+        // Inline `--metrics` writes no QC PDF, so the PDF is not among its outputs.
+        qc_pdf: _,
     } = DuplexMetricsPaths::new(output_prefix)?;
     Ok(vec![family_sizes, duplex_family_sizes, umi_counts, duplex_umi_counts, yield_metrics])
 }
 
 /// Write the simplex metrics file set from the 100% fraction collector and the
-/// per-fraction yield curve. Shared by the separate-pass `simplex-metrics`
-/// command and the inline `--metrics` writer, so both write identical files.
+/// per-fraction yield curve, and the QC PDF titled with `pdf_description` when
+/// one is given. Shared by the separate-pass `simplex-metrics` command (both its
+/// serial and `--threads` paths) and the inline `--metrics` writer, so all write
+/// identical files.
 ///
 /// # Errors
 ///
@@ -475,22 +692,38 @@ pub(crate) fn write_simplex_metrics(
     main_collector: &SimplexMetricsCollector,
     yield_metrics: &[fgumi_metrics::simplex::SimplexYieldMetric],
     paths: &SimplexMetricsPaths,
+    #[cfg_attr(not(feature = "consensus"), allow(unused_variables))] pdf_description: Option<&str>,
 ) -> Result<()> {
+    let family_sizes = main_collector.family_size_metrics();
+    let umis = main_collector.umi_metrics();
     // `write_metrics_auto` (not a bare `DelimFile::write_tsv`) so an empty distribution still
     // produces a header-only, fgbio-readable file.
-    crate::metrics::writer::write_metrics_auto(
-        &paths.family_sizes,
-        &main_collector.family_size_metrics(),
-    )?;
-    crate::metrics::writer::write_metrics_auto(&paths.umi_counts, &main_collector.umi_metrics())?;
+    crate::metrics::writer::write_metrics_auto(&paths.family_sizes, &family_sizes)?;
+    crate::metrics::writer::write_metrics_auto(&paths.umi_counts, &umis)?;
     crate::metrics::writer::write_metrics_auto(&paths.yield_metrics, yield_metrics)?;
+    // Only the consensus build carries the plotting code; the TSVs are written either way.
+    #[cfg(feature = "consensus")]
+    if let Some(description) = pdf_description {
+        crate::commands::metrics_plots::log_qc_pdf_result(
+            crate::commands::metrics_plots::write_simplex_qc_pdf(
+                &family_sizes,
+                yield_metrics,
+                &umis,
+                description,
+                &paths.qc_pdf,
+            ),
+            &paths.qc_pdf,
+        );
+    }
     Ok(())
 }
 
 /// Write the duplex metrics file set from the 100% fraction collector and the
 /// per-fraction yield curve; `duplex_umi_counts.txt` only when
-/// `duplex_umi_counts` is set. Shared by the separate-pass `duplex-metrics`
-/// command and the inline `--metrics` writer, so both write identical files.
+/// `duplex_umi_counts` is set; and the QC PDF titled with `pdf_description` when
+/// one is given. Shared by the separate-pass `duplex-metrics` command (both its
+/// serial and `--threads` paths) and the inline `--metrics` writer, so all write
+/// identical files.
 ///
 /// # Errors
 ///
@@ -500,15 +733,12 @@ pub(crate) fn write_duplex_metrics(
     yield_metrics: &[fgumi_metrics::duplex::DuplexYieldMetric],
     duplex_umi_counts: bool,
     paths: &DuplexMetricsPaths,
+    #[cfg_attr(not(feature = "consensus"), allow(unused_variables))] pdf_description: Option<&str>,
 ) -> Result<()> {
-    crate::metrics::writer::write_metrics_auto(
-        &paths.family_sizes,
-        &main_collector.family_size_metrics(),
-    )?;
-    crate::metrics::writer::write_metrics_auto(
-        &paths.duplex_family_sizes,
-        &main_collector.duplex_family_size_metrics(),
-    )?;
+    let family_sizes = main_collector.family_size_metrics();
+    let duplex_family_sizes = main_collector.duplex_family_size_metrics();
+    crate::metrics::writer::write_metrics_auto(&paths.family_sizes, &family_sizes)?;
+    crate::metrics::writer::write_metrics_auto(&paths.duplex_family_sizes, &duplex_family_sizes)?;
     let umi_metrics = main_collector.umi_metrics();
     crate::metrics::writer::write_metrics_auto(&paths.umi_counts, &umi_metrics)?;
     if duplex_umi_counts {
@@ -518,6 +748,21 @@ pub(crate) fn write_duplex_metrics(
         )?;
     }
     crate::metrics::writer::write_metrics_auto(&paths.yield_metrics, yield_metrics)?;
+    // Only the consensus build carries the plotting code; the TSVs are written either way.
+    #[cfg(feature = "consensus")]
+    if let Some(description) = pdf_description {
+        crate::commands::metrics_plots::log_qc_pdf_result(
+            crate::commands::metrics_plots::write_duplex_qc_pdf(
+                &family_sizes,
+                &duplex_family_sizes,
+                yield_metrics,
+                &umi_metrics,
+                description,
+                &paths.qc_pdf,
+            ),
+            &paths.qc_pdf,
+        );
+    }
     Ok(())
 }
 
@@ -526,11 +771,14 @@ pub(crate) fn write_duplex_metrics(
 /// `<prefix>.umi_counts.txt`, `<prefix>.simplex_yield_metrics.txt`. The 100%
 /// fraction collector (the last slot) supplies the family-size and UMI
 /// metrics; the yield curve is built across all 20 fraction slots, each paired
-/// with its running per-fraction template count.
+/// with its running per-fraction template count. With a `pdf_description`
+/// (only the `simplex-metrics --threads` hook gives one) it also draws
+/// `<prefix>.simplex_qc.pdf`.
 pub(crate) fn write_simplex_metrics_files(
     merged: &ConsensusMetricsAccumulator,
     output_prefix: &Path,
     min_reads: usize,
+    pdf_description: Option<&str>,
 ) -> anyhow::Result<()> {
     let ConsensusMetricsAccumulator::Simplex { collectors, fraction_template_counts, .. } = merged
     else {
@@ -547,19 +795,27 @@ pub(crate) fn write_simplex_metrics_files(
             collector.to_yield_metric(fraction, read_pairs, min_reads)
         })
         .collect();
-    write_simplex_metrics(main_collector, &yield_metrics, &SimplexMetricsPaths::new(output_prefix)?)
+    write_simplex_metrics(
+        main_collector,
+        &yield_metrics,
+        &SimplexMetricsPaths::new(output_prefix)?,
+        pdf_description,
+    )
 }
 
 /// Writes the same file set the separate-pass `duplex-metrics` command writes,
 /// via the shared [`write_duplex_metrics`]: `<prefix>.family_sizes.txt`,
 /// `<prefix>.duplex_family_sizes.txt`, `<prefix>.umi_counts.txt`, optionally
 /// `<prefix>.duplex_umi_counts.txt` (only when `duplex_umi_counts` is on), and
-/// `<prefix>.duplex_yield_metrics.txt`.
+/// `<prefix>.duplex_yield_metrics.txt`. With a `pdf_description` (only the
+/// `duplex-metrics --threads` hook gives one) it also draws
+/// `<prefix>.duplex_qc.pdf`.
 pub(crate) fn write_duplex_metrics_files(
     merged: &ConsensusMetricsAccumulator,
     output_prefix: &Path,
     min_ab_reads: usize,
     min_ba_reads: usize,
+    pdf_description: Option<&str>,
 ) -> anyhow::Result<()> {
     let ConsensusMetricsAccumulator::Duplex {
         collectors,
@@ -584,6 +840,7 @@ pub(crate) fn write_duplex_metrics_files(
         &yield_metrics,
         *duplex_umi_counts,
         &DuplexMetricsPaths::new(output_prefix)?,
+        pdf_description,
     )
 }
 
@@ -1126,6 +1383,86 @@ pub(crate) fn run(batch: u64, kind: RunKind, k: ReadInfoKey, mis: &[&str]) -> Bo
     }
 }
 
+/// How [`plant_output_alias`] makes one metrics output name another.
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum OutputAlias {
+    /// A symlink to the existing target.
+    Symlink,
+    /// A symlink to a target that does not exist yet.
+    DanglingSymlink,
+    /// A hard link to the existing target.
+    HardLink,
+    /// A symlink to the existing target's name upper-cased: one file only on a
+    /// case-insensitive filesystem.
+    CaseFoldedSymlink,
+    /// A symlink to the target's name upper-cased, neither of which exists yet: one file
+    /// only on a case-insensitive filesystem.
+    DanglingCaseFoldedSymlink,
+    /// Both names are symlinks to the null device, which discards every write.
+    NullDevice,
+}
+
+/// The bytes [`plant_output_alias`] writes to an existing alias target.
+#[cfg(all(test, unix))]
+pub(crate) const ALIAS_SENTINEL: &[u8] = b"sentinel";
+
+/// Plants `<dir>/out.<link>` as an `alias` of `<dir>/out.<target>`, writing
+/// [`ALIAS_SENTINEL`] to the target unless the alias is dangling or the null device. Returns
+/// the target's path and whether the two now name one file that a write would replace (so a
+/// metrics run must refuse them).
+#[cfg(all(test, unix))]
+pub(crate) fn plant_output_alias(
+    dir: &Path,
+    link: &str,
+    target: &str,
+    alias: OutputAlias,
+) -> std::io::Result<(PathBuf, bool)> {
+    let link = dir.join(format!("out.{link}"));
+    let target = dir.join(format!("out.{target}"));
+    if !matches!(
+        alias,
+        OutputAlias::DanglingSymlink
+            | OutputAlias::DanglingCaseFoldedSymlink
+            | OutputAlias::NullDevice
+    ) {
+        std::fs::write(&target, ALIAS_SENTINEL)?;
+    }
+    let one_file = match alias {
+        OutputAlias::Symlink | OutputAlias::DanglingSymlink => {
+            std::os::unix::fs::symlink(&target, &link)?;
+            true
+        }
+        OutputAlias::HardLink => {
+            std::fs::hard_link(&target, &link)?;
+            true
+        }
+        OutputAlias::CaseFoldedSymlink => {
+            let name = target.file_name().expect("a file name").to_string_lossy().to_uppercase();
+            let folded = dir.join(name);
+            std::os::unix::fs::symlink(&folded, &link)?;
+            folded.exists()
+        }
+        OutputAlias::DanglingCaseFoldedSymlink => {
+            let name = target.file_name().expect("a file name").to_string_lossy().to_uppercase();
+            let folded = dir.join(name);
+            // Whether the directory folds case, learnt from a file at the target's name that
+            // is removed again, so neither name exists when the run starts.
+            std::fs::write(&target, ALIAS_SENTINEL)?;
+            let one_file = folded.exists();
+            std::fs::remove_file(&target)?;
+            std::os::unix::fs::symlink(&folded, &link)?;
+            one_file
+        }
+        OutputAlias::NullDevice => {
+            std::os::unix::fs::symlink("/dev/null", &link)?;
+            std::os::unix::fs::symlink("/dev/null", &target)?;
+            false
+        }
+    };
+    Ok((target, one_file))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1264,6 +1601,7 @@ mod consensus_metrics_finalize_hook_tests {
         );
 
         let hook = ConsensusMetricsFinalizeHook {
+            pdf_description: None,
             accumulators,
             output_prefix: output_prefix.clone(),
             intervals: Vec::new(),

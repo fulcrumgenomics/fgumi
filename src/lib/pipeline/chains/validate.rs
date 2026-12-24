@@ -548,7 +548,7 @@ pub fn validate_stage_opts_present(spec: &ChainSpec) -> Result<()> {
 ///   format's counterpart would silently write a corrupt file.
 /// - **Rule 5b**: `SinkSpec::None` ⟺ terminal `Stage::Metrics`. `Stage::Metrics`
 ///   terminates the chain at its own `Outputs = ()` sink step and writes only
-///   TSVs (via a finalize hook), so `add_sink` must be a no-op; a file sink
+///   metrics files (TSVs and a QC PDF, via a finalize hook), so `add_sink` must be a no-op; a file sink
 ///   would append a `WriteBgzfFile` with no producer, and a `None` sink with any
 ///   BAM/FASTQ-emitting terminal would silently drop that stage's output.
 ///
@@ -641,6 +641,54 @@ pub(crate) fn validate_side_output_stage(
         }
         Some(_) => Ok(()),
     }
+}
+
+/// Rules 5c and 5d for a `Stage::Metrics` chain: see [`validate_metrics_slots_exclusive`] and
+/// [`reject_metrics_output_aliases`].
+///
+/// # Errors
+///
+/// Returns the first rule's error.
+#[cfg(feature = "consensus")]
+fn validate_metrics_chain(spec: &ChainSpec) -> Result<()> {
+    validate_metrics_slots_exclusive(spec)?;
+    reject_metrics_output_aliases(spec)
+}
+
+/// Rule 5d: a `Stage::Metrics` chain writes no file it reads, and no file twice. Its
+/// finalizer writes the TSVs and the QC PDF after the run, so an output that is the input BAM
+/// or the `--intervals` file would be overwritten, and of two outputs that name one file only
+/// the later write would be left. The metrics commands check this before dispatch; a direct
+/// chain caller gets the same check here, before the build reads anything.
+///
+/// # Errors
+///
+/// Returns an error naming the output and the input it aliases, or both outputs that name one
+/// file, or if the metrics prefix names no file.
+#[cfg(feature = "consensus")]
+fn reject_metrics_output_aliases(spec: &ChainSpec) -> Result<()> {
+    use crate::inline_metrics_collector::{DuplexMetricsPaths, SimplexMetricsPaths};
+    use crate::pipeline::chains::SourceSpec;
+    if !spec.stages.contains(&Stage::Metrics) {
+        return Ok(());
+    }
+    let input = match &spec.source {
+        SourceSpec::Bam(path) | SourceSpec::Sam(path) => Some(path.as_path()),
+        _ => None,
+    };
+    let opts = &spec.stage_opts;
+    if let Some(duplex) = opts.duplex_metrics.as_ref() {
+        DuplexMetricsPaths::new(&duplex.output)?.reject_aliases(
+            input,
+            duplex.intervals.as_deref(),
+            duplex.duplex_umi_counts,
+        )?;
+    }
+    if let Some(simplex) = opts.simplex_metrics.as_ref() {
+        SimplexMetricsPaths::new(&simplex.output)?
+            .reject_aliases(input, simplex.intervals.as_deref())?;
+    }
+    Ok(())
 }
 
 /// # Errors
@@ -819,10 +867,10 @@ pub fn validate_cross_stage_constraints(spec: &ChainSpec) -> Result<()> {
     // function stays under the line cap and the two biconditionals live together.
     validate_sink_terminal_biconditionals(spec)?;
 
-    // Rule 5c: a `Stage::Metrics` chain fills exactly one metrics options slot.
-    // Extracted so this function stays under the line cap.
+    // Rules 5c and 5d: a metrics chain fills one metrics slot and writes no file it
+    // reads, and no file twice. Extracted so this function stays under the line cap.
     #[cfg(feature = "consensus")]
-    validate_metrics_slots_exclusive(spec)?;
+    validate_metrics_chain(spec)?;
 
     // Rule 6: a `Stage::Sort` that immediately precedes a consensus stage
     // (Simplex/Duplex/Codec) must sort by template-coordinate. Consensus callers
@@ -1044,6 +1092,8 @@ fn reject_write_target_collisions(spec: &ChainSpec) -> Result<()> {
 mod tests {
     use super::*;
     use crate::commands::sort::{SortOptions, SortOrderArg};
+    #[cfg(all(feature = "consensus", unix))]
+    use crate::inline_metrics_collector::{OutputAlias, plant_output_alias};
     use crate::pipeline::chains::{SinkSpec, SourceSpec};
     use rstest::rstest;
     use std::path::PathBuf;
@@ -2173,6 +2223,7 @@ mod tests {
             output: PathBuf::from("out"),
             min_reads: 1,
             intervals: None,
+            description: None,
         });
         spec.stage_opts.duplex_metrics = Some(DuplexMetricsOptions {
             output: PathBuf::from("out"),
@@ -2180,6 +2231,7 @@ mod tests {
             min_ba_reads: 1,
             duplex_umi_counts: false,
             intervals: None,
+            description: None,
         });
         let err = validate_cross_stage_constraints(&spec).unwrap_err();
         assert!(err.to_string().contains("both simplex_metrics and duplex_metrics"), "got: {err}");
@@ -2201,6 +2253,7 @@ mod tests {
             output: PathBuf::from("out"),
             min_reads: 1,
             intervals: None,
+            description: None,
         });
         spec.stage_opts.duplex_metrics = Some(DuplexMetricsOptions {
             output: PathBuf::from("out"),
@@ -2208,9 +2261,196 @@ mod tests {
             min_ba_reads: 1,
             duplex_umi_counts: false,
             intervals: None,
+            description: None,
         });
         validate_cross_stage_constraints(&spec)
             .expect("a non-metrics chain must not trip the metrics both-slots guard");
+    }
+
+    /// A metrics chain whose input BAM or `--intervals` file is one of the files its
+    /// finalizer writes (the QC PDF or a TSV) is rejected before the build, for a direct
+    /// chain caller too: the finalizer would truncate it after the run. A duplex
+    /// `duplex_umi_counts.txt` counts only when that file is written, and a distinct
+    /// input is accepted.
+    #[rstest]
+    #[case::simplex_input_is_the_pdf(false, false, "simplex_qc.pdf", Some("--input"))]
+    #[case::simplex_intervals_is_a_tsv(false, true, "family_sizes.txt", Some("--intervals"))]
+    #[case::duplex_input_is_the_pdf(true, false, "duplex_qc.pdf", Some("--input"))]
+    #[case::duplex_intervals_is_the_pdf(true, true, "duplex_qc.pdf", Some("--intervals"))]
+    #[case::duplex_umi_counts_not_written(true, true, "duplex_umi_counts.txt", None)]
+    #[case::distinct(false, true, "other.txt", None)]
+    #[cfg(feature = "consensus")]
+    fn cross_stage_metrics_rejects_an_output_aliasing_an_input(
+        #[case] duplex: bool,
+        #[case] as_intervals: bool,
+        #[case] suffix: &str,
+        #[case] refused_as: Option<&str>,
+    ) {
+        use crate::commands::duplex_metrics::DuplexMetricsOptions;
+        use crate::commands::simplex_metrics::SimplexMetricsOptions;
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("out");
+        let input = dir.path().join("in.bam");
+        let other = dir.path().join("regions.bed");
+        std::fs::write(&input, b"bam").unwrap();
+        std::fs::write(&other, b"chr1\t0\t10\n").unwrap();
+        let victim = if as_intervals { &other } else { &input };
+        std::fs::hard_link(victim, dir.path().join(format!("out.{suffix}"))).unwrap();
+        let mut spec = empty_spec(vec![Stage::Metrics]);
+        spec.sink = SinkSpec::None;
+        spec.source = SourceSpec::Bam(input.clone());
+        let intervals = Some(other.clone());
+        if duplex {
+            spec.stage_opts.duplex_metrics = Some(DuplexMetricsOptions {
+                output: prefix,
+                min_ab_reads: 1,
+                min_ba_reads: 1,
+                duplex_umi_counts: false,
+                intervals,
+                description: None,
+            });
+        } else {
+            spec.stage_opts.simplex_metrics = Some(SimplexMetricsOptions {
+                output: prefix,
+                min_reads: 1,
+                intervals,
+                description: None,
+            });
+        }
+        let result = validate_cross_stage_constraints(&spec);
+        match refused_as {
+            Some(flag) => {
+                let err = result.expect_err("an output is an input").to_string();
+                assert!(err.contains(flag) && err.contains(suffix), "got: {err}");
+            }
+            None => result.expect("no output is an input"),
+        }
+    }
+
+    /// A metrics chain with two outputs that name one file (the QC PDF and a TSV, or two
+    /// TSVs) is rejected before the build, for a direct chain caller too: the finalizer's
+    /// later write would replace the earlier one. A duplex `duplex_umi_counts.txt` counts
+    /// only when that file is written, and outputs linked to the null device are accepted.
+    #[rstest]
+    #[case::simplex_pdf_symlink_to_tsv(
+        false,
+        "simplex_qc.pdf",
+        "family_sizes.txt",
+        OutputAlias::Symlink,
+        false,
+        true
+    )]
+    #[case::simplex_tsv_dangling_symlink_to_tsv(
+        false,
+        "umi_counts.txt",
+        "family_sizes.txt",
+        OutputAlias::DanglingSymlink,
+        false,
+        true
+    )]
+    #[case::simplex_tsv_hard_link_to_pdf(
+        false,
+        "simplex_yield_metrics.txt",
+        "simplex_qc.pdf",
+        OutputAlias::HardLink,
+        false,
+        true
+    )]
+    #[case::duplex_pdf_case_folded_symlink_to_tsv(
+        true,
+        "duplex_qc.pdf",
+        "family_sizes.txt",
+        OutputAlias::CaseFoldedSymlink,
+        false,
+        true
+    )]
+    #[case::simplex_pdf_dangling_case_folded_symlink_to_tsv(
+        false,
+        "simplex_qc.pdf",
+        "family_sizes.txt",
+        OutputAlias::DanglingCaseFoldedSymlink,
+        false,
+        true
+    )]
+    #[case::duplex_tsv_hard_link_to_tsv(
+        true,
+        "duplex_family_sizes.txt",
+        "family_sizes.txt",
+        OutputAlias::HardLink,
+        false,
+        true
+    )]
+    #[case::duplex_umi_counts_written(
+        true,
+        "duplex_umi_counts.txt",
+        "umi_counts.txt",
+        OutputAlias::Symlink,
+        true,
+        true
+    )]
+    #[case::both_linked_to_the_null_device(
+        false,
+        "simplex_qc.pdf",
+        "family_sizes.txt",
+        OutputAlias::NullDevice,
+        false,
+        false
+    )]
+    #[case::duplex_umi_counts_not_written(
+        true,
+        "duplex_umi_counts.txt",
+        "umi_counts.txt",
+        OutputAlias::Symlink,
+        false,
+        false
+    )]
+    #[cfg(all(feature = "consensus", unix))]
+    fn cross_stage_metrics_rejects_outputs_naming_one_file(
+        #[case] duplex: bool,
+        #[case] link: &str,
+        #[case] target: &str,
+        #[case] alias: OutputAlias,
+        #[case] duplex_umi_counts: bool,
+        #[case] refused: bool,
+    ) {
+        use crate::commands::duplex_metrics::DuplexMetricsOptions;
+        use crate::commands::simplex_metrics::SimplexMetricsOptions;
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("out");
+        let input = dir.path().join("in.bam");
+        std::fs::write(&input, b"bam").unwrap();
+        let (_, one_file) = plant_output_alias(dir.path(), link, target, alias).unwrap();
+        let mut spec = empty_spec(vec![Stage::Metrics]);
+        spec.sink = SinkSpec::None;
+        spec.source = SourceSpec::Bam(input);
+        if duplex {
+            spec.stage_opts.duplex_metrics = Some(DuplexMetricsOptions {
+                output: prefix,
+                min_ab_reads: 1,
+                min_ba_reads: 1,
+                duplex_umi_counts,
+                intervals: None,
+                description: None,
+            });
+        } else {
+            spec.stage_opts.simplex_metrics = Some(SimplexMetricsOptions {
+                output: prefix,
+                min_reads: 1,
+                intervals: None,
+                description: None,
+            });
+        }
+        let result = validate_cross_stage_constraints(&spec);
+        if refused && one_file {
+            let err = result.expect_err("two outputs name one file").to_string();
+            assert!(
+                err.contains(&format!("out.{link}")) && err.contains(&format!("out.{target}")),
+                "got: {err}"
+            );
+        } else {
+            // A case-folded name is another file on a case-sensitive filesystem.
+            result.expect("no two outputs name one file");
+        }
     }
 
     // --- Rule 3b: inline-index sidecar collision ---
