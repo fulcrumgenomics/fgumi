@@ -28,7 +28,11 @@ pub(crate) fn validate_spec(spec: &ChainSpec) -> Result<()> {
     // struct-literal `Fastqs` with mismatched paths/read_structures lengths),
     // so the safety net documented on `SourceSpec::validate` is delivered on
     // the build path rather than left to construction-site discipline.
-    spec.source.validate()
+    spec.source.validate()?;
+    if matches!(spec.source, super::SourceSpec::AlignmentFiles { .. }) {
+        validate_stage_arguments(spec)?;
+    }
+    Ok(())
 }
 
 /// The argument checks the chain builder makes for `spec` without reading a
@@ -63,6 +67,11 @@ pub(crate) fn validate_stage_arguments(spec: &ChainSpec) -> Result<()> {
                 | SourceSpec::InterleavedFastq { read_structures, .. } = &spec.source
                 {
                     crate::commands::extract::validate_template_count(read_structures)?;
+                }
+            }
+            Stage::Sort => {
+                if let Some(sort) = &opts.sort {
+                    sort.validate_spill_settings()?;
                 }
             }
             Stage::Group => {
@@ -699,6 +708,8 @@ pub fn validate_cross_stage_constraints(spec: &ChainSpec) -> Result<()> {
     use crate::commands::sort::SortOrderArg;
     use crate::pipeline::chains::SourceSpec;
 
+    validate_alignment_source_placement(spec)?;
+
     // Rule 0: a side output (`runall --group::output`, `--consensus::output`)
     // needs its boundary's
     // stage in the chain, followed by at least one more stage — otherwise the
@@ -718,16 +729,12 @@ pub fn validate_cross_stage_constraints(spec: &ChainSpec) -> Result<()> {
     }
 
     // Rule 1: Zipper requires a PairedBams source.
-    if spec.stages.contains(&Stage::Zipper) {
-        match &spec.source {
-            SourceSpec::PairedBams { .. } => {}
-            _ => {
-                bail!(
-                    "Stage::Zipper requires SourceSpec::PairedBams (unmapped + mapped + reference); \
-                     got a different source variant"
-                );
-            }
-        }
+    if spec.stages.contains(&Stage::Zipper) && !matches!(spec.source, SourceSpec::PairedBams { .. })
+    {
+        bail!(
+            "Stage::Zipper requires SourceSpec::PairedBams (unmapped + mapped + reference); \
+             got a different source variant"
+        );
     }
 
     // Rule 2: Duplex (terminal) following Group (assigning MI ids) requires
@@ -1085,7 +1092,23 @@ fn reject_write_target_collisions(spec: &ChainSpec) -> Result<()> {
     for (path, label) in tele_paths.iter().zip(tele_labels.iter()) {
         targets.push((path.as_path(), label.as_str()));
     }
-    crate::commands::common::reject_output_collisions(&targets)
+    crate::commands::common::reject_output_collisions(&targets)?;
+    if let super::SourceSpec::AlignmentFiles { paths } = &spec.source {
+        let inputs: Vec<_> = paths.iter().map(|path| (path.as_path(), "--input")).collect();
+        crate::commands::common::reject_writes_aliasing_inputs(&inputs, &targets)?;
+    }
+    Ok(())
+}
+
+/// Several alignment inputs are read only by a sort's block front, so the chain
+/// must start with one; what follows the sort does not matter.
+fn validate_alignment_source_placement(spec: &ChainSpec) -> Result<()> {
+    if matches!(spec.source, super::SourceSpec::AlignmentFiles { .. })
+        && !matches!(spec.stages.as_slice(), [Stage::Sort, ..])
+    {
+        bail!("SourceSpec::AlignmentFiles requires a chain that starts with Stage::Sort");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1140,6 +1163,26 @@ mod tests {
             verify_crc: true,
             command_line: String::new(),
             side_outputs: Vec::new(),
+        }
+    }
+
+    #[rstest]
+    #[case::standalone_sort(vec![Stage::Sort], true)]
+    #[case::fused_sort(vec![Stage::Sort, Stage::Group], true)]
+    #[case::other_stage(vec![Stage::Group], false)]
+    #[case::sort_after_another_stage(vec![Stage::Correct, Stage::Sort], false)]
+    #[case::empty(vec![], false)]
+    fn multiple_alignment_inputs_require_a_leading_sort(
+        #[case] stages: Vec<Stage>,
+        #[case] expected: bool,
+    ) {
+        let mut spec = empty_spec(stages);
+        spec.source =
+            SourceSpec::alignment_files(vec!["first.bam".into(), "second.bam".into()]).unwrap();
+        let result = validate_cross_stage_constraints(&spec);
+        assert_eq!(result.is_ok(), expected, "{result:?}");
+        if let Err(error) = result {
+            assert!(error.to_string().contains("starts with Stage::Sort"));
         }
     }
 

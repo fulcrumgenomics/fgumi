@@ -282,6 +282,23 @@ fgumi sort \
   --threads 8
 ```
 
+For unsorted scatter outputs, repeat `--input` to sort all chunks together without writing sorted intermediate files:
+
+```bash
+fgumi sort \
+  --input chunk1.bam --input chunk2.bam --input chunk3.sam \
+  --output sorted.bam \
+  --order template-coordinate \
+  --threads 8 \
+  --max-memory 4G
+```
+
+Each `--input` takes one path. Reference names, lengths and order must match. Conflicting read-group and program IDs are renamed, including their record tags. Program definitions differing only in their command line (`CL`) are combined, retaining the first input's command line. Undeclared `RG`/`PG` tag values are left unchanged; reconciliation does not repair missing declarations. Inputs are not deduplicated: listing a regular file twice includes its records twice. The output and optional index must not alias an input. `--verify` still accepts only one input.
+
+BAM bodies that need no tag changes keep parallel decompression; SAM, CRAM (with the `cram` feature), and renamed records use a transcode route. Multiple inputs are read sequentially, sharing one sort budget and worker pool. Independent streams are supported, but a stream must not be listed twice, even through aliases. One program writing several of the streams, such as `tee`, can block on a stream that is not being read yet, and then neither side finishes; use an independent producer or a regular file for each input. When there are several streams, `fgumi` logs a warning naming the input it has waited on for 30 seconds. Multi-input CRC verification defaults to on, including stdin.
+
+`fgumi runall --start-from sort` also accepts repeated `--input`, and streams the sorted records on to the later stages (see [Running Pipelines](running-pipelines.md)).
+
 ### Step 1.3b: (Optional) Merging Multiple BAMs
 
 When processing multiple lanes or flowcells separately, merge the sorted BAMs before grouping.

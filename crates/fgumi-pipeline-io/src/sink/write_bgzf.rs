@@ -1623,6 +1623,7 @@ mod tests {
         let payload = fgumi_bgzf::compress_to_vec(&[], 1).unwrap();
         let source = OneBlock {
             block: Some(BgzfBlock {
+                source: 0,
                 batch_serial: 0,
                 bytes: payload.into(),
                 uncompressed_size: 0,
@@ -1768,12 +1769,14 @@ mod tests {
         // reorder stage. The bytes are arbitrary non-EOF markers.
         let blocks = vec![
             BgzfBlock {
+                source: 0,
                 batch_serial: 1,
                 bytes: vec![0xAB; 16].into(),
                 uncompressed_size: 0,
                 index: None,
             },
             BgzfBlock {
+                source: 0,
                 batch_serial: 0,
                 bytes: vec![0xCD; 16].into(),
                 uncompressed_size: 0,
@@ -1936,6 +1939,7 @@ mod tests {
 
         let mut blocks: Vec<BgzfBlock> = (0..N_BLOCKS as u64)
             .map(|i| BgzfBlock {
+                source: 0,
                 batch_serial: i,
                 bytes: vec![0xABu8; BLOCK_LEN].into(),
                 uncompressed_size: 0,
@@ -2089,6 +2093,7 @@ mod tests {
 
         // Block A (ordinal 0): one physical block, one record fully inside it.
         let block_a = BgzfBlock {
+            source: 0,
             batch_serial: 0,
             bytes: vec![0xAA; 50].into(),
             uncompressed_size: 30,
@@ -2102,6 +2107,7 @@ mod tests {
         // boundary between them.
         let straddle_uoffset = u32::try_from(B - 10).unwrap();
         let block_b = BgzfBlock {
+            source: 0,
             batch_serial: 1,
             bytes: vec![0xBB; 90].into(),
             uncompressed_size: u32::try_from(B).unwrap() + 20,
