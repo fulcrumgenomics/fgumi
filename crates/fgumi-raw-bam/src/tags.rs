@@ -637,7 +637,9 @@ pub fn read_tc_template_coordinate(aux_data: &[u8]) -> Option<[i32; 6]> {
 /// # Coordinate basis
 ///
 /// `pos1`/`pos2` are the primaries' unclipped 5' positions, **1-based**, exactly
-/// as zipper computes them with [`crate::unclipped_5prime_from_raw_bam`]. The
+/// as zipper computes them with [`crate::unclipped_5prime_from_raw_bam`]: soft
+/// clips count and hard clips do not. zipper 0.9.0 and earlier also counted hard
+/// clips, which cannot be told apart here; such input must go through zipper again. The
 /// grouper keys primaries 1-based and uses them as-is. The sort keys primaries
 /// 0-based and must convert with [`Self::zero_based_positions`]; reading the positions
 /// unconverted keys every secondary/supplementary read 1 bp to the right of its
@@ -660,7 +662,7 @@ pub fn read_tc_template_coordinate(aux_data: &[u8]) -> Option<[i32; 6]> {
 /// [`Self::one_primary`]). zipper 0.9.0 and earlier instead copied the one
 /// primary into both slots; readers use [`Self::from_record_aux`], which
 /// recognizes those tags from the record's own flags so existing BAMs need not
-/// be re-run through zipper.
+/// be re-run through zipper for that alone.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TemplateCoordinateTag {
     /// Reference ID of the lower primary.

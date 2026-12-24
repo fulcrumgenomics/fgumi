@@ -439,11 +439,12 @@ pub struct GroupReadsByUmi {
     #[arg(long = "verify", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub verify: bool,
     /// Stamp each raw primary mapped read with an `rw` tag giving its molecule's window
-    /// (`<contig>:<start>-<end>:<strand>`, 1-based inclusive, unclipped) for that read's
-    /// segment, so a later re-alignment of the consensus read can prefer the alignment
-    /// inside the window. The consensus callers copy `rw` onto each consensus read and
-    /// `fgumi filter` keeps it; only `fgumi realign` (or `fgumi runall --realign`)
-    /// removes it, so without one of those the tag reaches the final BAM.
+    /// (`<contig>:<start>-<end>:<strand>`, 1-based inclusive, counting soft clips but not
+    /// hard clips) for that read's segment, so a later re-alignment of the consensus read
+    /// can prefer the alignment inside the window. The consensus callers copy `rw` onto
+    /// each consensus read and `fgumi filter` keeps it; only `fgumi realign` (or
+    /// `fgumi runall --realign`) removes it, so without one of those the tag reaches the
+    /// final BAM.
     #[arg(long = "realign-window", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub realign_window: bool,
 
@@ -632,11 +633,12 @@ pub struct GroupOptions {
     #[arg(long = "verify", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub verify: bool,
     /// Stamp each raw primary mapped read with an `rw` tag giving its molecule's window
-    /// (`<contig>:<start>-<end>:<strand>`, 1-based inclusive, unclipped) for that read's
-    /// segment, so a later re-alignment of the consensus read can prefer the alignment
-    /// inside the window. The consensus callers copy `rw` onto each consensus read and
-    /// `fgumi filter` keeps it; only `fgumi realign` (or `fgumi runall --realign`)
-    /// removes it, so without one of those the tag reaches the final BAM.
+    /// (`<contig>:<start>-<end>:<strand>`, 1-based inclusive, counting soft clips but not
+    /// hard clips) for that read's segment, so a later re-alignment of the consensus read
+    /// can prefer the alignment inside the window. The consensus callers copy `rw` onto
+    /// each consensus read and `fgumi filter` keeps it; only `fgumi realign` (or
+    /// `fgumi runall --realign`) removes it, so without one of those the tag reaches the
+    /// final BAM.
     #[arg(long = "realign-window", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub realign_window: bool,
 }

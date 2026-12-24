@@ -103,13 +103,9 @@ pub struct TemplateMetadata<'a> {
 
 /// Computes the unclipped 5' position for a read.
 ///
-/// Delegates to [`unclipped_5prime_from_raw_bam`], which subtracts both soft- **and**
-/// hard-clip bases on the 5' side. This deliberately matches samtools
-/// (`unclipped_start` in `bam.c`, used by `markdup` and template-coordinate sort) and
-/// htsjdk `getUnclippedStart`, keeping this grouping key consistent with how fgumi's
-/// own `group`/`dedup` compute coordinates. It intentionally diverges from fgbio's
-/// `positionOf`/`unSoftClippedStart`, which counts soft clips only. Returns `None` for
-/// unmapped records or records missing CIGAR ops.
+/// Delegates to [`unclipped_5prime_from_raw_bam`], which counts soft clips and ignores
+/// hard clips, so metrics count the families fgumi's own `group`/`dedup` (and fgbio's
+/// `positionOf`) make. Returns `None` for unmapped records or records missing CIGAR ops.
 fn unclipped_five_prime_position_raw(record: &RawRecord) -> Option<i32> {
     let flags = record.flags();
     if flags & raw_flags::UNMAPPED != 0 {
@@ -1077,6 +1073,50 @@ pub(crate) mod tests {
     }
 
     use rstest::rstest;
+
+    /// The metrics key matches the grouper's `ReadInfo` and ignores hard clips on
+    /// both ends, so metrics count the families `group` made.
+    #[rstest]
+    #[case::forward_hard(false, "10H50M", 100)]
+    #[case::forward_hard_and_soft(false, "10H5S50M", 95)]
+    #[case::reverse_hard(true, "50M10H", 149)]
+    #[case::reverse_hard_and_soft(true, "50M5S10H", 154)]
+    fn metrics_key_and_read_info_ignore_hard_clips(
+        #[case] reverse: bool,
+        #[case] cigar: &str,
+        #[case] expected: i32,
+    ) {
+        use crate::read_info::{ReadInfo, build_library_lookup};
+        use crate::template::Template;
+        use noodles::sam::alignment::record::data::field::Tag;
+
+        let header = test_header();
+        let library_index = LibraryIndex::from_header(&header).expect("library index");
+        let ops = fgumi_raw_bam::parse_cigar_string_ops(cigar).expect("valid CIGAR");
+        let build = |ref_id, pos, segment| {
+            let mut builder = RawSamBuilder::new();
+            builder
+                .read_name(b"pair")
+                .flags(raw_flags::PAIRED | segment | if reverse { raw_flags::REVERSE } else { 0 })
+                .ref_id(ref_id)
+                .pos(pos)
+                .cigar_ops(&ops)
+                .sequence(&vec![b'A'; fgumi_raw_bam::query_length_from_cigar(&ops)])
+                .add_string_tag(SamTag::MI, b"1/A")
+                .add_string_tag(SamTag::RX, b"AAA-TTT");
+            builder.build()
+        };
+        let r1 = build(0, 99, raw_flags::FIRST_SEGMENT);
+        let r2 = build(1, 199, raw_flags::LAST_SEGMENT);
+        let (_, key) = build_template_info(&r1, &r2, &header, &library_index)
+            .expect("metrics info")
+            .expect("mapped pair");
+        assert_eq!((key.start1, key.start2), (expected, expected + 100));
+        let template = Template::from_records(vec![r1, r2]).expect("template");
+        let info = ReadInfo::from(&template, Tag::CELL_BARCODE_ID, &build_library_lookup(&header))
+            .expect("read info");
+        assert_eq!((info.start1, info.start2), (expected, expected + 100));
+    }
 
     /// Reference values captured directly from htsjdk `Murmur3(42)
     /// .hashUnencodedChars(s)` against the 3.1.2 `Murmur3.class` on a set of

@@ -915,6 +915,43 @@ mod tests {
         assert_eq!(key.ref_id1, fgumi_raw_bam::ref_id(rec.as_ref()));
     }
 
+    /// Reads that differ only in hard clipping, on their own CIGAR or their mate's
+    /// `MC`, share one position key.
+    #[rstest]
+    #[case::forward_hard(false, "10H10M", "10M")]
+    #[case::reverse_hard(true, "10M10H", "10M")]
+    #[case::forward_mixed(false, "10H5S10M", "5S10M")]
+    #[case::reverse_mixed(true, "10M5S10H", "10M5S")]
+    fn position_key_ignores_hard_clips(
+        #[case] reverse: bool,
+        #[case] clipped: &str,
+        #[case] soft_only: &str,
+        #[values(false, true)] clip_own: bool,
+    ) {
+        let flag = flags::PAIRED | if reverse { flags::REVERSE | flags::MATE_REVERSE } else { 0 };
+        let position_key = |own: &str, mate: &str| {
+            let ops = fgumi_raw_bam::parse_cigar_string_ops(own).expect("valid CIGAR");
+            let mut b = SamBuilder::new();
+            b.ref_id(0)
+                .pos(100)
+                .flags(flag)
+                .mate_ref_id(0)
+                .mate_pos(200)
+                .read_name(b"q")
+                .cigar_ops(&ops)
+                .sequence(&vec![b'A'; fgumi_raw_bam::query_length_from_cigar(&ops)])
+                .add_string_tag(SamTag::MC, mate.as_bytes());
+            compute_group_key_from_raw(b.build().as_ref(), &LibraryIndex::default(), None)
+                .position_key()
+        };
+        let clipped_key = if clip_own {
+            position_key(clipped, soft_only)
+        } else {
+            position_key(soft_only, clipped)
+        };
+        assert_eq!(clipped_key, position_key(soft_only, soft_only));
+    }
+
     /// Both mates of the same template must normalize to one key — this is what
     /// makes them group together. The mate sees own/mate swapped and the strands
     /// exchanged.

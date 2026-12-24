@@ -890,6 +890,33 @@ mod tests {
         make_bam_bytes(0, pos, 0x3, name, &[], 20, 0, pos + 50, aux)
     }
 
+    /// Reads that differ only in hard clipping, on their own CIGAR or their mate's
+    /// `MC`, get one sort key.
+    #[rstest::rstest]
+    #[case::forward_hard(false, "10H10M", "10M")]
+    #[case::reverse_hard(true, "10M10H", "10M")]
+    #[case::forward_mixed(false, "10H5S10M", "5S10M")]
+    #[case::reverse_mixed(true, "10M5S10H", "10M5S")]
+    fn sort_key_ignores_hard_clips(
+        #[case] reverse: bool,
+        #[case] clipped: &str,
+        #[case] soft_only: &str,
+        #[values(false, true)] clip_own: bool,
+    ) {
+        use fgumi_raw_bam::flags::{MATE_REVERSE, PAIRED, REVERSE};
+        let lookup = LibraryLookup::from_header(&Header::default());
+        let flag = PAIRED | if reverse { REVERSE | MATE_REVERSE } else { 0 };
+        let key = |own: &str, mate: &str| {
+            let aux = [b"MCZ".as_slice(), mate.as_bytes(), b"\0"].concat();
+            let ops = fgumi_raw_bam::parse_cigar_string_ops(own).expect("valid CIGAR");
+            let len = fgumi_raw_bam::query_length_from_cigar(&ops);
+            let rec = make_bam_bytes(0, 100, flag, b"rea", &ops, len, 0, 200, &aux);
+            extract_template_key_inline(&rec, &lookup, None, &cb_hasher())
+        };
+        let clipped_key = if clip_own { key(clipped, soft_only) } else { key(soft_only, clipped) };
+        assert_eq!(clipped_key, key(soft_only, soft_only));
+    }
+
     /// One-segment arena holding `base` bytes of padding, then the records as
     /// `[u32 LE len][body]*` frames. Returns the arena and `(byte_start, byte_end)`.
     fn arena_with(records: &[Vec<u8>], base: usize) -> (PooledSegmentedBuf, u64, u64) {

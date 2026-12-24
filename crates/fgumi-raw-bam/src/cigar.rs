@@ -280,10 +280,17 @@ pub fn query_length_from_cigar(cigar_ops: &[u32]) -> usize {
     len
 }
 
-/// Compute unclipped 5' position directly from raw BAM bytes (zero allocation).
+/// Compute a read's molecular 5' position directly from raw BAM bytes (zero allocation).
 ///
-/// This is the primary entry point for raw-byte callers, replacing the pattern:
-/// `let cigar = get_cigar_ops(bam); unclipped_5prime_1based(pos, reverse, unmapped, &cigar)`
+/// This is fgumi's one definition of a molecular 5' coordinate, shared by sorting,
+/// grouping, deduplication, metrics and the `tc` tag: terminal soft clips count, and
+/// hard clips are ignored, as in current fgbio and samtools 1.23.2 and later. The other
+/// `*_5prime*` functions here apply the same rule to other inputs. For coordinates that
+/// also count hard clips, use `fgumi_sam::record_utils::unclipped_start_raw` and its
+/// siblings.
+///
+/// Returns a signed 1-based position (it can precede the reference start), 0 for an
+/// unmapped read, or `i32::MAX` for a missing or truncated CIGAR.
 #[inline]
 #[must_use]
 pub fn unclipped_5prime_from_raw_bam(bam: &[u8]) -> i32 {
@@ -315,7 +322,7 @@ pub fn unclipped_5prime_from_raw_bam(bam: &[u8]) -> i32 {
     }
 }
 
-/// Compute unclipped 5' position directly from raw BAM bytes (zero allocation).
+/// Compute a read's molecular 5' position directly from raw BAM bytes (zero allocation).
 ///
 /// Like [`unclipped_5prime_from_raw_bam`] but uses pre-extracted `pos` (0-based) and
 /// `is_reverse` flag, avoiding redundant field reads when the caller already has them.
@@ -342,10 +349,11 @@ pub fn unclipped_5prime_raw(bam: &[u8], pos: i32, is_reverse: bool) -> i32 {
     }
 }
 
-/// Calculate mate's unclipped 5' coordinate from MC tag.
+/// Calculate mate's molecular 5' coordinate from MC tag, counting soft clips and ignoring
+/// hard clips as [`unclipped_5prime_from_raw_bam`] does for a read's own CIGAR.
 ///
-/// For forward strand mate: `unclipped_start`
-/// For reverse strand mate: `unclipped_end`
+/// For forward strand mate: alignment start minus leading soft clips
+/// For reverse strand mate: alignment end plus trailing soft clips
 #[inline]
 #[must_use]
 pub fn mate_unclipped_5prime(mate_pos: i32, mate_reverse: bool, mc_cigar: &[u8]) -> i32 {
@@ -356,7 +364,7 @@ pub fn mate_unclipped_5prime(mate_pos: i32, mate_reverse: bool, mc_cigar: &[u8])
     }
 }
 
-/// Calculate mate's unclipped 5' coordinate using 1-based positions (matching noodles).
+/// Like [`mate_unclipped_5prime`], but returns a 1-based position (matching noodles).
 ///
 /// Adds 1 to the 0-based BAM mate position before applying clip adjustment.
 #[inline]
@@ -374,7 +382,7 @@ pub fn mate_unclipped_5prime_1based(
     }
 }
 
-/// Calculate mate's unclipped start from MC tag CIGAR string.
+/// Calculate mate's unclipped start (soft clips only) from MC tag CIGAR string.
 ///
 /// For forward strand mates, this is the 5' position.
 ///
@@ -392,7 +400,7 @@ pub(crate) fn unclipped_other_start(mate_pos: i32, mc_cigar: &[u8]) -> i32 {
     mate_pos.saturating_sub(parse_leading_clips(mc_cigar))
 }
 
-/// Calculate mate's unclipped end from MC tag CIGAR string.
+/// Calculate mate's unclipped end (soft clips only) from MC tag CIGAR string.
 ///
 /// For reverse strand mates, this is the 5' position.
 ///
@@ -564,10 +572,8 @@ fn cigar_op_at(bam: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([bam[offset], bam[offset + 1], bam[offset + 2], bam[offset + 3]])
 }
 
-/// Compute unclipped start by iterating raw CIGAR bytes directly (zero allocation).
-///
-/// Equivalent to `unclipped_start_from_cigar(pos, &get_cigar_ops(bam))` but avoids
-/// the `Vec<u32>` allocation.
+/// Compute `pos` minus the leading soft clips by iterating raw CIGAR bytes directly
+/// (zero allocation). Hard clips are stepped over, not counted.
 #[inline]
 fn unclipped_start_from_raw_cigar(pos: i32, bam: &[u8], cigar_start: usize, n_ops: usize) -> i32 {
     let mut clipped = 0i32;
@@ -575,17 +581,16 @@ fn unclipped_start_from_raw_cigar(pos: i32, bam: &[u8], cigar_start: usize, n_op
         let op = cigar_op_at(bam, cigar_start + i * 4);
         let op_type = op & 0xF;
         match op_type {
-            4 | 5 => clipped += (op >> 4).cast_signed(), // S or H
+            4 => clipped += (op >> 4).cast_signed(), // S
+            5 => {}                                  // H
             _ => break,
         }
     }
     pos - clipped
 }
 
-/// Compute unclipped end by iterating raw CIGAR bytes directly (zero allocation).
-///
-/// Equivalent to `unclipped_end_from_cigar(pos, &get_cigar_ops(bam))` but avoids
-/// the `Vec<u32>` allocation.
+/// Compute the alignment end plus the trailing soft clips by iterating raw CIGAR bytes
+/// directly (zero allocation). Hard clips are not counted.
 #[inline]
 fn unclipped_end_from_raw_cigar(pos: i32, bam: &[u8], cigar_start: usize, n_ops: usize) -> i32 {
     let mut ref_len = 0i32;
@@ -601,7 +606,7 @@ fn unclipped_end_from_raw_cigar(pos: i32, bam: &[u8], cigar_start: usize, n_ops:
             ref_len += op_len;
             trailing_clips = 0;
             saw_ref_op = true;
-        } else if matches!(op_type, 4 | 5) && saw_ref_op {
+        } else if op_type == 4 && saw_ref_op {
             trailing_clips += op_len;
         }
     }
@@ -655,9 +660,9 @@ impl DigitRun {
     }
 }
 
-/// Parse leading clips (S or H) from CIGAR bytes.
+/// Parse leading soft clips from CIGAR bytes, stepping over hard clips.
 ///
-/// Returns the total length of leading soft/hard clips, saturating rather than
+/// Returns the total length of leading soft clips, saturating rather than
 /// wrapping if a malformed MC tag declares runs that overflow `i32`.
 #[inline]
 fn parse_leading_clips(cigar: &[u8]) -> i32 {
@@ -670,11 +675,10 @@ fn parse_leading_clips(cigar: &[u8]) -> i32 {
         }
         let num = run.take();
 
-        if c == b'S' || c == b'H' {
-            clipped = clipped.saturating_add(num);
-        } else {
-            // Non-clip operation, stop processing
-            break;
+        match c {
+            b'S' => clipped = clipped.saturating_add(num),
+            b'H' => {}
+            _ => break, // Non-clip operation, stop processing
         }
     }
 
@@ -685,7 +689,7 @@ fn parse_leading_clips(cigar: &[u8]) -> i32 {
 ///
 /// Returns `(reference_length, trailing_clips)`.
 /// Reference length is the sum of M/D/N/=/X operations.
-/// Trailing clips are S/H operations after the last reference-consuming op.
+/// Trailing clips are S operations (H is ignored) after the last reference-consuming op.
 #[inline]
 fn parse_ref_len_and_trailing_clips(cigar: &[u8]) -> (i32, i32) {
     let mut ref_len = 0i32;
@@ -705,7 +709,7 @@ fn parse_ref_len_and_trailing_clips(cigar: &[u8]) -> (i32, i32) {
                 trailing_clips = 0; // Reset trailing clips
                 saw_ref_op = true;
             }
-            b'S' | b'H' if saw_ref_op => {
+            b'S' if saw_ref_op => {
                 trailing_clips = trailing_clips.saturating_add(num);
             }
             _ => {}
@@ -1292,7 +1296,8 @@ impl<'a> RawRecordView<'a> {
         alignment_start_from_raw(self.as_bytes())
     }
 
-    /// Computes the unclipped 5' coordinate (1-based) for grouping keys.
+    /// Computes the molecular 5' coordinate (1-based) for grouping keys; see
+    /// [`unclipped_5prime_from_raw_bam`].
     #[inline]
     #[must_use]
     pub fn unclipped_5prime_1based(&self) -> i32 {
@@ -1513,8 +1518,8 @@ mod tests {
 
     #[test]
     fn test_parse_leading_clips_hard_and_soft() {
-        // "3H5S10M" -> leading clips = 3 + 5 = 8
-        assert_eq!(parse_leading_clips(b"3H5S10M"), 8);
+        // "3H5S10M" -> leading soft clips = 5, past the ignored 3H
+        assert_eq!(parse_leading_clips(b"3H5S10M"), 5);
     }
 
     #[test]
@@ -1526,7 +1531,7 @@ mod tests {
     #[test]
     fn test_parse_leading_clips_all_clips() {
         // "5S3H" — all clips, no ref ops
-        assert_eq!(parse_leading_clips(b"5S3H"), 8);
+        assert_eq!(parse_leading_clips(b"5S3H"), 5);
     }
 
     // ========================================================================
@@ -1543,8 +1548,8 @@ mod tests {
     fn test_parse_ref_len_and_trailing_clips_complex() {
         // "5S10M2I3D5M3S2H"
         // ref consuming: 10M + 3D + 5M = 18
-        // trailing clips: 3S + 2H = 5
-        assert_eq!(parse_ref_len_and_trailing_clips(b"5S10M2I3D5M3S2H"), (18, 5));
+        // trailing soft clips: 3S (2H is ignored)
+        assert_eq!(parse_ref_len_and_trailing_clips(b"5S10M2I3D5M3S2H"), (18, 3));
     }
 
     /// Malformed MC values must not panic and must not produce a negative
@@ -1906,7 +1911,7 @@ mod tests {
 
     #[test]
     fn test_unclipped_5prime_from_raw_bam_hard_and_soft_clip() {
-        // 3H5S10M4S2H: forward → start = 101 - 3 - 5 = 93
+        // 3H5S10M4S2H: forward → start = 101 - 5 = 96 (3H is ignored)
         let cigar = &[
             (3 << 4) | 5, // 3H
             (5 << 4) | 4, // 5S
@@ -1915,13 +1920,12 @@ mod tests {
             (2 << 4) | 5, // 2H
         ];
         let rec = make_bam_bytes(0, 100, 0, b"rea", cigar, 15, -1, -1, &[]);
-        // Forward: pos_1based=101, leading clips=3+5=8, unclipped_start = 101 - 8 = 93
-        assert_eq!(unclipped_5prime_from_raw_bam(&rec), 93);
+        assert_eq!(unclipped_5prime_from_raw_bam(&rec), 96);
     }
 
     #[test]
     fn test_unclipped_5prime_from_raw_bam_reverse_hard_and_soft_clip() {
-        // 3H5S10M4S2H: reverse → end = 101 + 10 + 4 + 2 - 1 = 116
+        // 3H5S10M4S2H: reverse → end = 101 + 10 + 4 - 1 = 114 (2H is ignored)
         let cigar = &[
             (3 << 4) | 5, // 3H
             (5 << 4) | 4, // 5S
@@ -1930,8 +1934,7 @@ mod tests {
             (2 << 4) | 5, // 2H
         ];
         let rec = make_bam_bytes(0, 100, flags::REVERSE, b"rea", cigar, 15, -1, -1, &[]);
-        // Reverse: pos_1based=101, ref_len=10, trailing_clips=4+2=6, end = 101 + 10 + 6 - 1 = 116
-        assert_eq!(unclipped_5prime_from_raw_bam(&rec), 116);
+        assert_eq!(unclipped_5prime_from_raw_bam(&rec), 114);
     }
 
     // ========================================================================
@@ -2503,14 +2506,14 @@ mod tests {
 
     #[test]
     fn test_unclipped_other_start_complex() {
-        // 3H5S10M: leading = 3+5=8, start = 100 - 8 = 92
-        assert_eq!(unclipped_other_start(100, b"3H5S10M"), 92);
+        // 3H5S10M: leading soft = 5, start = 100 - 5 = 95
+        assert_eq!(unclipped_other_start(100, b"3H5S10M"), 95);
     }
 
     #[test]
     fn test_unclipped_other_end_complex() {
-        // 10M5S3H: ref=10, trailing=5+3=8, end = 100 + 10 + 8 - 1 = 117
-        assert_eq!(unclipped_other_end(100, b"10M5S3H"), 117);
+        // 10M5S3H: ref=10, trailing soft = 5, end = 100 + 10 + 5 - 1 = 114
+        assert_eq!(unclipped_other_end(100, b"10M5S3H"), 114);
     }
 
     /// The inclusive-end `-1` must be applied before the saturating additions.
@@ -2579,6 +2582,50 @@ mod tests {
         let flags = if is_reverse { flags::REVERSE } else { 0 };
         let rec = make_bam_bytes(0, pos, flags, b"read", cigar, 15, -1, -1, &[]);
         assert_eq!(unclipped_5prime_raw(&rec, pos, is_reverse), expected);
+    }
+
+    /// Terminal soft clips count and hard clips do not, on either strand and in
+    /// either order, for a read's own CIGAR and for its mate's `MC` alike: the two
+    /// must agree or the records of one template key differently. Positions before
+    /// the reference start stay signed.
+    #[rstest]
+    #[case::forward_hard(false, 100, "5H10M", 100)]
+    #[case::forward_hard_outside_soft(false, 100, "5H3S10M", 97)]
+    #[case::forward_hard_inside_soft(false, 100, "3S5H10M", 97)]
+    #[case::forward_ignores_3prime_clips(false, 100, "10M3S5H", 100)]
+    #[case::forward_soft_before_reference_start(false, 3, "7H10S5M", -7)]
+    #[case::forward_hard_before_reference_start(false, 3, "10H5M", 3)]
+    #[case::reverse_hard(true, 100, "10M5H", 109)]
+    #[case::reverse_hard_outside_soft(true, 100, "10M3S5H", 112)]
+    #[case::reverse_hard_inside_soft(true, 100, "10M5H3S", 112)]
+    #[case::reverse_ignores_3prime_clips(true, 100, "5H3S10M", 109)]
+    fn test_5prime_counts_soft_clips_and_ignores_hard_clips(
+        #[case] is_reverse: bool,
+        #[case] pos: i32,
+        #[case] cigar: &str,
+        #[case] expected: i32,
+    ) {
+        // Not `parse_cigar_string_ops`, which rejects a hard clip inside a soft clip.
+        let ops: Vec<u32> = cigar
+            .split_inclusive(|c: char| !c.is_ascii_digit())
+            .map(|op| {
+                let (len, kind) = op.split_at(op.len() - 1);
+                let code = "MIDNSHP=X".find(kind).expect("CIGAR op");
+                (len.parse::<u32>().expect("length") << 4) | u32::try_from(code).expect("op code")
+            })
+            .collect();
+        let flags = if is_reverse { flags::REVERSE } else { 0 };
+        let len = query_length_from_cigar(&ops);
+        let rec = make_bam_bytes(0, pos - 1, flags, b"read", &ops, len, -1, -1, &[]);
+        let mc = cigar.as_bytes();
+        assert_eq!(unclipped_5prime_from_raw_bam(&rec), expected, "own, 1-based");
+        assert_eq!(unclipped_5prime_raw(&rec, pos, is_reverse), expected, "own, given basis");
+        assert_eq!(mate_unclipped_5prime(pos, is_reverse, mc), expected, "mate, given basis");
+        assert_eq!(
+            mate_unclipped_5prime_1based(pos - 1, is_reverse, mc),
+            expected,
+            "mate, 1-based"
+        );
     }
 
     #[test]
