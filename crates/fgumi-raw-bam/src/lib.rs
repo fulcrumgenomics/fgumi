@@ -76,6 +76,7 @@ pub use cigar::{
     // -- typed CIGAR iteration --
     CigarKind,
     CigarOp,
+    InvalidCigar,
     alignment_end_from_raw,
     alignment_start_from_raw,
     cigar_to_bytes_into,
@@ -92,6 +93,7 @@ pub use cigar::{
     reference_length_from_cigar,
     reference_length_from_raw_bam,
     reference_length_from_raw_bam_checked,
+    try_cigar_to_bytes_into,
     unclipped_5prime_from_raw_bam,
     unclipped_5prime_raw,
 };
@@ -134,8 +136,8 @@ pub use tags::{
     find_string_tag_in_record, find_string_tag_position, find_tag_type,
     find_two_string_tags_in_record, find_uint8_tag, normalize_int_tag_to_smallest_signed,
     read_tc_template_coordinate, remove_tag, reverse_array_tag_in_place,
-    reverse_complement_string_tag_in_place, reverse_string_tag_in_place, update_int_tag,
-    update_string_tag,
+    reverse_complement_string_tag_in_place, reverse_string_tag_in_place, update_i32_array_tag,
+    update_int_tag, update_string_tag,
 };
 
 #[cfg(any(test, feature = "test-utils"))]

@@ -155,6 +155,85 @@ impl Metric for UmiGroupingMetrics {
     }
 }
 
+/// The grouping metrics `fgumi group` writes when it joins half-mapped templates (its default), in
+/// place of `UmiGroupingMetrics`: fgbio's five columns, then seven counting what became of the
+/// half-mapped templates (one read mapped, its mate not).
+///
+/// The default grouping-metrics file has twelve columns. With `--no-half-mapped-join`, group
+/// writes `UmiGroupingMetrics` instead, keeping fgbio's five-column format (which `Metric.read`
+/// requires). Each file reads back with the type that wrote it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UmiGroupingHalfMappedMetrics {
+    /// Records accepted for grouping (as `UmiGroupingMetrics::accepted_records`).
+    #[serde(rename = "accepted_sam_records")]
+    pub accepted_records: u64,
+
+    /// Records discarded (not passing filter).
+    pub discarded_non_pf: u64,
+
+    /// Records discarded (poor alignment quality).
+    pub discarded_poor_alignment: u64,
+
+    /// Records discarded (Ns in UMI).
+    pub discarded_ns_in_umi: u64,
+
+    /// Records discarded (UMI too short), in fgbio's spelling.
+    #[serde(rename = "discarded_umis_to_short")]
+    pub discarded_umi_too_short: u64,
+
+    /// Half-mapped templates the join saw (after the template filters): the sum of the five
+    /// columns that follow. Each template held at the head of its contig (stamped with the
+    /// "first" `tc` by `fgumi zipper`) counts under one outcome. Unstamped templates (never joined,
+    /// whichever of their reads comes first), lone mates and other half-mapped templates of a
+    /// contig's tail count as `late`. Templates an earlier join resolved are not counted: those
+    /// inside a molecule (a joined `tc`) and its leftovers (the one-primary `tc`).
+    pub half_mapped_seen: u64,
+
+    /// Half-mapped templates joined to a molecule at its lower end.
+    pub half_mapped_joined_lower: u64,
+
+    /// Half-mapped templates joined to a molecule at its upper end.
+    pub half_mapped_joined_upper: u64,
+
+    /// Half-mapped templates left unjoined because two molecules were as close.
+    pub half_mapped_ambiguous: u64,
+
+    /// Half-mapped templates left unjoined for want of a molecule within the edits.
+    pub half_mapped_no_match: u64,
+
+    /// Half-mapped templates left unjoined because they were not held at the head of their contig
+    /// (see `half_mapped_seen`): unstamped templates, whichever of their reads comes first; lone
+    /// mates, including one that kept the "first" `tc`, deferred from the head to its contig's
+    /// tail; and other half-mapped templates of a contig's tail.
+    pub half_mapped_late: u64,
+
+    /// Of `half_mapped_joined_lower` + `half_mapped_joined_upper`, those joined to a cross-contig
+    /// molecule (a pair whose reads map to two contigs, written with the reads of its far contig).
+    /// A subset, so `half_mapped_seen` is still the sum of the five columns before this one.
+    pub half_mapped_joined_cross: u64,
+}
+
+impl UmiGroupingHalfMappedMetrics {
+    /// The five fgbio columns of `base`, with the half-mapped columns zero.
+    #[must_use]
+    pub fn from_grouping(base: &UmiGroupingMetrics) -> Self {
+        Self {
+            accepted_records: base.accepted_records,
+            discarded_non_pf: base.discarded_non_pf,
+            discarded_poor_alignment: base.discarded_poor_alignment,
+            discarded_ns_in_umi: base.discarded_ns_in_umi,
+            discarded_umi_too_short: base.discarded_umi_too_short,
+            ..Self::default()
+        }
+    }
+}
+
+impl Metric for UmiGroupingHalfMappedMetrics {
+    fn metric_name() -> &'static str {
+        "UMI grouping"
+    }
+}
+
 impl crate::ProcessingMetrics for UmiGroupingMetrics {
     fn total_input(&self) -> u64 {
         self.total_records
@@ -477,6 +556,30 @@ mod tests {
 mod roundtrip_tests {
     use super::*;
     use crate::writer::assert_roundtrip_stable;
+
+    #[test]
+    fn umi_grouping_half_mapped_metrics_round_trips() {
+        let base = UmiGroupingMetrics {
+            accepted_records: 90,
+            discarded_non_pf: 1,
+            discarded_poor_alignment: 2,
+            discarded_ns_in_umi: 3,
+            discarded_umi_too_short: 4,
+            ..UmiGroupingMetrics::default()
+        };
+        let metrics = UmiGroupingHalfMappedMetrics {
+            half_mapped_seen: 8,
+            half_mapped_joined_lower: 1,
+            half_mapped_joined_upper: 2,
+            half_mapped_ambiguous: 3,
+            half_mapped_no_match: 1,
+            half_mapped_late: 1,
+            half_mapped_joined_cross: 1,
+            ..UmiGroupingHalfMappedMetrics::from_grouping(&base)
+        };
+        assert_eq!(metrics.discarded_umi_too_short, 4);
+        assert_roundtrip_stable(&[metrics]);
+    }
 
     #[test]
     fn umi_grouping_metrics_round_trips() {

@@ -1765,7 +1765,7 @@ impl<O: MergeOutput> SortMerge<O> {
                     if let Some(mixed) =
                         stamping_check.as_mut().and_then(|check| check.check(bytes))
                     {
-                        log::warn!("{}", mixed.warning("merge"));
+                        log::warn!("{}", mixed.warning("merge", false));
                     }
                     builder.push_record_bytes(bytes)?;
                     *records_out += 1;

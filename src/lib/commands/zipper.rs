@@ -245,12 +245,14 @@ pub struct Zipper {
     /// mapped read's contig under `fgumi sort --order template-coordinate`, ahead of every full
     /// pair. It stamps every record of a cross-contig pair (both primaries mapped, to different
     /// contigs) with a `tc` tag that sorts the pair right after the half-mapped templates of its
-    /// lower contig. This controls template-coordinate ordering only; it does not join
-    /// molecules. Other pairs and unmapped templates are unaffected.
+    /// lower contig. `fgumi group` joins only half-mapped templates stamped this way. This
+    /// controls template-coordinate ordering; it does not itself join molecules.
+    /// Other pairs and unmapped templates are unaffected.
     ///
-    /// With this flag, zipper stamps none of these, as before this stamping existed. With or
-    /// without it, a `tc` the inputs carry on the primaries of a half-mapped template or a
-    /// cross-contig pair is removed, so only zipper's own stamping places one there.
+    /// With this flag, zipper stamps none of these, as before this stamping existed, so a later
+    /// `fgumi group` does not join this output's half-mapped templates. With or without it, a
+    /// `tc` the inputs carry on the primaries of a half-mapped template or a cross-contig pair is
+    /// removed, so only zipper's own stamping places one there.
     /// `--skip-tc-tags` implies this flag.
     #[arg(long = "no-half-mapped-join", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub no_half_mapped_join: bool,
@@ -713,7 +715,8 @@ impl ZipperTags {
 /// the mapped record's, matching fgbio's `ZipperBams`. This wrapper has no option to
 /// keep a QC-fail flag the aligner set. Step 6 stamps as `fgumi zipper --no-half-mapped-join`
 /// does (secondary and supplementary records from their primaries), or adds no `tc` with
-/// `skip_tc_tags`. It never stamps the sort-first forms.
+/// `skip_tc_tags`. It never stamps the sort-first forms, so `fgumi group` does not join
+/// half-mapped templates it writes.
 pub fn merge_raw(
     unmapped: &Template,
     mapped: &mut Template,

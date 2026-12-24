@@ -54,8 +54,11 @@ mod test_filter_cutover_parity;
 mod test_group_command;
 mod test_group_cutover_parity;
 mod test_group_determinism;
+mod test_group_half_mapped;
 #[cfg(feature = "consensus")]
 mod test_group_metrics_fused_parity;
+mod test_half_mapped_keying;
+mod test_half_mapped_record_order;
 mod test_input_source_matrix;
 mod test_merge_command;
 mod test_merge_ported;

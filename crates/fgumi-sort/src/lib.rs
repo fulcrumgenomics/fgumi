@@ -272,7 +272,7 @@ pub use template_arena::{
 };
 pub use template_key::{
     DroppedLaneViolation, KeyTypesSpec, LibraryLookup, MixedStamping, MixedStampingCheck,
-    StampedKind, TemplateKeyVariant, cb_hasher, extract_template_key_inline,
+    StampedKind, TemplateKeyVariant, cb_hasher, extract_template_key_inline, is_keyed_by_tc,
 };
 pub use template_key::{ExtractedRefs, KeyViolation, TemplateKeyContext, TemplateKeySeed};
 pub use tmp_dir_alloc::TmpDirAllocator;

@@ -57,6 +57,8 @@ use crate::pipeline::core::outputs::OrderedBytesSingle;
 use crate::pipeline::core::queues::QueueSpec;
 use crate::pipeline::core::reorder::BranchOrdering;
 use crate::pipeline::core::step::{CounterSpec, Step, StepCtx, StepKind, StepOutcome, StepProfile};
+use crate::pipeline::steps::group::join::CarriedStamp;
+use crate::pipeline::steps::group::processor::FilteredPositionGroup;
 use crate::pipeline::steps::types::DecodedRecordBatch;
 use fgumi_bam_io::Grouper;
 use fgumi_bam_io::MemoryEstimate;
@@ -145,6 +147,34 @@ impl Ordered for BatchedProcessedPositionGroups {
     }
 }
 
+/// A batch of [`FilteredPositionGroup`]s: with the half-mapped join, the output of the assign
+/// step and of the join step, which the finish step turns into
+/// [`BatchedProcessedPositionGroups`].
+#[derive(Debug)]
+pub(crate) struct BatchedPendingPositionGroups {
+    pub(crate) batch_serial: u64,
+    pub(crate) groups: Vec<FilteredPositionGroup>,
+    /// The groups the half-mapped join writes on their far contig, whose records the finish
+    /// step stamps with the "carried" form of `tc` ([`stamp_carried`]); empty otherwise.
+    ///
+    /// [`stamp_carried`]: crate::pipeline::steps::group::join::stamp_carried
+    pub(crate) carried: Vec<CarriedStamp>,
+}
+
+impl HeapSize for BatchedPendingPositionGroups {
+    fn heap_size(&self) -> usize {
+        self.groups.iter().map(FilteredPositionGroup::heap_size).sum::<usize>()
+            + self.groups.capacity() * std::mem::size_of::<FilteredPositionGroup>()
+            + self.carried.capacity() * std::mem::size_of::<CarriedStamp>()
+    }
+}
+
+impl Ordered for BatchedPendingPositionGroups {
+    fn ordinal(&self) -> u64 {
+        self.batch_serial
+    }
+}
+
 /// `Serial + ByItemOrdinal` position grouper. Wraps a
 /// `RecordPositionGrouper` and emits batches of completed
 /// `RawPositionGroup`s.
@@ -170,9 +200,9 @@ pub struct GroupByPosition {
     accumulator: Vec<RawPositionGroup>,
     /// Held output slot when downstream rejected the most recent push.
     held: HeldSlot<Unpushed<BatchedRawPositionGroups>>,
-    /// Set once the final-flush path has called the (non-idempotent)
-    /// `grouper.finish()`; guards against a second call across the
-    /// multi-pass completion drain.
+    /// Set once the final-flush path has drained `grouper.finish()` (called
+    /// until it returns `None`); guards against running that drain loop
+    /// again across the multi-pass completion drain.
     finalized: bool,
     target_batch_count: usize,
     output_byte_limit: u64,
@@ -218,6 +248,26 @@ impl GroupByPosition {
     #[must_use]
     pub fn verifying(mut self, header: &noodles::sam::Header) -> Self {
         self.grouper.enable_verify(header);
+        self
+    }
+
+    /// Preserve cross-contig placement boundaries before UMI assignment when joining (`on`).
+    #[must_use]
+    pub(crate) fn with_cross_placement_boundaries(mut self, on: bool) -> Self {
+        self.grouper.set_cross_placement_boundaries(on);
+        self
+    }
+
+    /// Warn, naming `command`, on a stream that mixes stamped and unstamped half-mapped templates,
+    /// or pairs across contigs, setting `half_mapped_warned` when warning about half-mapped
+    /// templates (see [`RecordPositionGrouper::warn_mixed_stamping`]).
+    #[must_use]
+    pub(crate) fn warning_on_mixed_stamping(
+        mut self,
+        command: &'static str,
+        half_mapped_warned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.grouper.warn_mixed_stamping(command, half_mapped_warned);
         self
     }
 
@@ -348,15 +398,15 @@ impl GroupByPosition {
         }
 
         // 5. No input this call. If upstream is drained, flush the inner
-        // grouper's final partial group once (guarded by `finalized` —
-        // `grouper.finish()` is not idempotent), emit any leftover groups as
+        // grouper's final groups once (guarded by `finalized`; `grouper.finish()`
+        // returns them one per call, then `None`), emit any leftover groups as
         // a final batch, and report `Finished` once nothing remains. `held` is
         // empty here (step 1 returned `Contention` otherwise); `emit_batch`
         // parks a bounced final push in `held` for step 1 to retry next pass.
         if ctx.input.is_drained() {
             if !self.finalized {
                 self.finalized = true;
-                if let Some(final_group) = self.grouper.finish()? {
+                while let Some(final_group) = self.grouper.finish()? {
                     self.accumulator.push(final_group);
                 }
             }
@@ -409,6 +459,18 @@ impl GroupByPosition {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::empty(0, 0)]
+    #[case::reserved_empty(64, 0)]
+    #[case::partly_filled(64, 1)]
+    fn pending_heap_size_counts_carried_capacity(#[case] capacity: usize, #[case] len: usize) {
+        let mut carried = Vec::with_capacity(capacity);
+        carried.extend((0..len).map(|group| CarriedStamp { group, own: 1 }));
+        let expected = carried.capacity() * size_of::<CarriedStamp>();
+        let batch = BatchedPendingPositionGroups { batch_serial: 0, groups: Vec::new(), carried };
+        assert_eq!(batch.heap_size(), expected);
+    }
 
     #[rstest::rstest]
     #[case::waiting(false, false, None)]

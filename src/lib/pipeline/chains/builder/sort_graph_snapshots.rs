@@ -9,7 +9,8 @@
 //! These are the refactor's equivalence oracle. A change to any constant is a
 //! change to a sort chain's graph (its steps, their order, kinds, caps,
 //! placement, queues, wake plan, scheduling or step settings) and needs its
-//! own justification; it is never a by-product of moving code.
+//! own justification; it is never a by-product of moving code. Group-containing
+//! snapshots include the subsequently added default half-mapped join.
 
 pub(super) const STANDALONE_BAM_COORDINATE: &str = r"threads: 4
 scheduler: refill-drain
@@ -1430,7 +1431,7 @@ settings: SpillBlockCompressConsolidation: codec=Zstd level=1 index=true
 settings: WriteConsolidatedRun: codec=Zstd
 settings: BgzfCompress: level=5 index=false capped=false
 settings: WriteBgzfFile: level=5 bai=false detached=false
-Pipeline DAG (24 steps):
+Pipeline DAG (26 steps):
   [0] ReadBgzfBlocks           Serial sticky=true branches=1
       .0: ByteBounded { limit_bytes: 4194304 } None → ReadBlocks
       wake: .0 → ReadBlocks Driver(0)
@@ -1486,21 +1487,27 @@ Pipeline DAG (24 steps):
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → GroupByPosition
       wake: .0 → GroupByPosition Pool
   [18] GroupByPosition          Serial sticky=false branches=1
-      .0: ByteBounded { limit_bytes: 4194304 } None → GroupProcess
-      wake: .0 → GroupProcess Pool
-  [19] GroupProcess             Parallel sticky=false branches=1
+      .0: ByteBounded { limit_bytes: 4194304 } None → GroupAssign
+      wake: .0 → GroupAssign Pool
+  [19] GroupAssign              Parallel sticky=false branches=1
+      .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → JoinHalfMapped
+      wake: .0 → JoinHalfMapped Pool
+  [20] JoinHalfMapped           Serial sticky=false branches=1
+      .0: ByteBounded { limit_bytes: 4194304 } None → GroupFinish
+      wake: .0 → GroupFinish Pool
+  [21] GroupFinish              Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → MiAssignGroups
       wake: .0 → MiAssignGroups Pool
-  [20] MiAssignGroups           Serial sticky=false branches=1
+  [22] MiAssignGroups           Serial sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } None → SerializeGroups
       wake: .0 → SerializeGroups Pool
-  [21] SerializeGroups          Parallel sticky=false branches=1
+  [23] SerializeGroups          Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → BgzfCompress
       wake: .0 → BgzfCompress Pool
-  [22] BgzfCompress             Parallel sticky=false branches=1
+  [24] BgzfCompress             Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → WriteBgzfFile
       wake: .0 → WriteBgzfFile Worker(3)
-  [23] WriteBgzfFile            Serial sticky=true branches=0 (sink)
+  [25] WriteBgzfFile            Serial sticky=true branches=0 (sink)
       wake: (sink)
 ";
 
@@ -1615,7 +1622,7 @@ settings: SpillBlockCompressConsolidation: codec=Zstd level=1 index=true
 settings: WriteConsolidatedRun: codec=Zstd
 settings: BgzfCompress: level=5 index=false capped=false
 settings: WriteBgzfFile: level=5 bai=false detached=false
-Pipeline DAG (25 steps):
+Pipeline DAG (27 steps):
   [0] ReadBgzfBlocks           Serial sticky=true branches=1
       .0: ByteBounded { limit_bytes: 4194304 } None → ReadBlocks
       wake: .0 → ReadBlocks Driver(0)
@@ -1671,24 +1678,30 @@ Pipeline DAG (25 steps):
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → GroupByPosition
       wake: .0 → GroupByPosition Pool
   [18] GroupByPosition          Serial sticky=false branches=1
-      .0: ByteBounded { limit_bytes: 4194304 } None → GroupProcess
-      wake: .0 → GroupProcess Pool
-  [19] GroupProcess             Parallel sticky=false branches=1
+      .0: ByteBounded { limit_bytes: 4194304 } None → GroupAssign
+      wake: .0 → GroupAssign Pool
+  [19] GroupAssign              Parallel sticky=false branches=1
+      .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → JoinHalfMapped
+      wake: .0 → JoinHalfMapped Pool
+  [20] JoinHalfMapped           Serial sticky=false branches=1
+      .0: ByteBounded { limit_bytes: 4194304 } None → GroupFinish
+      wake: .0 → GroupFinish Pool
+  [21] GroupFinish              Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → MiAssignGroups
       wake: .0 → MiAssignGroups Pool
-  [20] MiAssignGroups           Serial sticky=false branches=1
+  [22] MiAssignGroups           Serial sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } None → TemplatesToMiGroups
       wake: .0 → TemplatesToMiGroups Pool
-  [21] TemplatesToMiGroups      Parallel sticky=false branches=1
+  [23] TemplatesToMiGroups      Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → SimplexConsensus
       wake: .0 → SimplexConsensus Pool
-  [22] SimplexConsensus         Parallel sticky=false branches=1
+  [24] SimplexConsensus         Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → BgzfCompress
       wake: .0 → BgzfCompress Pool
-  [23] BgzfCompress             Parallel sticky=false branches=1
+  [25] BgzfCompress             Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → WriteBgzfFile
       wake: .0 → WriteBgzfFile Worker(3)
-  [24] WriteBgzfFile            Serial sticky=true branches=0 (sink)
+  [26] WriteBgzfFile            Serial sticky=true branches=0 (sink)
       wake: (sink)
 ";
 
@@ -1788,7 +1801,7 @@ settings: SpillBlockCompressConsolidation: codec=Zstd level=1 index=true
 settings: WriteConsolidatedRun: codec=Zstd
 settings: BgzfCompress: level=5 index=false capped=false
 settings: WriteBgzfFile: level=5 bai=false detached=false
-Pipeline DAG (26 steps):
+Pipeline DAG (28 steps):
   [0] ReadBgzfBlocks           Serial sticky=true branches=1
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfDecompress
       wake: .0 → BgzfDecompress Pool
@@ -1850,21 +1863,27 @@ Pipeline DAG (26 steps):
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → GroupByPosition
       wake: .0 → GroupByPosition Pool
   [20] GroupByPosition          Serial sticky=false branches=1
-      .0: ByteBounded { limit_bytes: 4194304 } None → GroupProcess
-      wake: .0 → GroupProcess Pool
-  [21] GroupProcess             Parallel sticky=false branches=1
+      .0: ByteBounded { limit_bytes: 4194304 } None → GroupAssign
+      wake: .0 → GroupAssign Pool
+  [21] GroupAssign              Parallel sticky=false branches=1
+      .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → JoinHalfMapped
+      wake: .0 → JoinHalfMapped Pool
+  [22] JoinHalfMapped           Serial sticky=false branches=1
+      .0: ByteBounded { limit_bytes: 4194304 } None → GroupFinish
+      wake: .0 → GroupFinish Pool
+  [23] GroupFinish              Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → MiAssignGroups
       wake: .0 → MiAssignGroups Pool
-  [22] MiAssignGroups           Serial sticky=false branches=1
+  [24] MiAssignGroups           Serial sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } None → SerializeGroups
       wake: .0 → SerializeGroups Pool
-  [23] SerializeGroups          Parallel sticky=false branches=1
+  [25] SerializeGroups          Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → BgzfCompress
       wake: .0 → BgzfCompress Pool
-  [24] BgzfCompress             Parallel sticky=false branches=1
+  [26] BgzfCompress             Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → WriteBgzfFile
       wake: .0 → WriteBgzfFile Worker(3)
-  [25] WriteBgzfFile            Serial sticky=true branches=0 (sink)
+  [27] WriteBgzfFile            Serial sticky=true branches=0 (sink)
       wake: (sink)
 ";
 
@@ -1872,7 +1891,7 @@ Pipeline DAG (26 steps):
 pub(super) const TWO_SORTS_TRAILING: &str = r"threads: 4
 scheduler: refill-drain
 refill: sort through [11] SortSpillDecompress branch 0 requires_drain_first=false
-refill: realign-sort through [31] SortSpillDecompress branch 0 requires_drain_first=false
+refill: realign-sort through [33] SortSpillDecompress branch 0 requires_drain_first=false
 detached: ReadBlocks on sort-coord
 detached: FindTemplateBoundaries on sort-coord
 detached: SortTemplateRun on sort-coord
@@ -1899,7 +1918,7 @@ settings: WriteConsolidatedRun: codec=Zstd
 settings: SortMerge<CompressibleBlockOutput>: output_compression=Some(OutputCompression { level: 5, index_bam: false })
 settings: BgzfCompress<OutputBlock>: level=5 index=false capped=false
 settings: WriteBgzfFile: level=5 bai=false detached=false
-Pipeline DAG (39 steps):
+Pipeline DAG (41 steps):
   [0] ReadBgzfBlocks           Serial sticky=true branches=1
       .0: ByteBounded { limit_bytes: 4194304 } None → ReadBlocks
       wake: .0 → ReadBlocks Driver(0)
@@ -1955,65 +1974,71 @@ Pipeline DAG (39 steps):
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → GroupByPosition
       wake: .0 → GroupByPosition Pool
   [18] GroupByPosition          Serial sticky=false branches=1
-      .0: ByteBounded { limit_bytes: 4194304 } None → GroupProcess
-      wake: .0 → GroupProcess Pool
-  [19] GroupProcess             Parallel sticky=false branches=1
+      .0: ByteBounded { limit_bytes: 4194304 } None → GroupAssign
+      wake: .0 → GroupAssign Pool
+  [19] GroupAssign              Parallel sticky=false branches=1
+      .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → JoinHalfMapped
+      wake: .0 → JoinHalfMapped Pool
+  [20] JoinHalfMapped           Serial sticky=false branches=1
+      .0: ByteBounded { limit_bytes: 4194304 } None → GroupFinish
+      wake: .0 → GroupFinish Pool
+  [21] GroupFinish              Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → MiAssignGroups
       wake: .0 → MiAssignGroups Pool
-  [20] MiAssignGroups           Serial sticky=false branches=1
+  [22] MiAssignGroups           Serial sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } None → TemplatesToMiGroups
       wake: .0 → TemplatesToMiGroups Pool
-  [21] TemplatesToMiGroups      Parallel sticky=false branches=1
+  [23] TemplatesToMiGroups      Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → SimplexConsensus
       wake: .0 → SimplexConsensus Pool
-  [22] SimplexConsensus         Parallel sticky=false branches=1
+  [24] SimplexConsensus         Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → DecodeRecords
       wake: .0 → DecodeRecords Pool
-  [23] DecodeRecords            Parallel sticky=false branches=1
+  [25] DecodeRecords            Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → DecodedRecordBatchToRecordBatch
       wake: .0 → DecodedRecordBatchToRecordBatch Pool
-  [24] DecodedRecordBatchToRecordBatch Parallel sticky=false branches=1
+  [26] DecodedRecordBatchToRecordBatch Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → SortBuffer
       wake: .0 → SortBuffer Worker(1)
-  [25] SortBuffer               Serial sticky=false branches=1
+  [27] SortBuffer               Serial sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } None → SpillGather
       wake: .0 → SpillGather Driver(0)
-  [26] SpillGather              Detached sticky=false branches=1
+  [28] SpillGather              Detached sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } None → SpillBlockCompress
       wake: .0 → SpillBlockCompress Pool
-  [27] SpillBlockCompress       Parallel sticky=false branches=1
+  [29] SpillBlockCompress       Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → SpillWrite
       wake: .0 → SpillWrite Worker(3)
-  [28] SpillWrite               Serial sticky=true branches=1
+  [30] SpillWrite               Serial sticky=true branches=1
       .0: ByteBounded { limit_bytes: 4194304 } None → SpillReadPlanner
       wake: .0 → SpillReadPlanner Pool
-  [29] SpillReadPlanner         Serial sticky=false branches=3
+  [31] SpillReadPlanner         Serial sticky=false branches=3
       .0: ByteBounded { limit_bytes: 4194304 } None → PreadSpillSlices
       .1: ByteBounded { limit_bytes: 4194304 } None → SortMerge
       .2: ByteBounded { limit_bytes: 4194304 } None → ConsolidateRuns
       wake: .0 → PreadSpillSlices Pool, .1 → SortMerge Driver(0), .2 → ConsolidateRuns Driver(1)
-  [30] PreadSpillSlices         Parallel sticky=false branches=1
+  [32] PreadSpillSlices         Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } None → SortSpillDecompress
       wake: .0 → SortSpillDecompress Pool
-  [31] SortSpillDecompress      Parallel sticky=false branches=0 (sink)
+  [33] SortSpillDecompress      Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
-  [32] ConsolidateRuns          Detached sticky=false branches=1
+  [34] ConsolidateRuns          Detached sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } None → SpillBlockCompressConsolidation
       wake: .0 → SpillBlockCompressConsolidation Pool
-  [33] SpillBlockCompressConsolidation Parallel sticky=false branches=1
+  [35] SpillBlockCompressConsolidation Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → WriteConsolidatedRun
       wake: .0 → WriteConsolidatedRun Driver(1)
-  [34] WriteConsolidatedRun     Detached sticky=false branches=0 (sink)
+  [36] WriteConsolidatedRun     Detached sticky=false branches=0 (sink)
       wake: (sink)
-  [35] SortMerge                Detached sticky=false branches=2
+  [37] SortMerge                Detached sticky=false branches=2
       .0: ByteBounded { limit_bytes: 4194304 } None → BgzfCompress
       .1: FixedByteBounded { limit_bytes: 5376 } None → MergeWork
       wake: .0 → BgzfCompress Pool, .1 → MergeWork Pool
-  [36] MergeWork                Parallel sticky=false branches=0 (sink)
+  [38] MergeWork                Parallel sticky=false branches=0 (sink)
       wake: (sink) Pool
-  [37] BgzfCompress             Parallel sticky=false branches=1
+  [39] BgzfCompress             Parallel sticky=false branches=1
       .0: ByteBounded { limit_bytes: 4194304 } ByItemOrdinal → WriteBgzfFile
       wake: .0 → WriteBgzfFile Worker(3)
-  [38] WriteBgzfFile            Serial sticky=true branches=0 (sink)
+  [40] WriteBgzfFile            Serial sticky=true branches=0 (sink)
       wake: (sink)
 ";

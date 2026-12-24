@@ -121,8 +121,8 @@ pub(crate) fn truncate_umis(
 
 /// Whether `s` holds only `A`, `C`, `G`, `T` (either case) and `-`: the characters
 /// [`BitEnc::from_umi_str`] accepts, so a UMI made of them fails to encode only by length.
-fn is_bases_and_dashes(s: &str) -> bool {
-    s.bytes().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't' | b'-'))
+pub(crate) fn is_bases_and_dashes(s: &[u8]) -> bool {
+    s.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't' | b'-'))
 }
 
 /// Whether the strategy can match `umi` only exactly because it is too long to encode:
@@ -143,14 +143,14 @@ fn is_too_long_to_correct(umi: &str, paired: bool) -> bool {
         }
         umi.split_once('-').is_some_and(|(left, right)| {
             let (left, right) = (strip(left), strip(right));
-            is_bases_and_dashes(left)
-                && is_bases_and_dashes(right)
+            is_bases_and_dashes(left.as_bytes())
+                && is_bases_and_dashes(right.as_bytes())
                 && (too_long(left) || too_long(right))
         })
     } else {
         // Edit and adjacency also cannot encode a UMI over 64 characters (too long for a
         // `DashLayout`), whatever its base count.
-        is_bases_and_dashes(umi) && encode_single_umi(umi).is_none()
+        is_bases_and_dashes(umi.as_bytes()) && encode_single_umi(umi).is_none()
     }
 }
 

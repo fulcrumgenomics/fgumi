@@ -667,32 +667,7 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
                 aux_tags.rg.map_or(0, |rg| library_index.get(LibraryIndex::hash_rg(rg)));
             let cell_hash = aux_tags.cell.map_or(0, |cb| LibraryIndex::hash_cell_barcode(Some(cb)));
             let umi = record_relative_umi(aux_offset, aux_tags.umi_position);
-            // Primaries are keyed 1-based here, the basis `tc` is written in, so
-            // its positions are used unconverted. A template with one mapped
-            // primary is keyed `single`, as that primary is below (#1089).
-            let key = if tc.has_one_primary() {
-                GroupKey::single(
-                    tc.tid1,
-                    tc.pos1,
-                    u8::from(tc.neg1),
-                    library_idx,
-                    cell_hash,
-                    name_hash,
-                )
-            } else {
-                GroupKey::paired(
-                    tc.tid1,
-                    tc.pos1,
-                    u8::from(tc.neg1),
-                    tc.tid2,
-                    tc.pos2,
-                    u8::from(tc.neg2),
-                    library_idx,
-                    cell_hash,
-                    name_hash,
-                )
-            };
-            return (key, umi);
+            return (tc_group_key(&tc, library_idx, cell_hash, name_hash), umi);
         }
         return (GroupKey { name_hash, ..GroupKey::default() }, None);
     }
@@ -733,6 +708,22 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
 
     // Check if paired
     let is_paired = (flg & fgumi_raw_bam::flags::PAIRED) != 0;
+
+    // A half-mapped primary (paired, exactly one of UNMAPPED / MATE_UNMAPPED) whose `tc` is in the
+    // "joined" form was joined to a molecule by an earlier `group`: key both its records by that
+    // coordinate so they land in the molecule's position group. One with the one-primary form
+    // (a leftover of an earlier join) is keyed `single` at the tag's end, as the sort keys it,
+    // which is its own mapped end when fgumi wrote it. The "first" form, and a plain two-primary
+    // tag fgumi never writes on a half-mapped primary, fall through to the record's own end, as
+    // without `tc`. Only half-mapped primaries pay this lookup.
+    let is_unmapped = (flg & fgumi_raw_bam::flags::UNMAPPED) != 0;
+    let mate_unmapped = (flg & fgumi_raw_bam::flags::MATE_UNMAPPED) != 0;
+    if fgumi_raw_bam::flags::half_mapped_read(flg).is_some()
+        && let Some(tc) = fgumi_raw_bam::TemplateCoordinateTag::from_half_mapped_aux(aux_data)
+        && !tc.is_first()
+    {
+        return (tc_group_key(&tc, library_idx, cell_hash, name_hash), umi);
+    }
     if !is_paired {
         return (
             GroupKey::single(own_ref_id, own_pos, strand, library_idx, cell_hash, name_hash),
@@ -741,10 +732,22 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
     }
 
     // Mate info — guard against MATE_UNMAPPED (matching noodles path)
-    let mate_unmapped = (flg & fgumi_raw_bam::flags::MATE_UNMAPPED) != 0;
     let mate_reverse = (flg & fgumi_raw_bam::flags::MATE_REVERSE) != 0;
     let mate_strand = u8::from(mate_reverse);
     let raw_mate_ref_id = fgumi_raw_bam::mate_ref_id(raw);
+
+    // A primary of a pair across contigs whose `tc` is in the "carried" form was written on its
+    // far contig by an earlier `group` join: key it by that coordinate, as its joined copies are
+    // keyed, so the molecule and its copies make one position group wherever the mate fields
+    // or `MC` stand. Only primaries whose mate maps to another contig pay this lookup.
+    if !is_unmapped
+        && !mate_unmapped
+        && own_ref_id != raw_mate_ref_id
+        && let Some(tc) = fgumi_raw_bam::TemplateCoordinateTag::from_aux_data(aux_data)
+        && tc.is_carried()
+    {
+        return (tc_group_key(&tc, library_idx, cell_hash, name_hash), umi);
+    }
     let raw_mate_pos = fgumi_raw_bam::mate_pos(raw);
 
     // Get mate unclipped 5' position via MC tag (skip if mate is unmapped)
@@ -757,6 +760,14 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
     };
 
     let key = match mate_pos_result {
+        // The unmapped read of a half-mapped pair (its mate mapped) is keyed `single` at its
+        // mate's unclipped 5' end, as that mate is keyed, so the template makes one position group
+        // at its mapped end whichever of its two records comes first, as `fgumi sort` keys it.
+        // Without `MC` it falls to the single-end key below, and `RecordPositionGrouper` gives
+        // it its mate's key when the mate follows it.
+        Some(mp) if is_unmapped => {
+            GroupKey::single(raw_mate_ref_id, mp, mate_strand, library_idx, cell_hash, name_hash)
+        }
         Some(mp) => GroupKey::paired(
             own_ref_id,
             own_pos,
@@ -776,10 +787,36 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
     (key, umi)
 }
 
+/// The group key of a record keyed by its `tc` tag: primaries are keyed 1-based, the basis `tc`
+/// is written in, so its positions are used unconverted. A template with one mapped primary is
+/// keyed `single`, as that primary is (#1089).
+fn tc_group_key(
+    tc: &fgumi_raw_bam::TemplateCoordinateTag,
+    library_idx: u16,
+    cell_hash: u64,
+    name_hash: u64,
+) -> GroupKey {
+    if tc.has_one_primary() {
+        GroupKey::single(tc.tid1, tc.pos1, u8::from(tc.neg1), library_idx, cell_hash, name_hash)
+    } else {
+        GroupKey::paired(
+            tc.tid1,
+            tc.pos1,
+            u8::from(tc.neg1),
+            tc.tid2,
+            tc.pos2,
+            u8::from(tc.neg2),
+            library_idx,
+            cell_hash,
+            name_hash,
+        )
+    }
+}
+
 /// Groups a stream of in-order [`DecodedRecord`]s into completed groups.
 ///
 /// Implementors maintain partial groups across `add_records` calls and emit
-/// completed ones; `finish` flushes any trailing partial group at EOF. Used
+/// completed ones; `finish` flushes the groups still held at EOF. Used
 /// by the pipeline's Group step and the standalone grouping commands.
 pub trait Grouper: Send {
     /// The type of group produced by this grouper.
@@ -800,9 +837,13 @@ pub trait Grouper: Send {
     /// Returns an I/O error if grouping logic encounters invalid data.
     fn add_records(&mut self, records: Vec<DecodedRecord>) -> io::Result<Vec<Self::Group>>;
 
-    /// Signal that no more input will arrive (EOF).
+    /// Signal that no more input will arrive (EOF), and return the groups still held, one per
+    /// call.
     ///
-    /// Returns any remaining partial group.
+    /// Call it until it returns `Ok(None)`: a grouper may hold several groups at the end of the
+    /// input (`RecordPositionGrouper` holds the groups behind a read waiting for its mate), and a
+    /// single call leaves all but one of them behind. Once it has returned `Ok(None)`, it keeps
+    /// returning `Ok(None)`.
     ///
     /// # Errors
     ///
@@ -1450,5 +1491,247 @@ mod tests {
             "raw_bytes_mut resets the cache to the uncached sentinel",
         );
         assert!(decoded.cached_umi().is_none(), "cached_umi returns None after mutation");
+    }
+
+    /// The two primaries of a half-mapped pair: R1 mapped forward at 0-based 500 (`10M`, 1-based
+    /// unclipped 5' position 501) and R2 unmapped and placed with it, each carrying `tc` if given.
+    fn half_mapped_records(tc: Option<[i32; 6]>) -> [fgumi_raw_bam::RawRecord; 2] {
+        let build = |flag: u16, cigar: &[u32]| {
+            let mut b = SamBuilder::new();
+            b.read_name(b"half").flags(flag).ref_id(0).pos(500).mate_ref_id(0).mate_pos(500);
+            b.cigar_ops(cigar).sequence(&[b'A'; 10]).qualities(&[30; 10]);
+            if let Some(tc) = tc {
+                b.add_array_i32(SamTag::TC, &tc);
+            }
+            b.build()
+        };
+        [
+            build(flags::PAIRED | flags::FIRST_SEGMENT | flags::MATE_UNMAPPED, &[cigar_m(10)]),
+            build(flags::PAIRED | flags::LAST_SEGMENT | flags::UNMAPPED, &[]),
+        ]
+    }
+
+    /// A secondary or supplementary record of a joined half-mapped template (its mate unmapped, as
+    /// zipper sets it from the primaries) is keyed at its template's coordinate, with its mapped
+    /// primary, even when the molecule's two primaries share a reference, position and strand.
+    #[rstest]
+    #[case::equal_slots_supplementary((0, 501, false), (0, 501, false), flags::SUPPLEMENTARY)]
+    #[case::equal_slots_secondary((0, 501, false), (0, 501, false), flags::SECONDARY)]
+    #[case::distinct_slots_supplementary((0, 501, false), (0, 801, true), flags::SUPPLEMENTARY)]
+    fn joined_secondary_or_supplementary_group_key_matches_its_primary(
+        #[case] lower: (i32, i32, bool),
+        #[case] upper: (i32, i32, bool),
+        #[case] sec_supp_flag: u16,
+    ) {
+        let tc =
+            fgumi_raw_bam::TemplateCoordinateTag::from_primaries(lower, upper).to_joined_values();
+        let [mapped, _] = half_mapped_records(Some(tc));
+        let mut b = SamBuilder::new();
+        b.read_name(b"half")
+            .flags(flags::PAIRED | flags::FIRST_SEGMENT | flags::MATE_UNMAPPED | sec_supp_flag)
+            .ref_id(0)
+            .pos(9000)
+            .mate_ref_id(0)
+            .mate_pos(500);
+        b.cigar_ops(&[cigar_m(10)]).sequence(&[b'A'; 10]).qualities(&[30; 10]);
+        b.add_array_i32(SamTag::TC, &tc);
+        let sec_supp = b.build();
+        let library_index = LibraryIndex::default();
+        let primary = compute_group_key_from_raw(mapped.as_ref(), &library_index, None);
+        let other = compute_group_key_from_raw(sec_supp.as_ref(), &library_index, None);
+        assert_eq!(other.position_key(), primary.position_key());
+    }
+
+    /// A half-mapped primary whose one-primary `tc` is at another end than its own (a tag written
+    /// by another tool) is keyed `single` at the tag's end, both records alike, as the sort keys
+    /// it.
+    #[test]
+    fn half_mapped_primary_with_max_form_tc_elsewhere_is_keyed_at_the_tag() {
+        let library_index = LibraryIndex::default();
+        let tc = [0, 9001, 0, i32::MAX, i32::MAX, 0];
+        let expected = GroupKey::single(0, 9001, 0, 0, 0, 0);
+        for record in half_mapped_records(Some(tc)) {
+            let key = compute_group_key_from_raw(record.as_ref(), &library_index, None);
+            assert_eq!(key.position_key(), expected.position_key());
+        }
+    }
+
+    /// A primary of a pair across contigs (R1 forward on contig 0 at 1-based 1001, R2 reverse on
+    /// contig 2 with unclipped 5' position 5000) is keyed `paired` from a "carried" `tc`, with or
+    /// without `MC`, as from its mate fields and `MC` when it has no `tc` or another form. Without
+    /// `MC` or a "carried" `tc`, it is keyed by its own end.
+    #[rstest]
+    #[case::carried_with_mc(Some([0, 1001, 0, 2, 5000, 9]), true, true)]
+    #[case::carried_without_mc(Some([0, 1001, 0, 2, 5000, 9]), false, true)]
+    #[case::carried_and_joined_without_mc(Some([0, 1001, 0, 2, 5000, 11]), false, true)]
+    #[case::cross_first_without_mc(Some([0, 1001, 0, 2, 5000, 5]), false, false)]
+    #[case::no_tc_with_mc(None, true, true)]
+    #[case::no_tc_without_mc(None, false, false)]
+    fn cross_contig_primary_group_key(
+        #[case] tc: Option<[i32; 6]>,
+        #[case] with_mc: bool,
+        #[case] paired: bool,
+    ) {
+        let mut b = SamBuilder::new();
+        b.read_name(b"cross")
+            .flags(flags::PAIRED | flags::FIRST_SEGMENT | flags::MATE_REVERSE)
+            .ref_id(0)
+            .pos(1000)
+            .mate_ref_id(2)
+            .mate_pos(4990);
+        b.cigar_ops(&[cigar_m(10)]).sequence(&[b'A'; 10]).qualities(&[30; 10]);
+        if with_mc {
+            b.add_string_tag(SamTag::MC, b"10M");
+        }
+        if let Some(tc) = tc {
+            b.add_array_i32(SamTag::TC, &tc);
+        }
+        let record = b.build();
+        let key = compute_group_key_from_raw(record.as_ref(), &LibraryIndex::default(), None);
+        let expected = if paired {
+            GroupKey::paired(0, 1001, 0, 2, 5000, 1, 0, 0, 0)
+        } else {
+            GroupKey::single(0, 1001, 0, 0, 0, 0)
+        };
+        assert_eq!(key.position_key(), expected.position_key(), "{key:?}");
+    }
+
+    /// How [`half_mapped_primary_group_key`] expects both records of a half-mapped pair keyed.
+    #[derive(Debug, Clone, Copy)]
+    enum Keyed {
+        /// `paired`, from the tag.
+        Paired,
+        /// `single`, at the tag's end.
+        SingleAtTag,
+        /// Each record exactly as without `tc`.
+        AsWithoutTc,
+    }
+
+    /// A half-mapped primary whose `tc` is in the "joined" form (written by a `group` join) is
+    /// keyed `paired` from it, and one with the one-primary (`i32::MAX`) form `single` at the tag's
+    /// end, both records alike; with the "first" form, a plain two-primary tag or no `tc`, each
+    /// record is keyed exactly as without `tc`.
+    #[rstest]
+    #[case::joined_form(Some([0, 501, 0, 0, 801, 3]), Keyed::Paired)]
+    #[case::joined_form_equal_slots(Some([0, 501, 0, 0, 501, 2]), Keyed::Paired)]
+    #[case::first_form(Some([0, 501, 0, -1, 0, 0]), Keyed::AsWithoutTc)]
+    #[case::max_form(Some([0, 501, 0, i32::MAX, i32::MAX, 0]), Keyed::SingleAtTag)]
+    #[case::plain_two_primary(Some([0, 501, 0, 0, 801, 1]), Keyed::AsWithoutTc)]
+    #[case::no_tc(None, Keyed::AsWithoutTc)]
+    fn half_mapped_primary_group_key(#[case] tc: Option<[i32; 6]>, #[case] keyed: Keyed) {
+        let library_index = LibraryIndex::default();
+        let keys = half_mapped_records(tc)
+            .map(|record| compute_group_key_from_raw(record.as_ref(), &library_index, None));
+        let expected = match (keyed, tc) {
+            (Keyed::Paired, Some(tc)) => {
+                GroupKey::paired(tc[0], tc[1], 0, tc[3], tc[4], u8::from(tc[5] & 1 != 0), 0, 0, 0)
+            }
+            (Keyed::SingleAtTag, Some(tc)) => {
+                GroupKey::single(tc[0], tc[1], u8::from(tc[2] != 0), 0, 0, 0)
+            }
+            _ => {
+                let plain = half_mapped_records(None).map(|record| {
+                    compute_group_key_from_raw(record.as_ref(), &library_index, None)
+                });
+                assert_eq!(keys, plain);
+                return;
+            }
+        };
+        for key in keys {
+            assert_eq!(key.position_key(), expected.position_key(), "{key:?}");
+        }
+    }
+
+    // ========================================================================
+    // compute_group_key_from_raw: half-mapped templates keyed at their mapped end
+    // ========================================================================
+
+    /// The mapped and the unmapped primary of a half-mapped pair named `half`, its mapped read
+    /// R1 or R2 (`r1_mapped`), with `cigar` at 0-based 500 on `reverse`, and its unmapped read
+    /// placed with it, carrying `MC` if `mc` and the "first" `tc` (as `fgumi zipper` stamps it)
+    /// on both if `first`.
+    fn half_mapped_pair(
+        r1_mapped: bool,
+        reverse: bool,
+        cigar: &[u32],
+        mc: Option<&str>,
+        first: bool,
+    ) -> [fgumi_raw_bam::RawRecord; 2] {
+        let (mapped_segment, unmapped_segment) = if r1_mapped {
+            (flags::FIRST_SEGMENT, flags::LAST_SEGMENT)
+        } else {
+            (flags::LAST_SEGMENT, flags::FIRST_SEGMENT)
+        };
+        let strand = if reverse { flags::REVERSE } else { 0 };
+        let mate_strand = if reverse { flags::MATE_REVERSE } else { 0 };
+        let five_prime = if reverse { 510 } else { 501 };
+        let build = |flag: u16, cigar: &[u32], mc: Option<&str>| {
+            let mut b = SamBuilder::new();
+            b.read_name(b"half").flags(flag).ref_id(0).pos(500).mate_ref_id(0).mate_pos(500);
+            b.cigar_ops(cigar).sequence(&[b'A'; 10]).qualities(&[30; 10]);
+            b.add_string_tag(SamTag::RG, b"A");
+            if let Some(mc) = mc {
+                b.add_string_tag(SamTag::MC, mc.as_bytes());
+            }
+            if first {
+                b.add_array_i32(SamTag::TC, &[0, five_prime, i32::from(reverse), -1, 0, 0]);
+            }
+            b.build()
+        };
+        [
+            build(flags::PAIRED | mapped_segment | flags::MATE_UNMAPPED | strand, cigar, None),
+            build(flags::PAIRED | unmapped_segment | flags::UNMAPPED | mate_strand, &[], mc),
+        ]
+    }
+
+    /// The unmapped read of a half-mapped pair with `MC` is keyed `single` at its mate's
+    /// unclipped 5' end, the key its mapped mate has, whichever read is mapped, on either strand,
+    /// clipped or not, stamped with the "first" `tc` or not: so the template makes one position
+    /// group at its mapped end (`five_prime`, 1-based) whichever of its records comes first.
+    #[rstest]
+    #[case::r1_forward(true, false, false, false, 501)]
+    #[case::r2_reverse(false, true, false, false, 510)]
+    #[case::r1_reverse(true, true, false, false, 510)]
+    #[case::r2_forward(false, false, false, false, 501)]
+    #[case::r1_forward_clipped(true, false, true, false, 499)]
+    #[case::r2_reverse_clipped(false, true, true, false, 511)]
+    #[case::r1_forward_first(true, false, false, true, 501)]
+    #[case::r2_reverse_first(false, true, false, true, 510)]
+    fn unmapped_read_of_a_half_mapped_pair_is_keyed_at_its_mates_end(
+        #[case] r1_mapped: bool,
+        #[case] reverse: bool,
+        #[case] clipped: bool,
+        #[case] first: bool,
+        #[case] five_prime: i32,
+    ) {
+        let (cigar, mc): (Vec<u32>, &str) = if clipped {
+            (vec![(2 << 4) | 4, cigar_m(8), (3 << 4) | 4], "2S8M3S")
+        } else {
+            (vec![cigar_m(10)], "10M")
+        };
+        let [mapped, unmapped] = half_mapped_pair(r1_mapped, reverse, &cigar, Some(mc), first);
+        let lib = LibraryIndex::default();
+        let mapped_key = compute_group_key_from_raw(mapped.as_ref(), &lib, None);
+        let unmapped_key = compute_group_key_from_raw(unmapped.as_ref(), &lib, None);
+        let expected =
+            GroupKey::single(0, five_prime, u8::from(reverse), 0, 0, mapped_key.name_hash);
+        assert_eq!((mapped_key, unmapped_key), (expected, expected));
+    }
+
+    /// Without `MC` the unmapped read of a half-mapped pair cannot know its mate's 5' end: it
+    /// keeps the single-end key of its own placement (position 0, as an unmapped read has no
+    /// unclipped 5' end), and `RecordPositionGrouper` gives it its mate's key when the mate
+    /// follows it.
+    #[rstest]
+    fn unmapped_read_of_a_half_mapped_pair_without_mc_keeps_its_own_key(
+        #[values(false, true)] r1_mapped: bool,
+        #[values(false, true)] reverse: bool,
+    ) {
+        let [_, unmapped] = half_mapped_pair(r1_mapped, reverse, &[cigar_m(10)], None, false);
+        let key = compute_group_key_from_raw(unmapped.as_ref(), &LibraryIndex::default(), None);
+        assert_eq!(
+            key,
+            GroupKey::single(0, 0, 0, 0, 0, LibraryIndex::hash_name(Some(b"half".as_ref())))
+        );
     }
 }

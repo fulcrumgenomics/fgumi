@@ -3180,3 +3180,107 @@ fn runall_realign_shares_the_methylation_callers_reference() {
     assert!(!stderr.contains("on demand through"), "{stderr}");
     assert!(!stderr.contains("in-memory reference requested"), "{stderr}");
 }
+
+/// In `runall --start-from group --stop-after consensus --realign`, which joins half-mapped
+/// templates by default, the chain's only sort follows realign, so none runs ahead of group: on
+/// input stamped as `fgumi zipper` stamps it (the half-mapped pair with the "first" form of `tc`)
+/// and sorted by `fgumi sort`, group joins the half-mapped pair to the molecule whose R1 end it
+/// shares (one consensus pair is realigned, not two).
+#[rstest::rstest]
+#[case::with_half(true, [4, 3])]
+#[case::without_half(false, [3, 3])]
+fn runall_realign_with_half_mapped_join_joins_stamped_input(
+    #[case] with_half: bool,
+    #[case] depths: [i64; 2],
+) {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = tmp.path();
+    let read = |name: &str, flag: u16, pos: i32, mate_pos: i32, mc: Option<&[u8]>, tc: bool| {
+        let mut b = SamBuilder::new();
+        b.read_name(name.as_bytes())
+            .flags(flags::PAIRED | flag)
+            .ref_id(0)
+            .pos(pos - 1)
+            .mapq(if flag & flags::UNMAPPED == 0 { 60 } else { 0 })
+            .mate_ref_id(0)
+            .mate_pos(mate_pos - 1)
+            .sequence(b"ACGTACGTACGTACGT")
+            .qualities(&[40; 16]);
+        if flag & flags::UNMAPPED == 0 {
+            b.cigar_ops(&[16 << 4]);
+        }
+        if flag & (flags::UNMAPPED | flags::MATE_UNMAPPED) == 0 {
+            b.template_length(if flag & flags::REVERSE == 0 { 116 } else { -116 });
+        }
+        b.add_string_tag(SamTag::RX, b"AAAA");
+        if let Some(mc) = mc {
+            b.add_string_tag(SamTag::MC, mc);
+        }
+        if tc {
+            // The "first" form zipper stamps on a half-mapped pair mapped forward at 101.
+            b.add_array_i32(SamTag::TC, &[0, 101, 0, -1, 0, 0]);
+        }
+        b.build()
+    };
+    let first = flags::PROPER_PAIR | flags::FIRST_SEGMENT | flags::MATE_REVERSE;
+    let second = flags::PROPER_PAIR | flags::LAST_SEGMENT | flags::REVERSE;
+    let mut records: Vec<_> = (0..3)
+        .flat_map(|i| {
+            let name = format!("a{i}");
+            [
+                read(&name, first, 101, 201, Some(b"16M"), false),
+                read(&name, second, 201, 101, Some(b"16M"), false),
+            ]
+        })
+        .collect();
+    if with_half {
+        let (r1, r2) =
+            (flags::FIRST_SEGMENT | flags::MATE_UNMAPPED, flags::LAST_SEGMENT | flags::UNMAPPED);
+        records.push(read("half", r1, 101, 101, None, true));
+        records.push(read("half", r2, 101, 101, Some(b"16M"), true));
+    }
+    let raw = dir.join("raw.bam");
+    write_bam(&raw, &create_minimal_header("chr1", 10_000), &records);
+    let reference = create_test_reference(dir);
+    let (sorted, output) = (dir.join("sorted.bam"), dir.join("out.bam"));
+    let sort = fgumi()
+        .args(["sort", "-i", p(&raw), "-o", p(&sorted), "--order", "template-coordinate"])
+        .output()
+        .expect("spawn fgumi sort");
+    assert!(sort.status.success(), "{}", String::from_utf8_lossy(&sort.stderr));
+    let result = fgumi()
+        .args(["runall", "--start-from", "group", "--stop-after", "consensus", "--realign"])
+        .args(["--consensus", "simplex", "--ref", p(&reference)])
+        .args(["--group::strategy", "adjacency"])
+        .args(["--simplex::min-reads", "1", "--read-name-prefix", "cons"])
+        .args(["-i", p(&sorted), "-o", p(&output), "--aligner::command", UNMAPPED_ALIGNER])
+        .env("RUST_LOG", "info")
+        .output()
+        .expect("spawn fgumi");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert!(!stderr.contains("were not joined"), "{stderr}");
+    assert_eq!(realign_count(&stderr, "Consensus reads realigned:"), 2, "one molecule");
+    let (_, output) = crate::helpers::read_bam_output(&output);
+    assert_eq!(output.len(), 2, "exactly one primary pair");
+    let mut ends: Vec<_> = output
+        .iter()
+        .map(|record| {
+            let flag = record.flags();
+            assert!(!flag.is_secondary() && !flag.is_supplementary());
+            assert!(flag.is_segmented());
+            assert_ne!(flag.is_first_segment(), flag.is_last_segment());
+            assert_eq!(u16::from(flag), if flag.is_first_segment() { 77 } else { 141 });
+            assert_eq!(record.name().unwrap().to_string(), "cons:0");
+            let depth = record.data().get(&SamTag::CD.to_noodles_tag()).unwrap().as_int().unwrap();
+            (flag.is_last_segment(), record.name().unwrap().to_string(), depth)
+        })
+        .collect();
+    ends.sort();
+    assert!(!ends[0].0);
+    assert!(ends[1].0);
+    assert_eq!(ends[0].1, ends[1].1, "mates of the same consensus");
+    let got = [ends[0].2, ends[1].2];
+    assert_eq!(got, depths, "mapped R1 gains the half template; R2 does not");
+    assert_eq!(got == [4, 3], with_half, "omitting the half must fail the contribution oracle");
+}
