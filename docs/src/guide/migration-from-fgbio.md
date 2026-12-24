@@ -260,16 +260,18 @@ interleaved. fgbio's template-coordinate sort does not support this.
 
 ### Half-Mapped Templates
 
-fgbio groups a half-mapped pair (one mapped read) with the other templates keyed by its mapped
-end (other half-mapped pairs, and unpaired fragments), never with full pairs. By default
-`fgumi group` instead gives the pair the `MI` of the full-pair molecule it copies; with
-`--no-half-mapped-join` it does as fgbio does, and its output matches earlier fgumi. The join
-needs input stamped by `fgumi zipper` (its default) and sorted with `fgumi sort`; input aligned
-and merged by other tools is not stamped, so `group` does not join it and warns. A pair that
-matches no molecule, or two equally well, stays on its own, as in fgbio. A molecule whose reads
-map to two contigs is joined at both ends and written on its far contig. The grouping metrics
-gain half-mapped columns, such as `half_mapped_joined_cross`. `samtools sort` and fgbio ignore the
-`tc` tag that the join writes: they move joined pairs back to the contig end and molecules across
+fgbio groups a half-mapped pair (one mapped read) with the other templates keyed by its mapped end
+(other half-mapped pairs, and unpaired fragments), never with full pairs. By default `fgumi group`
+instead gives the pair the `MI` of the full-pair molecule it copies; with `--no-half-mapped-join` it
+does as fgbio does, and its output matches earlier fgumi. The join needs input stamped by `fgumi
+zipper` (its default) and sorted with `fgumi sort`; input aligned and merged by other tools is not
+stamped, so `group` and `dedup` do not join it and warn. A pair that matches no molecule, or two
+equally well, stays on its own, as in fgbio. A molecule whose reads map to two contigs is joined at
+both ends and written on its far contig. The grouping metrics gain half-mapped columns, such as
+`half_mapped_joined_cross`. By default `fgumi dedup` marks the pair as a duplicate of the full pair
+it copies, at either end of a pair whose reads map to two contigs; `--no-half-mapped-join` (in
+`runall`, `--dedup::no-half-mapped-join`) turns this off. `samtools sort` and fgbio ignore the `tc`
+tag that the join writes: they move joined pairs back to the contig end and molecules across
 contigs back to their lower contig, where `fgumi sort`, `fgumi merge` and `--verify` keep them in
 place. See [Half-Mapped Templates](umi-grouping.md#half-mapped-templates).
 

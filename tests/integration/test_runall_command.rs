@@ -2038,11 +2038,10 @@ fn fused_chain_warns_exclude_missing_reads_is_inert() {
 
 // ══════════════════════════ half-mapped join ══════════════════════════
 
-/// The warning `group` gives, for its half-mapped join, on input whose half-mapped templates are
-/// not stamped (after the count).
+/// The warning `group` and `dedup` give, for their half-mapped join, on input whose half-mapped
+/// templates are not stamped (after the count).
 #[cfg(feature = "simulate")]
-const UNSTAMPED_WARNING: &str =
-    "half-mapped templates were not joined (column half_mapped_late): they are not stamped";
+const UNSTAMPED_WARNING: &str = "they are not stamped (no tc form from 'fgumi zipper' on them";
 
 /// Requires `a` and `b` to carry the same `@CO` lines.
 /// [`assert_bam_headers_equivalent_ignoring_pg`] does not read `@CO`.
@@ -2226,28 +2225,52 @@ fn base_mis_of(records: &[noodles::sam::alignment::RecordBuf], name: &str) -> Ve
         .collect()
 }
 
-/// Asserts the half-mapped template of [`write_half_mapped_replay_bam`] was joined to the
-/// molecule of `mol0_A_0` in `path`, so an equivalence over it cannot pass vacuously.
+/// Asserts the half-mapped template of [`write_half_mapped_replay_bam`] was joined (group: the
+/// molecule of `mol0_A_0`) or marked (dedup: every record a duplicate) in `path`, so an
+/// equivalence over it cannot pass vacuously.
 #[cfg(feature = "simulate")]
-fn assert_half_mapped_template_joined(path: &Path) {
+fn assert_half_mapped_template_joined(path: &Path, stop_after: &str) {
     let (_, records) = read_bam_output(path);
     let half: Vec<_> =
         records.iter().filter(|r| r.name().is_some_and(|n| *n == HALF_MAPPED_TEMPLATE)).collect();
     assert_eq!(half.len(), 2, "{}: the half-mapped template's two records", path.display());
-    let full = base_mis_of(&records, "mol0_A_0");
-    let joined = base_mis_of(&records, HALF_MAPPED_TEMPLATE);
-    assert_eq!(joined, vec![full[0].clone(); 2], "{}: not joined", path.display());
+    match stop_after {
+        "group" => {
+            let full = base_mis_of(&records, "mol0_A_0");
+            let joined = base_mis_of(&records, HALF_MAPPED_TEMPLATE);
+            assert_eq!(joined, vec![full[0].clone(); 2], "{}: not joined", path.display());
+        }
+        "dedup" => assert!(
+            half.iter().all(|r| r.flags().is_duplicate()),
+            "{}: the half-mapped template is not marked",
+            path.display()
+        ),
+        other => panic!("no join check for {other}"),
+    }
 }
 
-/// Asserts the half-mapped template of [`write_half_mapped_replay_bam`] is in a molecule of its
-/// own in `path`, not `mol0_A_0`'s.
+/// Asserts the half-mapped template of [`write_half_mapped_replay_bam`] was neither joined (group:
+/// it is in a molecule of its own, not `mol0_A_0`'s) nor marked (dedup: no record a duplicate) in
+/// `path`.
 #[cfg(feature = "simulate")]
-fn assert_half_mapped_template_not_joined(path: &Path) {
+fn assert_half_mapped_template_not_joined(path: &Path, stop_after: &str) {
     let (_, records) = read_bam_output(path);
-    let full = base_mis_of(&records, "mol0_A_0");
-    let half = base_mis_of(&records, HALF_MAPPED_TEMPLATE);
+    let half: Vec<_> =
+        records.iter().filter(|r| r.name().is_some_and(|n| *n == HALF_MAPPED_TEMPLATE)).collect();
     assert_eq!(half.len(), 2, "{}: the half-mapped template's two records", path.display());
-    assert!(half.iter().all(|mi| *mi != full[0]), "{}: joined: {half:?}", path.display());
+    match stop_after {
+        "group" => {
+            let full = base_mis_of(&records, "mol0_A_0");
+            let half = base_mis_of(&records, HALF_MAPPED_TEMPLATE);
+            assert!(half.iter().all(|mi| *mi != full[0]), "{}: joined: {half:?}", path.display());
+        }
+        "dedup" => assert!(
+            !half.iter().any(|r| r.flags().is_duplicate()),
+            "{}: the half-mapped template is marked",
+            path.display()
+        ),
+        other => panic!("no join check for {other}"),
+    }
 }
 
 /// Asserts neither primary of the half-mapped template of [`write_half_mapped_replay_bam`] in
@@ -2275,21 +2298,24 @@ fn assert_half_mapped_template_unstamped(path: &Path) {
     }
 }
 
-/// With the group stage's half-mapped join, a `runall` chain that merges (fused align from
-/// `extract` or `align`, or `--start-from zipper`) stamps half-mapped templates as `fgumi zipper`
-/// does by default, and its one sort places them first: its output is identical (`@PG` aside) to
-/// the standalone `zipper | sort | group`, the template is joined, and neither warns that the
-/// input is not stamped.
+/// With the half-mapped join of the group or dedup stage (their default), a `runall` chain that
+/// merges (fused align from `extract` or `align`, or `--start-from zipper`) stamps half-mapped
+/// templates as `fgumi zipper` does by default, and its one sort places them first: its output is
+/// identical (`@PG` aside) to the standalone `zipper | sort | group` (or `dedup`), the template is
+/// joined, and neither warns that the input is not stamped.
 #[cfg(feature = "simulate")]
 #[rstest::rstest]
 fn runall_half_mapped_join_stamps_in_the_merge(
     #[values("extract", "align", "zipper")] start_from: &str,
+    #[values("group", "dedup")] stop_after: &str,
 ) {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
     let fixture = MappedReplay::half_mapped(dir);
-    let stop_after = "group";
-    let stage_args: &[&str] = &["--strategy", "paired"];
+    let stage_args: &[&str] = match stop_after {
+        "group" => &["--strategy", "paired"],
+        _ => &[],
+    };
 
     let zipped = dir.join("staged_zipped.bam");
     fixture.run_standalone(&zipped, &[]);
@@ -2300,7 +2326,7 @@ fn runall_half_mapped_join_stamps_in_the_merge(
     args.extend_from_slice(stage_args);
     let staged_log = run_logged(&args);
     assert!(!staged_log.contains(UNSTAMPED_WARNING), "staged {stop_after}:\n{staged_log}");
-    assert_half_mapped_template_joined(&staged);
+    assert_half_mapped_template_joined(&staged, stop_after);
 
     let runall_out = dir.join("runall.bam");
     let prefixed: Vec<String> = stage_args
@@ -2316,59 +2342,63 @@ fn runall_half_mapped_join_stamps_in_the_merge(
     let log = run_logged(&args);
 
     assert!(!log.contains(UNSTAMPED_WARNING), "runall:\n{log}");
-    assert_half_mapped_template_joined(&runall_out);
+    assert_half_mapped_template_joined(&runall_out, stop_after);
     assert_bams_record_equivalent_nonempty(&runall_out, &staged);
     assert_bam_headers_equivalent_ignoring_pg(&runall_out, &staged);
     assert_same_comments(&runall_out, &staged);
 }
 
-/// With `--group::no-half-mapped-join`, a `runall` chain that merges neither stamps nor joins:
-/// its output is identical (`@PG` aside) to standalone `zipper --no-half-mapped-join | sort |
-/// group --no-half-mapped-join`, and leaves the half-mapped template in a molecule of its own;
-/// neither warns that the input is not stamped.
+/// With `--group::no-half-mapped-join` or `--dedup::no-half-mapped-join`, a `runall` chain that
+/// merges neither stamps nor joins: its output is identical (`@PG` aside) to standalone
+/// `zipper --no-half-mapped-join | sort | group --no-half-mapped-join` (or `dedup
+/// --no-half-mapped-join`), and leaves the half-mapped template in a molecule of its own (group)
+/// or unmarked (dedup); neither warns that the input is not stamped.
 #[cfg(feature = "simulate")]
 #[rstest::rstest]
-fn runall_group_opt_out_neither_stamps_nor_joins(
+fn runall_opt_out_neither_stamps_nor_joins(
     #[values("extract", "align", "zipper")] start_from: &str,
+    #[values("group", "dedup")] stop_after: &str,
 ) {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
     let fixture = MappedReplay::half_mapped(dir);
+    let stage_args: &[&str] = match stop_after {
+        "group" => &["--strategy", "paired", "--no-half-mapped-join"],
+        _ => &["--no-half-mapped-join"],
+    };
 
     let zipped = dir.join("staged_zipped.bam");
     fixture.run_standalone(&zipped, &["--no-half-mapped-join"]);
+    let zipped_tcs: Vec<_> = read_bam_output(&zipped)
+        .1
+        .iter()
+        .filter(|r| r.name().is_some_and(|name| *name == HALF_MAPPED_TEMPLATE))
+        .filter(|r| !r.flags().is_secondary() && !r.flags().is_supplementary())
+        .map(|r| r.data().get(&fgumi_lib::sam::SamTag::TC.to_noodles_tag()).is_some())
+        .collect();
+    assert_eq!(zipped_tcs, [false, false], "the opt-out leaves the two primaries without a tc");
     let sorted = dir.join("staged_sorted.bam");
     run_ok(["sort", "-i", p(&zipped), "-o", p(&sorted)], "staged sort");
     let staged = dir.join("staged.bam");
-    let staged_log = run_logged(&[
-        "group",
-        "-i",
-        p(&sorted),
-        "-o",
-        p(&staged),
-        "--strategy",
-        "paired",
-        "--no-half-mapped-join",
-    ]);
-    assert!(!staged_log.contains(UNSTAMPED_WARNING), "standalone group:\n{staged_log}");
+    let mut args = vec![stop_after, "-i", p(&sorted), "-o", p(&staged)];
+    args.extend_from_slice(stage_args);
+    let staged_log = run_logged(&args);
+    assert!(!staged_log.contains(UNSTAMPED_WARNING), "standalone {stop_after}:\n{staged_log}");
 
     let runall_out = dir.join("runall.bam");
-    let mut args = fixture.merging_chain_args(start_from, "group");
-    args.extend([
-        "--group::strategy",
-        "paired",
-        "--group::no-half-mapped-join",
-        "-o",
-        p(&runall_out),
-    ]);
+    let prefixed: Vec<String> =
+        stage_args.iter().map(|a| a.replacen("--", &format!("--{stop_after}::"), 1)).collect();
+    let mut args = fixture.merging_chain_args(start_from, stop_after);
+    args.extend(prefixed.iter().map(String::as_str));
+    args.extend(["-o", p(&runall_out)]);
     let log = run_logged(&args);
 
     assert!(!log.contains(UNSTAMPED_WARNING), "runall:\n{log}");
     assert_bams_record_equivalent_nonempty(&runall_out, &staged);
     assert_bam_headers_equivalent_ignoring_pg(&runall_out, &staged);
     assert_same_comments(&runall_out, &staged);
-    assert_half_mapped_template_not_joined(&runall_out);
-    // The group opt-out leaves a stamp in place, so the comparison alone would pass if both
+    assert_half_mapped_template_not_joined(&runall_out, stop_after);
+    // The stage's opt-out leaves a stamp in place, so the comparison alone would pass if both
     // merges stamped.
     assert_half_mapped_template_unstamped(&staged);
     assert_half_mapped_template_unstamped(&runall_out);
@@ -2393,7 +2423,7 @@ fn runall_half_mapped_join_from_sort_on_unstamped_input_warns() {
     let staged_log =
         run_logged(&["group", "-i", p(&sorted), "-o", p(&staged), "--strategy", "paired"]);
     assert_eq!(staged_log.matches(UNSTAMPED_WARNING).count(), 1, "standalone group:\n{staged_log}");
-    assert_half_mapped_template_not_joined(&staged);
+    assert_half_mapped_template_not_joined(&staged, "group");
 
     let runall_out = dir.join("runall.bam");
     let log = run_logged(&[
@@ -2410,7 +2440,7 @@ fn runall_half_mapped_join_from_sort_on_unstamped_input_warns() {
         p(&runall_out),
     ]);
     assert_eq!(log.matches(UNSTAMPED_WARNING).count(), 1, "runall:\n{log}");
-    assert_half_mapped_template_not_joined(&runall_out);
+    assert_half_mapped_template_not_joined(&runall_out, "group");
     assert_bams_record_equivalent_nonempty(&runall_out, &staged);
     assert_bam_headers_equivalent_ignoring_pg(&runall_out, &staged);
     assert_same_comments(&runall_out, &staged);
@@ -2435,14 +2465,14 @@ fn runall_half_mapped_join_with_skip_tc_tags_warns() {
     let staged_log =
         run_logged(&["group", "-i", p(&sorted), "-o", p(&staged), "--strategy", "paired"]);
     assert_eq!(staged_log.matches(UNSTAMPED_WARNING).count(), 1, "standalone group:\n{staged_log}");
-    assert_half_mapped_template_not_joined(&staged);
+    assert_half_mapped_template_not_joined(&staged, "group");
 
     let runall_out = dir.join("runall.bam");
     let mut args = fixture.merging_chain_args("extract", "group");
     args.extend(["--zipper::skip-tc-tags", "--group::strategy", "paired", "-o", p(&runall_out)]);
     let log = run_logged(&args);
     assert_eq!(log.matches(UNSTAMPED_WARNING).count(), 1, "runall:\n{log}");
-    assert_half_mapped_template_not_joined(&runall_out);
+    assert_half_mapped_template_not_joined(&runall_out, "group");
     assert_bams_record_equivalent_nonempty(&runall_out, &staged);
     assert_bam_headers_equivalent_ignoring_pg(&runall_out, &staged);
     assert_same_comments(&runall_out, &staged);

@@ -96,6 +96,9 @@ pub(crate) struct SpillCounts {
     /// Groups of pairs across contigs set aside whose records were written to disk (each counted
     /// once, also in `records`).
     pub(crate) set_aside: u64,
+    /// Far ends of pairs across contigs whose records were written to disk, which `fgumi dedup`
+    /// keeps until the stream reaches them.
+    pub(crate) far_ends: u64,
 }
 
 impl SpillCounts {
@@ -104,15 +107,26 @@ impl SpillCounts {
         *self != Self::default()
     }
 
-    /// Logs what was spilled, if anything.
+    /// Logs what was spilled by `fgumi group`'s join, if anything.
     pub(crate) fn log(&self) {
+        self.log_with(&format!(
+            "{} groups of pairs across contigs set aside on disk",
+            self.set_aside
+        ));
+    }
+
+    /// Logs what was spilled by `fgumi dedup`'s join, if anything.
+    pub(crate) fn log_far_ends(&self) {
+        self.log_with(&format!("{} far ends of pairs across contigs kept on disk", self.far_ends));
+    }
+
+    fn log_with(&self, last: &str) {
         if self.any() {
             log::info!(
                 "Half-mapped join spilled to disk: {} parked templates or groups of them, {} \
                  position groups ({} bytes of them written to a file, {} queued in memory \
                  behind them, {} read back from a file while others waited behind them), {} \
-                 sorted runs, {} bytes, at most {} bytes on disk at once, {} groups of pairs \
-                 across contigs set aside on disk",
+                 sorted runs, {} bytes, at most {} bytes on disk at once, {}",
                 self.records,
                 self.queued,
                 self.queue_file_bytes,
@@ -121,7 +135,7 @@ impl SpillCounts {
                 self.runs,
                 self.bytes,
                 self.peak_bytes,
-                self.set_aside,
+                last,
             );
         }
     }
@@ -140,6 +154,7 @@ struct SpillStats {
     live_bytes: AtomicU64,
     peak_bytes: AtomicU64,
     set_aside: AtomicU64,
+    far_ends: AtomicU64,
 }
 
 impl SpillStats {
@@ -185,12 +200,18 @@ impl SpillDir {
             bytes: stats.bytes.load(Ordering::Relaxed),
             peak_bytes: stats.peak_bytes.load(Ordering::Relaxed),
             set_aside: stats.set_aside.load(Ordering::Relaxed),
+            far_ends: stats.far_ends.load(Ordering::Relaxed),
         }
     }
 
     /// Counts a group of pairs across contigs set aside whose records were written to disk.
     pub(crate) fn count_set_aside(&self) {
         self.stats().set_aside.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a far end of a pair across contigs whose records were written to disk.
+    pub(crate) fn count_far_end(&self) {
+        self.stats().far_ends.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Creates a new spill file, opening the cancellation scope first.
@@ -1076,6 +1097,22 @@ macro_rules! int_codec {
 
 int_codec!(u8, u16, u32, u64, i32);
 
+/// The tag of a held template that has none: written as no bytes. It is a type of its own, with
+/// no codec for `()`, so that no `Vec` or `Option` of a value that takes no bytes can be decoded
+/// from untrusted bytes, where a corrupt length could not be bounded by the input that remains.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct NoTag;
+
+impl Codec for NoTag {
+    fn encode(&self, _out: &mut Vec<u8>) {}
+    fn encoded_len(&self) -> usize {
+        0
+    }
+    fn decode(_input: &mut &[u8]) -> io::Result<Self> {
+        Ok(Self)
+    }
+}
+
 impl Codec for bool {
     fn encode(&self, out: &mut Vec<u8>) {
         u8::from(*self).encode(out);
@@ -1504,6 +1541,9 @@ pub(crate) struct RecordSpill {
     budget: usize,
     /// The bytes of the values parked in memory.
     mem_bytes: usize,
+    /// The bytes the caller keeps in memory beside the parked values, charged to the budget
+    /// ([`RecordSpill::charge`]).
+    charged: usize,
     /// The files by number; the last is the one written to.
     files: BTreeMap<u64, Parking>,
     next_file: u64,
@@ -1524,6 +1564,7 @@ impl RecordSpill {
         Self {
             budget,
             mem_bytes: 0,
+            charged: 0,
             files: BTreeMap::new(),
             next_file: 0,
             buf: Vec::new(),
@@ -1545,11 +1586,24 @@ impl RecordSpill {
         value: T,
     ) -> io::Result<Parked<T>> {
         let weight = value.weight();
-        if self.mem_bytes.saturating_add(weight) <= self.budget {
+        if self.mem_bytes.saturating_add(self.charged).saturating_add(weight) <= self.budget {
             self.mem_bytes += weight;
             return Ok(Parked::Mem(Box::new(value), weight));
         }
         self.write(Box::new(value), weight).map(Parked::Disk)
+    }
+
+    /// Charges `bytes` the caller keeps in memory beside the parked values (its record of them)
+    /// to the budget, so values parked while they are charged spill sooner. Memory decides only
+    /// where values are parked, never what they are. [`RecordSpill::release`] gives them back.
+    pub(crate) fn charge(&mut self, bytes: usize) {
+        self.charged = self.charged.saturating_add(bytes);
+    }
+
+    /// Gives back `bytes` charged with [`RecordSpill::charge`].
+    pub(crate) fn release(&mut self, bytes: usize) {
+        debug_assert!(bytes <= self.charged, "release {bytes} of {} charged", self.charged);
+        self.charged = self.charged.saturating_sub(bytes);
     }
 
     /// Moves a parked value to disk, if it is in memory.
@@ -1569,7 +1623,6 @@ impl RecordSpill {
     }
 
     /// Takes a parked value back.
-    #[cfg(test)]
     pub(crate) fn take<T: DecodedSize>(&mut self, parked: Parked<T>) -> io::Result<T> {
         let mut values = self.take_all(vec![parked])?;
         Ok(values.pop().expect("one value taken"))
@@ -2311,9 +2364,38 @@ pub(crate) const MIN_RUN_BYTES: usize = 1 << 20;
 /// See [`MIN_RUN_BYTES`].
 const RUN_GROWTH: usize = 16;
 
+/// An upper bound on the bytes a `BTreeMap<K, V>` allocates per entry, beside its root (at most
+/// one leaf and one internal node, a fixed allowance). In std's B-tree a leaf has room for eleven
+/// entries plus its parent link and lengths, and an internal node adds twelve edge pointers; every
+/// node but the root holds at least five entries, and every internal node but the root at least
+/// six children. So the leaves cost at most a fifth of a leaf per entry and the internal nodes,
+/// over all levels, less than a twenty-fifth of an internal node. (Measured with a counting
+/// allocator for an entry of 120 bytes: at most 244 bytes per entry from 64 entries on, against a
+/// bound of 329; `tests/btree_entry_bound.rs` checks the bound against the allocator.)
+#[must_use]
+pub const fn btree_entry_bound<K, V>() -> usize {
+    let (leaf, internal) = btree_node_bytes::<K, V>();
+    leaf.div_ceil(5) + internal.div_ceil(25)
+}
+
+/// The sizes of a std `BTreeMap<K, V>` leaf and internal node, with room for alignment padding.
+const fn btree_node_bytes<K, V>() -> (usize, usize) {
+    let leaf =
+        2 * size_of::<usize>() + 11 * (size_of::<K>() + size_of::<V>()) + 2 * align_of::<V>();
+    (leaf, leaf + 12 * size_of::<usize>())
+}
+
 /// Conservative capacity of one internal `BTreeMap` node in std (at most eleven entries and
 /// twelve edges), plus header/alignment slack. An event store charges this per entry; one
 /// retained empty root is a fixed additional allowance. This is owned capacity, not RSS.
+///
+/// It is the looser of the two bounds here: [`btree_entry_bound`] charges an entry its share of
+/// the nodes (about a fifth of one), measured against the allocator, and is what `dedup`'s join
+/// charges for the maps it keeps outside a [`SortedSpill`]. This one charges a whole node per
+/// entry, so a store charged with it spills sooner than it must; it is kept for the event stores
+/// (the held block's offers, `group`'s joins and the groups it sets aside), whose spill points (and
+/// so the spill coverage their tests rely on) would move with a tighter bound. Both are upper
+/// bounds, so either keeps a store within its budget.
 pub(crate) const fn sorted_node_bound<K, V>() -> usize {
     12 * size_of::<(K, V, usize)>() + 16 * size_of::<usize>()
 }
@@ -2330,6 +2412,8 @@ struct Run<K> {
     last: K,
     /// Where the first entry not yet taken starts.
     front: u64,
+    /// The key of the entry at an offset `front` was, read by [`Run::front_key`].
+    front_cache: Option<(u64, K)>,
     /// The level, for merging: a run written from memory is at 0.
     level: u32,
     /// The bytes read last, and the offset they start at.
@@ -2425,15 +2509,24 @@ impl<K: FixedKey> Run<K> {
         release(&mut self.buf, 2 * READ_AHEAD);
     }
 
-    /// The key at the front, if any is left.
+    /// The key at the front, if any is left. It is read (and its checksum checked) once per
+    /// front: a store asked again before it takes the entry, as when nothing is taken, gets it
+    /// from `front_cache`.
     fn front_key(&mut self) -> io::Result<Option<K>> {
         if self.is_empty() {
             return Ok(None);
         }
+        if let Some((at, key)) = self.front_cache
+            && at == self.front
+        {
+            return Ok(Some(key));
+        }
         let (mut body, _) = self.entry(self.front)?;
-        let key = K::decode(&mut body).map(Some);
+        let key = K::decode(&mut body);
         self.trim();
-        key
+        let key = key?;
+        self.front_cache = Some((self.front, key));
+        Ok(Some(key))
     }
 
     /// Takes the entry at the front: its key, and its value if `decode`.
@@ -2613,6 +2706,12 @@ impl<K: FixedKey, V: Codec + Weighed> SortedSpill<K, V> {
     /// Whether no entry is left.
     pub(crate) fn is_empty(&self) -> bool {
         self.mem.is_empty() && self.runs.iter().all(Run::is_empty)
+    }
+
+    /// The bytes written to runs so far, for tests that pin that a store spills.
+    #[cfg(test)]
+    pub(crate) fn bytes_written(&self) -> u64 {
+        self.written
     }
 
     /// Adds an entry, whose key must not be present. Once the entries in memory weigh more than
@@ -2984,6 +3083,7 @@ impl<K: FixedKey> RunWriter<K> {
             first: self.first.expect("a nonempty run"),
             last,
             front: 0,
+            front_cache: None,
             level,
             buf: Vec::new(),
             buf_at: 0,
@@ -3378,6 +3478,21 @@ mod tests {
         assert_eq!(fields(&spill.take(parked).unwrap()), fields(&template));
     }
 
+    /// The absent tag of a held template is written as no bytes and read back without consuming
+    /// any, so a held template's persisted bytes are those of its other fields alone.
+    #[rstest]
+    #[case::empty_input(&[])]
+    #[case::bytes_follow(&[7, 8, 9])]
+    fn an_absent_tag_takes_no_bytes(#[case] following: &[u8]) {
+        let mut out = Vec::new();
+        NoTag.encode(&mut out);
+        assert!(out.is_empty());
+        assert_eq!(NoTag.encoded_len(), 0);
+        let mut input = following;
+        assert_eq!(NoTag::decode(&mut input).unwrap(), NoTag);
+        assert_eq!(input, following);
+    }
+
     #[rstest]
     #[case::none(0, vec![])]
     #[case::one(1, vec![0])]
@@ -3473,6 +3588,10 @@ mod tests {
     }
 
     impl RecordSpill {
+        pub(crate) fn charged(&self) -> usize {
+            self.charged
+        }
+
         pub(crate) fn use_production_read_layout(&mut self) {
             self.take_span = PRODUCTION_QUEUE_BLOCK as u64;
             self.roll_bytes = PRODUCTION_ROLL_BYTES;
@@ -3633,6 +3752,24 @@ mod tests {
         actual.sort_by_key(|(key, _)| *key);
         let expected: Vec<_> = (10..=70).map(|key| (key, item(key))).collect();
         assert_eq!(actual, expected);
+    }
+
+    /// A value whose weight is exactly the budget is parked in memory, unless bytes are charged
+    /// beside it: then it is parked on disk, and once the charge is released the next one is in
+    /// memory again.
+    #[rstest]
+    #[case::no_charge(0, false)]
+    #[case::one_byte(1, true)]
+    #[case::the_whole_budget(64, true)]
+    fn a_charge_makes_the_next_park_spill(#[case] charge: usize, #[case] on_disk: bool) {
+        let weight = item(9).weight();
+        let mut spill = RecordSpill::new(dir(), weight);
+        spill.charge(charge);
+        let parked = spill.park(item(9)).unwrap();
+        assert_eq!(parked.is_on_disk(), on_disk);
+        assert_eq!(spill.take(parked).unwrap(), item(9));
+        spill.release(charge);
+        assert!(!spill.park(item(9)).unwrap().is_on_disk(), "in memory once released");
     }
 
     /// Values within the budget stay in memory, the rest go to disk; each comes back as it was,

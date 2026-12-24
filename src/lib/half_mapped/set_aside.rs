@@ -19,7 +19,7 @@
 //!   the budget, twelve sixteenths plus rounding;
 //! - the groups' keys, in a [`SortedSpill`] in the order they are taken back (far contig,
 //!   template-coordinate key in the "carried" form, id): a sixteenth;
-//! - the UMIs of the groups' far ends ([`EndEntries`]), in a [`SortedSpill`] by far end: an
+//! - the groups' far ends ([`FarEnd`]: the UMIs there), in a [`SortedSpill`] by far end: an
 //!   eighth. The matching index ([`super::GroupEnds`]) is rebuilt from them once a held template
 //!   is at that end.
 //! - the ids physically taken back on the partially drained far contig, in a [`SortedSpill`]:
@@ -37,29 +37,23 @@ use std::io;
 use ahash::AHashMap;
 use fgumi_bam_io::GroupKey;
 
+use super::EndReader;
+use super::block::{cross_id, is_cross_id};
+use super::far_ends::FarEnd;
 use super::output::TailKey;
 use super::spill::{
     Codec, DecodedSize, Extent, Parked, RECORD_READ_ERROR_BYTES, RecordSpill, SortedSpill,
     SpillDir, Weighed, decoded_template_heap_bound, decoded_vec_bytes, sorted_node_bound,
 };
-use super::{EndEntries, EndReader};
 use crate::pipeline::steps::group::processor::FilteredPositionGroup;
 use crate::template::Template;
 
-/// The id of a group set aside, from [`SetAside::new_id`]: unique, and never the ordinal of a
-/// group that is not set aside (its top bit is set).
+/// The id of a group set aside, from [`SetAside::new_id`]: unique, and a [`cross_id`], so never
+/// the ordinal of a group that is not set aside.
 pub(crate) type GroupId = u64;
-
-/// The bit every [`GroupId`] has set.
-const SET_ASIDE_BIT: u64 = 1 << 63;
 
 /// Retirement work is independent of payload demand; disk values are discarded without decoding.
 const RETIRE_CHUNK: usize = 64;
-
-/// Whether `id` is the id of a group set aside rather than the ordinal of another group.
-pub(crate) fn is_set_aside_id(id: u64) -> bool {
-    id & SET_ASIDE_BIT != 0
-}
 
 /// Where a group sorts in the store, which is the order it is taken back in: the contig of its far
 /// end, its template-coordinate key with the "carried" form of `tc` (as it is written on its far
@@ -178,31 +172,6 @@ impl Weighed for Stored {
     }
 }
 
-/// The far end of a group kept aside: its key, and the UMIs of its pairs at that end.
-struct FarEnds {
-    key: GroupKey,
-    ends: EndEntries,
-}
-
-impl Codec for FarEnds {
-    fn encode(&self, out: &mut Vec<u8>) {
-        self.key.encode(out);
-        self.ends.encode(out);
-    }
-    fn encoded_len(&self) -> usize {
-        self.key.encoded_len() + self.ends.encoded_len()
-    }
-    fn decode(input: &mut &[u8]) -> io::Result<Self> {
-        Ok(FarEnds { key: Codec::decode(input)?, ends: Codec::decode(input)? })
-    }
-}
-
-impl Weighed for FarEnds {
-    fn weight(&self) -> usize {
-        size_of::<FarEnds>() + self.ends.heap_size()
-    }
-}
-
 /// A group taken back from the store ([`SetAside::drain`]).
 pub(crate) struct SetAsideGroup {
     /// The id it was set aside with.
@@ -225,7 +194,7 @@ pub(crate) struct SetAside {
     /// Inclusive end of the prefix already assigned to output markers. Its records remain in
     /// `keys` until drained, but cannot be scheduled again or end a later contig's pairs.
     scheduled_through: Option<Slot>,
-    far_ends: SortedSpill<FarSlot, FarEnds>,
+    far_ends: SortedSpill<FarSlot, FarEnd>,
     records: RecordSpill,
     /// The copies attached to each group that has any.
     copies: AHashMap<GroupId, Vec<Parked<Template>>>,
@@ -269,7 +238,7 @@ impl SetAside {
 
     /// A new id for a group about to be set aside.
     pub(crate) fn new_id(&mut self) -> GroupId {
-        let id = SET_ASIDE_BIT | self.next_id;
+        let id = cross_id(self.next_id);
         self.next_id += 1;
         id
     }
@@ -352,7 +321,7 @@ impl SetAside {
         group: FilteredPositionGroup,
         carried: TailKey,
     ) -> io::Result<()> {
-        debug_assert!(is_set_aside_id(id), "a set-aside group's id comes from new_id");
+        debug_assert!(is_cross_id(id), "a set-aside group's id comes from new_id");
         let FilteredPositionGroup { key, templates, too_long_to_correct, mi_base, .. } = group;
         if self.taken_back.as_ref().is_some_and(|retired| key.ref_id2 < retired.tid) {
             return Err(io::Error::new(
@@ -360,9 +329,9 @@ impl SetAside {
                 "a set-aside group precedes a partially drained far contig",
             ));
         }
-        let ends = EndEntries::read(&templates, &key, self.reader, true);
+        let far = FarEnd::read(&templates, &key, self.reader);
         let (records, dir) = (&mut self.records, &self.dir);
-        self.far_ends.insert((key.ref_id2, key.pos2, id), FarEnds { key, ends }, |_| Ok(()))?;
+        self.far_ends.insert((key.ref_id2, key.pos2, id), far, |_| Ok(()))?;
         let aside = records.park(Aside { key, templates, too_long_to_correct, mi_base })?;
         if aside.is_on_disk() {
             dir.count_set_aside();
@@ -376,7 +345,7 @@ impl SetAside {
         })
     }
 
-    /// Calls `visit` with the id, key and far-end UMIs of every group kept whose far end is on
+    /// Calls `visit` with the id and far end of every group kept whose far end is on
     /// contig `tid` at a position in `lo..=hi`, in no particular order (a group already taken back
     /// is skipped).
     ///
@@ -388,14 +357,14 @@ impl SetAside {
         tid: i32,
         lo: i32,
         hi: i32,
-        mut visit: impl FnMut(GroupId, &GroupKey, &EndEntries) -> io::Result<()>,
+        mut visit: impl FnMut(GroupId, &FarEnd) -> io::Result<()>,
     ) -> io::Result<()> {
         let taken_back = &mut self.taken_back;
         let (first, last) = ((tid, lo, GroupId::MIN), (tid, hi, GroupId::MAX));
-        self.far_ends.try_visit_range(&first, &last, |&(_, _, id), FarEnds { key, ends }| {
+        self.far_ends.try_visit_range(&first, &last, |&(_, _, id), far| {
             let retired = taken_back.as_mut().map_or(Ok(false), |retired| retired.contains(id))?;
             if !retired {
-                visit(id, key, ends)?;
+                visit(id, far)?;
             }
             Ok(())
         })
@@ -408,7 +377,7 @@ impl SetAside {
     ///
     /// Returns an error if a spill file cannot be read or written, or the id is retired.
     pub(crate) fn attach(&mut self, id: GroupId, copy: Template) -> io::Result<()> {
-        debug_assert!(is_set_aside_id(id), "group {id} is set aside");
+        debug_assert!(is_cross_id(id), "group {id} is set aside");
         if self.was_taken_back(id)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -655,7 +624,7 @@ fn template_vec_heap(capacity: usize, templates: &[Template]) -> usize {
 mod tests {
     use super::*;
     use crate::half_mapped::tests::{cross_pair_template, half, half_template};
-    use crate::half_mapped::{Candidate, GroupEnds, choose};
+    use crate::half_mapped::{Candidate, choose};
     use fgumi_umi::MoleculeId;
     use rstest::rstest;
 
@@ -739,7 +708,7 @@ mod tests {
 
     /// The ids of `groups`, less the bit every set-aside id has.
     fn seqs(groups: &[SetAsideGroup]) -> Vec<u64> {
-        groups.iter().map(|g| g.id & !SET_ASIDE_BIT).collect()
+        groups.iter().map(|g| g.id & !cross_id(0)).collect()
     }
 
     /// Everything left, one group at a time (as many chunks as groups).
@@ -986,7 +955,7 @@ mod tests {
         let on_2 = |store: &mut SetAside| {
             let mut ids = Vec::new();
             store
-                .far_ends_on(2, i32::MIN, i32::MAX, |id, _, _| {
+                .far_ends_on(2, i32::MIN, i32::MAX, |id, _| {
                     ids.push(id);
                     Ok(())
                 })
@@ -1050,7 +1019,7 @@ mod tests {
         let b = insert(&mut store, group("b", 1, 200, 2, 910), 1);
         let mut visited = Vec::new();
         let error = store
-            .far_ends_on(2, 900, 910, |id, _, _| {
+            .far_ends_on(2, 900, 910, |id, _| {
                 visited.push(id);
                 Err(io::Error::new(io::ErrorKind::PermissionDenied, "candidate visitor failed"))
             })
@@ -1060,7 +1029,7 @@ mod tests {
         assert_eq!(visited.len(), 1);
         let mut retried = Vec::new();
         store
-            .far_ends_on(2, 900, 910, |id, _, _| {
+            .far_ends_on(2, 900, 910, |id, _| {
                 retried.push(id);
                 Ok(())
             })
@@ -1090,7 +1059,7 @@ mod tests {
         let mut offered = Vec::new();
         let result = match operation {
             0 => store.was_taken_back(retired).map(|_| ()),
-            1 => store.far_ends_on(2, 900, 900, |id, _, _| {
+            1 => store.far_ends_on(2, 900, 900, |id, _| {
                 offered.push(id);
                 Ok(())
             }),
@@ -1130,7 +1099,7 @@ mod tests {
         assert!(store.was_taken_back(retired).unwrap());
         let mut candidates = Vec::new();
         store
-            .far_ends_on(2, 900, 900, |id, _, _| {
+            .far_ends_on(2, 900, 900, |id, _| {
                 candidates.push(id);
                 Ok(())
             })
@@ -1208,7 +1177,7 @@ mod tests {
         }
         let mut live = Vec::new();
         store
-            .far_ends_on(2, 900, 900, |id, _, _| {
+            .far_ends_on(2, 900, 900, |id, _| {
                 live.push(id);
                 Ok(())
             })
@@ -1244,7 +1213,7 @@ mod tests {
         let c = insert(&mut store, group("c", 1, 100, 2, 900), 0);
         let mut live = Vec::new();
         store
-            .far_ends_on(2, 900, 900, |id, _, _| {
+            .far_ends_on(2, 900, 900, |id, _| {
                 live.push(id);
                 Ok(())
             })
@@ -1322,7 +1291,7 @@ mod tests {
         let mut candidates = Vec::new();
         let before = store.taken_back.as_ref().unwrap().ids.entries_read();
         store
-            .far_ends_on(2, 900, 900, |id, _, _| {
+            .far_ends_on(2, 900, 900, |id, _| {
                 candidates.push(id);
                 Ok(())
             })
@@ -1367,7 +1336,7 @@ mod tests {
         let on = |store: &mut SetAside, tid, lo, hi| {
             let mut ids = Vec::new();
             store
-                .far_ends_on(tid, lo, hi, |id, _, _| {
+                .far_ends_on(tid, lo, hi, |id, _| {
                     ids.push(id);
                     Ok(())
                 })
@@ -1382,9 +1351,8 @@ mod tests {
         let copy = half(2, 900, true, "AAAA-CCCC", true);
         let mut molecules = Vec::new();
         store
-            .far_ends_on(2, 900, 900, |_, key, ends| {
-                let found: Vec<Candidate> =
-                    GroupEnds::from_entries(ends, reader(), 1).candidates(key, &copy);
+            .far_ends_on(2, 900, 900, |_, far| {
+                let found: Vec<Candidate> = far.group_ends(reader(), 1).candidates(&far.key, &copy);
                 molecules.push(choose(&found));
                 Ok(())
             })

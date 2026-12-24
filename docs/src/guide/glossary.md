@@ -20,9 +20,9 @@ Definitions of the terms and tags used throughout this guide.
 
 **Template-coordinate order.** A sort order that keeps all reads of a template together and orders templates by the outer 5′ coordinates of the pair. It is the required input order for `fgumi group`, `fgumi dedup`, and `fgumi downsample`, and is produced by `fgumi sort --order template-coordinate`. (Use `fgumi sort`, not `samtools sort`, ahead of these commands — see [Troubleshooting](troubleshooting.md).)
 
-**Half-mapped template.** A paired template with exactly one mapped primary read. By default `fgumi group` matches them to the full-pair molecule they copy; `fgumi group --no-half-mapped-join` and `fgumi dedup` handle them apart from full pairs. See [Half-Mapped Templates](umi-grouping.md#half-mapped-templates).
+**Half-mapped template.** A paired template with exactly one mapped primary read. By default `fgumi group` matches them to the full-pair molecule they copy, and `fgumi dedup` marks them as duplicates of the full pair they copy; with `--no-half-mapped-join`, both handle them apart from full pairs. See [Half-Mapped Templates](umi-grouping.md#half-mapped-templates).
 
-**Cross-contig molecule.** A molecule whose read pairs map to two different contigs. By default `fgumi group` joins half-mapped templates to it at either end and writes it, with them, on its far contig, marked by the "carried" form of `tc`; `fgumi sort`, `fgumi merge` and `--verify` keep it there, while `samtools sort` and fgbio place it back at its lower end. See [Matching rule](umi-grouping.md#matching-rule).
+**Cross-contig molecule.** A molecule whose read pairs map to two different contigs. By default `fgumi group` joins half-mapped templates to it at either end and writes it, with them, on its far contig, marked by the "carried" form of `tc`; `fgumi sort`, `fgumi merge` and `--verify` keep it there, while `samtools sort` and fgbio place it back at its lower end. `fgumi dedup` marks half-mapped copies at either end of it on stamped input, and writes it where it is. See [Matching rule](umi-grouping.md#matching-rule).
 
 **Phred quality.** A base-quality score `Q = -10·log₁₀(P_error)`; higher is better (Q30 ≈ 1 error in 1000).
 
