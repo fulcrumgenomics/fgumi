@@ -1603,3 +1603,65 @@ fn test_group_pooled_discovery_matches_across_threads(
         assert_eq!(threads1, scan, "the paired scan must match neighbour-hash record for record");
     }
 }
+
+/// Write `(name, flags, placed)` records, all with one UMI. Mapped reads lie at
+/// one position and an unmapped read is placed at its mate; with `placed` unset
+/// a record has no coordinate of its own or its mate's.
+fn write_same_umi_records(path: &std::path::Path, records: &[(&str, u16, bool)]) {
+    let header = create_minimal_header("chr1", 10_000);
+    let mut writer = bam::io::Writer::new(fs::File::create(path).unwrap());
+    writer.write_header(&header).unwrap();
+    for &(name, flag, placed) in records {
+        let mut builder = SamBuilder::new();
+        builder
+            .read_name(name.as_bytes())
+            .sequence(&[b'A'; 20])
+            .qualities(&[30; 20])
+            .flags(flag)
+            .add_string_tag(SamTag::RX, b"ACGTACGT");
+        if placed {
+            builder.ref_id(0).pos(99).mate_ref_id(0).mate_pos(99);
+            if flag & flags::UNMAPPED == 0 {
+                builder.mapq(60).cigar_ops(&[20 << 4]);
+            } else {
+                builder.add_string_tag(SamTag::MC, b"20M").add_int_tag(SamTag::MQ, 60);
+            }
+        }
+        writer.write_alignment_record(&header, &to_record_buf(&builder.build())).unwrap();
+    }
+    writer.try_finish().unwrap();
+}
+
+/// Every record must be written, all in one molecule. An unmapped pair whose
+/// flags omit `MATE_UNMAPPED` (69/133) groups with ordinary unmapped pairs
+/// (77/141), and a pair with only R2 mapped groups with one with only R1 mapped.
+#[rstest]
+#[case::mate_claimed_mapped_but_unplaced(
+    &[("a", 69, false), ("a", 133, false), ("b", 77, false), ("b", 141, false)],
+    &["--allow-unmapped"]
+)]
+#[case::unmapped_first_of_pair(
+    &[("a", 73, true), ("a", 133, true), ("b", 69, true), ("b", 137, true)],
+    &[]
+)]
+fn test_group_unmapped_reads_join_one_molecule(
+    #[case] records: &[(&str, u16, bool)],
+    #[case] extra: &[&str],
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.bam");
+    write_same_umi_records(&input, records);
+    let args = [extra, &["--threads", threads]].concat();
+    let output = run_group_records(dir.path(), "out", &input, &args);
+
+    let mut written: Vec<_> =
+        output.iter().map(|r| (r.name().unwrap().to_string(), r.flags().bits())).collect();
+    written.sort();
+    let mut expected: Vec<_> =
+        records.iter().map(|&(name, flag, _)| (name.to_string(), flag)).collect();
+    expected.sort();
+    assert_eq!(written, expected);
+    let mi = SamTag::MI.to_noodles_tag();
+    assert!(output.iter().all(|r| r.data().get(&mi) == output[0].data().get(&mi)));
+}

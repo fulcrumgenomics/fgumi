@@ -27,6 +27,7 @@ use crate::metrics::group::FamilySizeMetrics;
 use crate::metrics::writer::write_metrics;
 use crate::metrics::{DeduplicationCounts, DeduplicationMetrics, DuplicationLadderMetrics};
 use crate::metrics::{TemplateFilterCounts, TemplateFilterReason};
+use crate::pipeline::chains::commands::dedup_order::GroupOrder;
 use crate::read_info::LibraryIndex;
 use crate::sam::SamTag;
 use crate::template::Template;
@@ -38,7 +39,7 @@ use crate::umi::assign_umis;
 use ahash::AHashMap;
 use anyhow::{Result, bail};
 use clap::Parser;
-use fgumi_bam_io::MemoryEstimate;
+use fgumi_bam_io::{DecodedRecord, GroupKey, MemoryEstimate};
 use fgumi_umi::IndexThreshold;
 
 use log::info;
@@ -295,8 +296,9 @@ pub(crate) fn resolve_sample(header: &Header, override_sample: Option<&str>) -> 
 pub(crate) struct CollectedDedupCounts {
     /// Dedup-specific counts, aggregated per library (keyed by
     /// `GroupKey::library_idx` / `ProcessedDedupGroup::library_idx`). One
-    /// position group always belongs to exactly one library (library is part
-    /// of the grouping key), so merging is unambiguous per group.
+    /// position group belongs to exactly one library (library is part of the
+    /// grouping key), so merging is unambiguous per group; a group of
+    /// unresolved CIGARs can mix libraries and counts under index 0.
     pub(crate) dedup_counts_by_library: AHashMap<u16, DedupCounts>,
     /// Family size counts, global across all libraries (out of scope for
     /// per-library splitting).
@@ -365,9 +367,10 @@ impl DuplicationLadderRecorder {
 
     /// Adds one position group's per-library template/duplicate counts.
     ///
-    /// A position group always belongs to a single library (library
-    /// partitions the grouping key), so `group_counts`'s counts belong
-    /// entirely to `library_idx`. Emits at most one snapshot row per call,
+    /// A position group belongs to a single library (library partitions the
+    /// grouping key), so `group_counts`'s counts belong entirely to
+    /// `library_idx`; a group of unresolved CIGARs can mix libraries and is
+    /// counted under index 0. Emits at most one snapshot row per call,
     /// the moment cumulative `templates_seen` reaches or passes a multiple of
     /// `interval` — even when a single group's increment is large enough to
     /// leap past more than one multiple at once (a small `--ladder-interval`
@@ -444,9 +447,10 @@ pub struct ProcessedDedupGroup {
     pub family_sizes: AHashMap<usize, u64>,
     /// Dedup metrics for this group.
     pub dedup_counts: DedupCounts,
-    /// Library index (`GroupKey::library_idx`) all templates in this group
-    /// belong to. A position group is always a single library — library
-    /// partitions the grouping key — so this is unambiguous per group.
+    /// Library index (`GroupKey::library_idx`) this group is counted under. A
+    /// resolved position group is a single library, since library partitions
+    /// the grouping key; a group of unresolved CIGARs can mix libraries and
+    /// uses index 0.
     pub library_idx: u16,
     /// Total input records processed (for progress tracking).
     pub input_record_count: u64,
@@ -455,6 +459,9 @@ pub struct ProcessedDedupGroup {
     /// the cumulative MI counter stays in lockstep with what `serialize_fn`
     /// emits even if the family-size histogram semantics change.
     pub distinct_mi_count: u64,
+    /// The group's output-order facts, set by the chain's process step.
+    /// Serializing a group without them is an error.
+    pub(crate) order: Option<GroupOrder>,
 }
 
 impl BatchWeight for ProcessedDedupGroup {
@@ -1048,6 +1055,28 @@ fn count_template_pair_orphan(template: &Template, dedup_counts: &mut DedupCount
 // Position group processing
 //////////////////////////////////////////////////////////////////////////////
 
+/// Bring the records of each read name together, keeping names in first-seen
+/// order (and so the template order and IDs) and each name's records in order.
+fn colocate_names(records: Vec<DecodedRecord>) -> Vec<DecodedRecord> {
+    let ranks: Vec<usize> = {
+        let mut seen: AHashMap<&[u8], usize> = AHashMap::new();
+        records
+            .iter()
+            .map(|record| {
+                let next = seen.len();
+                *seen.entry(fgumi_raw_bam::read_name(record.raw_bytes())).or_insert(next)
+            })
+            .collect()
+    };
+    // First-seen ranks ascend exactly when every name is already contiguous.
+    if ranks.is_sorted() {
+        return records;
+    }
+    let mut ranked: Vec<_> = ranks.into_iter().zip(records).collect();
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.into_iter().map(|(_, record)| record).collect()
+}
+
 /// Process a position group for deduplication.
 pub(crate) fn process_position_group(
     group: RawPositionGroup,
@@ -1060,12 +1089,19 @@ pub(crate) fn process_position_group(
 ) -> io::Result<ProcessedDedupGroup> {
     let mut dedup_counts = DedupCounts::default();
     let input_record_count = group.records.len() as u64;
-    // One position group is always a single library (library partitions the
-    // grouping key), so this is unambiguous.
+    // Resolved positions are single-library. Preserve the existing default
+    // metrics bucket for unresolved CIGARs; output ordering resolves library
+    // separately from the header without changing these counts.
     let library_idx = group.group_key.library_idx;
 
-    // Build templates from raw records (deferred from Group step)
-    let all_templates = build_templates_from_records(group.records)?;
+    // Unresolved/terminal groups can contain interleaved QNAMEs: input
+    // verification intentionally ignores name/segment tie-breaks.
+    let records = if group.group_key.ref_id1 == GroupKey::UNKNOWN_REF {
+        colocate_names(group.records)
+    } else {
+        group.records
+    };
+    let all_templates = build_templates_from_records(records)?;
 
     // When --include-unmapped is set, split off templates with no mapped read so they
     // bypass filtering and deduplication entirely and are emitted untouched. They carry
@@ -1115,6 +1151,7 @@ pub(crate) fn process_position_group(
             library_idx,
             input_record_count,
             distinct_mi_count: 0,
+            order: None,
         });
     }
 
@@ -1245,6 +1282,7 @@ pub(crate) fn process_position_group(
         library_idx,
         input_record_count,
         distinct_mi_count,
+        order: None,
     })
 }
 
@@ -1633,16 +1671,28 @@ rejected for paired, which never indexes, and for edit and adjacency at --edits 
 pool adds up to --threads threads on top of the pipeline's own (at --threads 8, 20 threads in all were measured, 8 of them the pool's). Output
 is identical at every --threads value.
 
+# Output Order
+
+The output is in template-coordinate order, and the reads of one molecule (one MI, or both
+strands of a duplex molecule) are always written consecutively. The two can conflict when a
+molecule's reads differ in library or cell barcode (LB:unknown and a missing LB, or CB on only
+one read of a pair) and another read sorts between them. The molecule is then written whole,
+where its first read belongs, and `fgumi sort --verify` can report the output as unsorted there.
+
 # Memory
 
 dedup streams the input and processes one genomic position group at a time, so memory scales with
-parallelism, not input size. The two contributors are:
+parallelism, not input size. The contributors are:
 
   - Pipeline queue: bounded by --max-memory, which is per thread by default. With the default
     (768 MiB/thread), --threads 16 budgets ~12 GiB of queue alone and --threads 8 budgets ~6 GiB.
   - Per-worker working set: each worker transiently holds the templates of the group it is
     processing (building, scoring, sorting). This is on top of the queue budget, so peak RSS is
     higher than --max-memory; empirically ~1-2 GiB/thread on WGS-scale input.
+  - Output ordering: records that share a coordinate across position groups are held until they can
+    be written in order. This is normally nothing; past 64 MiB of records, the rest goes to a
+    temporary file in the first FGUMI_TMP_DIRS directory, else the system one (TMPDIR). The file
+    can approach the uncompressed output size if the input is not really template-coordinate sorted.
 
 A practical rule of thumb for WGS-scale input is to budget ~2 GiB per thread of total RSS. On a
 fixed-RAM host, prefer one of:
@@ -4379,6 +4429,7 @@ mod tests {
             library_idx: 0,
             input_record_count: 1,
             distinct_mi_count: 0,
+            order: None,
         };
 
         let estimate = batch.estimate_heap_size();

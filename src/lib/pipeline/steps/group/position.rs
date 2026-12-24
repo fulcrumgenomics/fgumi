@@ -94,20 +94,42 @@ pub const DEFAULT_TARGET_BATCH_COUNT: usize = 64;
 pub struct BatchedRawPositionGroups {
     pub batch_serial: u64,
     pub groups: Vec<RawPositionGroup>,
+    /// What follows this batch's last group in the input; see
+    /// [`GroupByPosition::tracking_next_group_start`].
+    pub next_group_start: NextGroupStart,
 }
 
 impl BatchedRawPositionGroups {
     #[must_use]
     pub fn new(batch_serial: u64, groups: Vec<RawPositionGroup>) -> Self {
-        Self { batch_serial, groups }
+        Self { batch_serial, groups, next_group_start: NextGroupStart::Untracked }
     }
 }
 
 impl HeapSize for BatchedRawPositionGroups {
     fn heap_size(&self) -> usize {
+        let next = match &self.next_group_start {
+            NextGroupStart::Record(raw) => raw.capacity(),
+            NextGroupStart::Untracked | NextGroupStart::EndOfInput => 0,
+        };
         self.groups.iter().map(MemoryEstimate::estimate_heap_size).sum::<usize>()
             + self.groups.capacity() * std::mem::size_of::<RawPositionGroup>()
+            + next
     }
+}
+
+/// The input that follows a batch's last group.
+///
+/// Groups are contiguous runs of the input, so in a sorted input the first
+/// record of the next group bounds every record still to come from below.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextGroupStart {
+    /// The grouper was not asked to record it.
+    Untracked,
+    /// A copy of the raw first record of the next group.
+    Record(Vec<u8>),
+    /// No record follows: this is the last batch.
+    EndOfInput,
 }
 
 impl Ordered for BatchedRawPositionGroups {
@@ -174,6 +196,8 @@ pub struct GroupByPosition {
     /// `grouper.finish()`; guards against a second call across the
     /// multi-pass completion drain.
     finalized: bool,
+    /// Whether emitted batches record the first record of the next group.
+    track_next_group_start: bool,
     target_batch_count: usize,
     output_byte_limit: u64,
     name: &'static str,
@@ -221,6 +245,15 @@ impl GroupByPosition {
         self
     }
 
+    /// Record, on every emitted batch, the first record of the group that
+    /// follows it (or that none does). `fgumi dedup` uses it to bound the sort
+    /// keys of the records still to come.
+    #[must_use]
+    pub fn tracking_next_group_start(mut self) -> Self {
+        self.track_next_group_start = true;
+        self
+    }
+
     /// Enable verification using the aligner's completed library ordering.
     /// The handle is probed at runtime before any records are grouped.
     #[must_use]
@@ -244,6 +277,7 @@ impl GroupByPosition {
             accumulator: Vec::with_capacity(target_batch_count),
             held: HeldSlot::new(),
             finalized: false,
+            track_next_group_start: false,
             target_batch_count: target_batch_count.max(1),
             output_byte_limit,
             name: "GroupByPosition",
@@ -382,6 +416,23 @@ impl GroupByPosition {
         self.accumulator.drain(..take).collect()
     }
 
+    /// The first record after the groups drained so far: the next queued
+    /// group's, else the grouper's group in progress. With neither, the input
+    /// has ended: the grouper always holds the record that closed its last
+    /// emitted group until `finish` takes it. An empty grouper before `finish`
+    /// cannot happen; it is reported as `Untracked`, never as the end.
+    fn next_group_start(&self) -> NextGroupStart {
+        let next = match self.accumulator.first() {
+            Some(group) => group.records.first().map(fgumi_bam_io::DecodedRecord::raw_bytes),
+            None => self.grouper.pending_first_record(),
+        };
+        match next {
+            Some(raw) => NextGroupStart::Record(raw.to_vec()),
+            None if self.finalized => NextGroupStart::EndOfInput,
+            None => NextGroupStart::Untracked,
+        }
+    }
+
     /// Package at most `target_batch_count` accumulated groups into one batch.
     ///
     /// The cap is why this drains rather than taking the whole accumulator: a
@@ -398,7 +449,10 @@ impl GroupByPosition {
         let serial = self.next_ordinal;
         self.next_ordinal += 1;
         let groups = self.drain_one_batch();
-        let out = BatchedRawPositionGroups::new(serial, groups);
+        let mut out = BatchedRawPositionGroups::new(serial, groups);
+        if self.track_next_group_start {
+            out.next_group_start = self.next_group_start();
+        }
         if let Err(unpushed) = ctx.outputs.push(out) {
             self.held.put(unpushed);
         }
@@ -534,6 +588,34 @@ mod tests {
                 .map(|(raw, key)| fgumi_bam_io::DecodedRecord::from_raw_bytes(raw, key))
                 .collect(),
         )
+    }
+
+    /// The recorded next-group start is the next queued group's first record,
+    /// else the grouper's group in progress, else (after `finish`) the end.
+    #[test]
+    fn next_group_start_follows_the_drained_groups() {
+        let mut step =
+            GroupByPosition::with_target_batch_count(1 << 20, 1).tracking_next_group_start();
+        let records = [(b"a", 1), (b"b", 2), (b"c", 3)]
+            .map(|(name, pos)| (single_end_record(name), position_key_at(pos)));
+        let raw = records.clone().map(|(record, _)| record.as_ref().to_vec());
+        let completed = step
+            .grouper
+            .add_records(decoded_batch_with_keys(0, records.to_vec()).into_records())
+            .unwrap();
+        step.accumulator.extend(completed);
+        assert_eq!(step.accumulator.len(), 2, "two groups completed, the third in progress");
+
+        assert_eq!(step.drain_one_batch()[0].records[0].raw_bytes(), raw[0]);
+        assert_eq!(step.next_group_start(), NextGroupStart::Record(raw[1].clone()));
+        step.drain_one_batch();
+        assert_eq!(step.next_group_start(), NextGroupStart::Record(raw[2].clone()));
+
+        step.finalized = true;
+        let last = step.grouper.finish().unwrap().unwrap();
+        assert_eq!(step.next_group_start(), NextGroupStart::EndOfInput);
+        assert_eq!(last.records[0].raw_bytes(), raw[2]);
+        assert_eq!(GroupByPosition::new(1).next_group_start(), NextGroupStart::Untracked);
     }
 
     /// `Exclusive` source draining a `Vec<DecodedRecordBatch>`, one batch per

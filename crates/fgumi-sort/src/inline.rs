@@ -702,6 +702,24 @@ impl TemplateKey {
     /// The largest `mi_value` the `tertiary` lane holds; larger values are truncated to their low bits.
     pub const MAX_MI_VALUE: u64 = (1 << 62) - 1;
 
+    /// The `(value, is_a)` pair [`TemplateKey::new`] packs for a parsed `MI`.
+    ///
+    /// A present MI is stored one higher than its value, so that MI 0 packs to a non-zero lane: an absent MI packs
+    /// to zero and sorts first (as samtools' empty MI does), and auto `--key-types` keeps the MI lane whenever the
+    /// first record carries any MI.
+    #[inline]
+    #[must_use]
+    pub(crate) fn mi_field(mi: Option<(u64, bool)>) -> (u64, bool) {
+        mi.map_or((0, true), |(value, is_a)| (value.min(Self::MAX_MI_VALUE - 1) + 1, is_a))
+    }
+
+    /// The `tertiary` lane of a record with this parsed `MI`: zero when absent.
+    #[inline]
+    #[must_use]
+    pub fn mi_lane(mi: Option<(u64, bool)>) -> u64 {
+        Self::pack_tertiary(Self::mi_field(mi))
+    }
+
     /// Pack the `tertiary` lane: `mi_value` (bits 62-1) and !`mi_suffix` (bit 0).
     ///
     /// A `/B` suffix sorts after `/A`, so the bit stores `!is_a`.
