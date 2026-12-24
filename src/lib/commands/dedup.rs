@@ -298,7 +298,7 @@ pub(crate) struct CollectedDedupCounts {
     /// `GroupKey::library_idx` / `ProcessedDedupGroup::library_idx`). One
     /// position group belongs to exactly one library (library is part of the
     /// grouping key), so merging is unambiguous per group; a group of
-    /// unresolved CIGARs can mix libraries and counts under index 0.
+    /// name-only keys can mix libraries and counts under index 0.
     pub(crate) dedup_counts_by_library: AHashMap<u16, DedupCounts>,
     /// Family size counts, global across all libraries (out of scope for
     /// per-library splitting).
@@ -369,7 +369,7 @@ impl DuplicationLadderRecorder {
     ///
     /// A position group belongs to a single library (library partitions the
     /// grouping key), so `group_counts`'s counts belong entirely to
-    /// `library_idx`; a group of unresolved CIGARs can mix libraries and is
+    /// `library_idx`; a group of name-only keys can mix libraries and is
     /// counted under index 0. Emits at most one snapshot row per call,
     /// the moment cumulative `templates_seen` reaches or passes a multiple of
     /// `interval` — even when a single group's increment is large enough to
@@ -449,7 +449,7 @@ pub struct ProcessedDedupGroup {
     pub dedup_counts: DedupCounts,
     /// Library index (`GroupKey::library_idx`) this group is counted under. A
     /// resolved position group is a single library, since library partitions
-    /// the grouping key; a group of unresolved CIGARs can mix libraries and
+    /// the grouping key; a group of name-only keys can mix libraries and
     /// uses index 0.
     pub library_idx: u16,
     /// Total input records processed (for progress tracking).
@@ -1090,7 +1090,7 @@ pub(crate) fn process_position_group(
     let mut dedup_counts = DedupCounts::default();
     let input_record_count = group.records.len() as u64;
     // Resolved positions are single-library. Preserve the existing default
-    // metrics bucket for unresolved CIGARs; output ordering resolves library
+    // metrics bucket for name-only keys; output ordering resolves library
     // separately from the header without changing these counts.
     let library_idx = group.group_key.library_idx;
 

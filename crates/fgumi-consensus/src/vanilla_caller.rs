@@ -1256,7 +1256,8 @@ impl VanillaUmiConsensusCaller {
     /// An unmapped read has no cigar, and an empty cigar is a prefix of every cigar, so
     /// `select_most_common_alignment_group` would match it against whichever alignment group it
     /// was tested against first rather than letting it form a group of its own. It would then
-    /// contribute bases and depth to the consensus with no alignment supporting it.
+    /// contribute bases and depth to the consensus with no alignment supporting it. A read
+    /// flagged mapped but without a cigar is the same, and counts as unmapped here.
     ///
     /// A wholly unmapped set is returned untouched, so molecules from
     /// `fgumi group --allow-unmapped` (e.g. ribosome display) still produce consensus reads.
@@ -1266,7 +1267,8 @@ impl VanillaUmiConsensusCaller {
         &mut self,
         source_reads: Vec<SourceRead>,
     ) -> (Vec<SourceRead>, HashSet<usize>) {
-        let is_unmapped = |sr: &SourceRead| sr.flags & flags::UNMAPPED != 0;
+        let is_unmapped =
+            |sr: &SourceRead| sr.flags & flags::UNMAPPED != 0 || sr.simplified_cigar.is_empty();
 
         if !source_reads.iter().any(is_unmapped) || source_reads.iter().all(is_unmapped) {
             return (source_reads, HashSet::new());
@@ -4171,6 +4173,45 @@ mod tests {
     #[test]
     fn test_filter_tied_prefix_groups_prefer_fewer_elements() {
         assert_eq!(filter_kept_cigars(&["25M", "25M1D"]), vec!["25M".to_string()]);
+    }
+
+    /// A read with no CIGAR would match every alignment group, so it is dropped when
+    /// any read is aligned, whether or not it is flagged unmapped, and kept when
+    /// none is.
+    #[rstest]
+    #[case::unmapped(flags::UNMAPPED, &["", "25M", "10M5D15M"], &[2], &[0, 1])]
+    #[case::mapped(0, &["", "25M", "10M5D15M"], &[2], &[0, 1])]
+    #[case::mapped_none_aligned(0, &["", ""], &[0, 1], &[])]
+    fn test_filter_drops_reads_without_a_cigar_when_any_is_aligned(
+        #[case] no_cigar_flags: u16,
+        #[case] cigars: &[&str],
+        #[case] expected_kept: &[usize],
+        #[case] expected_rejected: &[usize],
+    ) {
+        let source_reads: Vec<SourceRead> = cigars
+            .iter()
+            .enumerate()
+            .map(|(original_idx, cigar)| {
+                let mut read = create_source_read_with_cigar(cigar);
+                if cigar.is_empty() {
+                    read.bases = vec![b'A'; 25];
+                    read.quals = vec![30; 25];
+                    read.flags = no_cigar_flags;
+                }
+                SourceRead { original_idx, ..read }
+            })
+            .collect();
+        let mut caller = VanillaUmiConsensusCaller::new(
+            "consensus".to_string(),
+            "A".to_string(),
+            VanillaUmiConsensusOptions::default(),
+        );
+
+        let (filtered, rejected) = caller.filter_source_reads_by_alignment(source_reads);
+
+        let kept: Vec<usize> = filtered.iter().map(|read| read.original_idx).collect();
+        assert_eq!(kept, expected_kept);
+        assert_eq!(rejected, expected_rejected.iter().copied().collect::<HashSet<_>>());
     }
 
     /// Reads whose CIGARs are prefixes of other reads' CIGARs (`40M` is a prefix of both `50M`

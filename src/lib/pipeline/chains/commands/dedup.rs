@@ -293,7 +293,7 @@ pub(crate) fn build_process_step(
                 processed.order = Some(order);
                 accumulators.with_slot(|acc| {
                     // Keep the original grouping-key metrics bucket, including
-                    // the default-library bucket for unresolved CIGARs.
+                    // the default-library bucket for name-only keys.
                     acc.dedup_counts_by_library
                         .entry(processed.library_idx)
                         .or_default()

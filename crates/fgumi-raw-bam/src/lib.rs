@@ -85,6 +85,7 @@ pub use cigar::{
     consumes_read,
     consumes_ref,
     get_cigar_ops,
+    grouping_5prime_from_raw_bam,
     mate_unclipped_5prime,
     mate_unclipped_5prime_1based,
     query_length_from_cigar,

@@ -498,6 +498,25 @@ pub struct RecordPositionGrouper {
     verifier: Option<OrderVerifier>,
 }
 
+/// Whether `key` holds only a read name. A fully unmapped primary also has no
+/// reference, but its strand lane is known.
+fn is_name_only(key: &GroupKey) -> bool {
+    key.ref_id1 == GroupKey::UNKNOWN_REF && key.strand1 == GroupKey::UNKNOWN_STRAND
+}
+
+/// The error for a primary read that is flagged mapped but has no position key.
+fn unplaceable_primary_error(decoded: &DecodedRecord) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "read '{}' is flagged as mapped but cannot be grouped by position: it has no usable \
+             CIGAR, and its mate is mapped too or it has no coordinates. Remove the template, or \
+             flag the read unmapped.",
+            String::from_utf8_lossy(fgumi_raw_bam::read_name(decoded.raw_bytes()))
+        ),
+    )
+}
+
 impl RecordPositionGrouper {
     /// Create a new record-level position grouper.
     ///
@@ -582,10 +601,18 @@ impl RecordPositionGrouper {
             && !is_mate_unmapped
             && !decoded.key.has_mate_position()
         {
+            if is_name_only(&decoded.key) {
+                return Err(unplaceable_primary_error(decoded));
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "RecordPositionGrouper requires MC tags on paired-end reads. \
-                 Run `fgumi zipper` to add MC tags before `fgumi group`.",
+                format!(
+                    "RecordPositionGrouper requires MC tags on paired-end reads, and read '{}' \
+                     has none. Run `fgumi zipper` to add MC tags before `fgumi group`. If its \
+                     mapped mate has no CIGAR, there is none to add: remove the pair, or flag \
+                     the mate unmapped.",
+                    String::from_utf8_lossy(fgumi_raw_bam::read_name(decoded.raw_bytes()))
+                ),
             ));
         }
 
@@ -630,17 +657,17 @@ impl RecordPositionGrouper {
         // unfiltered, such a record enters position grouping and — when its key
         // differs from a neighboring group's — breaks the streaming grouper's
         // contiguity assumption, splitting one molecule across groups and inflating
-        // the reported molecule count (issue #901). Name-only keys are still
-        // skipped, but terminal fully-unmapped keys must reach ordinary filtering.
+        // the reported molecule count (issue #901). Terminal fully-unmapped keys
+        // must reach ordinary filtering.
         if !self.include_secondary_supplementary {
             let record = decoded.record();
-            let is_secondary_or_supplementary = record.is_secondary() || record.is_supplementary();
-            // A fully unmapped primary has terminal coordinates but a known
-            // strand lane; retain it for the command's ordinary unmapped filter.
-            let name_only = decoded.key.ref_id1 == GroupKey::UNKNOWN_REF
-                && decoded.key.strand1 == GroupKey::UNKNOWN_STRAND;
-            if is_secondary_or_supplementary || name_only {
+            if record.is_secondary() || record.is_supplementary() {
                 return Ok(None);
+            }
+            // A primary has a name-only key when it is flagged mapped but cannot
+            // be placed. Leaving it out would lose it silently.
+            if is_name_only(&decoded.key) {
+                return Err(unplaceable_primary_error(&decoded));
             }
         }
 
@@ -666,10 +693,9 @@ impl RecordPositionGrouper {
             {
                 // Different position but same template (name_hash + QNAME match with
                 // previous record). Records of one template can key differently: a
-                // secondary/supplementary without `tc` and a mate with an unresolved
-                // CIGAR have name-only keys, an unmapped mate without `MC` is keyed at
-                // its mate's alignment start rather than its 5' position, and the RG or
-                // CB may differ. Keep them in one group so the template stays whole.
+                // secondary/supplementary without `tc` has a name-only key, an unmapped
+                // mate without `MC` is keyed at its mate's alignment start rather than
+                // its 5' position, and the RG or CB may differ. Keep them in one group so the template stays whole.
                 self.current_records.push(decoded);
                 Ok(None)
             }
@@ -1362,7 +1388,6 @@ mod tests {
         raw_flags::UNMAPPED,
         1
     )]
-    #[case::name_only_mapped(GroupKey::default(), 0, 0)]
     #[case::name_only_secondary(GroupKey::default(), raw_flags::SECONDARY, 0)]
     fn default_grouper_distinguishes_terminal_and_name_only_keys(
         #[case] key: GroupKey,
@@ -1374,6 +1399,16 @@ mod tests {
         let mut groups = grouper.add_records(vec![record]).unwrap();
         groups.extend(grouper.finish().unwrap());
         assert_eq!(groups.iter().map(|group| group.records.len()).sum::<usize>(), expected_records);
+    }
+
+    /// Leaving a mapped primary out of the output would lose it silently, so the
+    /// default grouper refuses one it has no position for.
+    #[test]
+    fn default_grouper_rejects_a_mapped_primary_without_a_position() {
+        let mut grouper = RecordPositionGrouper::new();
+        let record = make_sec_supp_decoded(0, b"lost", GroupKey::default());
+        let error = grouper.add_records(vec![record]).unwrap_err().to_string();
+        assert!(error.contains("'lost'") && error.contains("CIGAR"), "{error}");
     }
 
     /// Helper: a mapped, forward, unpaired record at `(tid, pos0)` (0-based),
@@ -2050,7 +2085,7 @@ mod tests {
     }
 
     /// `fgumi dedup` builds this grouper with `with_secondary_supplementary()`,
-    /// which disables the name-only early return in `process_record`. Paired
+    /// which disables the secondary/supplementary skip in `process_record`. Paired
     /// secondary/supplementary reads therefore reach validation carrying a
     /// default-shaped key, and must not be rejected for lacking an MC tag.
     #[rstest]
