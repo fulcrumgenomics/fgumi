@@ -2399,7 +2399,7 @@ pub(crate) fn serialize_raw_bam_records<R: AsRef<[u8]>>(
 /// Shared by `group` and `dedup` so their paired-UMI assignment can't drift.
 /// Uses zero-allocation CIGAR iteration; unmapped reads return position 0
 /// (matching noodles `unwrap_or(0)` behavior). Ordering is by reference id,
-/// then unclipped 5' coordinate, then strand.
+/// then unclipped 5' coordinate (soft clips count, hard clips do not), then strand.
 ///
 /// The strand tie-break mirrors fgbio `GroupReadsByUmi.umiForRead`'s
 /// `pos1 == pos2 && r1.positiveStrand`: when both mates share an unclipped 5'
@@ -2742,6 +2742,39 @@ pub(crate) mod test_log_capture {
 mod tests {
     use super::*;
     use crate::pipeline::core::builder::InstrumentationLevel;
+
+    /// Counting the 20 hard-clipped bases would move R1 past R2 and flip the pair's
+    /// orientation, and with it the order of its two UMIs.
+    #[rstest::rstest]
+    #[case::forward_hard(false, 109, "20H50M", 99, false)]
+    #[case::forward_hard_and_soft(false, 109, "20H5S50M", 99, false)]
+    #[case::reverse_hard(true, 99, "50M20H", 109, true)]
+    #[case::reverse_hard_and_soft(true, 99, "50M5S20H", 109, true)]
+    fn hard_clips_do_not_flip_paired_umi_orientation(
+        #[case] reverse: bool,
+        #[case] r1_pos: i32,
+        #[case] r1_cigar: &str,
+        #[case] r2_pos: i32,
+        #[case] r1_is_earlier: bool,
+    ) {
+        use fgumi_raw_bam::{SamBuilder, flags};
+
+        let build = |pos: i32, cigar: &str| {
+            let ops = fgumi_raw_bam::parse_cigar_string_ops(cigar).expect("valid CIGAR");
+            let mut builder = SamBuilder::new();
+            builder
+                .read_name(b"pair")
+                .flags(flags::PAIRED | if reverse { flags::REVERSE } else { 0 })
+                .ref_id(0)
+                .pos(pos)
+                .cigar_ops(&ops)
+                .sequence(&vec![b'A'; fgumi_raw_bam::query_length_from_cigar(&ops)]);
+            builder.build()
+        };
+        let (r1, r2) = (build(r1_pos, r1_cigar), build(r2_pos, "50M"));
+        assert_eq!(is_r1_genomically_earlier_raw(&r1, &r2), r1_is_earlier);
+        assert_eq!(is_r1_genomically_earlier_raw(&r2, &r1), !r1_is_earlier, "mates swapped");
+    }
 
     /// A write target aliasing an input — directly, through `./`, a symlink or a
     /// hard link — is refused naming both flags; a distinct or not-yet-existing

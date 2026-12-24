@@ -154,10 +154,16 @@ consensus stage.
 ### Deduplication Without UMIs
 
 `fgumi dedup --no-umi` groups templates by coordinate, with neither UMI nor strand-of-origin
-sub-partitioning, matching Picard `MarkDuplicates` rather than fgbio's `GroupReadsByUmi`. It is
+sub-partitioning, as Picard `MarkDuplicates` does and fgbio's `GroupReadsByUmi` does not. It is
 not coordinate-*only*: the grouping key also carries the read group's library and, for
 cell-barcoded input, the `CB` tag, so duplicates are still never called across libraries or
 across cells. `--no-umi` removes the UMI and strand-of-origin splits, nothing else.
+
+Its 5' coordinates count soft clips and ignore hard clips, as they do everywhere in fgumi (see
+[Template-Coordinate Sort Order](umi-grouping.md#template-coordinate-sort-order)). Picard counts
+both, so the two no longer use the same endpoints for a template with a hard-clipped primary
+alignment, and can call different duplicates there. Input whose primaries are not hard-clipped has
+the same endpoints in both.
 
 Dropping the strand-of-origin split is deliberate. A standard library prep ligates the same
 asymmetric Y-adapter to both ends of a double-stranded fragment, and read 1 is primed from the P5
@@ -166,10 +172,12 @@ end, so a *single* input fragment yields both an F1R2 and an F2R1 read pair at t
 molecules — sub-partitioning on it while marking duplicates keeps two reads per input fragment and
 double-counts it.
 
-Validated against Picard `MarkDuplicates` 3.4.0 on a 15.8M-primary-read duplex panel: fgumi's
-marked count equals Picard's expectation exactly, with per-template flag agreement
-of 99.9%. The residual is a representative tie-break — fgumi keeps the first template in
-template-coordinate order, Picard the earliest `read1IndexInFile` — and is symmetric.
+An earlier release, which also counted hard clips, was validated against Picard
+`MarkDuplicates` 3.4.0 on a 15.8M-primary-read duplex panel: fgumi's marked count equaled Picard's
+expectation exactly, with per-template flag agreement of 99.9%. The residual was a representative
+tie-break — fgumi keeps the first template in template-coordinate order, Picard the earliest
+`read1IndexInFile` — and was symmetric. That comparison has not been repeated since hard clips
+stopped counting.
 
 `fgumi group --no-umi` **does** still split by strand of origin, because consensus calling is a
 positional pileup that requires every read 1 in a molecule to be the same physical strand from the
@@ -178,6 +186,13 @@ same 5' start. `dedup` calls no consensus, so it needs no such split.
 > **Changed in v0.5.0.** Earlier versions split `dedup --no-umi` by strand of origin, so v0.5.0
 > marks more duplicates (+~2 percentage points on a moderately duplicated panel). There is no flag
 > to restore the previous behavior; use the UMI grouping path if you need strand separation.
+
+### Hard Clips in 5' Coordinates
+
+fgumi's 5' coordinates count terminal soft clips and ignore hard clips, matching current fgbio
+([fgbio#1065](https://github.com/fulcrumgenomics/fgbio/pull/1065)). fgumi 0.9.0 and earlier counted
+both. Files they sorted, and `tc` tags their `zipper` wrote, must be regenerated: see
+[Upgrading from fgumi 0.9.0 or earlier](umi-grouping.md#upgrading-from-fgumi-090-or-earlier).
 
 ### Group Metrics
 

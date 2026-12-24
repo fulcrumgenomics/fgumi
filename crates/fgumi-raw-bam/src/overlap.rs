@@ -235,9 +235,8 @@ fn is_fr_pair_with_mate_cigar_raw(bam: &[u8], mate_ref_len: i32) -> bool {
 /// first shared position, for a negative-strand read, whose 3' end is its leftmost). Hard clips
 /// never contribute — the mate's overhang counts only bases physically present in its sequence,
 /// matching fgbio's soft-only `mateUnSoftClippedStart`/
-/// `mateUnSoftClippedEnd`. This deliberately differs from the samtools-style soft+hard unclipped
-/// 5' position used for template-coordinate sorting/grouping (see
-/// [`crate::cigar::mate_unclipped_5prime`]), which follows samtools' soft+hard convention.
+/// `mateUnSoftClippedEnd`, and the 5' positions used for template-coordinate sorting and
+/// grouping (see [`crate::cigar::mate_unclipped_5prime`]).
 ///
 /// Used by the simplex (vanilla) and duplex consensus callers, in the place of fgbio's base
 /// `UmiConsensusCaller.numBasesExtendingPastMate`. For a read with no MC tag those callers take

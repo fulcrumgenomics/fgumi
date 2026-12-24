@@ -61,10 +61,11 @@ Tuning](performance-tuning.md#umi-assignment-threads-group-and-dedup)).
 ## Recording Windows for Re-alignment
 
 `--realign-window` stamps each mapped primary read with an `rw` tag: the reference window
-(`<contig>:<start>-<end>:<strand>`, 1-based, inclusive, unclipped) spanned by its molecule's raw
-reads of the same segment (R1 or R2). The consensus callers copy it onto the consensus reads,
-and `fgumi realign` uses it to prefer the alignment inside that window when it re-aligns them,
-then removes it. `fgumi realign` rejects input grouped without the flag. See
+(`<contig>:<start>-<end>:<strand>`, 1-based, inclusive) spanned by its molecule's raw reads of
+the same segment (R1 or R2), counting soft clips but not hard clips. The consensus callers copy
+it onto the consensus reads, and `fgumi realign` uses it to prefer the alignment inside that
+window when it re-aligns them, then removes it. `fgumi realign` rejects input grouped without the
+flag. See
 [Best Practices](best-practices.md#step-2a2-re-alignment).
 
 ## Grouping Strategies
@@ -206,6 +207,13 @@ keeping templates from different cells at the same locus separate:
 fgumi sort --order template-coordinate --input aligned.bam --output sorted.bam
 ```
 
+The unclipped 5' coordinate counts terminal soft clips and ignores hard clips: on the forward
+strand it is the alignment start minus the leading soft clips, and on the reverse strand the
+alignment end plus the trailing soft clips. It can fall before the start of the reference. Every
+fgumi command that sorts or groups by position uses this definition, for a read's own CIGAR and
+its mate's `MC` tag, and it matches current fgbio and `samtools sort --template-coordinate` in
+samtools 1.23.2 and later. Reads that differ only in hard clipping therefore share a position.
+
 Template-coordinate order sorts reads by:
 1. The earlier unclipped 5' coordinate of the read pair
 2. The higher unclipped 5' coordinate of the read pair
@@ -220,5 +228,24 @@ Reads grouped by `fgumi group` with the same MI will share the same outer start/
 Because 5' coordinates are strand-aware, reads from opposite strands with the same UMI and
 position will not be grouped together (they belong to different strands of the same duplex
 molecule).
+
+### Upgrading from fgumi 0.9.0 or earlier
+
+fgumi 0.9.0 and earlier also counted hard clips, and nothing in a BAM header records which
+definition produced it. Use one fgumi version from `zipper` through `group` or `dedup`, and before
+using files from an earlier release:
+
+- **Re-sort template-coordinate files** with `fgumi sort --order template-coordinate`. `group` and
+  `dedup` accept an old file without complaint and can split families whose reads differ in hard
+  clipping. Pass `--verify` to either command, or run `fgumi sort --verify`, to check a file's
+  order. `MI` tags already assigned are not corrected by sorting; group the raw reads again.
+- **If the records carry `tc` tags from an earlier `zipper`, rerun `zipper` and then sort.** The
+  `tc` tag on a secondary or supplementary record stores its primaries' 5' coordinates, so
+  sorting alone keeps the old values. Where a primary is hard-clipped, that places the record
+  apart from its primaries, and `dedup` can drop it. Nothing detects this, `--verify` included; the
+  only trace is a `no_primary_reads` count in `dedup`'s log.
+
+Families and duplicate calls change only where a primary alignment is hard-clipped. The sort
+position can also change for a hard-clipped secondary or supplementary record without a `tc` tag.
 
 See also: [Consensus Calling](consensus-calling.md), [Duplex Consensus Calling](duplex-consensus-calling.md), [Best Practices](best-practices.md)

@@ -1384,7 +1384,7 @@ pub struct DedupOptions {
 
     /// Skip UMI-based grouping; group by template coordinate. Forces identity strategy
     /// and ignores any existing UMI tags. Templates are NOT split by strand of origin in
-    /// this mode, so F1R2 and F2R1 at the same coordinates are one molecule, matching
+    /// this mode, so F1R2 and F2R1 at the same coordinates are one molecule, as in
     /// Picard `MarkDuplicates`. Library and cell barcode still partition the grouping key
     /// (see "Grouping key" in `fgumi dedup --help`).
     #[arg(long = "no-umi", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
@@ -1581,8 +1581,12 @@ tell the two strands of a duplex molecule apart for consensus calling, and it ap
 every strategy except `paired`, which re-introduces the same separation through the
 `/A` and `/B` molecule-id suffixes instead.
 
+The unclipped 5' position counts soft clips and ignores hard clips, with or without UMIs.
+Picard `MarkDuplicates` counts both, so --no-umi can call different duplicates from Picard
+for templates whose primary alignments are hard-clipped.
+
 **--no-umi groups orientation-agnostically**, collapsing F1R2 and F2R1 at the same
-coordinates into one molecule, exactly as Picard `MarkDuplicates` does. That is deliberate.
+coordinates into one molecule, as Picard `MarkDuplicates` does. That is deliberate.
 Standard library prep ligates the same asymmetric Y-adapter to both ends of a
 double-stranded fragment, so read 1 — always primed from the P5 end — starts at the left
 breakpoint on one strand and the right breakpoint on the other. A *single* input fragment
