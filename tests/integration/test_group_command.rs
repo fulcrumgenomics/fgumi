@@ -17,7 +17,7 @@ use tempfile::TempDir;
 use crate::helpers::assertions::assert_bam_sorted;
 use crate::helpers::bam_generator::{
     create_minimal_header, create_umi_family, create_umi_family_at_pos, planted_umi_families,
-    to_record_buf,
+    to_record_buf, write_bam,
 };
 use crate::helpers::cli::run_and_capture_logs;
 use crate::helpers::umi_routing::pool_routing;
@@ -1664,4 +1664,211 @@ fn test_group_unmapped_reads_join_one_molecule(
     assert_eq!(written, expected);
     let mi = SamTag::MI.to_noodles_tag();
     assert!(output.iter().all(|r| r.data().get(&mi) == output[0].data().get(&mi)));
+}
+
+/// A pair at `chr1:100-219`. `left_first` puts R1 at the left end, else R2;
+/// `cells` holds the left and right reads' cell barcodes.
+fn sort_key_pair(
+    name: &str,
+    left_first: bool,
+    cells: [Option<&str>; 2],
+    read_group: Option<&str>,
+    umi: &str,
+) -> [RawRecord; 2] {
+    [(true, cells[0]), (false, cells[1])].map(|(left, cell)| {
+        let segment = if left == left_first { flags::FIRST_SEGMENT } else { flags::LAST_SEGMENT };
+        let strands = if left { flags::MATE_REVERSE } else { flags::REVERSE };
+        let mut builder = SamBuilder::new();
+        builder
+            .read_name(name.as_bytes())
+            .sequence(&[b'A'; 20])
+            .qualities(&[40; 20])
+            .flags(flags::PAIRED | segment | strands)
+            .ref_id(0)
+            .pos(if left { 99 } else { 199 })
+            .mapq(60)
+            .cigar_ops(&[20 << 4])
+            .mate_ref_id(0)
+            .mate_pos(if left { 199 } else { 99 })
+            .template_length(if left { 120 } else { -120 })
+            .add_string_tag(SamTag::MC, b"20M")
+            .add_string_tag(SamTag::RX, umi.as_bytes());
+        if let Some(cell) = cell {
+            builder.add_string_tag(SamTag::CB, cell.as_bytes());
+        }
+        if let Some(read_group) = read_group {
+            builder.add_string_tag(SamTag::RG, read_group.as_bytes());
+        }
+        builder.build()
+    })
+}
+
+/// Two pairs in template-coordinate order whose position group holds more than
+/// one sort key: `one-mate-cell` has a cell barcode on R1 only, so its R2 sorts
+/// first.
+pub(crate) fn write_one_mate_cell_bam(path: &std::path::Path) -> Vec<RawRecord> {
+    let cell = Some("ACGTACGT");
+    let [left, right] = sort_key_pair("one-mate-cell", true, [cell, None], None, "AAAA");
+    let later = sort_key_pair("later", true, [cell, cell], None, "AAAA");
+    let records = [vec![right, left], later.to_vec()].concat();
+    write_bam(path, &create_minimal_header("chr1", 10_000), &records);
+    records
+}
+
+/// A header with read group `named` in `LB:unknown` and `absent` with no `LB`:
+/// one library to `group`, two to the sort, which puts `absent` first.
+fn library_named_unknown_header() -> noodles::sam::Header {
+    use noodles::sam::header::record::value::map::read_group::tag as rg_tag;
+    use noodles::sam::header::record::value::{Map, map::ReadGroup};
+    let mut header = create_minimal_header("chr1", 10_000);
+    let named = Map::<ReadGroup>::builder().insert(rg_tag::LIBRARY, "unknown").build().unwrap();
+    header.read_groups_mut().insert("named".into(), named);
+    header.read_groups_mut().insert("absent".into(), Map::<ReadGroup>::default());
+    header
+}
+
+/// Two pairs in template-coordinate order that share a position group but not a
+/// sort library. The later pair gets the lower molecule ID.
+pub(crate) fn write_library_named_unknown_bam(path: &std::path::Path) -> Vec<RawRecord> {
+    let first = sort_key_pair("first", true, [None; 2], Some("absent"), "AAAA");
+    let second = sort_key_pair("second", false, [None; 2], Some("named"), "AAAA");
+    let records = [first, second].concat();
+    write_bam(path, &library_named_unknown_header(), &records);
+    records
+}
+
+/// A reverse-strand read and its unmapped mate, which has no `MC` and so sorts
+/// at the read's alignment start, before its unclipped 5' end.
+fn write_unmapped_mate_bam(path: &std::path::Path) -> Vec<RawRecord> {
+    let mapped = flags::FIRST_SEGMENT | flags::REVERSE | flags::MATE_UNMAPPED;
+    let unmapped = flags::LAST_SEGMENT | flags::MATE_REVERSE | flags::UNMAPPED;
+    let records = [(unmapped, &[][..]), (mapped, &[20 << 4][..])].map(|(flag, cigar)| {
+        let mut builder = SamBuilder::new();
+        builder
+            .read_name(b"half-mapped")
+            .sequence(&[b'A'; 20])
+            .qualities(&[40; 20])
+            .flags(flags::PAIRED | flag)
+            .ref_id(0)
+            .pos(99)
+            .mapq(if flag == mapped { 60 } else { 0 })
+            .cigar_ops(cigar)
+            .mate_ref_id(0)
+            .mate_pos(99)
+            .add_string_tag(SamTag::RX, b"AAAA");
+        builder.build()
+    });
+    write_bam(path, &create_minimal_header("chr1", 10_000), &records);
+    records.to_vec()
+}
+
+/// Four pairs in template-coordinate order whose two molecules each span both
+/// of the sort's libraries.
+fn write_molecules_across_libraries_bam(path: &std::path::Path) -> Vec<RawRecord> {
+    let records = [
+        ("t1", "absent", "AAAA"),
+        ("t2", "absent", "CCCC"),
+        ("t3", "named", "AAAA"),
+        ("t4", "named", "CCCC"),
+    ]
+    .map(|(name, read_group, umi)| sort_key_pair(name, true, [None; 2], Some(read_group), umi))
+    .concat();
+    write_bam(path, &library_named_unknown_header(), &records);
+    records
+}
+
+/// Two molecules in one position group, one of them a pair with a cell barcode
+/// on R1 only. The sort puts the other molecule between that pair's reads.
+fn write_one_mate_cell_around_molecule_bam(path: &std::path::Path) -> Vec<RawRecord> {
+    let [left, right] = sort_key_pair("split", true, [Some("ACGTACGT"), None], None, "AAAA");
+    let other = sort_key_pair("other", true, [None; 2], None, "CCCC");
+    let unsorted = path.with_extension("unsorted.bam");
+    let records = [vec![left, right], other.to_vec()].concat();
+    write_bam(&unsorted, &create_minimal_header("chr1", 10_000), &records);
+    run_and_capture_logs("sort", &unsorted, path, &["--order", "template-coordinate"]);
+    records
+}
+
+/// `records` with the `MI` tags of `expected`, a list of (index, `MI`).
+fn with_molecule_ids(
+    records: &[RawRecord],
+    expected: &[(usize, &str)],
+) -> Vec<noodles::sam::alignment::RecordBuf> {
+    use noodles::sam::alignment::record_buf::data::field::Value;
+    expected
+        .iter()
+        .map(|&(index, mi)| {
+            let mut record = to_record_buf(&records[index]);
+            record.data_mut().insert(SamTag::MI.to_noodles_tag(), Value::String(mi.into()));
+            record
+        })
+        .collect()
+}
+
+/// Records with different sort keys can share a position group; the output must
+/// still be in template-coordinate order, with every record's `MI` unchanged.
+#[rstest]
+#[case::one_mate_cell_barcode(write_one_mate_cell_bam, &[(0, "0"), (1, "0"), (2, "1"), (3, "1")])]
+#[case::library_named_unknown(
+    write_library_named_unknown_bam,
+    &[(0, "1"), (1, "1"), (3, "0"), (2, "0")]
+)]
+#[case::unmapped_mate_without_mc(write_unmapped_mate_bam, &[(0, "0"), (1, "0")])]
+fn test_group_output_is_template_coordinate_sorted(
+    #[case] write_input: fn(&std::path::Path) -> Vec<RawRecord>,
+    #[case] expected: &[(usize, &str)],
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.bam");
+    let records = write_input(&input);
+    assert_bam_sorted(&input, "template-coordinate", Some("mi,cb"));
+
+    let output = run_group_records(dir.path(), "out", &input, &["--threads", threads]);
+
+    assert_eq!(output, with_molecule_ids(&records, expected));
+    assert_bam_sorted(&dir.path().join("out.bam"), "template-coordinate", Some("mi,cb"));
+}
+
+/// Consensus callers read a molecule as consecutive records, so a position
+/// group whose sorted order would split one keeps its molecules whole instead.
+#[rstest]
+#[case::two_libraries(
+    write_molecules_across_libraries_bam,
+    &[(0, "0"), (1, "0"), (4, "0"), (5, "0"), (2, "1"), (3, "1"), (6, "1"), (7, "1")]
+)]
+#[case::one_mate_cell_barcode(
+    write_one_mate_cell_around_molecule_bam,
+    &[(1, "0"), (0, "0"), (2, "1"), (3, "1")]
+)]
+fn test_group_output_keeps_molecules_whole(
+    #[case] write_input: fn(&std::path::Path) -> Vec<RawRecord>,
+    #[case] expected: &[(usize, &str)],
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.bam");
+    let records = write_input(&input);
+    assert_bam_sorted(&input, "template-coordinate", Some("mi,cb"));
+
+    let output = run_group_records(dir.path(), "out", &input, &["--threads", threads]);
+
+    assert_eq!(output, with_molecule_ids(&records, expected));
+}
+
+/// Query-grouped input has no template-coordinate order to keep, so a pair with
+/// a cell barcode on one read stays in its input order.
+#[rstest]
+fn test_group_keeps_query_grouped_order(#[values("1", "4")] threads: &str) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.bam");
+    let records = sort_key_pair("pair", true, [Some("ACGTACGT"), None], None, "AAAA");
+    let header: noodles::sam::Header =
+        "@HD\tVN:1.6\tSO:queryname\n@SQ\tSN:chr1\tLN:10000\n".parse().unwrap();
+    write_bam(&input, &header, &records);
+
+    let args = ["--allow-unmapped", "--threads", threads];
+    let output = run_group_records(dir.path(), "out", &input, &args);
+
+    assert_eq!(output, with_molecule_ids(&records, &[(0, "0"), (1, "0")]));
 }

@@ -171,6 +171,10 @@ pub(crate) fn new_serialize_state() -> SerializeState {
 /// framed record bytes and the batch's input record count. Does not touch
 /// any progress counter.
 ///
+/// A group's templates are already in `MI` order, which is template-coordinate
+/// order unless its records have different sort keys. Such a group (one with
+/// `order_keys`) is sorted here, keeping its molecules whole.
+///
 /// The one serialize loop for grouped reads: the terminal step
 /// ([`build_serialize_processed_groups_step`]) and any stage tee of the same
 /// boundary call it, so the two cannot drift apart.
@@ -180,7 +184,8 @@ pub(crate) fn new_serialize_state() -> SerializeState {
 ///
 /// # Errors
 ///
-/// Returns an error if a record is too large to frame.
+/// Returns an error if a record is too large to frame, or if a group that
+/// needs sorting cannot be keyed.
 pub(crate) fn serialize_processed_groups(
     state: &mut SerializeState,
     assign_tag_bytes: [u8; 2],
@@ -205,6 +210,7 @@ pub(crate) fn serialize_processed_groups(
         usize::try_from(total_input_records.saturating_mul(800)).unwrap_or(usize::MAX),
     );
     for processed in groups {
+        let group_start = output.len();
         emit_templates_raw_with_mi(
             &processed.templates,
             0, // already mi_assign'd upstream — base offset is 0
@@ -217,6 +223,9 @@ pub(crate) fn serialize_processed_groups(
                 Ok(())
             },
         )?;
+        if let Some(keys) = &processed.order_keys {
+            keys.sort_group(&mut output[group_start..])?;
+        }
     }
     Ok((output, total_input_records))
 }
@@ -360,6 +369,7 @@ mod tests {
             input_record_count,
             distinct_mi_count: 2,
             windows,
+            order_keys: None,
         }
     }
 

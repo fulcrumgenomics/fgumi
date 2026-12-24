@@ -5880,6 +5880,17 @@ impl<'a> ChainBuilder<'a> {
         }
     }
 
+    /// Template-coordinate order keys for grouped output, resolved against the
+    /// same header decode uses.
+    fn output_order_keys(&self) -> crate::pipeline::chains::commands::dedup_order::OrderKeys {
+        use crate::pipeline::core::header::HeaderHandle;
+        crate::pipeline::chains::commands::dedup_order::OrderKeys::new(
+            self.pending_header_handle
+                .clone()
+                .unwrap_or_else(|| HeaderHandle::from_header(self.header.clone())),
+        )
+    }
+
     /// Group-specific step sequence:
     ///
     /// `GroupByPosition` →
@@ -6094,6 +6105,14 @@ impl<'a> ChainBuilder<'a> {
 
         let assigner_pool = stage_assigner_pool(num_threads);
 
+        // Groups are written here or by the side output; a fused consensus stage
+        // reads templates, not records, and needs no record order. Query-grouped
+        // input has no template-coordinate order to keep.
+        let writes_groups = position == StagePosition::Terminal
+            || self.spec.side_output(crate::pipeline::chains::SideBoundary::Group).is_some();
+        let order_keys = (writes_groups && crate::sam::is_template_coordinate_sorted(&self.header))
+            .then(|| Arc::new(self.output_order_keys()));
+
         // ── Step factories (see chains::commands::group) ──────────────────
         let process_step = build_group_process_step(
             self.tuning.per_step_byte_limit,
@@ -6110,6 +6129,7 @@ impl<'a> ChainBuilder<'a> {
             library_index_arc,
             group.realign_window.then(|| Arc::new(self.header.clone())),
             group.assign_census.is_some(),
+            order_keys,
         );
         let mi_assign_step = build_group_mi_assign_step(self.tuning.per_step_byte_limit);
 
@@ -8301,7 +8321,7 @@ impl<'a> ChainBuilder<'a> {
         use crate::pipeline::chains::commands::dedup::{
             DedupFinalizeHook, build_mi_assign_step, build_process_step, build_serialize_step,
         };
-        use crate::pipeline::chains::commands::dedup_order::{DedupOrder, OrderKeys};
+        use crate::pipeline::chains::commands::dedup_order::DedupOrder;
         use crate::pipeline::steps::group::position::GroupByPosition;
         use crate::sam::SamTag;
         use crate::sam::is_template_coordinate_sorted;
@@ -8410,10 +8430,7 @@ impl<'a> ChainBuilder<'a> {
 
         let assigner_pool = stage_assigner_pool(num_threads);
         // Output-order keys, resolved against the same header decode uses.
-        let order_keys =
-            Arc::new(OrderKeys::new(self.pending_header_handle.clone().unwrap_or_else(|| {
-                crate::pipeline::core::header::HeaderHandle::from_header(self.header.clone())
-            })));
+        let order_keys = Arc::new(self.output_order_keys());
 
         // ── Step factories (see chains::commands::dedup) ──────────────────
         let process_step = build_process_step(
