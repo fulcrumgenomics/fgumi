@@ -2984,15 +2984,15 @@ mod tests {
     #[rstest]
     #[case::unmaps_r1([10, 0], [true, true], Some([0, 100, 0, 1, 309, 1]), Some([1, 309, 1, i32::MAX, i32::MAX, 0]))]
     #[case::unmaps_r2([0, 10], [true, true], Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, i32::MAX, i32::MAX, 0]))]
-    #[case::both_still_mapped([2, 2], [true, true], Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, 1, 309, 1]))]
-    #[case::stale_but_still_mapped([2, 2], [true, true], Some([0, 90, 0, 1, 309, 1]), Some([0, 100, 0, 1, 309, 1]))]
+    #[case::both_still_mapped([2, 2], [true, true], Some([0, 100, 0, 1, 309, 1]), Some([0, 102, 0, 1, 307, 1]))]
+    #[case::stale_but_still_mapped([2, 2], [true, true], Some([0, 90, 0, 1, 309, 1]), Some([0, 102, 0, 1, 307, 1]))]
     #[case::no_tc([0, 10], [true, true], None, None)]
     #[case::no_primaries([2, 2], [false, false], Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, 1, 309, 1]))]
     #[case::no_primaries_or_tc([2, 2], [false, false], None, None)]
     #[case::both_unmapped([10, 10], [true, true], Some([0, 100, 0, 1, 309, 1]), Some([i32::MAX, i32::MAX, 0, i32::MAX, i32::MAX, 0]))]
     #[case::both_unmapped_without_tc([10, 10], [true, true], None, None)]
     #[case::unmapped_lone_r1_with_absent_mapped_mate([10, 0], [true, false], Some([0, 100, 0, 1, 309, 1]), Some([1, 309, 1, i32::MAX, i32::MAX, 0]))]
-    #[case::lone_r1([2, 0], [true, false], Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, 1, 309, 1]))]
+    #[case::lone_r1([2, 0], [true, false], Some([0, 100, 0, 1, 309, 1]), Some([0, 102, 0, 1, 309, 1]))]
     #[case::lone_r2([0, 10], [false, true], Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, 1, 309, 1]))]
     #[case::lone_r1_without_tc([2, 0], [true, false], None, None)]
     #[case::lone_r2_without_tc([0, 10], [false, true], None, None)]
@@ -3073,7 +3073,7 @@ mod tests {
     #[rstest]
     #[case::fully_unmapped(10, Some([0, 100, 0, i32::MAX, i32::MAX, 0]), true, Some([i32::MAX, i32::MAX, 0, i32::MAX, i32::MAX, 0]))]
     #[case::absent_tc(10, None, true, None)]
-    #[case::still_mapped(2, Some([0, 100, 0, i32::MAX, i32::MAX, 0]), false, Some([0, 100, 0, i32::MAX, i32::MAX, 0]))]
+    #[case::still_mapped(2, Some([0, 100, 0, i32::MAX, i32::MAX, 0]), false, Some([0, 102, 0, i32::MAX, i32::MAX, 0]))]
     fn test_clip_unpaired_primary_template_coordinates(
         #[case] bases: usize,
         #[case] input_tc: Option<[i32; 6]>,

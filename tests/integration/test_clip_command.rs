@@ -2458,7 +2458,7 @@ fn test_clip_absent_mate_mc_scan_matches_default_sort(
 /// Clipping across a deletion changes the surviving primary's unclipped end; fully clipping it
 /// removes its lane altogether. Its absent mapped mate still determines the other lane.
 #[rstest]
-#[case::crosses_deletion(&[5 << 4, (5 << 4) | 2, 5 << 4], 6, (101, 10), [0, 105, 0, 0, 309, 1], false)]
+#[case::crosses_deletion(&[5 << 4, (5 << 4) | 2, 5 << 4], 6, (101, 10), [0, 111, 0, 0, 309, 1], false)]
 #[case::unmaps_sole_primary(&[10 << 4], 10, (199, 20), [0, 309, 1, i32::MAX, i32::MAX, 0], true)]
 fn test_clip_reconstructs_absent_mate_placement_after_clipping(
     #[case] primary_cigar: &[u32],

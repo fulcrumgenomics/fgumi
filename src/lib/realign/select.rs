@@ -1741,7 +1741,8 @@ mod tests {
     fn swap_drops_split_pieces_and_repoints_the_rest(fx: Fixture) {
         let r1 = end(Some((1, 51, false, "20M")), 0, 20, Some("chr1,+101,20M,0;"), Some(RW1))
             .with_supplementary();
-        let r2 = end(Some((0, 161, true, "20M")), 0, 20, None, Some(RW2)).with_supplementary();
+        // R2's hard clip must not move its `tc` position past the 20M's end, 180.
+        let r2 = end(Some((0, 161, true, "20M5H")), 0, 20, None, Some(RW2)).with_supplementary();
         let mut records = build_template(&r1, Some(&r2), false).into_records();
         records.extend([
             secondary(Seg::R1, true),
@@ -1781,8 +1782,6 @@ mod tests {
 
         let (r1_i, r2_i) = (template.r1.expect("r1").0, template.r2.expect("r2").0);
         let pos_of = |i: usize| RawRecordView::new(&template.records[i]).pos();
-        let mut fresh = template.clone();
-        fresh.add_template_coordinate_tags();
         for (i, record) in template.records.iter().enumerate() {
             let view = RawRecordView::new(record);
             if view.flags() & (SECONDARY | SUPPLEMENTARY) == 0 {
@@ -1792,10 +1791,11 @@ mod tests {
             assert_eq!(view.mate_pos(), pos_of(mate), "record {i}: mate pos");
             let tc =
                 fgumi_raw_bam::find_array_tag(aux(record), SamTag::TC).map(|a| a.data.to_vec());
-            let want = fgumi_raw_bam::find_array_tag(aux(&fresh.records[i]), SamTag::TC)
-                .map(|a| a.data.to_vec());
-            assert!(tc.is_some(), "record {i}: tc");
-            assert_eq!(tc, want, "record {i}: tc from the moved primaries");
+            assert_eq!(
+                fgumi_raw_bam::read_tc_template_coordinate(aux(record)),
+                Some([0, 101, 0, 0, 180, 1]),
+                "record {i}: tc from the moved primaries"
+            );
             assert_ne!(tc, stale_tc, "record {i}: tc must not describe the old R1");
         }
     }

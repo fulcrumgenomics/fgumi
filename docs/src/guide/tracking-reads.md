@@ -6,7 +6,7 @@ This guide describes conventions for tracking reads from raw data through groupi
 
 `fgumi group` assigns the same molecular ID to raw reads from the same source molecule, with trailing `/A` and `/B` to indicate which strand they belong to (top or bottom, AB or BA).
 
-**Convention:** The `/A` raw reads are those where the 5' unclipped position of read one (of the pair) is less than or equal to the 5' unclipped position of read two. The 5' unclipped position is relative to sequencing order, not the reference genome strand.
+**Convention:** The `/A` raw reads are those where the 5' unclipped position of read one (of the pair) is less than or equal to the 5' unclipped position of read two. The 5' unclipped position counts soft-clipped bases and ignores hard clips, and it is relative to sequencing order, not the reference genome strand.
 
 For example:
 

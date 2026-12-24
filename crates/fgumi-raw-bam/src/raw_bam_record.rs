@@ -467,7 +467,7 @@ impl RawRecord {
         RawRecordView::new(&self.0).alignment_start_1based()
     }
 
-    /// Return the 1-based unclipped 5′ position.
+    /// Return the 1-based molecular 5′ position, which counts soft clips and ignores hard clips.
     #[inline]
     #[must_use]
     pub fn unclipped_5prime_1based(&self) -> i32 {
