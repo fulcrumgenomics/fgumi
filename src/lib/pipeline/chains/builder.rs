@@ -4217,11 +4217,11 @@ impl<'a> ChainBuilder<'a> {
         // The zipper merge every aligned template goes through, run by the
         // backend (the subprocess backend's shared `Parallel` merge step, or the
         // in-process pair/emit step).
-        let ZipperMergeRules { tag_info, skip_tc_tags, keep_aligner_qc_fail } =
+        let ZipperMergeRules { tag_info, tc_stamping, keep_aligner_qc_fail } =
             self.fused_merge_rules()?;
         let merge_config = std::sync::Arc::new(MergeConfig {
             tag_info,
-            skip_tc_tags,
+            tc_stamping,
             keep_aligner_qc_fail,
             lone_mates: false,
             records_emitted: std::sync::Arc::clone(&records_emitted),
@@ -4490,7 +4490,7 @@ impl<'a> ChainBuilder<'a> {
         let consensus = || vec!["Consensus".to_string()];
         let merge_config = Arc::new(MergeConfig {
             tag_info: Arc::new(TagInfo::new(vec![], consensus(), consensus())),
-            skip_tc_tags: false,
+            tc_stamping: crate::template::TcStamping::Standard,
             keep_aligner_qc_fail: realign_opts.keep_aligner_qc_fail,
             lone_mates: true,
             records_emitted: Arc::new(AtomicU64::new(0)),

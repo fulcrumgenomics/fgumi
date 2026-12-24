@@ -692,7 +692,7 @@ mod tests {
             PairWork { id, layout, unmapped, lease, ranges, pestat, ids };
         let merge = Arc::new(MergeConfig {
             tag_info: Arc::new(TagInfo::new(vec![], vec![], vec![])),
-            skip_tc_tags: false,
+            tc_stamping: crate::template::TcStamping::Standard,
             keep_aligner_qc_fail,
             lone_mates: false,
             records_emitted: Arc::new(AtomicU64::new(0)),
@@ -987,7 +987,7 @@ mod tests {
     fn test_merge_config() -> Arc<MergeConfig> {
         Arc::new(MergeConfig {
             tag_info: Arc::new(TagInfo::new(vec![], vec![], vec![])),
-            skip_tc_tags: false,
+            tc_stamping: crate::template::TcStamping::Standard,
             keep_aligner_qc_fail: false,
             lone_mates: false,
             records_emitted: Arc::new(AtomicU64::new(0)),

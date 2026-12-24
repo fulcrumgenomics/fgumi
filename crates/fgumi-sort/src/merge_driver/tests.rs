@@ -1382,6 +1382,7 @@ mod kind_dispatch_tests {
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     fn template_key(primary: u64) -> crate::TemplateKey {
         crate::TemplateKey::new(
+            crate::TidLayout::Narrow,
             0,
             primary as i32,
             false,
@@ -1860,7 +1861,13 @@ mod bam_slot_tests {
         let merge_ctx: <TemplateKey as RawSortKey>::MergeCtx = Some(Arc::clone(&ctx));
         assert_eq!(
             TemplateKey::extract_from_record_in(&merge_ctx, &mut (), &rec),
-            extract_template_key_inline(&rec, &ctx.lib_lookup, ctx.cell_tag, &ctx.cb_hasher)
+            extract_template_key_inline(
+                &rec,
+                &ctx.lib_lookup,
+                ctx.cell_tag,
+                &ctx.cb_hasher,
+                ctx.layout
+            )
         );
     }
 }

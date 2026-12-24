@@ -1180,6 +1180,10 @@ pub struct SortMerge<O: MergeOutput = RecordBatchOutput> {
     class_table: Option<Arc<QnClassTable>>,
     /// Merge `fgumi merge`'s BAM inputs, not spill runs (see [`MergeInputs`]).
     merge_inputs: Option<MergeInputs>,
+    /// For a template-coordinate merge of BAM inputs, the check that warns once per kind on a
+    /// stream mixing stamped and unstamped templates ([`fgumi_sort::MixedStamping::warning`]). A
+    /// merged record does not say which input it came from, so the warning names reads, not files.
+    stamping_check: Option<fgumi_sort::MixedStampingCheck>,
     /// The merge inputs' slots, kept beside the driver for the completion
     /// check (`ensure_merge_inputs_read`); empty for a sort.
     merge_input_slots: Vec<Arc<SortMergeSlot>>,
@@ -1374,6 +1378,7 @@ impl<O: MergeOutput> SortMerge<O> {
             awaiting: false,
             class_table: None,
             merge_inputs: None,
+            stamping_check: None,
             merge_input_slots: Vec::new(),
             episode: StallEpisode::default(),
             ledger: None,
@@ -1389,6 +1394,8 @@ impl<O: MergeOutput> SortMerge<O> {
     /// [`MergeInputs`]).
     #[must_use]
     pub fn with_merge_inputs(mut self, mode: MergeInputs) -> Self {
+        self.stamping_check =
+            mode.template_ctx.is_some().then(fgumi_sort::MixedStampingCheck::default);
         self.merge_inputs = Some(mode);
         self
     }
@@ -1723,6 +1730,7 @@ impl<O: MergeOutput> SortMerge<O> {
         let demand = self.demand.as_deref();
         let awaiting = &mut self.awaiting;
         let episode = &mut self.episode;
+        let stamping_check = &mut self.stamping_check;
         let mut serve = SelfServe {
             decomp: &mut self.decomp,
             ledger: self.ledger.as_deref(),
@@ -1754,6 +1762,11 @@ impl<O: MergeOutput> SortMerge<O> {
                 .map_err(|e| io::Error::other(format!("SortMerge: merge step failed: {e:#}")))?
             {
                 MergeStep::Produced(bytes) => {
+                    if let Some(mixed) =
+                        stamping_check.as_mut().and_then(|check| check.check(bytes))
+                    {
+                        log::warn!("{}", mixed.warning("merge"));
+                    }
                     builder.push_record_bytes(bytes)?;
                     *records_out += 1;
                     episode.end(demand);

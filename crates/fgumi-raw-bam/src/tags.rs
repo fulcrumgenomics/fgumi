@@ -661,6 +661,68 @@ pub fn read_tc_template_coordinate(aux_data: &[u8]) -> Option<[i32; 6]> {
 /// primary into both slots; readers use [`Self::from_record_aux`], which
 /// recognizes those tags from the record's own flags so existing BAMs need not
 /// be re-run through zipper.
+///
+/// # The "first" form
+///
+/// By default (without `--no-half-mapped-join`), `fgumi zipper` stamps a
+/// half-mapped template (paired, exactly one primary mapped) with a second slot of
+/// `(FIRST_REF, FIRST_POS, forward)` = `(-1, 0, 0)` instead (see
+/// [`Self::one_primary_first`]). That slot sorts before every real reference,
+/// so the template-coordinate sort places the template at the head of its
+/// contig, ahead of the full pairs that share its end. It
+/// is the one exception to the ordering above: its second slot would order
+/// ahead of its first, and is kept in the second slot as written.
+///
+/// # Markers in the second strand value
+///
+/// The second slot's strand value (`values[5]`) holds the strand in bit 0 and
+/// markers in the bits above it, so readers take a strand value's low bit as the
+/// strand. Both slots always hold the pair's real ends, in canonical order, so a
+/// reader that takes only the low bit still reads the real template coordinate, and
+/// no marker is ever read as a reference ID.
+///
+/// fgumi 0.9.0 and earlier do neither: they read any nonzero strand value as the
+/// reverse strand, and the "first" form's [`Self::FIRST_REF`] slot as a real
+/// reference that orders before the mapped primary. On a file stamped by this
+/// version, their `sort` misplaces secondary and supplementary records and their
+/// `dedup` drops them, so a stamped file must be sorted, grouped and deduplicated by
+/// a version that knows these forms, or written with `zipper --no-half-mapped-join`.
+///
+/// The markers are:
+///
+/// - [`Self::JOINED`] (`2`): a half-mapped template joined to the molecule whose
+///   coordinate this is (see [`Self::to_joined_values`]). It tells such a tag
+///   apart from a tag of zipper 0.9.0 and earlier, which copied a template's one
+///   primary into both slots: when the molecule's two primaries share a
+///   reference, position and strand, the two are otherwise the same six values,
+///   and [`Self::from_record_aux`] would read a joined template's secondary or
+///   supplementary records (whose mate is unmapped) as having one primary. It is
+///   not a form: it rides on the values of another form, and decoding drops it.
+/// - [`Self::CROSS_FIRST`] (`4`), the "cross-first" form: a pair whose two
+///   primaries are on different references (see [`Self::cross_first`]). It sorts
+///   the pair at the head of its lower reference, after that reference's "first"
+///   form templates and before its same-reference pairs.
+/// - [`Self::CARRIED`] (`8`), the "carried" form: a molecule whose ends are on
+///   different references, written with the reads of its far reference (see
+///   [`Self::to_carried_values`]). It sorts the molecule on its far reference,
+///   after that reference's same-reference pairs and before its one-primary
+///   templates. A joined copy of such a molecule carries both `CARRIED` and
+///   `JOINED`.
+///
+/// At most one of `CROSS_FIRST` and `CARRIED` is set, and only on values whose
+/// second slot is a real end. [`Self::from_values`] refuses any other marker
+/// combination rather than read it as some other form.
+///
+/// On a reference `c`, the template-coordinate sort orders the forms in five
+/// blocks, each decodable from the six values alone: the "first" form (lower
+/// reference `c`, second slot [`Self::FIRST_REF`]); cross-first pairs whose
+/// lower reference is `c` ([`Self::is_cross_first`]); pairs and joined templates
+/// with both ends on `c`; carried molecules whose far reference is `c`
+/// ([`Self::is_carried`], far end in the second slot); and one-primary templates
+/// (second slot [`Self::UNKNOWN_REF`]). The block comes from the form, never from
+/// a value taken from the reference ID range, so every real reference keeps its
+/// key lane, and within a block the pair's real ends
+/// ([`Self::pair_coordinates`]) order it as for any pair.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TemplateCoordinateTag {
     /// Reference ID of the lower primary.
@@ -675,6 +737,9 @@ pub struct TemplateCoordinateTag {
     pub pos2: i32,
     /// Whether the upper primary is on the reverse strand.
     pub neg2: bool,
+    /// The form marker of the second strand value: `0`, [`Self::CROSS_FIRST`] or
+    /// [`Self::CARRIED`]. The "joined" bit is not kept.
+    marker: i32,
 }
 
 impl TemplateCoordinateTag {
@@ -694,7 +759,93 @@ impl TemplateCoordinateTag {
     #[must_use]
     pub const fn one_primary(primary: (i32, i32, bool)) -> Self {
         let (tid1, pos1, neg1) = primary;
-        Self { tid1, pos1, neg1, tid2: Self::UNKNOWN_REF, pos2: Self::UNKNOWN_POS, neg2: false }
+        Self {
+            tid1,
+            pos1,
+            neg1,
+            tid2: Self::UNKNOWN_REF,
+            pos2: Self::UNKNOWN_POS,
+            neg2: false,
+            marker: 0,
+        }
+    }
+
+    /// The reference ID of the second slot in the "first" form (see
+    /// [`Self::one_primary_first`]); no real reference has this ID, and it sorts
+    /// before every real one.
+    pub const FIRST_REF: i32 = -1;
+
+    /// The position of the second slot in the "first" form.
+    pub const FIRST_POS: i32 = 0;
+
+    /// The coordinate of a half-mapped template (paired, exactly one primary
+    /// mapped) whose mapped primary is `primary`,
+    /// `(tid, 1-based unclipped 5' position, is_reverse)`. The second slot is the
+    /// sentinel `(FIRST_REF, FIRST_POS, forward)`, which sorts the template first
+    /// on its contig, ahead of molecules that share the primary's position.
+    #[must_use]
+    pub const fn one_primary_first(primary: (i32, i32, bool)) -> Self {
+        let (tid1, pos1, neg1) = primary;
+        Self {
+            tid1,
+            pos1,
+            neg1,
+            tid2: Self::FIRST_REF,
+            pos2: Self::FIRST_POS,
+            neg2: false,
+            marker: 0,
+        }
+    }
+
+    /// The bit the "joined" form sets in the second slot's strand value (see the
+    /// type docs and [`Self::to_joined_values`]).
+    pub const JOINED: i32 = 2;
+
+    /// The bit the "cross-first" form sets in the second slot's strand value (see
+    /// the type docs and [`Self::cross_first`]).
+    pub const CROSS_FIRST: i32 = 4;
+
+    /// The bit the "carried" form sets in the second slot's strand value (see the
+    /// type docs and [`Self::to_carried_values`]).
+    pub const CARRIED: i32 = 8;
+
+    /// The coordinate of a pair whose two mapped primaries are on different
+    /// references, in the "cross-first" form, which sorts the pair at the head of
+    /// its lower reference (see the type docs). `lower` and `far` are each
+    /// `(tid, 1-based unclipped 5' position, is_reverse)`; given in the other
+    /// order, they are swapped, so the slots are in canonical order as for
+    /// [`Self::from_primaries`].
+    ///
+    /// The two ends must be on different references (`lower.0 != far.0`), both
+    /// mapped (neither tid [`Self::UNKNOWN_REF`] nor [`Self::FIRST_REF`]); this is
+    /// checked in debug builds only.
+    #[must_use]
+    pub const fn cross_first(lower: (i32, i32, bool), far: (i32, i32, bool)) -> Self {
+        debug_assert!(lower.0 != far.0, "cross-first ends must be on different references");
+        let far_first = far.0 < lower.0
+            || (far.0 == lower.0 && (far.1 < lower.1 || (far.1 == lower.1 && !far.2 && lower.2)));
+        let ((tid1, pos1, neg1), (tid2, pos2, neg2)) =
+            if far_first { (far, lower) } else { (lower, far) };
+        Self { tid1, pos1, neg1, tid2, pos2, neg2, marker: Self::CROSS_FIRST }
+    }
+
+    /// Whether this is the "cross-first" form built by [`Self::cross_first`].
+    #[must_use]
+    pub const fn is_cross_first(&self) -> bool {
+        self.marker == Self::CROSS_FIRST
+    }
+
+    /// Whether this is the "carried" form, decoded from
+    /// [`Self::to_carried_values`].
+    #[must_use]
+    pub const fn is_carried(&self) -> bool {
+        self.marker == Self::CARRIED
+    }
+
+    /// Whether this is the "first" form built by [`Self::one_primary_first`].
+    #[must_use]
+    pub const fn is_first(&self) -> bool {
+        self.tid2 == Self::FIRST_REF && self.pos2 == Self::FIRST_POS && !self.neg2
     }
 
     /// The coordinate of a template whose two mapped primaries are `a` and `b`,
@@ -702,18 +853,76 @@ impl TemplateCoordinateTag {
     #[must_use]
     pub fn from_primaries(a: (i32, i32, bool), b: (i32, i32, bool)) -> Self {
         let ((tid1, pos1, neg1), (tid2, pos2, neg2)) = if a <= b { (a, b) } else { (b, a) };
-        Self { tid1, pos1, neg1, tid2, pos2, neg2 }
+        Self { tid1, pos1, neg1, tid2, pos2, neg2, marker: 0 }
     }
 
     /// Decodes the `tc` tag from a record's aux data, in canonical order (see
     /// the type docs), without the one-primary handling of
-    /// [`Self::from_record_aux`].
+    /// [`Self::from_record_aux`]. A tag in the "first" form (second slot
+    /// `(FIRST_REF, FIRST_POS, forward)`) is not reordered: it is returned as
+    /// [`Self::one_primary_first`] of its first slot.
     ///
-    /// Returns `None` when the tag is absent or is not a 6-element `B:i` array.
+    /// Returns `None` when the tag is absent, is not a 6-element `B:i` array, or
+    /// has markers fgumi never writes (see [`Self::from_values`]).
     #[must_use]
     pub fn from_aux_data(aux_data: &[u8]) -> Option<Self> {
-        let [tid1, pos1, neg1, tid2, pos2, neg2] = read_tc_template_coordinate(aux_data)?;
-        Some(Self::from_primaries((tid1, pos1, neg1 != 0), (tid2, pos2, neg2 != 0)))
+        read_tc_template_coordinate(aux_data).and_then(Self::from_values)
+    }
+
+    /// Decodes the six `B:i` values of a `tc` tag, as [`Self::from_aux_data`]
+    /// does. A strand value's low bit is the strand; the "joined" bit
+    /// ([`Self::JOINED`]) is dropped, and the "cross-first" and "carried" markers
+    /// are kept (see the type docs).
+    ///
+    /// Returns `None` for markers fgumi never writes: any bit above the strand in
+    /// the first strand value, both [`Self::CROSS_FIRST`] and [`Self::CARRIED`],
+    /// unknown second-strand bits, or a placement marker without two distinct mapped
+    /// references. The "first" form must also have a mapped first slot, and a negative
+    /// reference ID is refused anywhere but in that form's exact second slot.
+    #[must_use]
+    pub fn from_values(values: [i32; 6]) -> Option<Self> {
+        let tc = Self::from_values_preserving_order(values)?;
+        if tc.is_first() {
+            return Some(tc);
+        }
+        Some(Self {
+            marker: tc.marker,
+            ..Self::from_primaries((tc.tid1, tc.pos1, tc.neg1), (tc.tid2, tc.pos2, tc.neg2))
+        })
+    }
+
+    /// Decodes and validates the six values without reordering the supplied slots.
+    ///
+    /// Intended for typed adapters that must round-trip the original slot order. As with
+    /// [`Self::from_values`], only the strand low bits and placement markers are retained;
+    /// `JOINED` is dropped. Unclipped positions are not bounded by reference lengths.
+    #[must_use]
+    pub fn from_values_preserving_order(
+        [tid1, pos1, neg1, tid2, pos2, neg2]: [i32; 6],
+    ) -> Option<Self> {
+        if neg1 & !1 != 0 || neg2 & !(1 | Self::JOINED | Self::CROSS_FIRST | Self::CARRIED) != 0 {
+            return None;
+        }
+        let mapped = |tid| (0..Self::UNKNOWN_REF).contains(&tid);
+        if (tid2, pos2, neg2 & !Self::JOINED) == (Self::FIRST_REF, Self::FIRST_POS, 0) {
+            return mapped(tid1).then(|| Self::one_primary_first((tid1, pos1, neg1 != 0)));
+        }
+        // No primary has a negative reference ID, and FIRST_REF is written only in the exact
+        // second slot matched above. Reordering such a slot into the first one would key the
+        // record ahead of every reference.
+        if tid1 < 0 || tid2 < 0 {
+            return None;
+        }
+        let marker = neg2 & (Self::CROSS_FIRST | Self::CARRIED);
+        if marker != 0
+            && (marker == Self::CROSS_FIRST | Self::CARRIED
+                || !mapped(tid1)
+                || !mapped(tid2)
+                || tid1 == tid2)
+        {
+            return None;
+        }
+        Some(Self { tid1, pos1, neg1: neg1 != 0, tid2, pos2, neg2: neg2 & 1 != 0, marker })
     }
 
     /// Decodes the `tc` tag of a secondary or supplementary record, given the
@@ -728,17 +937,20 @@ impl TemplateCoordinateTag {
     /// [`Self::one_primary`]. zipper sets the mate flags of supplementary
     /// records from the template's primaries; for secondary records this relies
     /// on the aligner having set them (zipper leaves secondaries' mate fields as
-    /// the aligner wrote them).
+    /// the aligner wrote them). A tag with any marker (see the type docs) is never
+    /// read this way: it is always a two-primary coordinate.
     ///
-    /// Returns `None` when the tag is absent or is not a 6-element `B:i` array.
+    /// Returns `None` when [`Self::from_aux_data`] does.
     #[must_use]
     pub fn from_record_aux(aux_data: &[u8], record_flags: u16) -> Option<Self> {
         use crate::fields::flags::{MATE_UNMAPPED, PAIRED};
 
-        let tc = Self::from_aux_data(aux_data)?;
+        let values = read_tc_template_coordinate(aux_data)?;
+        let tc = Self::from_values(values)?;
+        let marked = values[5] & !1 != 0;
         let has_no_mapped_mate = record_flags & PAIRED == 0 || record_flags & MATE_UNMAPPED != 0;
         let slots_equal = (tc.tid1, tc.pos1, tc.neg1) == (tc.tid2, tc.pos2, tc.neg2);
-        if has_no_mapped_mate && slots_equal {
+        if has_no_mapped_mate && slots_equal && !marked {
             Some(Self::one_primary((tc.tid1, tc.pos1, tc.neg1)))
         } else {
             Some(tc)
@@ -749,14 +961,63 @@ impl TemplateCoordinateTag {
     /// [`Self::one_primary`]).
     #[must_use]
     pub const fn has_one_primary(&self) -> bool {
-        self.tid2 == Self::UNKNOWN_REF && self.pos2 == Self::UNKNOWN_POS
+        (self.tid2 == Self::UNKNOWN_REF && self.pos2 == Self::UNKNOWN_POS) || self.is_first()
     }
 
     /// The six `B:i` values of the `tc` tag, in the order
     /// `[tid1, pos1, neg1, tid2, pos2, neg2]`.
     #[must_use]
     pub fn to_values(&self) -> [i32; 6] {
-        [self.tid1, self.pos1, i32::from(self.neg1), self.tid2, self.pos2, i32::from(self.neg2)]
+        [
+            self.tid1,
+            self.pos1,
+            i32::from(self.neg1),
+            self.tid2,
+            self.pos2,
+            i32::from(self.neg2) | self.marker,
+        ]
+    }
+
+    /// The six `B:i` values of the "joined" form of the `tc` tag (see the type
+    /// docs): [`Self::to_values`] with [`Self::JOINED`] set in the second slot's
+    /// strand value. Written on every record of a half-mapped template joined to
+    /// the molecule whose coordinate this is.
+    #[must_use]
+    pub fn to_joined_values(&self) -> [i32; 6] {
+        let mut values = self.to_values();
+        values[5] |= Self::JOINED;
+        values
+    }
+
+    /// The six `B:i` values of the "carried" form of the `tc` tag (see the type
+    /// docs): this pair's two ends, with [`Self::CARRIED`] set in the second
+    /// slot's strand value in place of any [`Self::CROSS_FIRST`]. Written on every
+    /// record of a molecule whose ends are on different references, when it is
+    /// written with the reads of its far reference. `self` must have two mapped
+    /// primaries on different references; this is checked in debug builds only. A
+    /// joined copy sets [`Self::JOINED`] on these values as well (decode them and
+    /// call [`Self::to_joined_values`]).
+    #[must_use]
+    pub fn to_carried_values(&self) -> [i32; 6] {
+        debug_assert!(
+            !self.has_one_primary() && self.tid2 != Self::FIRST_REF && self.tid1 != self.tid2,
+            "a carried tc needs two mapped primaries on different references: {self:?}"
+        );
+        Self { marker: Self::CARRIED, ..*self }.to_values()
+    }
+
+    /// The pair's real ends, `(lower, far)`, each
+    /// `(tid, 1-based unclipped 5' position, is_reverse)`, whatever the form. A
+    /// template with one mapped primary, in the one-primary or "first" form, gives
+    /// its primary and `(UNKNOWN_REF, UNKNOWN_POS, forward)` for the end it lacks.
+    #[must_use]
+    pub fn pair_coordinates(&self) -> ((i32, i32, bool), (i32, i32, bool)) {
+        let lower = (self.tid1, self.pos1, self.neg1);
+        if self.has_one_primary() {
+            (lower, (Self::UNKNOWN_REF, Self::UNKNOWN_POS, false))
+        } else {
+            (lower, (self.tid2, self.pos2, self.neg2))
+        }
     }
 
     /// Returns `(pos1, pos2)` converted from 1-based to 0-based, the basis the
@@ -765,7 +1026,8 @@ impl TemplateCoordinateTag {
     #[must_use]
     pub fn zero_based_positions(&self) -> (i32, i32) {
         let shift = |pos: i32| if pos == Self::UNKNOWN_POS { pos } else { pos.saturating_sub(1) };
-        (shift(self.pos1), shift(self.pos2))
+        // The "first" form's pos2 is a sentinel, not a coordinate.
+        (shift(self.pos1), if self.is_first() { self.pos2 } else { shift(self.pos2) })
     }
 }
 
@@ -5928,13 +6190,31 @@ mod tests {
     }
 
     #[rstest]
+    #[case::forward((3, 501, false), [3, 501, 0, -1, 0, 0])]
+    #[case::reverse((3, 710, true), [3, 710, 1, -1, 0, 0])]
+    #[case::contig_zero((0, 1, false), [0, 1, 0, -1, 0, 0])]
+    fn first_form_round_trips(#[case] primary: (i32, i32, bool), #[case] values: [i32; 6]) {
+        let tc = TemplateCoordinateTag::one_primary_first(primary);
+        assert_eq!(tc.to_values(), values);
+        assert!(tc.is_first() && tc.has_one_primary());
+        let decoded = TemplateCoordinateTag::from_aux_data(&tc_aux(&values)).expect("tc tag");
+        assert_eq!(decoded, tc); // slots not reordered
+        assert_eq!(decoded.zero_based_positions(), (primary.1 - 1, 0));
+    }
+
+    #[test]
+    fn max_form_is_not_first() {
+        assert!(!TemplateCoordinateTag::one_primary((0, 100, false)).is_first());
+    }
+
+    #[rstest]
     #[case::forward_reverse_pair(
         [0, 1001, 0, 0, 1401, 1],
-        TemplateCoordinateTag { tid1: 0, pos1: 1001, neg1: false, tid2: 0, pos2: 1401, neg2: true },
+        TemplateCoordinateTag::from_primaries((0, 1001, false), (0, 1401, true)),
     )]
     #[case::cross_contig(
         [2, 50, 1, 7, 9, 0],
-        TemplateCoordinateTag { tid1: 2, pos1: 50, neg1: true, tid2: 7, pos2: 9, neg2: false },
+        TemplateCoordinateTag::from_primaries((2, 50, true), (7, 9, false)),
     )]
     fn test_template_coordinate_tag_from_aux_data(
         #[case] values: [i32; 6],
@@ -5963,7 +6243,7 @@ mod tests {
         #[case] expected_pos1: i32,
         #[case] expected_pos2: i32,
     ) {
-        let tc = TemplateCoordinateTag { tid1: 3, pos1, neg1: true, tid2: 4, pos2, neg2: false };
+        let tc = TemplateCoordinateTag::from_primaries((3, pos1, true), (4, pos2, false));
         assert_eq!(tc.zero_based_positions(), (expected_pos1, expected_pos2));
     }
 
@@ -6013,6 +6293,14 @@ mod tests {
         flags::PAIRED | flags::MATE_UNMAPPED,
         false
     )]
+    #[case::joined_equal_slots_mate_unmapped(
+        [0, 309, 1, 0, 309, 1 | TemplateCoordinateTag::JOINED],
+        flags::PAIRED | flags::MATE_UNMAPPED,
+        false
+    )]
+    #[case::joined_equal_slots_unpaired(
+        [0, 309, 0, 0, 309, TemplateCoordinateTag::JOINED], 0, false,
+    )]
     fn test_template_coordinate_tag_from_record_aux(
         #[case] values: [i32; 6],
         #[case] record_flags: u16,
@@ -6030,6 +6318,269 @@ mod tests {
         };
         assert_eq!(tc, expected);
         assert_eq!(tc.has_one_primary(), expect_one_primary);
+    }
+
+    /// The form a decoded tag is in: exactly one of these holds for every tag.
+    fn tc_forms(tc: &TemplateCoordinateTag) -> [(&'static str, bool); 5] {
+        let one_primary = tc.has_one_primary() && !tc.is_first();
+        let pair = !tc.has_one_primary() && !tc.is_cross_first() && !tc.is_carried();
+        [
+            ("first", tc.is_first()),
+            ("one_primary", one_primary),
+            ("pair", pair),
+            ("cross_first", tc.is_cross_first()),
+            ("carried", tc.is_carried()),
+        ]
+    }
+
+    const LOWER: (i32, i32, bool) = (2, 501, false);
+    const FAR: (i32, i32, bool) = (7, 9, true);
+    const NO_MATE: (i32, i32, bool) =
+        (TemplateCoordinateTag::UNKNOWN_REF, TemplateCoordinateTag::UNKNOWN_POS, false);
+
+    /// Every form decodes from its six values back to itself, is exactly one form (the
+    /// "joined" bit is not a form; it rides on another form's values), and gives the
+    /// pair's real ends.
+    #[rstest]
+    #[case::first(
+        TemplateCoordinateTag::one_primary_first(LOWER).to_values(),
+        TemplateCoordinateTag::one_primary_first(LOWER),
+        "first",
+        false,
+        (LOWER, NO_MATE)
+    )]
+    #[case::first_joined(
+        TemplateCoordinateTag::one_primary_first(LOWER).to_joined_values(),
+        TemplateCoordinateTag::one_primary_first(LOWER),
+        "first",
+        true,
+        (LOWER, NO_MATE)
+    )]
+    #[case::one_primary_joined(
+        TemplateCoordinateTag::one_primary(LOWER).to_joined_values(),
+        TemplateCoordinateTag::one_primary(LOWER),
+        "one_primary",
+        true,
+        (LOWER, NO_MATE)
+    )]
+    #[case::one_primary(
+        TemplateCoordinateTag::one_primary(LOWER).to_values(),
+        TemplateCoordinateTag::one_primary(LOWER),
+        "one_primary",
+        false,
+        (LOWER, NO_MATE)
+    )]
+    #[case::pair(
+        TemplateCoordinateTag::from_primaries(FAR, LOWER).to_values(),
+        TemplateCoordinateTag::from_primaries(LOWER, FAR),
+        "pair",
+        false,
+        (LOWER, FAR)
+    )]
+    #[case::joined(
+        TemplateCoordinateTag::from_primaries(LOWER, FAR).to_joined_values(),
+        TemplateCoordinateTag::from_primaries(LOWER, FAR),
+        "pair",
+        true,
+        (LOWER, FAR)
+    )]
+    #[case::cross_first(
+        TemplateCoordinateTag::cross_first(LOWER, FAR).to_values(),
+        TemplateCoordinateTag::cross_first(LOWER, FAR),
+        "cross_first",
+        false,
+        (LOWER, FAR)
+    )]
+    #[case::cross_first_given_far_end_first(
+        TemplateCoordinateTag::cross_first(FAR, LOWER).to_values(),
+        TemplateCoordinateTag::cross_first(LOWER, FAR),
+        "cross_first",
+        false,
+        (LOWER, FAR)
+    )]
+    #[case::carried(
+        TemplateCoordinateTag::cross_first(LOWER, FAR).to_carried_values(),
+        TemplateCoordinateTag::from_values(
+            TemplateCoordinateTag::from_primaries(LOWER, FAR).to_carried_values()
+        )
+        .expect("carried values"),
+        "carried",
+        false,
+        (LOWER, FAR)
+    )]
+    #[case::carried_joined(
+        TemplateCoordinateTag::from_values(
+            TemplateCoordinateTag::from_primaries(LOWER, FAR).to_carried_values()
+        )
+        .expect("carried values")
+        .to_joined_values(),
+        TemplateCoordinateTag::from_values(
+            TemplateCoordinateTag::from_primaries(LOWER, FAR).to_carried_values()
+        )
+        .expect("carried values"),
+        "carried",
+        true,
+        (LOWER, FAR)
+    )]
+    fn tc_forms_round_trip(
+        #[case] values: [i32; 6],
+        #[case] expected: TemplateCoordinateTag,
+        #[case] form: &str,
+        #[case] joined: bool,
+        #[case] ends: ((i32, i32, bool), (i32, i32, bool)),
+    ) {
+        let decoded = TemplateCoordinateTag::from_aux_data(&tc_aux(&values)).expect("tc tag");
+        assert_eq!(decoded, expected);
+        assert_eq!(TemplateCoordinateTag::from_values(values), Some(expected));
+        let forms_held: Vec<&str> =
+            tc_forms(&decoded).iter().filter(|(_, held)| *held).map(|(name, _)| *name).collect();
+        assert_eq!(forms_held, vec![form]);
+        assert_eq!(values[5] & TemplateCoordinateTag::JOINED != 0, joined);
+        assert_eq!(decoded.pair_coordinates(), ends);
+        // Re-encoding gives the same values, apart from the "joined" bit, which the type
+        // does not keep.
+        let mut unjoined = values;
+        unjoined[5] &= !TemplateCoordinateTag::JOINED;
+        assert_eq!(decoded.to_values(), unjoined);
+        // A secondary or supplementary record whose mate is unmapped keys at the same form.
+        let flags = flags::PAIRED | flags::MATE_UNMAPPED | flags::SUPPLEMENTARY;
+        assert_eq!(TemplateCoordinateTag::from_record_aux(&tc_aux(&values), flags), Some(expected));
+    }
+
+    /// Every form's strand values read their strand from the low bit alone, whatever
+    /// markers the form sets in the other bits.
+    #[rstest]
+    #[case::first(
+        TemplateCoordinateTag::one_primary_first((2, 501, true)).to_values(), true, false,
+    )]
+    #[case::one_primary(
+        TemplateCoordinateTag::one_primary((2, 501, true)).to_values(), true, false,
+    )]
+    #[case::pair(
+        TemplateCoordinateTag::from_primaries((2, 501, true), (7, 9, true)).to_values(),
+        true,
+        true
+    )]
+    #[case::joined(
+        TemplateCoordinateTag::from_primaries((2, 501, false), (7, 9, true)).to_joined_values(),
+        false,
+        true
+    )]
+    #[case::cross_first_reverse_far(
+        TemplateCoordinateTag::cross_first((2, 501, false), (7, 9, true)).to_values(),
+        false,
+        true
+    )]
+    #[case::cross_first_forward_far(
+        TemplateCoordinateTag::cross_first((2, 501, true), (7, 9, false)).to_values(),
+        true,
+        false
+    )]
+    #[case::carried_reverse_far(
+        TemplateCoordinateTag::from_primaries((2, 501, false), (7, 9, true)).to_carried_values(),
+        false,
+        true
+    )]
+    #[case::carried_forward_far(
+        TemplateCoordinateTag::from_primaries((2, 501, true), (7, 9, false)).to_carried_values(),
+        true,
+        false
+    )]
+    #[case::carried_joined(
+        TemplateCoordinateTag::from_values(
+            TemplateCoordinateTag::from_primaries((2, 501, false), (7, 9, true))
+                .to_carried_values()
+        )
+        .expect("carried values")
+        .to_joined_values(),
+        false,
+        true
+    )]
+    fn strands_read_with_low_bit(
+        #[case] values: [i32; 6],
+        #[case] lower_reverse: bool,
+        #[case] far_reverse: bool,
+    ) {
+        assert_eq!((values[2] & 1 != 0, values[5] & 1 != 0), (lower_reverse, far_reverse));
+        let tc = TemplateCoordinateTag::from_values(values).expect("tc values");
+        assert_eq!((tc.neg1, tc.neg2), (lower_reverse, far_reverse));
+    }
+
+    /// The markers are exact: values fgumi never writes are refused rather than read as
+    /// some other form.
+    #[rstest]
+    #[case::cross_first_and_carried([2, 501, 0, 7, 9, 1 | 4 | 8])]
+    #[case::cross_first_on_one_primary([2, 501, 0, i32::MAX, i32::MAX, 4])]
+    #[case::carried_on_one_primary([2, 501, 0, i32::MAX, i32::MAX, 8])]
+    #[case::cross_first_on_first_slot([2, 501, 0, -1, 0, 4])]
+    #[case::carried_on_first_slot([2, 501, 0, -1, 0, 8])]
+    #[case::marker_on_lower_slot([2, 501, 4, 7, 9, 0])]
+    #[case::unknown_second_bit([2, 501, 0, 7, 9, 16])]
+    #[case::equal_cross_references([2, 501, 0, 2, 9, 4])]
+    #[case::equal_carried_references([2, 501, 0, 2, 9, 8])]
+    #[case::negative_lower_cross([-2, 501, 0, 7, 9, 4])]
+    #[case::negative_far_carried([2, 501, 0, -2, 9, 8])]
+    #[case::unknown_lower_cross([i32::MAX, 501, 0, 7, 9, 4])]
+    #[case::unknown_lower_carried([i32::MAX, 501, 0, 7, 9, 8])]
+    #[case::negative_first_primary([-2, 501, 0, -1, 0, 0])]
+    #[case::unknown_first_primary([i32::MAX, 501, 0, -1, 0, 2])]
+    #[case::first_ref_with_other_position([3, 501, 0, -1, 1, 0])]
+    #[case::first_ref_on_reverse_strand([3, 501, 0, -1, 0, 1])]
+    #[case::first_ref_on_lower_slot([-1, 0, 0, 3, 501, 0])]
+    #[case::negative_plain_reference([3, 501, 0, -2, 700, 0])]
+    fn tc_forms_reject_unwritten_markers(#[case] values: [i32; 6]) {
+        assert_eq!(TemplateCoordinateTag::from_values(values), None);
+        assert_eq!(TemplateCoordinateTag::from_aux_data(&tc_aux(&values)), None);
+    }
+
+    #[rstest]
+    #[case::cross_reversed([7, 900_000, 1, 2, -50, 6], [2, -50, 0, 7, 900_000, 5])]
+    #[case::carried_reversed([7, -50, 0, 2, 900_000, 11], [2, 900_000, 1, 7, -50, 8])]
+    #[case::first_negative([2, -50, 1, -1, 0, 2], [2, -50, 1, -1, 0, 0])]
+    #[case::one_primary_joined(
+        [2, -50, 1, i32::MAX, i32::MAX, 2], [2, -50, 1, i32::MAX, i32::MAX, 0],
+    )]
+    fn tc_marked_positions_remain_unclipped(#[case] values: [i32; 6], #[case] expected: [i32; 6]) {
+        assert_eq!(TemplateCoordinateTag::from_values(values).unwrap().to_values(), expected);
+        assert_eq!(
+            TemplateCoordinateTag::from_aux_data(&tc_aux(&values)).unwrap().to_values(),
+            expected
+        );
+    }
+
+    /// A carried `tc` is only for two mapped primaries on different references.
+    #[cfg(debug_assertions)]
+    #[rstest]
+    #[case::one_primary(TemplateCoordinateTag::one_primary(LOWER))]
+    #[case::first(TemplateCoordinateTag::one_primary_first(LOWER))]
+    #[case::same_reference(TemplateCoordinateTag::from_primaries(LOWER, (2, 900, true)))]
+    #[should_panic(expected = "a carried tc needs two mapped primaries on different references")]
+    fn carried_values_need_two_references(#[case] tc: TemplateCoordinateTag) {
+        let _ = tc.to_carried_values();
+    }
+
+    /// A cross-first `tc` is only for ends on different references.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "cross-first ends must be on different references")]
+    fn cross_first_needs_two_references() {
+        let _ = TemplateCoordinateTag::cross_first(LOWER, (2, 900, true));
+    }
+
+    /// The markers' values: the strand stays in bit 0, and each marker has a bit of its own.
+    #[test]
+    fn tc_form_marker_values() {
+        let tc = TemplateCoordinateTag::cross_first((2, 501, false), (7, 9, true));
+        assert_eq!(tc.to_values(), [2, 501, 0, 7, 9, 1 | TemplateCoordinateTag::CROSS_FIRST]);
+        assert_eq!(tc.to_carried_values(), [2, 501, 0, 7, 9, 1 | TemplateCoordinateTag::CARRIED]);
+        assert_eq!(
+            [
+                TemplateCoordinateTag::JOINED,
+                TemplateCoordinateTag::CROSS_FIRST,
+                TemplateCoordinateTag::CARRIED
+            ],
+            [2, 4, 8]
+        );
     }
 
     #[test]
