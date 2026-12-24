@@ -25,6 +25,7 @@ use crate::grouper::{ProcessedPositionGroup, build_templates_from_records};
 use crate::logging::OperationTimer;
 use crate::per_thread_accumulator::PerThreadAccumulator;
 use crate::pipeline::chains::FinalizeHook;
+use crate::pipeline::chains::commands::dedup_order::OrderKeys;
 use crate::pipeline::steps::group::position::{
     BatchedProcessedPositionGroups, BatchedRawPositionGroups,
 };
@@ -178,6 +179,9 @@ pub(crate) fn build_group_process_step(
     // position group's processing time into the accumulators (see
     // `crate::commands::group_census`).
     assign_census: bool,
+    // `Some` when the stage writes grouped records from template-coordinate input,
+    // whose order the output must keep.
+    order_keys: Option<Arc<OrderKeys>>,
 ) -> ProcessOrdered<
     BatchedRawPositionGroups,
     BatchedProcessedPositionGroups,
@@ -208,6 +212,10 @@ pub(crate) fn build_group_process_step(
                 let census_start = assign_census.then(std::time::Instant::now);
                 let mut census_calls: Vec<crate::umi::census::AssignCall> = Vec::new();
                 let mut filter_counts = TemplateFilterCounts::new();
+                let order_keys = match &order_keys {
+                    Some(keys) if !keys.shares_prefix(&group.records)? => Some(Arc::clone(keys)),
+                    _ => None,
+                };
                 let all_templates =
                     build_templates_from_records(group.records).map_err(io::Error::other)?;
                 let input_record_count: u64 =
@@ -229,6 +237,7 @@ pub(crate) fn build_group_process_step(
                         input_record_count,
                         distinct_mi_count: 0,
                         windows: None,
+                        order_keys: None,
                     });
                     continue;
                 }
@@ -333,6 +342,7 @@ pub(crate) fn build_group_process_step(
                     input_record_count,
                     distinct_mi_count,
                     windows,
+                    order_keys,
                 });
             }
 
@@ -461,6 +471,7 @@ mod tests {
             input_record_count: 0,
             distinct_mi_count,
             windows: None,
+            order_keys: None,
         }
     }
 

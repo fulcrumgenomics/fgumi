@@ -12,13 +12,14 @@ use noodles::sam::alignment::RecordBuf;
 use rstest::rstest;
 use tempfile::TempDir;
 
-use crate::helpers::assertions::assert_has_bgzf_eof;
+use crate::helpers::assertions::{assert_bam_sorted, assert_has_bgzf_eof};
 use crate::helpers::bam_generator::{
     create_minimal_header, create_umi_family_at_pos, ungrouped_duplex_read_pair, write_bam,
 };
 use crate::helpers::cli::utf8_path as p;
 use crate::helpers::read_bam_output;
 use crate::helpers::{build_aligner_index, bwa_mem3_or_skip};
+use crate::test_group_command::{write_library_named_unknown_bam, write_one_mate_cell_bam};
 use crate::test_runall_command::{
     fgumi_with_env, run_ok, run_ok_with_env, write_duplex_umi_fastq, write_unique_reference,
 };
@@ -152,6 +153,10 @@ pub(crate) enum Input {
     ManyPositions,
     /// [`paired_sorted_bam`], via `-i`.
     PairedSorted,
+    /// [`write_one_mate_cell_bam`], via `-i`.
+    OneMateCell,
+    /// [`write_library_named_unknown_bam`], via `-i`.
+    LibraryNamedUnknown,
     /// [`empty_bam`], via `-i`.
     Empty,
     /// A paired FASTQ of two duplex molecules over a unique reference
@@ -169,6 +174,16 @@ impl Input {
             Self::Unsorted => input(unsorted_bam(dir)),
             Self::ManyPositions => input(many_positions_bam(dir)),
             Self::PairedSorted => input(paired_sorted_bam(dir)),
+            Self::OneMateCell => {
+                let path = dir.join("one_mate_cell.bam");
+                write_one_mate_cell_bam(&path);
+                input(path)
+            }
+            Self::LibraryNamedUnknown => {
+                let path = dir.join("library_named_unknown.bam");
+                write_library_named_unknown_bam(&path);
+                input(path)
+            }
             Self::Empty => input(empty_bam(dir)),
             Self::Fastq(aligner) => {
                 let (reference, sequence) = write_unique_reference(dir, 4000);
@@ -217,9 +232,9 @@ impl Input {
 ///   fusing, so it always runs a one-worker pool.
 /// - `FourThreads`: `--threads 4`, a four-worker pool.
 ///
-/// In [`group_output_matches_stop_after_group`] only the `group_start` and
-/// `empty_input_group_start` cases (no sort, no aligner) run the tee on the
-/// fused driver at `OneThread`.
+/// In [`group_output_matches_stop_after_group`] only the `group_start`,
+/// `one_mate_cell_barcode` and `empty_input_group_start` cases (no sort, no
+/// aligner) run the tee on the fused driver at `OneThread`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Runtime {
     OneThread,
@@ -304,9 +319,9 @@ pub(crate) const EXTRACT_TO_SIMPLEX: &[&str] = &[
 const EXTRACT_TO_GROUP: &[&str] =
     &["--start-from", "extract", "--stop-after", "group", "--group::strategy", "adjacency"];
 
-/// The side output equals `--stop-after group` on the same upstream chain, ends
-/// with a BGZF EOF block, and leaves the main `--output` unchanged, on every
-/// runtime.
+/// The side output equals `--stop-after group` on the same upstream chain, is in
+/// template-coordinate order, ends with a BGZF EOF block, and leaves the main
+/// `--output` unchanged, on every runtime.
 #[rstest]
 #[case::sort_start(Input::Unsorted, SORT_TO_SIMPLEX, SORT_TO_GROUP, Checks::default())]
 #[case::sort_start_many_batches(
@@ -323,6 +338,13 @@ const EXTRACT_TO_GROUP: &[&str] =
     &["--start-from", "group", "--stop-after", "group", "--group::strategy", "paired",
       "--group::edits", "1"],
     Checks { standalone_group: Some(&["--strategy", "paired", "--edits", "1"]), ..Checks::default() },
+)]
+#[case::one_mate_cell_barcode(Input::OneMateCell, GROUP_TO_SIMPLEX, GROUP_ONLY, Checks::default())]
+#[case::library_named_unknown_sort_start(
+    Input::LibraryNamedUnknown,
+    SORT_TO_SIMPLEX,
+    SORT_TO_GROUP,
+    Checks::default()
 )]
 #[case::align_chain(
     Input::Fastq(Aligner::StandIn),
@@ -385,6 +407,7 @@ fn group_output_matches_stop_after_group(
     assert_eq!(side_records, expected_records, "side output records");
     assert_headers_match(&side_header, &expected_header);
     assert_has_bgzf_eof(&side);
+    assert_bam_sorted(&side, "template-coordinate", Some("mi,cb"));
 
     let (main_header, main_records) = read_bam_output(&main);
     let (plain_header, plain_records) = read_bam_output(&plain);

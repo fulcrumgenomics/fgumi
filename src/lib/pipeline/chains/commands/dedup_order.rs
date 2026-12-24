@@ -57,6 +57,10 @@
 //! at one position differently, and there every record is still written exactly
 //! once and molecules stay whole; only the order within the position is
 //! unconstrained, as the input's was.
+//!
+//! `fgumi group` needs only [`OrderKeys`]. It writes no MI-free record, and `MI`
+//! grows from group to group, so ordering each group on its own
+//! ([`OrderKeys::sort_group`]) orders the whole output, with the same exception.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
@@ -82,7 +86,7 @@ use crate::pipeline::core::outputs::OrderedBytesSingle;
 use crate::pipeline::core::queues::QueueSpec;
 use crate::pipeline::core::reorder::BranchOrdering;
 use crate::pipeline::core::step::{Step, StepCtx, StepKind, StepOutcome, StepProfile};
-use crate::pipeline::steps::types::DecompressedBlock;
+use crate::pipeline::steps::types::{DecompressedBlock, walk_framed_records};
 
 /// The template-coordinate key lanes compared before `MI`: `primary`,
 /// `secondary` and `cb_hash`, packed per [`TidLayout`].
@@ -168,7 +172,7 @@ impl OrderKeys {
         // Decode publishes records only after this header resolves, including
         // the completed header of a fused align chain.
         let header = self.header.try_get().ok_or_else(|| {
-            io::Error::other("dedup records arrived before their header resolved")
+            io::Error::other("grouped records arrived before their header resolved")
         })??;
         Ok(self.libraries.get_or_init(|| Libraries::from_header(header)))
     }
@@ -179,6 +183,21 @@ impl OrderKeys {
         let key =
             extract_template_key_inline(raw, lookup, Some(ORDER_CELL_TAG), &self.cells, *layout);
         Ok(((key.primary, key.secondary, key.cb_hash), key.tertiary))
+    }
+
+    /// Order one position group's framed records (see [`order_group`]).
+    pub(crate) fn sort_group(&self, framed: &mut [u8]) -> io::Result<()> {
+        let mut records = Vec::new();
+        let mut end = 0;
+        walk_framed_records(framed, |raw| {
+            let start = end;
+            end += size_of::<u32>() + raw.len();
+            let (prefix, mi_lane) = self.key(raw)?;
+            records.push(RecordMeta { start, end, prefix, mi_lane });
+            Ok(())
+        })?;
+        order_group(framed, &mut records);
+        Ok(())
     }
 
     /// The coordinate prefix of one raw record.
@@ -214,6 +233,12 @@ impl OrderKeys {
         Ok(ref_id != GroupKey::UNKNOWN_REF
             && self.libraries()?.index_implies_ordinal
             && keys.all(|key| key == first))
+    }
+}
+
+impl std::fmt::Debug for OrderKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OrderKeys").finish_non_exhaustive()
     }
 }
 

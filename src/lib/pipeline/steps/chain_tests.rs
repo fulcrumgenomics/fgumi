@@ -1877,6 +1877,7 @@ fn processed_group(
         input_record_count,
         distinct_mi_count: u64::from(mi.id().is_some()),
         windows: None,
+        order_keys: None,
     }
 }
 

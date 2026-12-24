@@ -33,7 +33,7 @@ use fgumi_bam_io::{DecodedRecord, MemoryEstimate};
 
 pub use fgumi_pipeline_io::types::{
     BamIndexManifest, BgzfBlock, DecompressedBlock, RecordBatch, RecordBatchBuilder,
-    RecordIndexEntry,
+    RecordIndexEntry, walk_framed_records,
 };
 
 /// Slack a queue-bound byte buffer may carry beyond twice its length before
