@@ -1772,7 +1772,8 @@ fn test_dedup_passthrough_true_sort_coordinates(
     );
 }
 
-/// An equal canonical coordinate can span distinct resolved/fallback groups.
+/// Records with and without a CIGAR can share a coordinate; the pass-through is
+/// written before the molecule there, whichever of them has none.
 #[rstest]
 #[case::empty_accepted((&[][..], &[20 << 4][..]))]
 #[case::empty_passthrough((&[20 << 4][..], &[][..]))]
@@ -1900,17 +1901,11 @@ fn test_dedup_one_mate_cell_barcode_order(
     }
 }
 
-/// A molecule and a tying pass-through on either side of a batch boundary: 63
-/// UMI-free pairs fill the first 64-group batch, so the molecule's group is its
-/// last. A molecule with one sort key waits for the pass-through; a pair with a
-/// cell barcode on R1 only is written whole at R2's key instead.
+/// The later-pass-through case of `test_dedup_one_mate_cell_barcode_order` across
+/// a batch boundary: 63 UMI-free pairs fill the first 64-group batch, so the
+/// one-mate-barcode pair's group is its last and the pass-through is in the next.
 #[rstest]
-#[case::molecule_waits(false)]
-#[case::molecule_stays_whole(true)]
-fn test_dedup_order_across_a_batch_boundary(
-    #[case] one_mate_cell: bool,
-    #[values(1, 4)] threads: usize,
-) {
+fn test_dedup_order_across_a_batch_boundary(#[values(1, 4)] threads: usize) {
     let dir = TempDir::new().unwrap();
     let input = dir.path().join("input.bam");
     let output = dir.path().join("output.bam");
@@ -1950,41 +1945,15 @@ fn test_dedup_order_across_a_batch_boundary(
             [true, false].map(|first| mate(&name, start, first, false, false))
         })
         .collect();
-    let molecule_records = if one_mate_cell {
-        records.extend([
-            mate("one-mate-cell", 99, false, false, true),
-            mate("one-mate-cell", 99, true, true, true),
-            mate("later", 99, true, true, false),
-            mate("later", 99, false, true, false),
-        ]);
-        2
-    } else {
-        // A read without a CIGAR and an ordinary one tie, in different groups.
-        let fragment = |name: &str, cigar: &[u32], umi: bool| {
-            let mut builder = SamBuilder::new();
-            builder
-                .read_name(name.as_bytes())
-                .sequence(&[b'A'; 20])
-                .qualities(&[40; 20])
-                .flags(0)
-                .ref_id(0)
-                .pos(99)
-                .mapq(60)
-                .cigar_ops(cigar);
-            if umi {
-                builder.add_string_tag(SamTag::RX, b"AAAA");
-            }
-            builder.build()
-        };
-        records.extend([fragment("no-cigar", &[], true), fragment("later", &[20 << 4], false)]);
-        1
-    };
+    records.extend([
+        mate("one-mate-cell", 99, false, false, true),
+        mate("one-mate-cell", 99, true, true, true),
+        mate("later", 99, true, true, false),
+        mate("later", 99, false, true, false),
+    ]);
     let mut expected: Vec<_> = records.iter().map(to_record_buf).collect();
-    for record in &mut expected[126..126 + molecule_records] {
+    for record in &mut expected[126..128] {
         record.data_mut().insert(Tag::from(SamTag::MI), Value::String("0".into()));
-    }
-    if !one_mate_cell {
-        expected.swap(126, 127);
     }
     write_bam_tc_header_unsorted(&input, &records);
     assert_bam_sorted(&input, "template-coordinate", Some("mi,cb"));
@@ -1995,9 +1964,6 @@ fn test_dedup_order_across_a_batch_boundary(
     )
     .unwrap();
     assert_eq!(read_deduped_records(&output), expected);
-    if !one_mate_cell {
-        assert_bam_sorted(&output, "template-coordinate", Some("mi,cb"));
-    }
 }
 
 /// A header with read group `named` in `LB:unknown` and `absent` with no `LB`:
@@ -2201,15 +2167,17 @@ fn test_dedup_library_named_unknown_order(#[values(1, 4)] threads: usize) {
     assert_bam_sorted(&output, "template-coordinate", Some("mi,cb"));
 }
 
-/// Ordering a fallback group must not reassign its MIs or change its families.
+/// A mapped read without a CIGAR is deduplicated at its alignment start, exactly
+/// as an unclipped read is: a duplicate shares both its position and its UMI.
 #[rstest]
-#[case::empty_cigar(&[], &["1", "0", "0"], &[0, 0, flags::DUPLICATE], 1)]
-#[case::ordinary_cigar(&[20 << 4], &["0", "1", "1"], &[0, 0, flags::DUPLICATE], 1)]
-fn test_dedup_fallback_order_preserves_families(
-    #[case] cigar: &[u32],
+#[case::same_umi_elsewhere("AAAA", &["0", "1", "1"], &[0, 0, flags::DUPLICATE], 1)]
+#[case::other_umi_elsewhere("CCCC", &["0", "1", "1"], &[0, 0, flags::DUPLICATE], 1)]
+fn test_dedup_without_a_cigar_uses_the_alignment_start(
+    #[case] early_umi: &str,
     #[case] expected_mis: &[&str],
     #[case] expected_flags: &[u16],
     #[case] expected_duplicates: u64,
+    #[values(&[], &[20 << 4])] cigar: &[u32],
     #[values(1, 4)] threads: usize,
 ) {
     let dir = TempDir::new().unwrap();
@@ -2217,7 +2185,7 @@ fn test_dedup_fallback_order_preserves_families(
     let output = dir.path().join("output.bam");
     let metrics = dir.path().join("metrics.tsv");
     let records: Vec<_> = [
-        ("early", 49, Some("CCCC"), 30),
+        ("early", 49, Some(early_umi), 30),
         ("representative", 99, Some("AAAA"), 40),
         ("representative-duplicate", 99, Some("AAAA"), 30),
         ("pass", 299, None, 30),

@@ -315,6 +315,24 @@ pub fn unclipped_5prime_from_raw_bam(bam: &[u8]) -> i32 {
     }
 }
 
+/// The 1-based position a mapped read is grouped at: its unclipped 5' position,
+/// or its alignment start when it is placed but has no CIGAR, and so no clips to
+/// undo. The template-coordinate sort places such a read there too (see
+/// [`unclipped_5prime_raw`]).
+///
+/// Like [`unclipped_5prime_from_raw_bam`], returns 0 for an unmapped read, and
+/// [`i32::MAX`] when there is no position: a read without coordinates or CIGAR,
+/// or a CIGAR that overruns the record.
+#[inline]
+#[must_use]
+pub fn grouping_5prime_from_raw_bam(bam: &[u8]) -> i32 {
+    let position = unclipped_5prime_from_raw_bam(bam);
+    if position == i32::MAX && n_cigar_op(bam) == 0 && crate::ref_id(bam) >= 0 && pos(bam) >= 0 {
+        return pos(bam).saturating_add(1);
+    }
+    position
+}
+
 /// Compute unclipped 5' position directly from raw BAM bytes (zero allocation).
 ///
 /// Like [`unclipped_5prime_from_raw_bam`] but uses pre-extracted `pos` (0-based) and

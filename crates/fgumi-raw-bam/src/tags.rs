@@ -637,7 +637,7 @@ pub fn read_tc_template_coordinate(aux_data: &[u8]) -> Option<[i32; 6]> {
 /// # Coordinate basis
 ///
 /// `pos1`/`pos2` are the primaries' unclipped 5' positions, **1-based**, exactly
-/// as zipper computes them with [`crate::unclipped_5prime_from_raw_bam`]. The
+/// as zipper computes them with [`crate::grouping_5prime_from_raw_bam`]. The
 /// grouper keys primaries 1-based and uses them as-is. The sort keys primaries
 /// 0-based and must convert with [`Self::zero_based_positions`]; reading the positions
 /// unconverted keys every secondary/supplementary read 1 bp to the right of its
@@ -680,9 +680,9 @@ pub struct TemplateCoordinateTag {
 impl TemplateCoordinateTag {
     /// A position that is not a coordinate, and so is never shifted between
     /// bases. The sort and the grouper both use `i32::MAX` for "no position"
-    /// in a key's second slot. zipper also writes it for a mapped primary with
-    /// an empty CIGAR (no computable unclipped 5' position), a degenerate
-    /// record that the sort and grouper key differently on its primary.
+    /// in a key's second slot. zipper also writes it for a mapped primary it
+    /// cannot place (see [`crate::grouping_5prime_from_raw_bam`]); zipper 0.9.0
+    /// and earlier wrote it for any mapped primary without a CIGAR.
     pub const UNKNOWN_POS: i32 = i32::MAX;
 
     /// The reference ID of the second slot when the template has only one

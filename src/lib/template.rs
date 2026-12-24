@@ -908,7 +908,7 @@ impl Template {
                 return None;
             }
             let ref_id = fgumi_raw_bam::ref_id(r);
-            let pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(r);
+            let pos = fgumi_raw_bam::grouping_5prime_from_raw_bam(r);
             let is_reverse = (f & fgumi_raw_bam::flags::REVERSE) != 0;
             Some((ref_id, pos, is_reverse))
         });
@@ -921,7 +921,7 @@ impl Template {
                 return None;
             }
             let ref_id = fgumi_raw_bam::ref_id(r);
-            let pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(r);
+            let pos = fgumi_raw_bam::grouping_5prime_from_raw_bam(r);
             let is_reverse = (f & fgumi_raw_bam::flags::REVERSE) != 0;
             Some((ref_id, pos, is_reverse))
         });

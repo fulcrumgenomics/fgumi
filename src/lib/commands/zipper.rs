@@ -5096,12 +5096,14 @@ mod tests {
     /// Builds a template of `shape` with one secondary or supplementary record
     /// (`kind_flag`) of its mapped primary, and runs zipper's mate fixing and
     /// `tc` writer over it. With `legacy_tag`, the tag is then replaced by the
-    /// one zipper 0.9.0 wrote: the one primary copied into both slots. Returns
+    /// one zipper 0.9.0 wrote: the one primary copied into both slots. Without
+    /// `primary_has_cigar` the primary's CIGAR is `*`. Returns
     /// `(mapped primary, non-primary)`.
     fn tc_tagged_one_primary_template(
         shape: OnePrimary,
         kind_flag: u16,
         legacy_tag: bool,
+        primary_has_cigar: bool,
     ) -> Result<(RawRecord, RawRecord)> {
         use crate::template::Template;
 
@@ -5113,13 +5115,14 @@ mod tests {
         let cigar = [encode_op(0, 8), encode_op(4, 2)];
         let mapped_read = |segment: u16, extra: u16| {
             let pos = if extra == 0 { 299 } else { 4999 };
+            let cigar = if extra == 0 && !primary_has_cigar { &[][..] } else { &cigar[..] };
             let mut b = RawSamBuilder::new();
             b.read_name(b"q1")
                 .flags(segment | FLAG_REVERSE | extra)
                 .ref_id(0)
                 .pos(pos)
                 .mapq(60)
-                .cigar_ops(&cigar)
+                .cigar_ops(cigar)
                 .sequence(b"ACGTACGTAC")
                 .qualities(&[30u8; 10]);
             if segment & FLAG_PAIRED != 0 {
@@ -5196,11 +5199,13 @@ mod tests {
         shape: OnePrimary,
         #[values(FLAG_SUPPLEMENTARY, FLAG_SECONDARY)] kind_flag: u16,
         #[values(false, true)] legacy_tag: bool,
+        #[values(false, true)] primary_has_cigar: bool,
     ) -> Result<()> {
         use fgumi_bam_io::{LibraryIndex, compute_group_key_from_raw};
         use fgumi_sort::{LibraryLookup, cb_hasher, extract_template_key_inline};
 
-        let (primary, tagged) = tc_tagged_one_primary_template(shape, kind_flag, legacy_tag)?;
+        let (primary, tagged) =
+            tc_tagged_one_primary_template(shape, kind_flag, legacy_tag, primary_has_cigar)?;
 
         let lib_lookup = LibraryLookup::from_header(&noodles::sam::Header::default());
         let sort_key = |rec: &RawRecord| {
