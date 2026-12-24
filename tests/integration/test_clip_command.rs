@@ -1994,8 +1994,8 @@ fn test_clip_command_threads_mode_secondary_only() {
     assert_ne!(flag_bits & flags::SECONDARY, 0, "SECONDARY flag must be preserved");
 }
 
-/// A mapped primary with nonempty SEQ but no CIGAR has no computable unclipped end.
-/// Preserve a useful input tc so sorting keeps its non-primary alignment adjacent, ahead
+/// A mapped primary with nonempty SEQ but no CIGAR is placed at its alignment start.
+/// The tc must match that placement, so sorting keeps its non-primary alignment adjacent, ahead
 /// of an intervening fragment, and dedup retains every original record.
 #[rstest]
 #[case::secondary(flags::SECONDARY)]

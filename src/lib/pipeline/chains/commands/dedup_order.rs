@@ -1,11 +1,11 @@
 //! Template-coordinate output order for `fgumi dedup`.
 //!
 //! Dedup emits each position group's records together, but a group's key need
-//! not match its records' sort keys: an empty-CIGAR record and an ordinary one
-//! can share a sort coordinate yet fall in different groups, and a template
-//! whose cell barcode is on one mate only has records with two sort keys in one
-//! group. Concatenating groups can then put an assigned `MI` before an MI-free
-//! pass-through (or a larger `MI` before a smaller one) at an equal coordinate.
+//! not match its records' sort keys. Read groups in `LB:unknown` and with no `LB`
+//! share a position group but not a sort key, and a template whose cell barcode
+//! is on one mate only has two sort keys, the later of which can equal the next
+//! group's. Molecule order within a group, and groups written one after another,
+//! can then contradict template-coordinate order.
 //!
 //! The order is repaired by streaming, not by sorting the whole output:
 //!

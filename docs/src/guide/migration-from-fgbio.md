@@ -112,6 +112,13 @@ fgumi supports the same four UMI assignment strategies as fgbio:
 
 The algorithms are equivalent but fgumi's implementations are optimized for throughput.
 
+### Mapped Reads Without a CIGAR
+
+`fgumi group` and `fgumi dedup` place a mapped read that has no CIGAR at its alignment start, on either
+strand, as `fgumi sort` and `samtools sort` do. fgbio places a reverse-strand one a base earlier. When
+both reads of a pair are mapped and either has no CIGAR, the pair cannot be placed and both commands
+stop with an error.
+
 ### MI Tag Values
 
 `fgumi group` and fgbio's `GroupReadsByUmi` produce **identical UMI groupings** — the same reads are

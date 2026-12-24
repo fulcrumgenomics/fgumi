@@ -2117,10 +2117,13 @@ fn group_by_position_secondary_supplementary_policy(
     // secondary/supplementary alignment decodes to.
     let positioned = position_key_at(100);
     let unknown = GroupKey::default(); // ref_id1 == UNKNOWN_REF
+    let mut builder = SamBuilder::new();
+    builder.read_name(b"supp").flags(fgumi_raw_bam::flags::SUPPLEMENTARY);
+    let supplementary = builder.build();
     let records = vec![
         (single_end_record(b"a"), positioned),
         (single_end_record(b"b"), positioned),
-        (single_end_record(b"supp"), unknown),
+        (supplementary, unknown),
     ];
 
     let collected: Arc<Mutex<Vec<BatchedRawPositionGroups>>> = Arc::new(Mutex::new(Vec::new()));
