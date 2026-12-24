@@ -1,20 +1,11 @@
-//! Sort helpers shared by the sort engine: radix byte-width sizing, insertion
-//! sorts for short slices, and heap primitives.
+//! Sort helpers shared by the sort engine: insertion sorts for short slices and
+//! heap primitives.
 
 // Several helpers are written for future use or benchmarking; suppress dead-code
 // warnings for the whole module rather than annotating each item individually.
 #![allow(dead_code)]
 
 use std::cmp::Ordering;
-
-/// Calculate number of bytes needed to represent a u64 value.
-#[inline]
-pub(crate) fn bytes_needed_u64(val: u64) -> usize {
-    if val == 0 {
-        return 0;
-    }
-    ((64 - val.leading_zeros()) as usize).div_ceil(8)
-}
 
 // ============================================================================
 // Fixed-Array Heap (ks_heapadjust style)
@@ -273,15 +264,5 @@ mod tests {
         }
 
         assert_eq!(sorted, vec![1, 2, 3, 4, 5, 6, 7, 8]);
-    }
-
-    #[test]
-    fn test_bytes_needed() {
-        assert_eq!(bytes_needed_u64(0), 0);
-        assert_eq!(bytes_needed_u64(255), 1);
-        assert_eq!(bytes_needed_u64(256), 2);
-        assert_eq!(bytes_needed_u64(65535), 2);
-        assert_eq!(bytes_needed_u64(65536), 3);
-        assert_eq!(bytes_needed_u64(u64::MAX), 8);
     }
 }
