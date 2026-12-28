@@ -2,7 +2,9 @@
 //!
 //! These tests invoke `Zipper::execute()` in-process, except
 //! `test_zipper_bam_stdin_input`, which exercises the `std::io::stdin()` pipe
-//! path inside zipper and only exists at the process boundary.
+//! path inside zipper and only exists at the process boundary, and
+//! `test_zipper_refuses_a_pair_aligned_as_two_unpaired_reads`, which checks the
+//! exit status and error text that a user sees.
 
 use clap::Parser;
 use fgumi_lib::commands::command::Command as FgumiCommand;
@@ -543,4 +545,52 @@ fn test_zipper_keep_aligner_qc_fail(
         ("read3".to_string(), false),
     ];
     assert_eq!(observed, expected);
+}
+
+/// A pair written as two unpaired reads, as `bwa mem -p` writes one that it splits between two
+/// batches, fails the run on every execution path, with an error that names the read and says why.
+#[rstest::rstest]
+fn test_zipper_refuses_a_pair_aligned_as_two_unpaired_reads(
+    #[values("1", "2", "4")] threads: &str,
+) {
+    let record = |name: &[u8], flag: u16, pos: Option<i32>| {
+        let mut b = SamBuilder::new();
+        b.read_name(name).sequence(b"ACGTACGT").qualities(&[30; 8]).flags(flag);
+        if let Some(pos) = pos {
+            b.ref_id(0).pos(pos).mapq(60).cigar_ops(&[8 << 4]);
+        }
+        b.build()
+    };
+    let unmapped_pair = flags::PAIRED | flags::UNMAPPED | flags::MATE_UNMAPPED;
+    let unmapped = [
+        record(b"single", flags::UNMAPPED, None),
+        record(b"split", unmapped_pair | flags::FIRST_SEGMENT, None),
+        record(b"split", unmapped_pair | flags::LAST_SEGMENT, None),
+    ];
+    let mapped = [
+        record(b"single", 0, Some(99)),
+        record(b"split", 0, Some(99)),
+        record(b"split", flags::REVERSE, Some(299)),
+    ];
+    let dir = TempDir::new().unwrap();
+    let (unmapped_bam, mapped_sam) = (dir.path().join("u.bam"), dir.path().join("m.sam"));
+    create_unmapped_bam(&unmapped_bam, &unmapped);
+    create_mapped_sam(&mapped_sam, &create_minimal_header("chr1", 10000), &mapped);
+    let output = Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .arg("zipper")
+        .arg("--input")
+        .arg(&mapped_sam)
+        .arg("--unmapped")
+        .arg(&unmapped_bam)
+        .arg("--reference")
+        .arg(create_test_reference(dir.path()))
+        .arg("--output")
+        .arg(dir.path().join("out.bam"))
+        .args(["--threads", threads])
+        .output()
+        .expect("failed to run fgumi zipper");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("R1 records for read 'split'"), "{stderr}");
+    assert!(stderr.contains("https://github.com/lh3/bwa/issues/403"), "{stderr}");
 }

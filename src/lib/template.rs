@@ -468,10 +468,13 @@ impl Template {
                     r1_sec.push(i);
                 } else if is_supplementary {
                     r1_supp.push(i);
-                } else if r1_idx.is_some() {
-                    bail!(
-                        "Multiple non-secondary, non-supplemental R1 records for read '{name:?}'"
-                    );
+                } else if let Some(first) = r1_idx {
+                    let first_paired = raw_records[first].flags() & fgumi_raw_bam::flags::PAIRED;
+                    return Err(multiple_primaries_error(
+                        "R1",
+                        name,
+                        !is_paired && first_paired == 0,
+                    ));
                 } else {
                     r1_idx = Some(i);
                 }
@@ -480,7 +483,7 @@ impl Template {
             } else if is_supplementary {
                 r2_supp.push(i);
             } else if r2_idx.is_some() {
-                bail!("Multiple non-secondary, non-supplemental R2 records for read '{name:?}'");
+                return Err(multiple_primaries_error("R2", name, false));
             } else {
                 r2_idx = Some(i);
             }
@@ -975,10 +978,8 @@ impl Template {
             if let Some((start, stop)) = ranges[k]
                 && stop - start > 1
             {
-                bail!(
-                    "Multiple non-secondary, non-supplemental {end} records for read '{:?}'",
-                    fgumi_raw_bam::read_name(&self.records[start])
-                );
+                let name = fgumi_raw_bam::read_name(&self.records[start]);
+                return Err(multiple_primaries_error(end, name, false));
             }
         }
         let [r1, r2, r1_supp, r2_supp, r1_sec, r2_sec] = ranges;
@@ -1286,6 +1287,27 @@ pub(crate) fn compute_insert_size_from_ends(first: InsertSizeEnd, second: Insert
 /// Computes insert size (TLEN) from two raw BAM records.
 fn compute_insert_size_raw(rec1: &[u8], rec2: &[u8]) -> i32 {
     compute_insert_size_from_ends(insert_size_end(rec1), insert_size_end(rec2))
+}
+
+/// The error for a read name with more than one primary record of the same `end`. When those
+/// records are `unpaired`, it also says how that comes about: the input repeats a read name, an
+/// unaligned BAM lacks the paired flags, the aligner did not pair at all, or `bwa mem -p` cut a
+/// batch between the two reads of a pair (lh3/bwa#403).
+fn multiple_primaries_error(end: &str, name: &[u8], unpaired: bool) -> anyhow::Error {
+    let name = String::from_utf8_lossy(name);
+    let message =
+        format!("Multiple non-secondary, non-supplemental {end} records for read '{name}'");
+    if !unpaired {
+        return anyhow::anyhow!(message);
+    }
+    anyhow::anyhow!(
+        "{message}: they are not flagged as paired. In an unaligned BAM, either the name is \
+         repeated or the reads of a pair lack the paired flags. In an aligned BAM, check that the \
+         aligner ran in paired mode (`bwa mem` needs `-p` for interleaved input). If its input \
+         mixed pairs with unpaired reads, `mem -p` of bwa, bwa-mem2 and bwa-mem3 through v0.19.0 \
+         can also split a pair (https://github.com/lh3/bwa/issues/403): align the pairs and the \
+         unpaired reads separately."
+    )
 }
 
 // ============================================================================
@@ -1931,22 +1953,45 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[test]
-    fn test_from_records_error_multiple_r1() {
-        let r1a = create_test_raw(b"read1", 0);
-        let r1b = create_test_raw(b"read1", 0);
-        let result = Template::from_records(vec![r1a, r1b]);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("Multiple non-secondary"));
+    /// Two primaries of one end are refused, naming the read. Only when both are unpaired does the
+    /// error say how the reads of a pair come to be written that way.
+    #[rstest]
+    #[case::unpaired(&[0, 0], "R1", true)]
+    #[case::unpaired_with_supplementary(&[0, FLAG_SUPPLEMENTARY, 0], "R1", true)]
+    #[case::paired_r1(&[FLAG_PAIRED | FLAG_READ1, FLAG_PAIRED | FLAG_READ1], "R1", false)]
+    #[case::unpaired_and_paired_r1(&[0, FLAG_PAIRED | FLAG_READ1], "R1", false)]
+    #[case::paired_and_unpaired_r1(&[FLAG_PAIRED | FLAG_READ1, 0], "R1", false)]
+    #[case::paired_r2(&[FLAG_PAIRED | FLAG_READ2, FLAG_PAIRED | FLAG_READ2], "R2", false)]
+    fn test_from_records_error_multiple_primaries(
+        #[case] flags: &[u16],
+        #[case] end: &str,
+        #[case] explains_split: bool,
+    ) {
+        let records = flags.iter().map(|&f| create_test_raw(b"read1", f)).collect();
+        let error = Template::from_records(records).unwrap_err().to_string();
+        let expected =
+            format!("Multiple non-secondary, non-supplemental {end} records for read 'read1'");
+        assert!(error.starts_with(&expected), "{error}");
+        assert_eq!(
+            error.contains("https://github.com/lh3/bwa/issues/403"),
+            explains_split,
+            "{error}"
+        );
+        assert_eq!(error == expected, !explains_split, "{error}");
     }
 
-    #[test]
-    fn test_from_records_error_multiple_r2() {
-        let r2a = create_test_raw(b"read1", FLAG_PAIRED | FLAG_READ2);
-        let r2b = create_test_raw(b"read1", FLAG_PAIRED | FLAG_READ2);
-        let result = Template::from_records(vec![r2a, r2b]);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("Multiple non-secondary"));
+    /// Adding a second primary of one end is refused, naming the read.
+    #[rstest]
+    #[case::unpaired(0, "R1")]
+    #[case::paired_r1(FLAG_PAIRED | FLAG_READ1, "R1")]
+    #[case::paired_r2(FLAG_PAIRED | FLAG_READ2, "R2")]
+    fn push_record_refuses_a_second_primary(#[case] flags: u16, #[case] end: &str) -> Result<()> {
+        let mut template = Template::from_records(vec![create_test_raw(b"read1", flags)])?;
+        let error = template.push_record(create_test_raw(b"read1", flags)).unwrap_err().to_string();
+        let expected =
+            format!("Multiple non-secondary, non-supplemental {end} records for read 'read1'");
+        assert_eq!(error, expected);
+        Ok(())
     }
 
     #[test]

@@ -91,6 +91,30 @@ sort order is not `queryname` and the group order is not `query`. Coordinate-sor
 neither precondition and yields incorrect mate fields. Either way, sort the result with `fgumi
 sort --order template-coordinate` before grouping, deduplication, or consensus calling.
 
+### Input That Mixes Pairs and Unpaired Reads
+
+Align pairs and unpaired reads separately. Given both in one interleaved input, `mem -p` of `bwa`,
+`bwa-mem2` and `bwa-mem3` through v0.19.0 can split a pair between two batches and write its reads
+as two unpaired reads ([lh3/bwa#403](https://github.com/lh3/bwa/issues/403), fixed in later
+`bwa-mem3` versions by [fg-labs/bwa-mem3#971](https://github.com/fg-labs/bwa-mem3/pull/971)). Input
+made only of pairs, or only of unpaired reads, is not affected.
+
+Split the unmapped BAM first, then align each part and run `fgumi zipper` on it with its own
+unmapped BAM:
+
+```bash
+samtools view -b -f 1 -o pairs.unmapped.bam unmapped.bam
+samtools view -b -F 1 -o unpaired.unmapped.bam unmapped.bam
+```
+
+Do not give `fgumi zipper` the original unmapped BAM for both parts: it writes every read that is
+missing from the alignment as an unmapped read, so each read would appear in both outputs. Sort each
+output with `fgumi sort --order template-coordinate`, then combine them with `fgumi merge`.
+
+`fgumi zipper` stops with an error that names the read when it meets a split pair. `fgumi runall`
+and `fgumi realign` do not stop when they run bwa or bwa-mem3 through `--aligner::preset`: they keep
+the pair as two unpaired reads.
+
 ## Common Configuration Options
 
 ### Compression Level
