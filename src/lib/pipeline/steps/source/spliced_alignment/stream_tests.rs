@@ -164,7 +164,9 @@ fn the_last_streams_body_is_not_reported() {
             })
             .unwrap();
         prepared.send(()).unwrap();
-        let InputSource::SplicedBam { mut blocks, .. } = inputs.into_source().unwrap() else {
+        let InputSource::SplicedBam { blocks: SplicedInput::Blocks(mut blocks), .. } =
+            inputs.into_source().unwrap()
+        else {
             panic!("a spliced source must be tagged BGZF blocks")
         };
         while blocks.next_block().unwrap().is_some() {}

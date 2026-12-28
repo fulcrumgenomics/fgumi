@@ -90,6 +90,15 @@ pub const FRONT_REGION: usize = 8 * 1024 * 1024;
 /// than relying on the `< run_cap` cumulative check being off by one.
 const MAX_BGZF_BLOCK: usize = 1 << 16;
 
+/// Bytes of the arena a run's records lie in, for a [`ReadBlocks`] given
+/// `memory_limit`: the front region, a run, and the block that tips it over. No
+/// framed record longer than this can be sorted. Whether a shorter one can also
+/// depends on where it falls, since a run carries at most the front region on.
+#[must_use]
+pub fn arena_segment_size(memory_limit: usize) -> usize {
+    FRONT_REGION + memory_limit + MAX_BGZF_BLOCK
+}
+
 /// The fewest arena bytes one record takes: its `u32` length prefix plus the
 /// fixed fields every BAM record holds. Bounds a run's record count by its
 /// bytes alone.
@@ -326,7 +335,7 @@ impl ReadBlocks {
         // block).  Sizing the segment to that upper bound guarantees a run is
         // gap-free within one segment, so the scan's single `arena.slice(..)` over
         // `[scan_start, run_end)` never spans a segment boundary.
-        let segment_size = FRONT_REGION + memory_limit + MAX_BGZF_BLOCK;
+        let segment_size = arena_segment_size(memory_limit);
         let pool = ArenaPool::new(1, segment_size);
         Self {
             pool,

@@ -1167,13 +1167,22 @@ fn complete_inputs_with_any_block_layout_sort(#[case] at_record_edge: bool) {
     verify(&output, "coordinate");
 }
 
-/// An input that needs its read-group IDs rewritten is decoded record by
-/// record; one that ends mid-record fails there, naming the input, before any
-/// later input is read. No output is published.
+/// `count - 2` block edges that give a one-block header plus `body` `count` blocks.
+fn block_edges(body: &[u8], count: usize) -> Vec<usize> {
+    (1..count - 1).map(|i| i * body.len() / (count - 1)).collect()
+}
+
+/// An input whose records are renamed and that ends mid-record fails with a
+/// truncation error naming it, also when it holds exactly the 16 blocks read at
+/// a time, so that its end is found apart from its last bytes. No output is
+/// published.
 #[rstest]
 #[case::array_payload(Cut::ArrayPayload)]
 #[case::core(Cut::Core)]
-fn rejects_a_rewritten_input_ending_mid_record(#[case] cut: Cut) {
+fn rejects_a_rewritten_input_ending_mid_record(
+    #[case] cut: Cut,
+    #[values(2, 16, 17, 32)] blocks: usize,
+) {
     let dir = TempDir::new().unwrap();
     let rg = |sample: &str| -> sam::Header {
         format!("{HEADER}@RG\tID:rg\tSM:{sample}\n").parse().unwrap()
@@ -1183,14 +1192,14 @@ fn rejects_a_rewritten_input_ending_mid_record(#[case] cut: Cut) {
     write_cut_bam(&paths[0], &rg("a"), &framed(&[raw_mapped("a0", 20)]), &[]);
     // The same @RG ID with another sample: this input is renamed, so rewritten.
     let (body, _) = cut_body(&["b1", "b2"], cut, &next);
-    write_cut_bam(&paths[1], &rg("b"), &body, &[]);
+    write_cut_bam(&paths[1], &rg("b"), &body, &block_edges(&body, blocks));
     write_cut_bam(&paths[2], &rg("a"), &next, &[]);
     let output = dir.path().join("out.bam");
     let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
     let run = run_cli(&sort_args(&refs, &output, "coordinate"), Stdio::null());
     assert!(!run.success, "an input ending mid-record must fail the sort");
     assert!(run.stderr.contains("@RG rg renamed to rg.1"), "input 2 is rewritten:\n{}", run.stderr);
-    let named = format!("input 2 ({}): ", paths[1].display());
+    let named = format!("input 2 ({}): truncated BAM", paths[1].display());
     assert!(
         run.stderr.lines().any(|line| line.contains(&named)),
         "error names {named}:\n{}",
@@ -1231,4 +1240,201 @@ fn a_malformed_record_names_its_input(#[case] bad: usize) {
         run.stderr
     );
     assert!(!output.exists());
+}
+
+// ── Renaming on the worker pool ─────────────────────────────────────────────
+
+/// Unsorted records of `read_group`, about 3 MB of them: several of the chunks
+/// inputs are renamed in. One record is longer than a chunk.
+fn clash_records(input: usize, read_group: &str) -> Vec<RawRecord> {
+    (0..8_000_usize)
+        .map(|i| {
+            let length = if i == 5_000 { 1_000_000 } else { 100 + i % 150 };
+            SamBuilder::new()
+                .read_name(format!("read{:04}", (i * 37 + input) % 8_000).as_bytes())
+                .sequence(&vec![b"ACGT"[i % 4]; length])
+                .qualities(&vec![30; length])
+                .ref_id(0)
+                // Few positions, so many ties: their order must not vary.
+                .pos(i32::try_from(i * 31 % 400).unwrap())
+                .mapq(60)
+                .cigar_ops(&[u32::try_from(length).unwrap() << 4])
+                .add_string_tag(SamTag::RG, read_group.as_bytes())
+                .add_string_tag(SamTag::RX, b"ACGT")
+                .build()
+        })
+        .collect()
+}
+
+/// Sorting inputs whose read groups clash gives, record for record, what
+/// sorting the same inputs with the final IDs already in place gives, at any
+/// thread count, spilling or not. The library order of the renamed read groups
+/// is the reverse of their ID order, so keys must come from the final IDs.
+#[rstest]
+fn renaming_on_the_pool_equals_sorting_renamed_inputs(
+    #[values("coordinate", "queryname::lexicographic", "template-coordinate")] order: &str,
+    #[values("1M", "64M")] memory: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let libraries = ["zeta", "alpha", "mid"];
+    let write = |name: &str, input: usize, id: &str| {
+        let path = dir.path().join(name);
+        let library = libraries[input];
+        let header: sam::Header =
+            format!("{HEADER}@RG\tID:{id}\tSM:s\tLB:{library}\n").parse().unwrap();
+        write_cut_bam(&path, &header, &framed(&clash_records(input, id)), &[]);
+        path
+    };
+    let clashing = [write("a.bam", 0, "rg"), write("b.bam", 1, "rg"), write("c.bam", 2, "other")];
+    let renamed = [clashing[0].clone(), write("b1.bam", 1, "rg.1"), clashing[2].clone()];
+    let sorted = |inputs: &[PathBuf; 3], threads: &str| {
+        let output = dir.path().join("out.bam");
+        let paths: Vec<&Path> = inputs.iter().map(PathBuf::as_path).collect();
+        let mut args = sort_args(&paths, &output, order);
+        for (flag, value) in [("--threads", threads), ("--max-memory", memory)] {
+            let at = args.iter().position(|arg| arg == flag).unwrap() + 1;
+            args[at] = value.into();
+        }
+        args.extend(["--memory-per-thread".into(), "false".into()]);
+        let run = run_cli(&args, Stdio::null());
+        assert!(run.success, "{}", run.stderr);
+        let spilled = crate::helpers::chain_spec::logged_count(&run.stderr, "Spill runs:");
+        assert_eq!(spilled.is_some_and(|runs| runs > 0), memory == "1M", "{}", run.stderr);
+        (read_bam_output(&output).1, run.stderr)
+    };
+    let (expected, _) = sorted(&renamed, "4");
+    assert_eq!(expected.len(), 24_000);
+    for threads in ["1", "4", "8"] {
+        let (records, stderr) = sorted(&clashing, threads);
+        assert!(stderr.contains("@RG rg renamed to rg.1"), "{stderr}");
+        assert!(records == expected, "records differ at {threads} threads");
+    }
+}
+
+/// The header of input `input`. Under `clash` each gives `@RG rg` another sample,
+/// so the second input is renamed; otherwise nothing is.
+fn clash_header(input: usize, clash: bool) -> sam::Header {
+    let sample = if clash { input } else { 0 };
+    format!("{HEADER}@RG\tID:rg\tSM:s{sample}\n").parse().unwrap()
+}
+
+/// Undeclared read groups of a renamed input are kept, and reported by name, once
+/// and then in total, also when the input's end comes apart from its last blocks.
+#[rstest]
+fn renaming_reports_undeclared_read_groups(#[values(2, 16)] blocks: usize) {
+    let dir = TempDir::new().unwrap();
+    let paths = [dir.path().join("a.bam"), dir.path().join("b.bam")];
+    let record = |name: &str, rg: &str| {
+        SamBuilder::new()
+            .read_name(name.as_bytes())
+            .add_string_tag(SamTag::RG, rg.as_bytes())
+            .build()
+    };
+    let body =
+        framed(&[record("b1", "rg"), record("b2", "x"), record("b3", "x"), record("b4", "rg")]);
+    write_cut_bam(&paths[0], &clash_header(0, true), &framed(&[record("a1", "rg")]), &[]);
+    write_cut_bam(&paths[1], &clash_header(1, true), &body, &block_edges(&body, blocks));
+    let output = dir.path().join("out.bam");
+    let run = run_cli(&sort_args(&[&paths[0], &paths[1]], &output, "coordinate"), Stdio::null());
+    assert!(run.success, "{}", run.stderr);
+    for message in [
+        "undeclared RG tag x left unchanged",
+        "2 read(s) had an undeclared RG tag; values were left unchanged",
+    ] {
+        let message = format!("input 2 ({}): {message}", paths[1].display());
+        assert_eq!(run.stderr.matches(&message).count(), 1, "{message}\n{}", run.stderr);
+    }
+    let expected = [("a1", "rg"), ("b1", "rg.1"), ("b2", "x"), ("b3", "x"), ("b4", "rg.1")]
+        .map(|(name, rg)| to_record_buf(&record(name, rg)));
+    let (_, mut records) = read_bam_output(&output);
+    records.sort_by_key(|record| record.name().map(ToOwned::to_owned));
+    assert_eq!(records, expected);
+}
+
+/// A block whose footer claims more bytes than a BGZF block can hold is an error
+/// naming its input, whichever route the input takes to the sort.
+#[rstest]
+#[case::nothing_renamed(false, 0)]
+#[case::beside_a_renamed_input(true, 0)]
+#[case::in_the_renamed_input(true, 1)]
+fn an_impossible_block_size_names_its_input(#[case] clash: bool, #[case] bad: usize) {
+    let dir = TempDir::new().unwrap();
+    let paths = [dir.path().join("a.bam"), dir.path().join("b.bam")];
+    for (i, path) in paths.iter().enumerate() {
+        write_cut_bam(path, &clash_header(i, clash), &framed(&[raw_mapped("r", 10)]), &[]);
+    }
+    let mut bytes = fs::read(&paths[bad]).unwrap();
+    // The last four bytes of the last block before the EOF marker.
+    let end = bytes.len() - fgumi_bgzf::BGZF_EOF.len();
+    bytes[end - 4..end].copy_from_slice(&0x7fff_ffff_u32.to_le_bytes());
+    fs::write(&paths[bad], bytes).unwrap();
+    let output = dir.path().join("out.bam");
+    let run = run_cli(&sort_args(&[&paths[0], &paths[1]], &output, "coordinate"), Stdio::null());
+    assert!(!run.success, "{}", run.stderr);
+    let named = format!(
+        "input {} ({}): BGZF block claims an uncompressed size of 2147483647 bytes",
+        bad + 1,
+        paths[bad].display()
+    );
+    assert!(run.stderr.contains(&named), "{named}\n{}", run.stderr);
+    assert!(!output.exists());
+}
+
+/// Renaming refuses no record the sort would take: one longer than a run's
+/// budget and than the sort carries between runs, but not than both together.
+#[rstest]
+fn a_record_longer_than_a_run_sorts(#[values(false, true)] clash: bool) {
+    let dir = TempDir::new().unwrap();
+    let paths = [dir.path().join("a.bam"), dir.path().join("b.bam")];
+    let build = |i: i32, read_group: &str| {
+        let length = if i == 3_000 { 6_000_000 } else { 600 };
+        SamBuilder::new()
+            .read_name(format!("r{i}").as_bytes())
+            .sequence(&vec![b'A'; length])
+            .qualities(&vec![30; length])
+            .ref_id(0)
+            .pos(i % 400)
+            .cigar_ops(&[u32::try_from(length).unwrap() << 4])
+            .add_string_tag(SamTag::RG, read_group.as_bytes())
+            .build()
+    };
+    let records: Vec<_> = (0..15_001).map(|i| build(i, "rg")).collect();
+    write_cut_bam(&paths[0], &clash_header(0, clash), &framed(&records[..1]), &[]);
+    write_cut_bam(&paths[1], &clash_header(1, clash), &framed(&records), &[]);
+    let output = dir.path().join("out.bam");
+    let mut args = sort_args(&[&paths[0], &paths[1]], &output, "coordinate");
+    let at = args.iter().position(|arg| arg == "--max-memory").unwrap() + 1;
+    args[at] = "8M".into();
+    args.extend(["--memory-per-thread".into(), "false".into()]);
+    let run = run_cli(&args, Stdio::null());
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stderr.contains("renamed to rg.1"), clash, "{}", run.stderr);
+    // Every record, whole; records at one position stay in input order.
+    let read_group = if clash { "rg.1" } else { "rg" };
+    let mut expected: Vec<_> = std::iter::once(&records[0])
+        .chain(&(0..15_001).map(|i| build(i, read_group)).collect::<Vec<_>>())
+        .map(to_record_buf)
+        .collect();
+    expected.sort_by_key(sam::alignment::RecordBuf::alignment_start);
+    assert!(read_bam_output(&output).1 == expected, "the sorted records differ");
+}
+
+/// A length no sort of this budget could hold is refused from its prefix.
+#[test]
+fn renaming_refuses_a_record_the_sort_cannot_hold() {
+    let dir = TempDir::new().unwrap();
+    let paths = [dir.path().join("a.bam"), dir.path().join("b.bam")];
+    write_cut_bam(&paths[0], &clash_header(0, true), &framed(&[raw_mapped("r", 10)]), &[]);
+    let body = [&2_000_000_000_u32.to_le_bytes()[..], &[0; 100]].concat();
+    write_cut_bam(&paths[1], &clash_header(1, true), &body, &[]);
+    let output = dir.path().join("out.bam");
+    let run = run_cli(&sort_args(&[&paths[0], &paths[1]], &output, "coordinate"), Stdio::null());
+    assert!(!run.success, "{}", run.stderr);
+    let named =
+        format!("input 2 ({}): a record of 2000000000 bytes is longer than", paths[1].display());
+    assert!(
+        run.stderr.contains(&named) && run.stderr.contains("raise --max-memory"),
+        "{}",
+        run.stderr
+    );
 }

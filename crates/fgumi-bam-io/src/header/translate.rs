@@ -3,6 +3,7 @@
 //! Translation never logs; callers decide how to identify inputs and report warnings.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use bstr::{BStr, BString};
 use fgumi_raw_bam::SamTag;
@@ -54,7 +55,7 @@ impl TagTranslationCounts {
 /// Like merge's historical fast path, when *all* inputs have empty translations,
 /// records pass through untouched without checking undeclared tags. Otherwise all
 /// inputs are checked, including those whose own translation is empty. Callers that
-/// transcode only renamed inputs can skip [`Self::rewrite`] for other inputs.
+/// transcode only renamed inputs can skip [`Self::rewrite`] and [`Self::translate`] for other inputs.
 #[derive(Debug)]
 pub struct TagTranslation {
     input_renames: Vec<InputIdRenames>,
@@ -83,6 +84,44 @@ impl TagTranslation {
         !self.any_renames
     }
 
+    /// `record` with its RG/PG strings renamed, borrowing every byte rather than
+    /// editing in place: for a caller that copies the record elsewhere anyway.
+    /// Same preconditions, reports and resulting bytes as [`Self::rewrite`].
+    ///
+    /// # Panics
+    /// Panics if `input` is out of bounds when any input has renames.
+    pub fn translate<'a, F>(
+        &'a self,
+        input: usize,
+        record: &'a [u8],
+        report: F,
+    ) -> TranslatedRecord<'a>
+    where
+        F: FnMut(UndeclaredTag),
+    {
+        let mut edits: [Option<(Range<usize>, &'a [u8])>; 2] = [None, None];
+        self.for_each_rename(input, record, report, |tag, value, renamed| {
+            // `value` borrows from `record`, so this is its offset there.
+            let start = value.as_ptr().addr() - record.as_ptr().addr();
+            edits[usize::from(tag == SamTag::PG)] = Some((start..start + value.len(), renamed));
+        });
+        // Aux tags may come in either order.
+        if let [Some((rg, _)), Some((pg, _))] = &edits
+            && pg.start < rg.start
+        {
+            edits.swap(0, 1);
+        }
+        let mut segments: [&'a [u8]; 5] = [&[]; 5];
+        let mut copied = 0;
+        for (i, (range, renamed)) in edits.into_iter().flatten().enumerate() {
+            segments[2 * i] = &record[copied..range.start];
+            segments[2 * i + 1] = renamed;
+            copied = range.end;
+        }
+        segments[4] = &record[copied..];
+        TranslatedRecord { segments }
+    }
+
     /// Rewrites RG/PG strings, reporting undeclared values without changing them.
     ///
     /// `record` must be a valid unframed raw BAM body with well-formed auxiliary
@@ -93,14 +132,39 @@ impl TagTranslation {
     ///
     /// # Panics
     /// Panics if `input` is out of bounds when any input has renames.
-    pub fn rewrite<F>(&self, input: usize, record: &mut Vec<u8>, mut report: F)
+    pub fn rewrite<F>(&self, input: usize, record: &mut Vec<u8>, report: F)
     where
         F: FnMut(UndeclaredTag),
+    {
+        let mut renames: [Option<&BString>; 2] = [None, None];
+        self.for_each_rename(input, record, report, |tag, _, renamed| {
+            renames[usize::from(tag == SamTag::PG)] = Some(renamed);
+        });
+        for (tag, renamed) in [SamTag::RG, SamTag::PG].into_iter().zip(renames) {
+            if let Some(renamed) = renamed {
+                fgumi_raw_bam::update_string_tag(record, tag, renamed);
+            }
+        }
+    }
+
+    /// Calls `rename` with the tag, current value and new ID of each of
+    /// `record`'s RG and PG (in that order) that is renamed, and `report` with
+    /// each that `input`'s header does not declare.
+    fn for_each_rename<'t, 'r, F, R>(
+        &'t self,
+        input: usize,
+        record: &'r [u8],
+        mut report: F,
+        mut rename: R,
+    ) where
+        F: FnMut(UndeclaredTag),
+        R: FnMut(SamTag, &'r [u8], &'t BString),
     {
         if !self.any_renames {
             return;
         }
         let renames = &self.input_renames[input];
+        let aux = fgumi_raw_bam::aux_data_slice(record);
         for (tag, ids, declared, fresh) in [
             (
                 SamTag::RG,
@@ -110,11 +174,10 @@ impl TagTranslation {
             ),
             (SamTag::PG, &renames.programs, &renames.declared_programs, &self.fresh_program_ids),
         ] {
-            let aux = fgumi_raw_bam::aux_data_slice(record);
-            let Some(value) = fgumi_raw_bam::find_string_tag(aux, tag) else { continue };
-            let value = BStr::new(value);
+            let Some(bytes) = fgumi_raw_bam::find_string_tag(aux, tag) else { continue };
+            let value = BStr::new(bytes);
             if let Some(renamed) = ids.get(value) {
-                fgumi_raw_bam::update_string_tag(record, tag, renamed);
+                rename(tag, bytes, renamed);
             } else if !declared.contains(value) {
                 report(UndeclaredTag {
                     input,
@@ -127,10 +190,94 @@ impl TagTranslation {
     }
 }
 
+/// A raw BAM record body with its tags renamed, as the byte runs that make it
+/// up: kept record bytes and new IDs (see [`TagTranslation::translate`]).
+#[derive(Clone, Copy, Debug)]
+pub struct TranslatedRecord<'a> {
+    segments: [&'a [u8]; 5],
+}
+
+impl<'a> TranslatedRecord<'a> {
+    /// The record body's length in bytes.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.segments.iter().map(|segment| segment.len()).sum()
+    }
+
+    /// The byte runs whose concatenation is the record body; some may be empty.
+    pub fn segments(&self) -> impl Iterator<Item = &'a [u8]> {
+        self.segments.into_iter()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use fgumi_raw_bam::{SamBuilder, aux_data_slice, find_string_tag};
+
+    /// What `translate` makes of `record`, checked against `rewrite`: the same
+    /// bytes, length and reports.
+    fn translated(
+        translation: &TagTranslation,
+        input: usize,
+        record: &[u8],
+    ) -> (Vec<u8>, Vec<UndeclaredTag>) {
+        let mut reports = Vec::new();
+        let out = translation.translate(input, record, |report| reports.push(report));
+        let bytes = out.segments().collect::<Vec<_>>().concat();
+        assert_eq!(out.byte_len(), bytes.len());
+        let (mut rewritten, mut rewrite_reports) = (record.to_vec(), Vec::new());
+        translation.rewrite(input, &mut rewritten, |report| rewrite_reports.push(report));
+        assert_eq!((&bytes, &reports), (&rewritten, &rewrite_reports));
+        (bytes, reports)
+    }
+
+    /// An RG or PG that is not a string holds no ID: it is neither renamed nor
+    /// reported, and a string tag after it is still found.
+    #[rstest::rstest]
+    fn translate_leaves_tags_that_are_not_strings(input_renames: Vec<InputIdRenames>) {
+        let build = |program: &[u8]| {
+            SamBuilder::new()
+                .add_int_tag(SamTag::RG, 65)
+                .add_string_tag(SamTag::PG, program)
+                .build()
+                .into_inner()
+        };
+        let translation = TagTranslation::new(input_renames);
+        assert_eq!(translated(&translation, 1, &build(b"P")), (build(b"P.1"), Vec::new()));
+    }
+
+    /// `translate` splices at the right place wherever the tags sit, including
+    /// last, reversed or absent.
+    #[rstest::rstest]
+    #[case::rg_then_pg(&[(SamTag::RG, "A"), (SamTag::RX, "ACGT"), (SamTag::PG, "P")], "RG:A.1 RX:ACGT PG:P.1")]
+    #[case::pg_then_rg(&[(SamTag::PG, "P"), (SamTag::RX, "ACGT"), (SamTag::RG, "A")], "PG:P.1 RX:ACGT RG:A.1")]
+    #[case::adjacent_and_last(&[(SamTag::RX, "A"), (SamTag::PG, "P"), (SamTag::RG, "A")], "RX:A PG:P.1 RG:A.1")]
+    #[case::rg_only(&[(SamTag::RG, "A")], "RG:A.1")]
+    #[case::pg_only(&[(SamTag::RX, "P"), (SamTag::PG, "P")], "RX:P PG:P.1")]
+    #[case::neither(&[(SamTag::RX, "A")], "RX:A")]
+    #[case::undeclared_rg(&[(SamTag::RG, "B"), (SamTag::PG, "P")], "RG:B PG:P.1")]
+    #[case::no_tags(&[], "")]
+    fn translate_renames_tags_in_any_position(
+        input_renames: Vec<InputIdRenames>,
+        #[case] tags: &[(SamTag, &str)],
+        #[case] expected: &str,
+    ) {
+        let mut builder = SamBuilder::new();
+        for (tag, value) in tags {
+            builder.add_string_tag(*tag, value.as_bytes());
+        }
+        let record = builder.build().into_inner();
+        let (bytes, _) = translated(&TagTranslation::new(input_renames), 1, &record);
+        let aux: Vec<String> = fgumi_raw_bam::RawTagsView::new(aux_data_slice(&bytes))
+            .iter()
+            .map(|entry| {
+                let value = entry.value_bytes.strip_suffix(&[0]).expect("a Z tag");
+                format!("{}:{}", entry.tag.escape_ascii(), value.escape_ascii())
+            })
+            .collect();
+        assert_eq!(aux.join(" "), expected);
+    }
 
     #[rstest::fixture]
     fn input_renames() -> Vec<InputIdRenames> {
@@ -169,6 +316,7 @@ mod tests {
         let mut reports = Vec::new();
         translation.rewrite(input, &mut record, |report| reports.push(report));
         assert_eq!(record, original);
+        assert_eq!(translated(&translation, input, &original), (original, reports.clone()));
         assert_eq!(
             reports,
             vec![UndeclaredTag { input, tag, value: value.into(), fresh_id_collision: collision }]
@@ -198,7 +346,10 @@ mod tests {
             .add_string_tag(SamTag::PG, from_pg.as_bytes())
             .build()
             .into_inner();
+        let (bytes, reports) = translated(&translation, 0, &record);
+        assert!(reports.is_empty(), "{reports:?}");
         translation.rewrite(0, &mut record, |_| panic!("declared IDs must not report"));
+        assert_eq!(bytes, record);
         let aux = aux_data_slice(&record);
         assert_eq!(find_string_tag(aux, SamTag::RG), Some(to_rg.as_bytes()));
         assert_eq!(find_string_tag(aux, SamTag::PG), Some(to_pg.as_bytes()));

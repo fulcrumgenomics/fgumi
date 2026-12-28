@@ -1,34 +1,36 @@
 //! One logical BGZF BAM stream over independently headed alignment inputs.
 //!
 //! Regular inputs are reopened with identity checks and independent positional
-//! cursors. Streams retain their original decoder/replay state. Unchanged BGZF
-//! bodies stay compressed; only the header boundary and renamed records are framed
-//! afresh. The ordinary sort front still owns parallel inflate and all key state.
+//! cursors. Streams retain their original decoder/replay state. The reader hands
+//! on compressed blocks whatever the input: it inflates only the block holding an
+//! input's header boundary. Inputs whose RG or PG IDs are renamed are inflated and
+//! renamed by the steps of [`rename_lane`]; the ordinary sort front still owns
+//! parallel inflate and all key state.
 
 use std::collections::{HashSet, VecDeque};
 use std::fs::{File, Metadata};
-use std::io::{self, BufRead, BufReader, Cursor, Read};
+use std::io::{self, BufReader, Read};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use fgumi_bam_io::header::reconcile::{
     DictionaryValidation, ProgramCollisions, reconcile_headers, validate_dictionary,
 };
-use fgumi_bam_io::header::translate::{TagTranslation, TagTranslationCounts};
-use fgumi_bam_io::{ChainedReader, FgumiBgzfReader, InputFormat, TeeReader};
-use fgumi_bgzf::{Decompressor, InlineBgzfCompressor, RawBgzfBlock};
+use fgumi_bam_io::header::translate::TagTranslation;
+use fgumi_bam_io::{ChainedReader, InputFormat, TeeReader};
+use fgumi_bgzf::{Decompressor, RawBgzfBlock};
 use fgumi_pipeline_io::{BgzfBlockSource, SourcedBlock};
-use fgumi_raw_bam::RawRecord;
 use log::{debug, info, warn};
 use noodles::sam::Header;
 
 use super::InputSource;
+use rename_lane::{LaneContext, RenameLane};
 use stream_watch::{STALL_THRESHOLD, StreamWatch};
 
+pub(crate) mod rename_lane;
 mod stream_watch;
 
 const INPUT_BUFFER: usize = 256 * 1024;
@@ -84,7 +86,7 @@ struct PreparedInput {
 pub(crate) struct PreparedInputs {
     header: Header,
     inputs: Vec<PreparedInput>,
-    translation: Arc<TagTranslation>,
+    translation: TagTranslation,
     verify_crc: bool,
     read_buffer: usize,
     async_reader: bool,
@@ -219,7 +221,7 @@ fn normalize(
         let (reader, header) = fgumi_bam_io::cram_input::open_cram_reader(reader, path)?;
         let mut header_bytes = Vec::new();
         fgumi_bam_io::write_bam_header(&mut header_bytes, &header)?;
-        let raw = SerialCram { reader, bytes: Cursor::new(header_bytes) };
+        let raw = SerialCram { reader, bytes: io::Cursor::new(header_bytes) };
         return Ok((fgumi_bam_io::frame_unframed_bam(raw), format));
     }
     let normalized = fgumi_bam_io::sam_input::normalize_to_bgzf(reader, path)?;
@@ -239,7 +241,7 @@ fn is_cram(format: InputFormat) -> bool {
 #[cfg(feature = "cram")]
 struct SerialCram {
     reader: fgumi_htslib::CramReader,
-    bytes: Cursor<Vec<u8>>,
+    bytes: io::Cursor<Vec<u8>>,
 }
 
 #[cfg(feature = "cram")]
@@ -254,7 +256,7 @@ impl Read for SerialCram {
                 return Ok(count);
             }
             let Some(job) = self.reader.next_slice()? else { return Ok(0) };
-            self.bytes = Cursor::new(job.decode()?.bytes);
+            self.bytes = io::Cursor::new(job.decode()?.bytes);
         }
     }
 }
@@ -369,7 +371,7 @@ impl PreparedInputs {
         Ok(Self {
             header: reconciled.header,
             inputs,
-            translation: Arc::new(TagTranslation::new(reconciled.input_renames)),
+            translation: TagTranslation::new(reconciled.input_renames),
             verify_crc,
             read_buffer,
             async_reader: false,
@@ -385,17 +387,27 @@ impl PreparedInputs {
         self
     }
 
-    /// Feed the sort's existing parallel-inflate BAM front.
+    /// Feed the sort's existing parallel-inflate BAM front, directly or, when any
+    /// input has IDs to rename, through the [`RenameLane`].
     pub(crate) fn into_source(self) -> Result<InputSource> {
         let mut header_bytes = Vec::new();
         fgumi_bam_io::write_bam_header(&mut header_bytes, &self.header)?;
-        let initial = fgumi_bgzf::compress_to_vec(&header_bytes, 0)?;
+        let context = self.inputs.iter().any(|input| input.rewrite).then(|| LaneContext {
+            labels: self
+                .inputs
+                .iter()
+                .enumerate()
+                .map(|(index, input)| input_label(index, &input.path))
+                .collect(),
+            header_lengths: self.inputs.iter().map(|input| input.header_length).collect(),
+            translation: self.translation,
+            verify_crc: self.verify_crc,
+        });
         let blocks = SplicedBlocks {
             inputs: self.inputs.into_iter().enumerate().collect(),
             active: None,
-            staged: Cursor::new(initial),
+            staged: stored_blocks(&header_bytes)?.into(),
             staged_source: 0,
-            translation: self.translation,
             verify_crc: self.verify_crc,
             read_buffer: self.read_buffer,
             async_reader: self.async_reader,
@@ -403,16 +415,38 @@ impl PreparedInputs {
             failed: false,
             emitted: 0,
         };
-        Ok(InputSource::SplicedBam {
-            blocks: Box::new(blocks),
-            header: self.header,
-            has_cram: self.has_cram,
-        })
+        let blocks = match context {
+            Some(context) => SplicedInput::Renamed(Box::new(RenameLane::new(blocks, context))),
+            None => SplicedInput::Blocks(Box::new(WholeBlocks(blocks))),
+        };
+        Ok(InputSource::SplicedBam { blocks, header: self.header, has_cram: self.has_cram })
     }
 }
 
-/// Validates each input's block framing and final EOF independently, before its
-/// bytes can be followed by another source. Empty markers inside an input are legal.
+/// How a chain reads several spliced alignment inputs.
+pub enum SplicedInput {
+    /// No input has IDs to rename: every block goes to the sort front as it is.
+    Blocks(Box<dyn BgzfBlockSource>),
+    /// Some input's records are renamed on the worker pool first.
+    Renamed(Box<RenameLane>),
+}
+
+/// `bytes` as stored (level 0) BGZF blocks.
+fn stored_blocks(bytes: &[u8]) -> io::Result<Vec<RawBgzfBlock>> {
+    let mut compressor = fgumi_bgzf::InlineBgzfCompressor::new(0);
+    compressor.write_all(bytes)?;
+    compressor.flush()?;
+    Ok(take_stored_blocks(&mut compressor))
+}
+
+/// The blocks `compressor` has completed.
+fn take_stored_blocks(compressor: &mut fgumi_bgzf::InlineBgzfCompressor) -> Vec<RawBgzfBlock> {
+    compressor.take_blocks().into_iter().map(|block| RawBgzfBlock { data: block.data }).collect()
+}
+
+/// Validates each input's block framing, block sizes and final EOF independently,
+/// before its bytes can be followed by another source. Empty markers inside an
+/// input are legal.
 struct FramedInput {
     reader: Box<dyn Read + Send>,
     last_eof: bool,
@@ -435,167 +469,60 @@ impl FramedInput {
             self.compressed_bytes += block.len() as u64;
             self.last_eof = block.is_eof();
             if !self.last_eof {
+                // Later steps size memory from this claim without checking it.
+                fgumi_bgzf::uncompressed_size(&block.data)?;
                 return Ok(Some(block));
             }
         }
     }
 }
 
-/// Make the validated frames available to the existing serial BAM decoder.
-struct FramedBytes {
-    frames: FramedInput,
-    bytes: Cursor<Vec<u8>>,
-}
-
-impl Read for FramedBytes {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if output.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            let count = self.bytes.read(output)?;
-            if count != 0 {
-                return Ok(count);
-            }
-            let Some(block) = self.frames.next()? else { return Ok(0) };
-            self.bytes = Cursor::new(block.data);
-        }
-    }
-}
-
-/// Only one segment decoder and one optional stream buffer are active at once.
-enum Segment {
-    Copy {
-        frames: FramedInput,
-        header_remaining: u64,
-        decompressor: Decompressor,
-    },
-    Rewrite {
-        decoder: Box<FgumiBgzfReader>,
-        record: RawRecord,
-        compressor: InlineBgzfCompressor,
-        counts: TagTranslationCounts,
-    },
-}
-
+/// The one input whose body is being read.
 struct ActiveInput {
     index: usize,
     path: PathBuf,
-    segment: Segment,
+    frames: FramedInput,
+    /// Its records are renamed later, so its blocks go on whole, header included.
+    rename: bool,
+    /// Header bytes still to drop; `0` from the start for a renamed input.
+    header_remaining: u64,
+    decompressor: Decompressor,
 }
 
 impl ActiveInput {
-    fn next(
-        &mut self,
-        translation: &TagTranslation,
-        verify_crc: bool,
-    ) -> io::Result<Option<Vec<u8>>> {
-        match &mut self.segment {
-            Segment::Copy { frames, header_remaining, decompressor } => loop {
-                let Some(block) = frames.next()? else {
-                    if *header_remaining != 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "input ended inside its BAM header",
-                        ));
-                    }
-                    info!(
-                        "{}: {} normalized BGZF bytes read",
-                        self.path.display(),
-                        frames.compressed_bytes
-                    );
-                    return Ok(None);
-                };
-                if *header_remaining == 0 {
-                    return Ok(Some(block.data));
-                }
-                let mut decoded = Vec::new();
-                fgumi_bgzf::decompress_block_into_opts(
-                    &block,
-                    decompressor,
-                    &mut decoded,
-                    verify_crc,
-                )?;
-                let skip = usize::try_from((*header_remaining).min(decoded.len() as u64))
-                    .map_err(io::Error::other)?;
-                *header_remaining -= skip as u64;
-                if skip < decoded.len() {
-                    return fgumi_bgzf::compress_to_vec(&decoded[skip..], 0).map(Some);
-                }
-            },
-            Segment::Rewrite { decoder, record, compressor, counts } => {
-                if decoder.fill_buf()?.is_empty() {
-                    for ((_, tag), count) in &counts.undeclared {
-                        warn!(
-                            "{}: {count} read(s) had an undeclared {tag:?} tag; values were left unchanged",
-                            self.path.display()
-                        );
-                    }
-                    return Ok(None);
-                }
-                // A raw record is one indivisible unit; retain at most one plus
-                // the compressor's single-block workspace, even for long reads.
-                let count = fgumi_raw_bam::read_raw_record(decoder, record)?;
-                if count < fgumi_raw_bam::MIN_BAM_RECORD_LEN {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid BAM record block_size",
-                    ));
-                }
-                validate_record(record)?;
-                let index = self.index;
-                let path = &self.path;
-                translation.rewrite(index, record.as_mut_vec(), |report| {
-                    let (first, collision) = counts.observe(&report);
-                    if first {
-                        warn!(
-                            "{}: undeclared {:?} tag {} left unchanged",
-                            path.display(),
-                            report.tag,
-                            report.value
-                        );
-                    }
-                    if collision {
-                        warn!(
-                            "{}: undeclared {:?} tag names a freshly minted header ID {}",
-                            path.display(),
-                            report.tag,
-                            report.value
-                        );
-                    }
-                });
-                let length = u32::try_from(record.len()).map_err(io::Error::other)?;
-                compressor.write_all(&length.to_le_bytes())?;
-                compressor.write_all(record)?;
-                // Returning a partial compressed block on every record would
-                // destroy throughput; read until the compressor emits a block.
-                let mut bytes = Vec::new();
-                compressor.write_blocks_to(&mut bytes)?;
-                Ok(Some(bytes))
+    /// The input's next blocks (rarely none, or more than one), or `None` at its
+    /// end.
+    fn next(&mut self, verify_crc: bool) -> io::Result<Option<Vec<RawBgzfBlock>>> {
+        let Some(block) = self.frames.next()? else {
+            if self.header_remaining != 0 {
+                return Err(ends_inside_header());
             }
+            info!(
+                "{}: {} normalized BGZF bytes read",
+                self.path.display(),
+                self.frames.compressed_bytes
+            );
+            return Ok(None);
+        };
+        if self.header_remaining == 0 {
+            return Ok(Some(vec![block]));
         }
+        let mut decoded = Vec::new();
+        fgumi_bgzf::decompress_block_into_opts(
+            &block,
+            &mut self.decompressor,
+            &mut decoded,
+            verify_crc,
+        )?;
+        let skip = usize::try_from(self.header_remaining.min(decoded.len() as u64))
+            .map_err(io::Error::other)?;
+        self.header_remaining -= skip as u64;
+        stored_blocks(&decoded[skip..]).map(Some)
     }
 }
 
-fn validate_record(body: &[u8]) -> io::Result<()> {
-    let invalid = || {
-        io::Error::new(io::ErrorKind::InvalidData, "invalid BAM record layout or auxiliary fields")
-    };
-    let view = fgumi_raw_bam::RawRecordView::try_new(body).ok_or_else(invalid)?;
-    let aux_offset = fgumi_raw_bam::aux_data_offset_from_record(body).ok_or_else(invalid)?;
-    if aux_offset > body.len()
-        || view.l_read_name() == 0
-        || body[32 + usize::from(view.l_read_name()) - 1] != 0
-    {
-        return Err(invalid());
-    }
-    let aux = &body[aux_offset..];
-    let parsed: usize =
-        fgumi_raw_bam::RawTagsView::new(aux).iter().map(|entry| 3 + entry.value_bytes.len()).sum();
-    if parsed != aux.len() {
-        return Err(invalid());
-    }
-    Ok(())
+fn ends_inside_header() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "input ended inside its BAM header")
 }
 
 /// How the input at zero-based `index` is named in errors: `input N (path)`.
@@ -616,6 +543,18 @@ fn body_reader(
     super::stream_reader(reader, if stream { read_buffer } else { 0 }, async_reader)
 }
 
+/// What the splice reads next.
+enum SplicedEvent {
+    /// A block of the merged header or of an input that is not renamed, holding
+    /// final bytes.
+    Ready(RawBgzfBlock),
+    /// A block of an input whose records are to be renamed, its own header
+    /// included.
+    Rename(RawBgzfBlock),
+    /// The current input has ended.
+    End,
+}
+
 /// The inputs as one stream of whole BGZF blocks, each tagged with its input's
 /// index: the merged header (tagged as the first input), then each input's body.
 /// A block never holds bytes of two inputs, so the sort's boundary scan can
@@ -623,11 +562,10 @@ fn body_reader(
 struct SplicedBlocks {
     inputs: VecDeque<(usize, PreparedInput)>,
     active: Option<ActiveInput>,
-    /// Whole BGZF blocks of one input (or the merged header) not yet returned.
-    staged: Cursor<Vec<u8>>,
+    /// Blocks of one input (or the merged header) not yet returned.
+    staged: VecDeque<RawBgzfBlock>,
     /// The input `staged` belongs to.
     staged_source: u32,
-    translation: Arc<TagTranslation>,
     verify_crc: bool,
     read_buffer: usize,
     async_reader: bool,
@@ -668,63 +606,48 @@ impl SplicedBlocks {
             last_eof: false,
             compressed_bytes: 0,
         };
-        let segment = if input.rewrite {
-            let bytes = FramedBytes { frames, bytes: Cursor::new(Vec::new()) };
-            let mut decoder = FgumiBgzfReader::new(Box::new(bytes), self.verify_crc);
-            let skipped =
-                io::copy(&mut decoder.by_ref().take(input.header_length), &mut io::sink())?;
-            ensure!(skipped == input.header_length, "input ended inside its BAM header");
-            Segment::Rewrite {
-                decoder: Box::new(decoder),
-                record: RawRecord::new(),
-                compressor: InlineBgzfCompressor::new(0),
-                counts: TagTranslationCounts::default(),
-            }
-        } else {
-            Segment::Copy {
-                frames,
-                header_remaining: input.header_length,
-                decompressor: Decompressor::new(),
-            }
-        };
-        self.active = Some(ActiveInput { index, path: input.path, segment });
+        self.active = Some(ActiveInput {
+            index,
+            path: input.path,
+            frames,
+            rename: input.rewrite,
+            header_remaining: if input.rewrite { 0 } else { input.header_length },
+            decompressor: Decompressor::new(),
+        });
         Ok(())
     }
 
-    fn refill(&mut self) -> io::Result<bool> {
+    /// The next event and the input it belongs to, or `None` after the last
+    /// input's end. Fails for good once it has failed.
+    fn next_event(&mut self) -> io::Result<Option<(u32, SplicedEvent)>> {
+        if self.failed {
+            return Err(io::Error::other("multi-input source failed on an earlier read"));
+        }
+        let result = self.read_event();
+        self.failed = result.is_err();
+        result
+    }
+
+    fn read_event(&mut self) -> io::Result<Option<(u32, SplicedEvent)>> {
         loop {
+            if let Some(block) = self.staged.pop_front() {
+                self.emitted += block.len() as u64;
+                let rename = self.active.as_ref().is_some_and(|active| active.rename);
+                let event =
+                    if rename { SplicedEvent::Rename(block) } else { SplicedEvent::Ready(block) };
+                return Ok(Some((self.staged_source, event)));
+            }
             crate::termination::check().map_err(io::Error::other)?;
             if let Some(active) = &mut self.active {
-                let result = active.next(&self.translation, self.verify_crc);
-                let context = |error: io::Error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!("{}: {error}", input_label(active.index, &active.path)),
-                    )
-                };
-                let source = u32::try_from(active.index).map_err(io::Error::other)?;
-                match result.map_err(context)? {
-                    Some(bytes) if !bytes.is_empty() => {
-                        self.staged = Cursor::new(bytes);
-                        self.staged_source = source;
-                        return Ok(true);
-                    }
-                    Some(_) => {}
-                    None => {
-                        if let Segment::Rewrite { compressor, .. } = &mut active.segment {
-                            compressor.flush()?;
-                            let mut bytes = Vec::new();
-                            compressor.write_blocks_to(&mut bytes)?;
-                            self.active = None;
-                            if !bytes.is_empty() {
-                                self.staged = Cursor::new(bytes);
-                                self.staged_source = source;
-                                return Ok(true);
-                            }
-                        } else {
-                            self.active = None;
-                        }
-                    }
+                self.staged_source = u32::try_from(active.index).map_err(io::Error::other)?;
+                let blocks = active.next(self.verify_crc).map_err(|error| {
+                    name_input(&input_label(active.index, &active.path), &error)
+                })?;
+                if let Some(blocks) = blocks {
+                    self.staged.extend(blocks);
+                } else {
+                    self.active = None;
+                    return Ok(Some((self.staged_source, SplicedEvent::End)));
                 }
             } else if let Some((index, input)) = self.inputs.pop_front() {
                 let path = input.path.clone();
@@ -732,38 +655,34 @@ impl SplicedBlocks {
                     .with_context(|| format!("open body of {}", input_label(index, &path)))
                     .map_err(|error| io::Error::other(format!("{error:#}")))?;
             } else {
-                return Ok(false);
+                return Ok(None);
             }
         }
     }
 }
 
-impl BgzfBlockSource for SplicedBlocks {
+/// `error`, led by the input it is about.
+fn name_input(label: &str, error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{label}: {error}"))
+}
+
+/// A splice none of whose inputs is renamed, as the sort front's block source.
+struct WholeBlocks(SplicedBlocks);
+
+impl BgzfBlockSource for WholeBlocks {
     fn next_block(&mut self) -> io::Result<Option<SourcedBlock>> {
-        if self.failed {
-            return Err(io::Error::other("multi-input source failed on an earlier read"));
-        }
-        let result = loop {
-            match fgumi_bgzf::reader::read_raw_block(&mut self.staged) {
-                // Inputs' own EOF markers were validated and dropped; an empty
-                // block carries no bytes for the scan.
-                Ok(Some(block)) if block.is_eof() => {}
-                Ok(Some(block)) => {
-                    self.emitted += block.len() as u64;
-                    break Ok(Some(SourcedBlock { block, source: self.staged_source }));
+        loop {
+            match self.0.next_event()? {
+                Some((source, SplicedEvent::Ready(block))) => {
+                    return Ok(Some(SourcedBlock { block, source }));
                 }
-                Ok(None) => match self.refill() {
-                    Ok(true) => {}
-                    Ok(false) => break Ok(None),
-                    Err(error) => break Err(error),
-                },
-                Err(error) => break Err(error),
+                Some((_, SplicedEvent::End)) => {}
+                Some((_, SplicedEvent::Rename(_))) => {
+                    unreachable!("a splice with a renamed input is read by the rename lane")
+                }
+                None => return Ok(None),
             }
-        };
-        if result.is_err() {
-            self.failed = true;
         }
-        result
     }
 }
 
