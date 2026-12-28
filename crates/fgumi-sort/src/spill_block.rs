@@ -310,6 +310,7 @@ mod tests {
     #[allow(clippy::cast_possible_truncation)]
     fn make_key(i: u64) -> TemplateKey {
         TemplateKey::new(
+            crate::TidLayout::Narrow,
             i as i32,
             i as i32,
             false,

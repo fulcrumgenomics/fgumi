@@ -41,6 +41,7 @@ use crate::sort::write_consolidated_run::WriteConsolidatedRun;
 /// A template key whose order is `primary`'s.
 pub(crate) fn template_key(primary: u64) -> TemplateKey {
     TemplateKey::new(
+        fgumi_sort::TidLayout::Narrow,
         0,
         primary as i32,
         false,

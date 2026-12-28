@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use crate::arena_pool::PooledSegmentedBuf;
 use crate::inline::{
     CbKey32, TemplateKey, TemplateKey24, TemplateKey40, TemplateLaneKey, TemplateRecordRef,
-    TertKey32,
+    TertKey32, TidLayout,
 };
 use crate::prefetch::{KEY_PREFETCH_DISTANCE, prefetch_read_l1};
 
@@ -101,7 +101,8 @@ impl ExtractedRefs {
 }
 
 /// Per-sort configuration the template key needs before the first record is
-/// seen: library lookup, cell-barcode tag + fixed-seed hasher, `--key-types`.
+/// seen: library lookup, cell-barcode tag + fixed-seed hasher, `--key-types`,
+/// and the tid layout.
 #[derive(Clone)]
 pub struct TemplateKeySeed {
     lib_lookup: LibraryLookup,
@@ -109,23 +110,27 @@ pub struct TemplateKeySeed {
     /// Fixed seed — feeds the sort key. Never reseed (byte identity).
     cb_hasher: ahash::RandomState,
     key_types: KeyTypesSpec,
+    /// How keys pack tids, from the header's reference count.
+    layout: TidLayout,
 }
 
 impl TemplateKeySeed {
     /// Derive the seed from the BAM header: the library lookup from its read
-    /// groups and the fixed-seed CB hasher, so every front keys records
-    /// identically.
+    /// groups, the tid layout from its reference count, and the fixed-seed CB
+    /// hasher, so every front keys records identically.
     #[must_use]
     pub fn from_header(header: &Header, cell_tag: Option<SamTag>, key_types: KeyTypesSpec) -> Self {
         let lib_lookup = LibraryLookup::from_header(header);
-        Self { lib_lookup, cell_tag, cb_hasher: cb_hasher(), key_types }
+        let layout = TidLayout::for_header(header);
+        Self { lib_lookup, cell_tag, cb_hasher: cb_hasher(), key_types, layout }
     }
 
-    /// The seed's parts: library lookup, cell tag, CB hasher, and `--key-types`.
+    /// The seed's parts: library lookup, cell tag, CB hasher, `--key-types`, and
+    /// the tid layout.
     pub(crate) fn into_parts(
         self,
-    ) -> (LibraryLookup, Option<SamTag>, ahash::RandomState, KeyTypesSpec) {
-        (self.lib_lookup, self.cell_tag, self.cb_hasher, self.key_types)
+    ) -> (LibraryLookup, Option<SamTag>, ahash::RandomState, KeyTypesSpec, TidLayout) {
+        (self.lib_lookup, self.cell_tag, self.cb_hasher, self.key_types, self.layout)
     }
 
     /// The lanes `--key-types` fixes before any record is seen; `None` under
@@ -133,7 +138,7 @@ impl TemplateKeySeed {
     #[must_use]
     pub fn known_variant(&self) -> Option<TemplateKeyVariant> {
         (self.key_types != KeyTypesSpec::Auto)
-            .then(|| select_template_variant(None, self.key_types))
+            .then(|| select_template_variant(None, self.key_types, self.layout))
     }
 
     /// Extract the sort's FIRST record's full key, choose the lane variant from
@@ -164,8 +169,9 @@ impl TemplateKeySeed {
             lib_lookup: self.lib_lookup.clone(),
             cell_tag: self.cell_tag,
             cb_hasher: self.cb_hasher.clone(),
+            layout: self.layout,
             first_key: TemplateKey::default(),
-            variant: select_template_variant(None, KeyTypesSpec::Full),
+            variant: select_template_variant(None, KeyTypesSpec::Full, self.layout),
         })
     }
 
@@ -175,12 +181,14 @@ impl TemplateKeySeed {
             &self.lib_lookup,
             self.cell_tag,
             &self.cb_hasher,
+            self.layout,
         );
-        let variant = select_template_variant(Some(&first_key), self.key_types);
+        let variant = select_template_variant(Some(&first_key), self.key_types, self.layout);
         Arc::new(TemplateKeyContext {
             lib_lookup: self.lib_lookup.clone(),
             cell_tag: self.cell_tag,
             cb_hasher: self.cb_hasher.clone(),
+            layout: self.layout,
             first_key,
             variant,
         })
@@ -193,6 +201,8 @@ pub struct TemplateKeyContext {
     pub(crate) lib_lookup: LibraryLookup,
     pub(crate) cell_tag: Option<SamTag>,
     pub(crate) cb_hasher: ahash::RandomState,
+    /// How keys pack tids, from the header's reference count.
+    pub(crate) layout: TidLayout,
     /// The first record's full key: the dropped-lane verify baseline.
     pub first_key: TemplateKey,
     /// The lanes the narrowed key retains.
@@ -265,8 +275,13 @@ impl TemplateKeyContext {
     #[inline]
     #[must_use]
     pub fn extract_one(&self, body: &[u8]) -> (TemplateKey, Option<DroppedLaneViolation>) {
-        let full =
-            extract_template_key_inline(body, &self.lib_lookup, self.cell_tag, &self.cb_hasher);
+        let full = extract_template_key_inline(
+            body,
+            &self.lib_lookup,
+            self.cell_tag,
+            &self.cb_hasher,
+            self.layout,
+        );
         let violation = verify_dropped_lanes(&self.first_key, &full, self.variant);
         (full, violation)
     }
@@ -543,12 +558,15 @@ impl LibraryLookup {
 ///
 /// When `cell_tag` is `Some`, the CB (cellular barcode) tag value is hashed
 /// and included in the sort key between library and MI, matching samtools' order.
+/// `layout` packs the tids; it must be [`TidLayout::for_refs`] of the header the
+/// record belongs to, as every key it is compared with is.
 #[must_use]
 pub fn extract_template_key_inline(
     bam_bytes: &[u8],
     lib_lookup: &LibraryLookup,
     cell_tag: Option<SamTag>,
     cb_hasher: &ahash::RandomState,
+    layout: TidLayout,
 ) -> TemplateKey {
     use fgumi_raw_bam;
     use fgumi_raw_bam::{
@@ -631,8 +649,8 @@ pub fn extract_template_key_inline(
             // `is_upper = false` whichever segment it is, so this read is too.
             let is_upper = (flag & 0x80) != 0 && !tc.has_one_primary();
             return TemplateKey::new(
-                tc.tid1, pos1, tc.neg1, tc.tid2, pos2, tc.neg2, cb_hash, library, mi, name_hash,
-                is_upper,
+                layout, tc.tid1, pos1, tc.neg1, tc.tid2, pos2, tc.neg2, cb_hash, library, mi,
+                name_hash, is_upper,
             );
         }
     }
@@ -645,6 +663,7 @@ pub fn extract_template_key_inline(
                 aux.mc.map_or(mate_pos, |mc| mate_unclipped_5prime(mate_pos, mate_reverse, mc));
 
             return TemplateKey::new(
+                layout,
                 mate_tid,
                 mate_unclipped,
                 mate_reverse,
@@ -663,7 +682,7 @@ pub fn extract_template_key_inline(
         // `secondary`) and MI (in `tertiary`) exactly as `TemplateKey::new` does, so
         // unmapped templates still order by library and MI (#375).
         let is_read2 = (flag & 0x80) != 0; // is_last_segment flag
-        return TemplateKey::unmapped(name_hash, cb_hash, library, mi, is_read2);
+        return TemplateKey::unmapped(layout, name_hash, cb_hash, library, mi, is_read2);
     }
 
     // Calculate unclipped 5' position for this read (zero-alloc: reads cigar directly)
@@ -696,7 +715,9 @@ pub fn extract_template_key_inline(
         (tid, no_tid, this_pos, no_pos, is_reverse, false, false)
     };
 
-    TemplateKey::new(tid1, pos1, neg1, tid2, pos2, neg2, cb_hash, library, mi, name_hash, is_upper)
+    TemplateKey::new(
+        layout, tid1, pos1, neg1, tid2, pos2, neg2, cb_hash, library, mi, name_hash, is_upper,
+    )
 }
 
 // ============================================================================
@@ -761,16 +782,20 @@ pub enum KeyTypesSpec {
 /// parsed `--key-types` override.
 ///
 /// Selection only *provisions* the variant; the decode-time verify (fill loop)
-/// still *guarantees* the dropped lanes are constant. The library ordinal lives in
-/// the always-retained `secondary` lane, so it never needs a lane of its own.
+/// still *guarantees* the dropped lanes are constant. Under [`TidLayout::Narrow`]
+/// the library ordinal lives in the always-retained `secondary` lane, so it never
+/// needs a lane of its own.
 /// Under `Auto`, the CB lane is kept when the first record carries a CB tag and
-/// the tertiary (MI) lane when it carries an MI tag.
+/// the tertiary (MI) lane when it carries an MI tag. Under [`TidLayout::Wide`] the
+/// `cb_hash` lane also holds the strands and library, so it is always kept,
+/// whatever `spec` says.
 #[must_use]
 pub fn select_template_variant(
     first_key: Option<&TemplateKey>,
     spec: KeyTypesSpec,
+    layout: TidLayout,
 ) -> TemplateKeyVariant {
-    match spec {
+    let variant = match spec {
         KeyTypesSpec::Full => TemplateKeyVariant { cb: true, tertiary: true },
         KeyTypesSpec::None => TemplateKeyVariant { cb: false, tertiary: false },
         KeyTypesSpec::Explicit { cb, tertiary } => TemplateKeyVariant { cb, tertiary },
@@ -778,6 +803,10 @@ pub fn select_template_variant(
             None => TemplateKeyVariant { cb: false, tertiary: false },
             Some(k) => TemplateKeyVariant { cb: k.cb_hash != 0, tertiary: k.tertiary != 0 },
         },
+    };
+    match layout {
+        TidLayout::Narrow => variant,
+        TidLayout::Wide => TemplateKeyVariant { cb: true, ..variant },
     }
 }
 
@@ -944,6 +973,7 @@ mod tests {
                         &ctx.lib_lookup,
                         ctx.cell_tag,
                         &ctx.cb_hasher,
+                        ctx.layout,
                     );
                     assert_eq!(r.key, <$k as TemplateLaneKey>::from_full(&direct));
                     assert_eq!((r.offset, r.len as usize), (off, body.len()));
@@ -958,8 +988,13 @@ mod tests {
             (true, true) => check!(TemplateKey40),
         }
         for r in &records {
-            let direct =
-                extract_template_key_inline(r, &ctx.lib_lookup, ctx.cell_tag, &ctx.cb_hasher);
+            let direct = extract_template_key_inline(
+                r,
+                &ctx.lib_lookup,
+                ctx.cell_tag,
+                &ctx.cb_hasher,
+                ctx.layout,
+            );
             assert_eq!(ctx.extract_one(r).0, direct, "extract_one is exactly the inline extractor");
         }
     }
@@ -1373,7 +1408,7 @@ mod moved_key_tests {
         let lib_lookup = LibraryLookup::from_header(&Header::builder().build());
         let aux = mi.map(|v| [b"MIZ".as_slice(), v.as_bytes(), b"\0"].concat()).unwrap_or_default();
         let bam = build_mapped_bam(0, 100, b"read1", &aux);
-        extract_template_key_inline(&bam, &lib_lookup, None, &test_cb_hasher())
+        extract_template_key_inline(&bam, &lib_lookup, None, &test_cb_hasher(), TidLayout::Narrow)
     }
 
     /// The MI lane orders an absent MI first (as samtools' empty MI string does), then
@@ -1399,7 +1434,8 @@ mod moved_key_tests {
     #[case::mi_zero_a(Some("0/A"), true)]
     #[case::mi_absent(None, false)]
     fn test_auto_keeps_mi_lane_for_any_mi(#[case] mi: Option<&str>, #[case] tertiary: bool) {
-        let variant = select_template_variant(Some(&mi_key(mi)), KeyTypesSpec::Auto);
+        let variant =
+            select_template_variant(Some(&mi_key(mi)), KeyTypesSpec::Auto, TidLayout::Narrow);
         assert_eq!(variant.tertiary, tertiary);
     }
 
@@ -1410,8 +1446,13 @@ mod moved_key_tests {
         let aux = cb_aux(b"ACGTACGT");
         let bam = build_mapped_bam(0, 100, b"read1", &aux);
 
-        let key =
-            extract_template_key_inline(&bam, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
+        let key = extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
         assert_ne!(key.cb_hash, 0, "CB present should produce non-zero cb_hash");
     }
 
@@ -1422,8 +1463,13 @@ mod moved_key_tests {
         // No CB tag in aux data
         let bam = build_mapped_bam(0, 100, b"read1", &[]);
 
-        let key =
-            extract_template_key_inline(&bam, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
+        let key = extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
         assert_eq!(key.cb_hash, 0, "missing CB tag should produce cb_hash=0");
     }
 
@@ -1434,7 +1480,13 @@ mod moved_key_tests {
         let aux = cb_aux(b"ACGTACGT");
         let bam = build_mapped_bam(0, 100, b"read1", &aux);
 
-        let key = extract_template_key_inline(&bam, &lib_lookup, None, &test_cb_hasher());
+        let key = extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            None,
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
         assert_eq!(key.cb_hash, 0, "cell_tag=None should produce cb_hash=0");
     }
 
@@ -1445,13 +1497,23 @@ mod moved_key_tests {
 
         let aux1 = cb_aux(b"ACGTACGT");
         let bam1 = build_mapped_bam(0, 100, b"read1", &aux1);
-        let key1 =
-            extract_template_key_inline(&bam1, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
+        let key1 = extract_template_key_inline(
+            &bam1,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
 
         let aux2 = cb_aux(b"TGCATGCA");
         let bam2 = build_mapped_bam(0, 100, b"read1", &aux2);
-        let key2 =
-            extract_template_key_inline(&bam2, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
+        let key2 = extract_template_key_inline(
+            &bam2,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
 
         assert_ne!(
             key1.cb_hash, key2.cb_hash,
@@ -1466,10 +1528,20 @@ mod moved_key_tests {
         let aux = cb_aux(b"ACGTACGT");
         let bam = build_mapped_bam(0, 100, b"read1", &aux);
 
-        let key1 =
-            extract_template_key_inline(&bam, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
-        let key2 =
-            extract_template_key_inline(&bam, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
+        let key1 = extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
+        let key2 = extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
         assert_eq!(key1.cb_hash, key2.cb_hash, "same input should produce same cb_hash");
     }
 
@@ -1480,6 +1552,71 @@ mod moved_key_tests {
         let mut aux = Vec::new();
         fgumi_raw_bam::append_i32_array_tag(&mut aux, SamTag::TC, vals);
         aux
+    }
+
+    /// Every arm of `extract_template_key_inline` (a mapped pair on several contigs and
+    /// strands, a read whose mate is unmapped, the unmapped mate itself, a fully unmapped pair,
+    /// and a `tc`-keyed supplementary) keys records in the same order under the wide layout as
+    /// under the narrow one, on tids both layouts hold.
+    #[test]
+    fn wide_extraction_orders_every_arm_as_narrow_does() {
+        use fgumi_raw_bam::SamBuilder;
+        let read =
+            |name: &str, flag: u16, (tid, pos): (i32, i32), (mate_tid, mate_pos): (i32, i32)| {
+                let mut b = SamBuilder::new();
+                b.read_name(name.as_bytes())
+                    .ref_id(tid)
+                    .pos(pos)
+                    .flags(flags::PAIRED | flag)
+                    .mate_ref_id(mate_tid)
+                    .mate_pos(mate_pos);
+                if flag & flags::UNMAPPED == 0 {
+                    b.cigar_ops(&[10 << 4]);
+                }
+                if flag & flags::MATE_UNMAPPED == 0 {
+                    b.add_string_tag(SamTag::MC, b"10M");
+                }
+                b.build()
+            };
+        let (r1, r2) = (flags::FIRST_SEGMENT, flags::LAST_SEGMENT);
+        let (rev, mrev) = (flags::REVERSE, flags::MATE_REVERSE);
+        let (unmapped, mate_unmapped) = (flags::UNMAPPED, flags::MATE_UNMAPPED);
+        let records: Vec<Vec<u8>> = vec![
+            read("pairA", r1 | mrev, (2, 500), (2, 900)).as_ref().to_vec(),
+            read("pairA", r2 | rev, (2, 900), (2, 500)).as_ref().to_vec(),
+            read("pairB", r1 | rev, (0, 700), (5, 100)).as_ref().to_vec(),
+            read("pairB", r2 | mrev, (5, 100), (0, 700)).as_ref().to_vec(),
+            read("pairC", r1, (0, 700), (5, 100)).as_ref().to_vec(),
+            read("pairC", r2, (5, 100), (0, 700)).as_ref().to_vec(),
+            read("half", r1 | mate_unmapped, (1, 300), (1, 300)).as_ref().to_vec(),
+            read("half", r2 | unmapped, (1, 300), (1, 300)).as_ref().to_vec(),
+            read("none", r1 | unmapped | mate_unmapped, (-1, -1), (-1, -1)).as_ref().to_vec(),
+            read("none", r2 | unmapped | mate_unmapped, (-1, -1), (-1, -1)).as_ref().to_vec(),
+            build_secondary_or_supplementary_bam(
+                9_000,
+                400,
+                flags::SUPPLEMENTARY,
+                b"supp",
+                &tc_aux(&[0, 401, 0, 3, 1_401, 1]),
+            ),
+        ];
+        let lib_lookup = LibraryLookup::from_header(&Header::builder().build());
+        let order = |layout: TidLayout| {
+            let keys: Vec<TemplateKey> = records
+                .iter()
+                .map(|r| {
+                    extract_template_key_inline(r, &lib_lookup, None, &test_cb_hasher(), layout)
+                })
+                .collect();
+            let mut idx: Vec<usize> = (0..keys.len()).collect();
+            idx.sort_by_key(|&i| keys[i]);
+            (idx, keys)
+        };
+        let ((narrow, narrow_keys), (wide, wide_keys)) =
+            (order(TidLayout::Narrow), order(TidLayout::Wide));
+        assert_ne!(narrow_keys, wide_keys, "the two layouts pack keys differently");
+        assert_eq!(wide, narrow, "the wide layout orders records as the narrow one does");
+        assert_eq!(wide.iter().rev().take(2).copied().collect::<Vec<_>>(), [9, 8], "unmapped last");
     }
 
     /// Build minimal BAM bytes for a mapped secondary/supplementary alignment:
@@ -1549,13 +1686,25 @@ mod moved_key_tests {
         // coordinate (pos1) is 1000, carried in `tc` 1-based as zipper writes it.
         let tc = tc_aux(&[0, 1001, 0, 0, 1401, 1]);
         let supp = build_secondary_or_supplementary_bam(9000, 1400, sec_supp_flag, b"tmpl", &tc);
-        let supp_key = extract_template_key_inline(&supp, &lib_lookup, None, &test_cb_hasher());
+        let supp_key = extract_template_key_inline(
+            &supp,
+            &lib_lookup,
+            None,
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
 
         // A different template whose true coordinate (pos1) is 1200 — between the
         // read's exact coordinate (1000, from tc) and the mate-only approximation
         // (1400).
         let filler = build_mapped_bam(0, 1200, b"fillr", &[]);
-        let filler_key = extract_template_key_inline(&filler, &lib_lookup, None, &test_cb_hasher());
+        let filler_key = extract_template_key_inline(
+            &filler,
+            &lib_lookup,
+            None,
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
 
         assert!(
             supp_key < filler_key,
@@ -1579,12 +1728,24 @@ mod moved_key_tests {
 
         // Same geometry as the tc test, but no `tc` tag.
         let supp = build_secondary_or_supplementary_bam(9000, 1400, sec_supp_flag, b"tmpl", &[]);
-        let supp_key = extract_template_key_inline(&supp, &lib_lookup, None, &test_cb_hasher());
+        let supp_key = extract_template_key_inline(
+            &supp,
+            &lib_lookup,
+            None,
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
 
         // Fallback keys off the mate coordinate (1400), so it sorts AFTER the
         // pos1=1200 template — the unchanged, pre-tc behavior.
         let filler = build_mapped_bam(0, 1200, b"fillr", &[]);
-        let filler_key = extract_template_key_inline(&filler, &lib_lookup, None, &test_cb_hasher());
+        let filler_key = extract_template_key_inline(
+            &filler,
+            &lib_lookup,
+            None,
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
 
         assert!(
             supp_key > filler_key,
@@ -1618,8 +1779,15 @@ mod moved_key_tests {
 
         let header = Header::builder().build();
         let lib_lookup = LibraryLookup::from_header(&header);
-        let key =
-            |bam: &[u8]| extract_template_key_inline(bam, &lib_lookup, None, &test_cb_hasher());
+        let key = |bam: &[u8]| {
+            extract_template_key_inline(
+                bam,
+                &lib_lookup,
+                None,
+                &test_cb_hasher(),
+                TidLayout::Narrow,
+            )
+        };
 
         // Primaries through the per-record path. R1 (forward, lower) is lane 1;
         // R2 (reverse, upper) is lane 2. Both canonicalize to the same coordinate.
@@ -1690,8 +1858,13 @@ mod moved_key_tests {
         bam.extend_from_slice(b"read1\0");
         bam.extend_from_slice(&aux);
 
-        let key =
-            extract_template_key_inline(&bam, &lib_lookup, Some(SamTag::CB), &test_cb_hasher());
+        let key = extract_template_key_inline(
+            &bam,
+            &lib_lookup,
+            Some(SamTag::CB),
+            &test_cb_hasher(),
+            TidLayout::Narrow,
+        );
         assert_ne!(key.cb_hash, 0, "unmapped read with CB should have non-zero cb_hash");
         assert_eq!(key.primary, u64::MAX, "unmapped both-mates should have MAX primary");
     }
@@ -1724,8 +1897,34 @@ mod moved_key_tests {
     /// change of library is never a dropped-lane violation.
     #[test]
     fn verify_ignores_library_change() {
-        let first = TemplateKey::new(0, 100, false, 0, 200, false, 0, 1, (0, true), 0, false);
-        let cur = TemplateKey::new(0, 100, false, 0, 200, false, 0, 2, (0, true), 0, false);
+        let first = TemplateKey::new(
+            TidLayout::Narrow,
+            0,
+            100,
+            false,
+            0,
+            200,
+            false,
+            0,
+            1,
+            (0, true),
+            0,
+            false,
+        );
+        let cur = TemplateKey::new(
+            TidLayout::Narrow,
+            0,
+            100,
+            false,
+            0,
+            200,
+            false,
+            0,
+            2,
+            (0, true),
+            0,
+            false,
+        );
         assert_ne!(first.secondary, cur.secondary, "library must be carried by secondary");
         assert_eq!(verify_dropped_lanes(&first, &cur, LITE), None);
     }
@@ -1768,7 +1967,8 @@ mod moved_key_tests {
     )]
     #[case::auto_full_when_cb_and_mi(Some(key(7, 9)), KeyTypesSpec::Auto, true, true)]
     #[case::auto_lite_for_any_library(
-        Some(TemplateKey::new(0, 100, false, 0, 200, false, 0, 5, (0, true), 0, false)),
+        Some(TemplateKey::new(TidLayout::Narrow, 0, 100, false, 0, 200, false, 0, 5, (0, true), 0, false
+        )),
         KeyTypesSpec::Auto,
         false,
         false
@@ -1788,9 +1988,50 @@ mod moved_key_tests {
         #[case] cb: bool,
         #[case] tertiary: bool,
     ) {
-        let v = select_template_variant(first_key.as_ref(), spec);
+        let v = select_template_variant(first_key.as_ref(), spec, TidLayout::Narrow);
         assert_eq!(v, TemplateKeyVariant { cb, tertiary });
         assert_eq!(v.lanes(), 3 + usize::from(cb) + usize::from(tertiary));
+    }
+
+    /// Under the wide layout the `cb_hash` lane carries the strands and library, so every
+    /// spec keeps it; the tertiary lane is chosen as under the narrow layout.
+    #[rstest]
+    #[case::auto_no_cb_no_mi(Some(key(0, 0)), KeyTypesSpec::Auto, false)]
+    #[case::auto_mi(Some(key(0, 0xABCD)), KeyTypesSpec::Auto, true)]
+    #[case::none(Some(key(99, 99)), KeyTypesSpec::None, false)]
+    #[case::explicit_no_cb(None, KeyTypesSpec::Explicit { cb: false, tertiary: true }, true)]
+    #[case::empty_input(None, KeyTypesSpec::Auto, false)]
+    fn wide_layout_keeps_the_cb_lane(
+        #[case] first_key: Option<TemplateKey>,
+        #[case] spec: KeyTypesSpec,
+        #[case] tertiary: bool,
+    ) {
+        let v = select_template_variant(first_key.as_ref(), spec, TidLayout::Wide);
+        assert_eq!(v, TemplateKeyVariant { cb: true, tertiary });
+    }
+
+    /// The seed takes its layout from the header's reference count, and a wide seed's known
+    /// variant keeps the CB lane even under `--key-types none`.
+    #[rstest]
+    #[case::no_refs(0, TidLayout::Narrow, false)]
+    #[case::at_narrow_max(TidLayout::NARROW_MAX_REFS, TidLayout::Narrow, false)]
+    #[case::one_past_narrow_max(TidLayout::NARROW_MAX_REFS + 1, TidLayout::Wide, true)]
+    fn seed_layout_follows_the_reference_count(
+        #[case] n_refs: usize,
+        #[case] layout: TidLayout,
+        #[case] cb: bool,
+    ) {
+        use noodles::sam::header::record::value::map::ReferenceSequence;
+        let mut builder = Header::builder();
+        for i in 0..n_refs {
+            builder = builder.add_reference_sequence(
+                BString::from(format!("c{i}")),
+                Map::<ReferenceSequence>::new(std::num::NonZeroUsize::MIN),
+            );
+        }
+        let seed = TemplateKeySeed::from_header(&builder.build(), None, KeyTypesSpec::None);
+        assert_eq!(seed.layout, layout);
+        assert_eq!(seed.known_variant(), Some(TemplateKeyVariant { cb, tertiary: false }));
     }
 
     /// `ref_width` is the bytes one accumulated template ref occupies for the

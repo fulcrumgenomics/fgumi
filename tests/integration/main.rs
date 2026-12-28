@@ -91,6 +91,7 @@ mod test_sort_pipeline_trace;
 mod test_sort_range_merge;
 mod test_sort_read_buffer;
 mod test_sort_stats_diagnostics;
+mod test_sort_template_many_refs;
 mod test_sort_thread_logging;
 mod test_sort_wake_liveness;
 mod test_sort_wiring_parity;
