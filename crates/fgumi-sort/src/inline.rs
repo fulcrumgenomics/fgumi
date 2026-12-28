@@ -14,7 +14,6 @@
 
 use crate::arena_pool::PooledSegmentedBuf;
 use crate::keys::{RawCoordinateKey, RawSortKey, SortContext};
-use crate::radix::bytes_needed_u64;
 use crate::segmented_buf::SegmentedBuf;
 use fgumi_raw_bam::RawRecordView;
 use std::cmp::Ordering;
@@ -801,10 +800,10 @@ impl TemplateKey {
 
     /// Create a key for completely unmapped records, packed in `layout`.
     ///
-    /// The tid and position lanes are all ones and the strands forward, so these
-    /// sort after every mapped key. `library` and `mi` are packed identically to
-    /// [`TemplateKey::new`] so a fully-unmapped read realizes the same library and
-    /// MI as its mapped, same-template peers (#375).
+    /// Both tids and both positions are the unmapped-mate sentinel and the strands
+    /// forward, so these sort after every mapped key. `library` and `mi` are packed
+    /// identically to [`TemplateKey::new`] so a fully-unmapped read realizes the same
+    /// library and MI as its mapped, same-template peers (#375).
     #[must_use]
     pub fn unmapped(
         layout: TidLayout,
@@ -814,14 +813,20 @@ impl TemplateKey {
         mi: (u64, bool),
         is_read2: bool,
     ) -> Self {
-        let (secondary, cb_hash) = match layout {
+        let (primary, secondary, cb_hash) = match layout {
             TidLayout::Narrow => {
-                (Self::pack_secondary(0xFFFF_FFFF, false, false, library), cb_hash)
+                (u64::MAX, Self::pack_secondary(0xFFFF_FFFF, false, false, library), cb_hash)
             }
-            TidLayout::Wide => (u64::MAX, Self::pack_wide_cb(false, false, library, cb_hash)),
+            // The tid lanes hold the same value as an unmapped mate's, not all ones: a second
+            // value above the real tids would cost the radix sort passes (see `HalfRange`).
+            TidLayout::Wide => (
+                (Self::pack_wide_tid(i32::MAX) << 32) | Self::pack_wide_tid(i32::MAX),
+                u64::MAX,
+                Self::pack_wide_cb(false, false, library, cb_hash),
+            ),
         };
         Self {
-            primary: u64::MAX,
+            primary,
             secondary,
             cb_hash,
             tertiary: Self::pack_tertiary(mi),
@@ -1237,14 +1242,15 @@ impl RawSortKey for TemplateKey32 {
 
 /// Lane-addressable template key usable by the generic radix and buffer.
 ///
-/// `primary` is always lane 0 (radix phase 1). `remaining_fields` lists the
-/// post-primary lanes in sort precedence, of arity `LANES - 1`.
+/// `primary` is always lane 0. `remaining_fields` lists the post-primary lanes in sort
+/// precedence, of arity `LANES - 1`. `Ord` must compare the lanes in that order as plain
+/// `u64`s: the radix sort goes through them as high and low 32-bit halves.
 pub trait TemplateLaneKey:
     Copy + Clone + Ord + Default + bytemuck::Pod + Send + Sync + 'static
 {
     /// Number of u64 lanes (3, 4, or 5).
     const LANES: usize;
-    /// The primary (first) lane — radix phase 1 always sorts on this.
+    /// The primary (first) lane.
     fn primary(&self) -> u64;
     /// Post-primary lanes, in sort precedence (length `LANES - 1`).
     fn remaining_fields() -> &'static [fn(&Self) -> u64];
@@ -2043,21 +2049,75 @@ fn insertion_sort_refs(refs: &mut [RecordRef]) {
 // Radix Sort for TemplateRecordRef (multi-field 4×u64 key)
 // ============================================================================
 
+/// The spread of one 32-bit half of a key lane over a slice of refs, used to renumber
+/// its values from zero without reordering them.
+///
+/// Values below the largest are offset from the smallest, and the largest takes the next
+/// number up. An unmapped mate's sentinel tid or position is above every real one, so it
+/// costs no radix passes over the bits between it and the largest real value.
+#[derive(Clone, Copy, Debug)]
+struct HalfRange {
+    min: u32,
+    /// The largest value below `max`, or `max` while only one value has been seen.
+    below_max: u32,
+    max: u32,
+}
+
+impl HalfRange {
+    fn new(value: u32) -> Self {
+        Self { min: value, below_max: value, max: value }
+    }
+
+    #[inline]
+    fn observe(&mut self, value: u32) {
+        self.min = self.min.min(value);
+        if value > self.max {
+            self.below_max = self.max;
+            self.max = value;
+        } else if value < self.max && (value > self.below_max || self.below_max == self.max) {
+            self.below_max = value;
+        }
+    }
+
+    /// The number `max` is mapped to; every other value maps below it.
+    #[inline]
+    fn top(self) -> u32 {
+        if self.min == self.max { 0 } else { self.below_max - self.min + 1 }
+    }
+
+    /// Bits needed to hold every renumbered value.
+    fn bits(self) -> u32 {
+        u32::BITS - self.top().leading_zeros()
+    }
+
+    /// Renumber an observed value.
+    #[inline]
+    fn compact(self, value: u32) -> u32 {
+        if value == self.max { self.top() } else { value - self.min }
+    }
+}
+
+/// The high (`shift` 32) or low (`shift` 0) 32-bit half of `lane`.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn lane_half(lane: u64, shift: u32) -> u32 {
+    (lane >> shift) as u32
+}
+
 /// MSD (Most Significant Digit) hybrid radix sort for `TemplateRecordRef` arrays.
 ///
-/// Exploits the fact that the `primary` field (tid1/tid2/pos1) is highly discriminating:
-/// most records have unique primary values in typical sequencing data.
-///
 /// Strategy:
-/// 1. Radix sort by `primary` field — O(n × k₁) where k₁ = adaptive bytes needed
+/// 1. LSD radix sort by the `primary` lane, each 32-bit half renumbered from zero
+///    ([`HalfRange`]) so only the bits its values span cost passes
 /// 2. Find runs of equal `primary` values (single O(n) scan)
-/// 3. Sub-sort only the runs that need it:
-///    - Size 1: already sorted (majority of records)
-///    - Size 2–64: insertion sort by remaining fields
-///    - Size >64: LSD radix sort remaining fields
+/// 3. Sub-sort each run by the 32-bit halves of the remaining lanes, one half at a time:
+///    - Size 1: already sorted
+///    - Size 2–64: insertion sort by the full key
+///    - Size >64: LSD radix sort by the next half, then its runs of equal values
 ///
-/// This avoids full O(n) passes for fields 2–5 when most records are already
-/// resolved by the primary field alone.
+/// Going half by half matters when `primary` leaves long runs. Under [`TidLayout::Wide`] it
+/// holds only the tids, so a run spans a whole contig pair; `pos1`, the high half of
+/// `secondary`, splits it into runs short enough that `pos2` seldom needs a radix pass.
 pub fn radix_sort_template_refs<K: TemplateLaneKey>(refs: &mut [TemplateRecordRef<K>]) {
     let n = refs.len();
     if n < RADIX_THRESHOLD {
@@ -2072,90 +2132,106 @@ pub fn radix_sort_template_refs<K: TemplateLaneKey>(refs: &mut [TemplateRecordRe
     let placeholder = TemplateRecordRef { key: K::default(), offset: 0, len: 0, padding: 0 };
     let mut aux: Vec<TemplateRecordRef<K>> = vec![placeholder; n];
 
-    // Phase 1: Radix sort by primary field. The lane accessor is a `fn(&K) -> u64`
-    // pointer (non-capturing closure coercion), keeping the field-getter type fixed
-    // across the recursive `sub_sort_runs` calls below — a capturing closure would
-    // grow a fresh type per recursion level and blow the monomorphization recursion
-    // limit.
-    let primary: fn(&K) -> u64 = |k| k.primary();
-    let max_primary = refs.iter().map(|r| primary(&r.key)).max().unwrap_or(0);
-    let bytes_needed = bytes_needed_u64(max_primary);
-    if bytes_needed > 0 {
-        radix_sort_template_field(refs, &mut aux, primary, bytes_needed);
-    }
+    // Phase 1: Radix sort by the primary lane.
+    let (high, low) = primary_ranges(refs);
+    let low_bits = low.bits();
+    radix_sort_template_refs_by(refs, &mut aux, high.bits() + low_bits, |k| {
+        let primary = k.primary();
+        (u64::from(high.compact(lane_half(primary, 32))) << low_bits)
+            | u64::from(low.compact(lane_half(primary, 0)))
+    });
 
-    // Phase 2: Find equal-primary runs and sub-sort by remaining fields
-    sub_sort_runs(refs, &mut aux, primary, K::remaining_fields());
+    // Phase 2: Find equal-primary runs and sub-sort by the remaining lanes. The lane
+    // accessor is a `fn(&K) -> u64` pointer, not a capturing closure, which would grow a
+    // fresh type per recursion level and blow the monomorphization recursion limit.
+    sub_sort_runs(refs, &mut aux, K::primary, 0, 0);
+}
+
+/// The ranges of the high and low halves of the `primary` lane over a non-empty `refs`.
+fn primary_ranges<K: TemplateLaneKey>(refs: &[TemplateRecordRef<K>]) -> (HalfRange, HalfRange) {
+    let first = refs[0].key.primary();
+    let mut high = HalfRange::new(lane_half(first, 32));
+    let mut low = HalfRange::new(lane_half(first, 0));
+    for r in refs {
+        let primary = r.key.primary();
+        high.observe(lane_half(primary, 32));
+        low.observe(lane_half(primary, 0));
+    }
+    (high, low)
 }
 
 /// Threshold for sub-sort runs: below this, use insertion sort.
 const SUB_SORT_INSERTION_THRESHOLD: usize = 64;
 
-/// Find runs of equal values for `run_field` and sub-sort each run by `remaining_fields`.
+/// Find runs of equal `run_lane >> run_shift` and sub-sort each by the halves of the
+/// remaining lanes from `next_half` on (half `2i` is the high half of remaining lane `i`,
+/// half `2i + 1` its low half).
+///
+/// `run_lane >> run_shift` must be what `refs` was last sorted by (the primary lane when
+/// `next_half` is 0, else the half before `next_half`), and `refs` must be equal on every
+/// half ahead of it. Otherwise the runs found are not runs of equal prefixes.
 fn sub_sort_runs<K: TemplateLaneKey>(
     refs: &mut [TemplateRecordRef<K>],
     aux: &mut [TemplateRecordRef<K>],
-    run_field: fn(&K) -> u64,
-    remaining_fields: &[fn(&K) -> u64],
+    run_lane: fn(&K) -> u64,
+    run_shift: u32,
+    next_half: usize,
 ) {
-    if remaining_fields.is_empty() {
+    let Some(&lane) = K::remaining_fields().get(next_half / 2) else {
         return;
-    }
+    };
+    let shift = if next_half.is_multiple_of(2) { 32 } else { 0 };
 
     let n = refs.len();
     let mut start = 0;
     while start < n {
-        let val = run_field(&refs[start].key);
+        let val = run_lane(&refs[start].key) >> run_shift;
         let mut end = start + 1;
-        while end < n && run_field(&refs[end].key) == val {
+        while end < n && run_lane(&refs[end].key) >> run_shift == val {
             end += 1;
         }
 
         let run = &mut refs[start..end];
-        let run_len = run.len();
-        if run_len > 1 {
-            if run_len <= SUB_SORT_INSERTION_THRESHOLD {
-                insertion_sort_template_refs(run);
-            } else {
-                let next_field = remaining_fields[0];
-                let max_val = run.iter().map(|r| next_field(&r.key)).max().unwrap_or(0);
-                let bytes_needed = bytes_needed_u64(max_val);
-                if bytes_needed > 0 {
-                    let run_aux = &mut aux[start..end];
-                    radix_sort_template_field(run, run_aux, next_field, bytes_needed);
-                }
-
-                if remaining_fields.len() > 1 {
-                    sub_sort_runs(run, &mut aux[start..end], next_field, &remaining_fields[1..]);
-                }
+        if run.len() > SUB_SORT_INSERTION_THRESHOLD {
+            let run_aux = &mut aux[start..end];
+            let mut range = HalfRange::new(lane_half(lane(&run[0].key), shift));
+            for r in run.iter() {
+                range.observe(lane_half(lane(&r.key), shift));
             }
+            radix_sort_template_refs_by(run, run_aux, range.bits(), |k| {
+                u64::from(range.compact(lane_half(lane(k), shift)))
+            });
+            sub_sort_runs(run, run_aux, lane, shift, next_half + 1);
+        } else if run.len() > 1 {
+            insertion_sort_template_refs(run);
         }
         start = end;
     }
 }
 
-/// Radix sort a single u64 field of `TemplateRecordRef`, ping-ponging between
-/// `refs` and `aux` (same length).
-fn radix_sort_template_field<K: TemplateLaneKey>(
+/// Stable LSD radix sort of `refs` by the low `bits` bits of `sort_value`, one byte per
+/// pass, ping-ponging between `refs` and `aux` (same length). No bits means every value is
+/// equal, so nothing moves.
+fn radix_sort_template_refs_by<K: TemplateLaneKey>(
     refs: &mut [TemplateRecordRef<K>],
     aux: &mut [TemplateRecordRef<K>],
-    get_field: fn(&K) -> u64,
-    bytes_needed: usize,
+    bits: u32,
+    sort_value: impl Fn(&K) -> u64,
 ) {
-    let n = refs.len();
+    debug_assert_eq!(aux.len(), refs.len(), "the scratch slice must match the refs being sorted");
 
-    debug_assert_eq!(aux.len(), n, "the scratch slice must match the refs being sorted");
+    let passes = bits.div_ceil(8);
 
     // `src` and `dst` are disjoint borrows of `refs` and `aux`, swapped after
     // each pass.
     let mut src: &mut [TemplateRecordRef<K>] = refs;
     let mut dst: &mut [TemplateRecordRef<K>] = aux;
 
-    for byte_idx in 0..bytes_needed {
+    for pass in 0..passes {
         // Count occurrences of each byte value
         let mut counts = [0usize; 256];
         for r in src.iter() {
-            let byte = ((get_field(&r.key) >> (byte_idx * 8)) & 0xFF) as usize;
+            let byte = ((sort_value(&r.key) >> (pass * 8)) & 0xFF) as usize;
             counts[byte] += 1;
         }
 
@@ -2169,7 +2245,7 @@ fn radix_sort_template_field<K: TemplateLaneKey>(
 
         // Scatter elements to destination
         for item in src.iter() {
-            let byte = ((get_field(&item.key) >> (byte_idx * 8)) & 0xFF) as usize;
+            let byte = ((sort_value(&item.key) >> (pass * 8)) & 0xFF) as usize;
             let dest_idx = counts[byte];
             counts[byte] += 1;
             dst[dest_idx] = *item;
@@ -2180,7 +2256,7 @@ fn radix_sort_template_field<K: TemplateLaneKey>(
     }
 
     // An odd number of passes leaves the sorted order in `aux`.
-    if bytes_needed % 2 == 1 {
+    if passes % 2 == 1 {
         refs.copy_from_slice(aux);
     }
 }
@@ -2480,6 +2556,175 @@ mod tests {
         assert_eq!(got, expected, "radix_sort_template_refs is not a stable sort");
     }
 
+    /// [`HalfRange`] renumbers values in order, onto the bits its label names.
+    #[rstest::rstest]
+    #[case::one_value(&[7, 7, 7], 0)]
+    #[case::two_values_far_apart(&[0, u32::MAX, 0], 1)]
+    #[case::offset_from_the_smallest(&[0x8000_0000, 0x8000_00FE, 0x8000_00FF], 8)]
+    #[case::sentinel_first(&[u32::MAX, 3, 1, 2], 2)]
+    #[case::sentinel_last(&[3, 1, 2, u32::MAX], 2)]
+    #[case::sentinel_between(&[1, 3, u32::MAX, 2], 2)]
+    #[case::descending(&[9, 5, 4, 0], 3)]
+    #[case::two_high_values(&[0, u32::MAX - 1, u32::MAX], 32)]
+    fn half_range_renumbers_in_order(#[case] values: &[u32], #[case] bits: u32) {
+        let mut range = HalfRange::new(values[0]);
+        for &v in values {
+            range.observe(v);
+        }
+        assert_eq!(range.bits(), bits);
+        for &a in values {
+            assert!(u64::from(range.compact(a)) < 1 << bits, "{a} does not fit in {bits} bits");
+            for &b in values {
+                assert_eq!(range.compact(a).cmp(&range.compact(b)), a.cmp(&b), "{a} vs {b}");
+            }
+        }
+    }
+
+    proptest::proptest! {
+        /// Whatever the values, [`HalfRange`] keeps their order and needs no more bits than
+        /// their spread.
+        #[test]
+        fn half_range_keeps_any_order(
+            values in proptest::collection::vec(
+                proptest::prop_oneof![0u32..8, 0x7FFF_FFF0u32..0x8000_0010, proptest::num::u32::ANY],
+                1..40,
+            ),
+        ) {
+            let mut range = HalfRange::new(values[0]);
+            for &v in &values {
+                range.observe(v);
+            }
+            let spread = values.iter().max().unwrap() - values.iter().min().unwrap();
+            proptest::prop_assert!(range.bits() <= u32::BITS - spread.leading_zeros());
+            for pair in values.windows(2) {
+                proptest::prop_assert_eq!(
+                    range.compact(pair[0]).cmp(&range.compact(pair[1])),
+                    pair[0].cmp(&pair[1])
+                );
+            }
+        }
+    }
+
+    /// The wide tid lanes cost radix passes only for the tids present: an unmapped mate and a
+    /// fully-unmapped read share one value above the real tids.
+    #[rstest::rstest]
+    #[case::low_tids(24, (5, 5))]
+    #[case::high_tids(70_000, (17, 17))]
+    fn wide_primary_needs_only_the_bits_of_its_tids(
+        #[case] n_refs: i32,
+        #[case] expected_bits: (u32, u32),
+    ) {
+        let key = |tid1, tid2| {
+            TemplateKey::new(
+                TidLayout::Wide,
+                tid1,
+                100,
+                false,
+                tid2,
+                200,
+                false,
+                0,
+                0,
+                (0, true),
+                1,
+                false,
+            )
+        };
+        let keys = [
+            key(0, 0),
+            key(0, n_refs - 1),
+            key(n_refs - 1, n_refs - 1),
+            key(n_refs - 1, i32::MAX),
+            TemplateKey::unmapped(TidLayout::Wide, 1, 0, 0, (0, true), false),
+        ];
+        let refs: Vec<TemplateRecordRef<TemplateKey>> = keys
+            .into_iter()
+            .map(|key| TemplateRecordRef { key, offset: 0, len: 0, padding: 0 })
+            .collect();
+        let (high, low) = primary_ranges(&refs);
+        assert_eq!((high.bits(), low.bits()), expected_bits);
+    }
+
+    /// Every 32-bit half of every lane is radix-sorted stably when it is the only one that
+    /// varies over a run too long for the insertion sort. Each value repeats, so ties must
+    /// keep input order.
+    #[rstest::rstest]
+    fn template_radix_sorts_each_half_of_each_lane(
+        #[values(0, 1, 2, 3, 4)] lane: usize,
+        #[values(0, 32)] shift: u32,
+    ) {
+        let refs: Vec<TemplateRecordRef<TemplateKey>> = xorshift_keys(600, 0x1A9E)
+            .into_iter()
+            .enumerate()
+            .map(|(i, x)| {
+                let mut lanes = [0u64; 5];
+                lanes[lane] = (x % 200) << shift;
+                let [primary, secondary, cb_hash, tertiary, name_hash_upper] = lanes;
+                let key = TemplateKey { primary, secondary, cb_hash, tertiary, name_hash_upper };
+                TemplateRecordRef { key, offset: i as u64, len: 0, padding: 0 }
+            })
+            .collect();
+        assert_radix_sorts_stably(refs);
+    }
+
+    /// Assert that [`radix_sort_template_refs`] orders `refs` as a stable sort by key does.
+    fn assert_radix_sorts_stably<K: TemplateLaneKey + std::fmt::Debug>(
+        refs: Vec<TemplateRecordRef<K>>,
+    ) {
+        let order = |refs: &[TemplateRecordRef<K>]| -> Vec<(K, u64)> {
+            refs.iter().map(|r| (r.key, r.offset)).collect()
+        };
+        let mut expected = refs.clone();
+        expected.sort_by_key(|r| r.key);
+        let mut got = refs;
+        radix_sort_template_refs(&mut got);
+        assert_eq!(order(&got), order(&expected));
+    }
+
+    /// The template radix sort is a stable sort by key for realistic keys of either layout:
+    /// long runs on one contig pair, deep positions, half-mapped templates and
+    /// fully-unmapped reads, with every key present twice.
+    #[rstest::rstest]
+    fn template_radix_sorts_realistic_keys_stably(
+        #[values(TidLayout::Narrow, TidLayout::Wide)] layout: TidLayout,
+        #[values(3, 1_000_000)] positions: u64,
+    ) {
+        let keys: Vec<TemplateKey> = xorshift_keys(4_000, 0x7E3A)
+            .into_iter()
+            .enumerate()
+            .map(|(i, x)| {
+                let name_hash = x >> 40;
+                let tid1 = i32::try_from(x % 3).unwrap();
+                let pos1 = i32::try_from((x >> 8) % positions).unwrap();
+                let (strand1, strand2) = (x >> 3 & 1 == 1, x >> 4 & 1 == 1);
+                let cb_hash = ((x >> 5) % 4) << 62;
+                let library = u32::try_from((x >> 7) % 2).unwrap();
+                let (tid2, pos2) = match i % 20 {
+                    0 => (i32::MAX, i32::MAX),
+                    1 => (tid1 + 60_000, pos1),
+                    _ => (tid1, pos1 + i32::try_from((x >> 30) % 400).unwrap()),
+                };
+                let mi = (x >> 50 & 3, true);
+                let upper = i % 2 == 1;
+                if i % 20 == 2 {
+                    TemplateKey::unmapped(layout, name_hash, cb_hash, library, mi, upper)
+                } else {
+                    TemplateKey::new(
+                        layout, tid1, pos1, strand1, tid2, pos2, strand2, cb_hash, library, mi,
+                        name_hash, upper,
+                    )
+                }
+            })
+            .collect();
+        let refs = keys
+            .iter()
+            .chain(&keys)
+            .enumerate()
+            .map(|(i, &key)| TemplateRecordRef { key, offset: i as u64, len: 0, padding: 0 })
+            .collect();
+        assert_radix_sorts_stably(refs);
+    }
+
     /// [`TemplateKey::new`] under [`TidLayout::Narrow`].
     #[allow(clippy::too_many_arguments)]
     fn narrow_key(
@@ -2739,8 +2984,7 @@ mod tests {
     fn radix_sorts_template_key24() {
         // Large n (>= RADIX_THRESHOLD) exercises the radix path.
         // `name_hash_upper` uses a large odd constant so the lane spans the full
-        // u64 width and drives an 8-byte radix pass (exercises `bytes_needed_u64`
-        // for wide values on the narrow key type).
+        // u64 width.
         let keys: Vec<TemplateKey24> = (0..5000u64)
             .map(|i| TemplateKey24 {
                 primary: i.wrapping_mul(2_654_435_761) % 97,
@@ -2760,8 +3004,7 @@ mod tests {
     #[test]
     fn radix_sorts_template_key32() {
         // `name_hash_upper` uses a large odd constant so the lane spans the full
-        // u64 width and drives an 8-byte radix pass (exercises `bytes_needed_u64`
-        // for wide values on the narrow key type).
+        // u64 width.
         let keys: Vec<TemplateKey32> = (0..5000u64)
             .map(|i| TemplateKey32 {
                 primary: i.wrapping_mul(2_654_435_761) % 97,
@@ -2786,7 +3029,7 @@ mod tests {
     #[test]
     fn radix_sorts_template_key40() {
         // `name_hash_upper` uses a large odd constant so the lane spans the full
-        // u64 width and drives an 8-byte radix pass.
+        // u64 width.
         let keys: Vec<TemplateKey40> = (0..5000u64)
             .map(|i| TemplateKey40 {
                 primary: i.wrapping_mul(2_654_435_761) % 97,
@@ -3079,6 +3322,25 @@ mod tests {
             "unmapped and mapped reads must pack library and MI identically"
         );
         assert!(mapped < unmapped, "a fully unmapped read sorts after every mapped read");
+        let (tid, pos) = (i32::MAX, i32::MAX);
+        assert_eq!(
+            unmapped,
+            TemplateKey::new(
+                TidLayout::Wide,
+                tid,
+                pos,
+                false,
+                tid,
+                pos,
+                false,
+                0,
+                3,
+                (7, true),
+                1,
+                false,
+            ),
+            "both tids and both positions are the unmapped-mate sentinel"
+        );
     }
 
     /// Library is compared after the strands and before CB, MI, and name — the
