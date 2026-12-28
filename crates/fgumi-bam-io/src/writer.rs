@@ -1054,7 +1054,9 @@ impl IndexingBamWriter {
 /// An `IndexingBamWriter` that will generate a BAI index on `finish()`.
 ///
 /// # Errors
-/// Returns an error if the file cannot be created or the header cannot be written.
+/// Returns an error if a reference is longer than a BAI can address
+/// ([`ensure_bai_addressable`], checked before the file is created), or if the
+/// file cannot be created or the header cannot be written.
 ///
 /// # Panics
 /// Panics if `NonZero::new` fails on the thread count (should not happen).
@@ -1071,6 +1073,7 @@ pub fn create_indexing_bam_writer<P: AsRef<Path>>(
         );
     }
     reject_cram_output(path_ref)?;
+    ensure_bai_addressable(header, path_ref)?;
     let output_file = OutputFile::create(path_ref)
         .with_context(|| format!("Failed to create output BAM: {}", path_ref.display()))?;
     indexing_bam_writer_from_sink(Box::new(output_file), header, compression_level, threads)
@@ -1108,14 +1111,61 @@ pub const BAI_MAX_REFERENCE_LENGTH: usize = 1 << 29;
 
 /// The error text for a BAM at `bam_path` that cannot have a `.bai` because a
 /// reference sequence in its header is longer than
-/// [`BAI_MAX_REFERENCE_LENGTH`]. Shared by [`write_bai_sidecar`] and the
-/// pipeline's inline indexer so both refuse in the same words.
+/// [`BAI_MAX_REFERENCE_LENGTH`]. Reported as is by [`write_bai_sidecar`], and
+/// with a pointer to CSI by [`BaiReferenceTooLong`].
 #[must_use]
 pub fn bai_reference_too_long(bam_path: &Path) -> String {
     format!(
         "Cannot write a BAI for {}: a reference sequence is longer than 2^29 bp",
         bam_path.display()
     )
+}
+
+/// The up-front refusal to index a BAM whose header has a reference longer
+/// than [`BAI_MAX_REFERENCE_LENGTH`]: [`bai_reference_too_long`]'s text plus a
+/// pointer to CSI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaiReferenceTooLong {
+    bam_path: PathBuf,
+}
+
+impl BaiReferenceTooLong {
+    /// The refusal naming `bam_path`. A caller that writes a staged temp names
+    /// the user's destination instead.
+    #[must_use]
+    pub fn new(bam_path: &Path) -> Self {
+        Self { bam_path: bam_path.to_path_buf() }
+    }
+}
+
+impl std::fmt::Display for BaiReferenceTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}; it needs a CSI index, which fgumi does not write \
+             (write the output without an index, then run `samtools index -c`)",
+            bai_reference_too_long(&self.bam_path)
+        )
+    }
+}
+
+impl std::error::Error for BaiReferenceTooLong {}
+
+/// Refuse up front to index a BAM written to `bam_path` with `header`. An
+/// indexer otherwise fails only at the first record past 2^29 bp, leaving a
+/// truncated BAM.
+///
+/// # Errors
+/// [`BaiReferenceTooLong`] if a reference is longer than
+/// [`BAI_MAX_REFERENCE_LENGTH`].
+pub fn ensure_bai_addressable(
+    header: &Header,
+    bam_path: &Path,
+) -> std::result::Result<(), BaiReferenceTooLong> {
+    if header.reference_sequences().values().any(|r| r.length().get() > BAI_MAX_REFERENCE_LENGTH) {
+        return Err(BaiReferenceTooLong::new(bam_path));
+    }
+    Ok(())
 }
 
 /// Build a BAI index for a finished coordinate-sorted BAM and write it to the
@@ -2214,17 +2264,10 @@ mod tests {
         #[case] reference_length: usize,
         #[case] expect_error: bool,
     ) {
-        use noodles::sam::header::record::value::{Map, map::ReferenceSequence};
-        use std::num::NonZeroUsize;
-
         let dir = tempfile::tempdir().unwrap();
         let bam_path = dir.path().join("input.bam");
         let index_path = dir.path().join("input.bam.bai");
-        let mut header: noodles::sam::Header = "@HD\tVN:1.6\tSO:coordinate\n".parse().unwrap();
-        header.reference_sequences_mut().insert(
-            "chr1".into(),
-            Map::<ReferenceSequence>::new(NonZeroUsize::new(reference_length).unwrap()),
-        );
+        let header = header_with_reference_length(reference_length);
         let mut writer = noodles::bam::io::Writer::new(File::create(&bam_path).unwrap());
         writer.write_header(&header).unwrap();
         writer.into_inner().finish().unwrap();
@@ -2246,6 +2289,54 @@ mod tests {
             assert_eq!(index.reference_sequences().len(), 1);
             assert!(index.reference_sequences()[0].bins().is_empty());
         }
+    }
+
+    /// The incremental-indexing writer refuses a header it could not index before
+    /// it creates the output, instead of failing on the first record past 2^29.
+    #[rstest::rstest]
+    #[case::bai_limit(1 << 29, false)]
+    #[case::requires_csi((1 << 29) + 1, true)]
+    fn test_create_indexing_bam_writer_reference_limit(
+        #[case] reference_length: usize,
+        #[case] expect_error: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let bam_path = dir.path().join("out.bam");
+        let header = header_with_reference_length(reference_length);
+
+        match create_indexing_bam_writer(&bam_path, &header, 6, 1) {
+            Ok(writer) => {
+                assert!(!expect_error, "a {reference_length} bp reference must be refused");
+                let index = writer.finish().unwrap();
+                assert_eq!(index.reference_sequences().len(), 1);
+            }
+            Err(e) => {
+                assert!(expect_error, "a {reference_length} bp reference must be accepted: {e}");
+                assert_eq!(e.to_string(), expected_inline_bai_refusal(&bam_path));
+                assert!(!bam_path.exists(), "the refused output must not be created");
+            }
+        }
+    }
+
+    /// The refusal for an inline index: the post-hoc indexer's message plus the
+    /// CSI pointer.
+    fn expected_inline_bai_refusal(path: &Path) -> String {
+        format!(
+            "Cannot write a BAI for {}: a reference sequence is longer than 2^29 bp; \
+             it needs a CSI index, which fgumi does not write \
+             (write the output without an index, then run `samtools index -c`)",
+            path.display()
+        )
+    }
+
+    /// A coordinate-sorted header with one `chr1` of `reference_length` bp.
+    fn header_with_reference_length(reference_length: usize) -> Header {
+        let mut header: Header = "@HD\tVN:1.6\tSO:coordinate\n".parse().unwrap();
+        header.reference_sequences_mut().insert(
+            "chr1".into(),
+            Map::<ReferenceSequence>::new(NonZeroUsize::new(reference_length).unwrap()),
+        );
+        header
     }
 
     /// The persisted `.bai` sidecar lands at the umask-respecting mode a plain

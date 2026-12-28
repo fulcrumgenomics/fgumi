@@ -1122,9 +1122,11 @@ const R6: &str = "WriteBgzfFile: a block with records reached the indexing sink 
 const R7: &str = "the index path {sidecar} is stdout, not a regular file";
 /// R8: a sidecar whose directory does not exist.
 const R8: &str = "the directory of the index {sidecar} does not exist or is not a directory";
-/// R9: a reference longer than a `.bai` can index (the post-hoc indexer's
-/// words, `fgumi_bam_io::write_bai_sidecar`).
-const R9: &str = "Cannot write a BAI for {output}: a reference sequence is longer than 2^29 bp";
+/// R9: a reference longer than a `.bai` can index
+/// (`fgumi_bam_io::BaiReferenceTooLong`).
+const R9: &str = "Cannot write a BAI for {output}: a reference sequence is longer than 2^29 bp; \
+     it needs a CSI index, which fgumi does not write \
+     (write the output without an index, then run `samtools index -c`)";
 
 /// `template` with `{output}` and `{sidecar}` replaced by the paths.
 fn expand(template: &str, output: &Path, sidecar: &Path) -> String {
@@ -2171,6 +2173,50 @@ fn too_long_reference_refused_after_truncation_removes_the_old_sidecar(
     assert!(err.to_string().contains("sink was dropped"), "{err}");
     assert_eq!(std::fs::read(&bam).unwrap().len(), 0, "the BAM was truncated");
     assert!(!sidecar.exists(), "no earlier index beside the truncated BAM");
+}
+
+/// As [`too_long_reference_refused_after_truncation_removes_the_old_sidecar`],
+/// for an explicit-count index (`with_bai_index`), which cannot refuse at the
+/// request: the open fails instead, with the typed refusal.
+#[rstest]
+fn too_long_reference_with_an_explicit_count_fails_the_open(
+    #[values(ExplicitRequest::BeforeOpen, ExplicitRequest::InOnCreated)] when: ExplicitRequest,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let bam = dir.path().join("out.bam");
+    let sidecar = fgumi_bam_io::bai_sidecar_path(&bam);
+    std::fs::write(&bam, BAM_SENTINEL).unwrap();
+    std::fs::write(&sidecar, SIDECAR_SENTINEL).unwrap();
+    let too_long = fgumi_bam_io::BAI_MAX_REFERENCE_LENGTH + 1;
+    let header = SinkHeader::Eager(Box::new(header_with_reference_of(too_long)));
+    let (sink, open) = WriteBgzfFile::deferred_from(bam.clone(), header, 1);
+    let mut slot = Some(match when {
+        ExplicitRequest::BeforeOpen => sink.with_bai_index(sidecar.clone(), 1),
+        ExplicitRequest::InOnCreated => sink,
+    });
+    let mut created = false;
+    let result = open.open_then(|_| {
+        created = true;
+        if matches!(when, ExplicitRequest::InOnCreated) {
+            slot = slot.take().map(|sink| sink.with_bai_index(sidecar.clone(), 1));
+        }
+    });
+
+    let err = result.expect_err("the header cannot be indexed");
+    assert_eq!(err.to_string(), expand(R9, &bam, &sidecar), "{when:?}");
+    let typed = err.get_ref().and_then(|e| e.downcast_ref::<fgumi_bam_io::BaiReferenceTooLong>());
+    assert!(typed.is_some(), "{when:?}: {err:?}");
+    match when {
+        ExplicitRequest::BeforeOpen => {
+            assert!(!created, "nothing was created");
+            assert_eq!(std::fs::read(&bam).unwrap(), BAM_SENTINEL, "the old BAM is untouched");
+            assert_eq!(std::fs::read(&sidecar).unwrap(), SIDECAR_SENTINEL, "its index is kept");
+        }
+        ExplicitRequest::InOnCreated => {
+            assert_eq!(std::fs::read(&bam).unwrap(), b"", "the BAM was truncated");
+            assert!(!sidecar.exists(), "no earlier index beside the truncated BAM");
+        }
+    }
 }
 
 /// How an index whose earlier sidecar is replaced is requested.

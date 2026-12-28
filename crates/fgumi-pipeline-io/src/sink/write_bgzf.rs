@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use fgumi_bam_io::{
-    BAI_MAX_REFERENCE_LENGTH, BaiBuilder, OutputSink, bai_reference_too_long, close_buffered,
+    BAI_MAX_REFERENCE_LENGTH, BaiBuilder, BaiReferenceTooLong, OutputSink, close_buffered,
     is_stdout_path, open_output_writer, write_bai_index, write_bai_index_with_mode,
 };
 use fgumi_bgzf::{BGZF_EOF, BGZF_MAX_BLOCK_SIZE, InlineBgzfCompressor};
@@ -381,11 +381,10 @@ fn same_file_error(sidecar: &Path, output: &Path) -> io::Error {
 }
 
 /// Refuse to index `output` when its header's longest reference, `longest`
-/// bp, is longer than a `.bai` can index, in the post-hoc indexer's words
-/// ([`bai_reference_too_long`]).
+/// bp, is longer than a `.bai` can index (a wrapped [`BaiReferenceTooLong`]).
 fn check_bai_reference_length(longest: usize, output: &Path) -> io::Result<()> {
     if longest > BAI_MAX_REFERENCE_LENGTH {
-        return Err(io::Error::other(bai_reference_too_long(output)));
+        return Err(io::Error::other(BaiReferenceTooLong::new(output)));
     }
     Ok(())
 }
@@ -666,6 +665,13 @@ impl WriteBgzfFile {
     /// [`SinkHeader::Deferred`] deferred sink fails to open.
     /// [`Self::with_bai_index_from_header`] indexes those sinks instead,
     /// counting the references of the header the sink writes.
+    ///
+    /// On a deferred sink, an eager header with a reference longer than a
+    /// `.bai` can index (2^29 bp) fails the open: before anything is removed
+    /// or created for a request made before it, or, for one made during its
+    /// `on_created` (whose BAM is already truncated), after an old sidecar is
+    /// removed. An already-open sink does not check: such a reference fails
+    /// only when the first record past 2^29 bp is indexed.
     ///
     /// # Precondition: the record stream MUST already be coordinate-sorted
     ///
@@ -1000,7 +1006,8 @@ impl DeferredOpen {
     /// target can no longer carry one, an old sidecar cannot be removed, or
     /// the index counts the caller's references
     /// ([`WriteBgzfFile::with_bai_index`]) but the header is resolved at run
-    /// time.
+    /// time, or the header has a reference longer than a `.bai` can index
+    /// (2^29 bp).
     /// With an index requested, an old sidecar is kept when an existing BAM
     /// cannot be opened or the directory a new one would go in is missing; when
     /// creating a new file fails for another reason, it has already been
@@ -1011,7 +1018,8 @@ impl DeferredOpen {
     /// dropped during
     /// [`Self::open_then`]'s `on_created`, or if the old sidecar of an index
     /// requested during `on_created` cannot be removed (or that index counts
-    /// the caller's references on a header resolved at run time).
+    /// the caller's references on a header resolved at run time or with a
+    /// reference longer than 2^29 bp).
     pub fn open(self) -> io::Result<()> {
         self.open_then(|_| {})
     }
@@ -1052,6 +1060,14 @@ impl DeferredOpen {
             return Err(dropped());
         };
         let runtime_header = matches!(self.header, SinkHeader::Deferred { .. });
+        // `with_bai_index` has no error to return, so its header is checked
+        // here (a runtime header is checked when it resolves).
+        let check_header = || match &self.header {
+            SinkHeader::Eager(header) => {
+                check_bai_reference_length(longest_ref(header), &self.path)
+            }
+            SinkHeader::Deferred { .. } => Ok(()),
+        };
         // A caller's reference count cannot index a header resolved at run
         // time (`with_bai_index`).
         let refuse_counted = || {
@@ -1069,6 +1085,7 @@ impl DeferredOpen {
                 if runtime_header && request.num_refs.is_some() {
                     return Err(refuse_counted());
                 }
+                check_header()?;
                 // Re-check the target just before creating it: it may have
                 // changed since the request (opening a FIFO for writing would
                 // block here). This also refuses a sidecar that is the output,
@@ -1141,6 +1158,7 @@ impl DeferredOpen {
             if runtime_header && request.num_refs.is_some() {
                 return Err(refuse_counted());
             }
+            check_header()?;
         }
         let mut writer = match self.header {
             SinkHeader::Eager(header) => {
