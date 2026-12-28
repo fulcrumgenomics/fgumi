@@ -98,6 +98,116 @@ enum QnameCheck {
     Trust,
 }
 
+/// Which non-primary records receive a template-coordinate tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TemplateCoordinateTagPolicy {
+    /// Add missing tags as well as replacing existing ones (zipper).
+    AllNonPrimary,
+    /// Refresh input tags when placement is resolved, without introducing new ones (clip).
+    ExistingOnly,
+}
+
+/// Writes non-primary `tc` tags from the current primaries when placement is resolved.
+/// `primary_indices` identifies R1 and R2 in `records`. For `ExistingOnly`, a sole paired primary
+/// reporting a mapped absent mate uses its mate reference, position, strand and MC to reconstruct
+/// that mate's coordinate, falling back to the mate position without MC, as the sorter does. If
+/// the present primary is unmapped, only the reconstructed mate contributes to the placement.
+/// Missing mate reference/position or an uncomputable mapped primary end leaves input tags intact.
+/// A complete unmapped primary set (both mates, or one unpaired primary) refreshes both coordinate
+/// slots to unknown. Otherwise no mapped primary leaves tags intact, including zipper's behavior.
+/// An explicitly unmapped mate remains a resolved one-primary placement.
+pub(crate) fn write_template_coordinate_tags(
+    records: &mut [RawRecord],
+    primary_indices: (Option<usize>, Option<usize>),
+    policy: TemplateCoordinateTagPolicy,
+) {
+    let selected = |record: &RawRecord| {
+        (record.is_secondary() || record.is_supplementary())
+            && (policy == TemplateCoordinateTagPolicy::AllNonPrimary
+                || record.tags().contains(SamTag::TC))
+    };
+    if !records.iter().any(selected) {
+        return;
+    }
+    let primary_info = |index: Option<usize>| {
+        index.and_then(|i| {
+            let record = &records[i];
+            (!record.is_unmapped()).then(|| {
+                (
+                    record.ref_id(),
+                    fgumi_raw_bam::unclipped_5prime_from_raw_bam(record),
+                    (record.flags() & fgumi_raw_bam::flags::REVERSE) != 0,
+                )
+            })
+        })
+    };
+    let complete_primary_set = match primary_indices {
+        (Some(_), Some(_)) => true,
+        (Some(i), None) | (None, Some(i)) => !records[i].is_paired(),
+        (None, None) => false,
+    };
+    let primaries = (primary_info(primary_indices.0), primary_info(primary_indices.1));
+    // A mapped read with no computable end is not an unmapped primary: its input tc may
+    // still be the only usable coordinate keeping non-primary records beside it after sort.
+    if policy == TemplateCoordinateTagPolicy::ExistingOnly
+        && [primaries.0, primaries.1]
+            .into_iter()
+            .flatten()
+            .any(|(_, pos, _)| pos == TemplateCoordinateTag::UNKNOWN_POS)
+    {
+        return;
+    }
+    let tc = if policy == TemplateCoordinateTagPolicy::ExistingOnly
+        && let (Some(i), None) | (None, Some(i)) = primary_indices
+        && records[i].is_paired()
+        && !records[i].is_mate_unmapped()
+    {
+        let record = &records[i];
+        if record.mate_ref_id() < 0 || record.mate_pos() < 0 {
+            return;
+        }
+        // Clipping across an indel can move the present end; fully clipping it removes that
+        // end. Reconstruct the whole placement from the same mate metadata the sorter uses.
+        let mate_reverse = (record.flags() & fgumi_raw_bam::flags::MATE_REVERSE) != 0;
+        let mate_pos = fgumi_raw_bam::extract_template_aux_tags(record, Some(SamTag::CB))
+            .mc
+            .map_or(record.mate_pos(), |mc| {
+                fgumi_raw_bam::mate_unclipped_5prime(record.mate_pos(), mate_reverse, mc)
+            });
+        // Sort keys are zero-based; tc positions are one-based except for the unknown sentinel.
+        let mate_pos = if mate_pos == TemplateCoordinateTag::UNKNOWN_POS {
+            mate_pos
+        } else {
+            mate_pos.saturating_add(1)
+        };
+        let mate = (record.mate_ref_id(), mate_pos, mate_reverse);
+        primaries.0.or(primaries.1).map_or_else(
+            || TemplateCoordinateTag::one_primary(mate),
+            |primary| TemplateCoordinateTag::from_primaries(primary, mate),
+        )
+    } else {
+        match primaries {
+            (Some(r1), Some(r2)) => TemplateCoordinateTag::from_primaries(r1, r2),
+            (Some(primary), None) | (None, Some(primary)) => {
+                TemplateCoordinateTag::one_primary(primary)
+            }
+            (None, None)
+                if policy == TemplateCoordinateTagPolicy::ExistingOnly && complete_primary_set =>
+            {
+                let unknown =
+                    (TemplateCoordinateTag::UNKNOWN_REF, TemplateCoordinateTag::UNKNOWN_POS, false);
+                TemplateCoordinateTag::from_primaries(unknown, unknown)
+            }
+            (None, None) => return,
+        }
+    };
+    let values = tc.to_values();
+    for record in records.iter_mut().filter(|record| selected(record)) {
+        fgumi_raw_bam::remove_tag(record.as_mut_vec(), SamTag::TC);
+        fgumi_raw_bam::append_i32_array_tag(record.as_mut_vec(), SamTag::TC, &values);
+    }
+}
+
 impl Default for Template {
     fn default() -> Self {
         Self::new()
@@ -886,65 +996,13 @@ impl Template {
     /// supplementary record from the template's primaries, replacing any it
     /// carries, so a template-coordinate sort keeps them with their primaries.
     /// Does nothing without a secondary or supplementary record, or when both
-    /// primaries are unself.
+    /// primaries are unmapped.
     pub(crate) fn add_template_coordinate_tags(&mut self) {
-        let rr = &self.records;
-
-        // Fast path: check if there are any secondary/supplementary reads
-        let has_sec_supp = rr.iter().any(|r| {
-            let f = RawRecordView::new(r).flags();
-            (f & fgumi_raw_bam::flags::SECONDARY) != 0
-                || (f & fgumi_raw_bam::flags::SUPPLEMENTARY) != 0
-        });
-        if !has_sec_supp {
-            return;
-        }
-
-        // Get R1 primary info
-        let r1_info: Option<(i32, i32, bool)> = self.r1.and_then(|(i, _)| {
-            let r = &rr[i];
-            let f = RawRecordView::new(r).flags();
-            if (f & fgumi_raw_bam::flags::UNMAPPED) != 0 {
-                return None;
-            }
-            let ref_id = fgumi_raw_bam::ref_id(r);
-            let pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(r);
-            let is_reverse = (f & fgumi_raw_bam::flags::REVERSE) != 0;
-            Some((ref_id, pos, is_reverse))
-        });
-
-        // Get R2 primary info
-        let r2_info: Option<(i32, i32, bool)> = self.r2.and_then(|(i, _)| {
-            let r = &rr[i];
-            let f = RawRecordView::new(r).flags();
-            if (f & fgumi_raw_bam::flags::UNMAPPED) != 0 {
-                return None;
-            }
-            let ref_id = fgumi_raw_bam::ref_id(r);
-            let pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(r);
-            let is_reverse = (f & fgumi_raw_bam::flags::REVERSE) != 0;
-            Some((ref_id, pos, is_reverse))
-        });
-
-        let tc = match (r1_info, r2_info) {
-            (Some(r1), Some(r2)) => TemplateCoordinateTag::from_primaries(r1, r2),
-            (Some(primary), None) | (None, Some(primary)) => {
-                TemplateCoordinateTag::one_primary(primary)
-            }
-            (None, None) => return,
-        };
-        let tc_tag = SamTag::TC;
-        let tc_values = tc.to_values();
-
-        for record in &mut self.records {
-            let f = RawRecordView::new(record.as_ref()).flags();
-            if (f & fgumi_raw_bam::flags::SECONDARY) != 0
-                || (f & fgumi_raw_bam::flags::SUPPLEMENTARY) != 0
-            {
-                fgumi_raw_bam::remove_tag(record.as_mut_vec(), tc_tag);
-                fgumi_raw_bam::append_i32_array_tag(record.as_mut_vec(), tc_tag, &tc_values);
-            }
-        }
+        write_template_coordinate_tags(
+            &mut self.records,
+            (self.r1.map(|(i, _)| i), self.r2.map(|(i, _)| i)),
+            TemplateCoordinateTagPolicy::AllNonPrimary,
+        );
     }
 
     /// Raw-byte: both reads mapped. Sets mate info, TLEN, MQ, MC.
@@ -1352,6 +1410,218 @@ mod tests {
     const FLAG_MATE_REVERSE: u16 = 0x20;
     const FLAG_UNMAPPED: u16 = 0x4;
     const FLAG_MATE_UNMAPPED: u16 = 0x8;
+    /// Zipper's add-missing writer still leaves tags alone when no primary is mapped;
+    /// only clip's refresh-existing policy can replace that stale placement with unknowns.
+    #[rstest]
+    #[case::paired_existing_tag(true, Some([0, 100, 0, 1, 209, 1]), Some([0, 100, 0, 1, 209, 1]))]
+    #[case::paired_absent_tag(true, None, None)]
+    #[case::unpaired_existing_tag(false, Some([0, 100, 0, i32::MAX, i32::MAX, 0]), Some([0, 100, 0, i32::MAX, i32::MAX, 0]))]
+    #[case::unpaired_absent_tag(false, None, None)]
+    fn template_coordinate_writer_keeps_zipper_unmapped_template_behavior(
+        #[case] paired: bool,
+        #[case] input_tc: Option<[i32; 6]>,
+        #[case] expected_tc: Option<[i32; 6]>,
+        #[values(raw_flags::SECONDARY, raw_flags::SUPPLEMENTARY)] non_primary_flag: u16,
+    ) {
+        let unmapped = |segment| {
+            RawSamBuilder::new()
+                .read_name(b"q")
+                .flags(
+                    raw_flags::UNMAPPED
+                        | if paired { raw_flags::PAIRED | raw_flags::MATE_UNMAPPED } else { 0 }
+                        | segment,
+                )
+                .sequence(b"AAAAAAAAAA")
+                .qualities(&[30; 10])
+                .build()
+        };
+        let first_segment = if paired { raw_flags::FIRST_SEGMENT } else { 0 };
+        let mut non_primary = unmapped(first_segment | non_primary_flag);
+        if let Some(tc) = input_tc {
+            fgumi_raw_bam::append_i32_array_tag(non_primary.as_mut_vec(), SamTag::TC, &tc);
+        }
+        let mut records = vec![unmapped(first_segment)];
+        if paired {
+            records.push(unmapped(raw_flags::LAST_SEGMENT));
+        }
+        records.push(non_primary);
+        let mut template = Template::from_records(records).unwrap();
+        template.add_template_coordinate_tags();
+        let non_primary =
+            template.records.iter().find(|r| r.is_secondary() || r.is_supplementary()).unwrap();
+        assert_eq!(
+            fgumi_raw_bam::read_tc_template_coordinate(fgumi_raw_bam::aux_data_slice(non_primary)),
+            expected_tc,
+        );
+    }
+
+    /// Clip retains both coordinates of a mapped absent mate, but an explicitly unmapped mate
+    /// contributes no coordinate. Zipper retains its existing single-primary behavior.
+    #[rstest]
+    #[case::clip_mapped_mate(TemplateCoordinateTagPolicy::ExistingOnly, false, true, Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, 1, 309, 1]))]
+    #[case::clip_mapped_mate_without_tc(
+        TemplateCoordinateTagPolicy::ExistingOnly,
+        false,
+        true,
+        None,
+        None
+    )]
+    #[case::clip_unmapped_mate(TemplateCoordinateTagPolicy::ExistingOnly, true, true, Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, i32::MAX, i32::MAX, 0]))]
+    #[case::clip_unmapped_mate_without_tc(
+        TemplateCoordinateTagPolicy::ExistingOnly,
+        true,
+        true,
+        None,
+        None
+    )]
+    #[case::zipper_mapped_mate(TemplateCoordinateTagPolicy::AllNonPrimary, false, true, Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, i32::MAX, i32::MAX, 0]))]
+    #[case::zipper_mapped_mate_without_tc(TemplateCoordinateTagPolicy::AllNonPrimary, false, true, None, Some([0, 100, 0, i32::MAX, i32::MAX, 0]))]
+    #[case::zipper_unmapped_mate(TemplateCoordinateTagPolicy::AllNonPrimary, true, true, Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, i32::MAX, i32::MAX, 0]))]
+    #[case::zipper_unmapped_mate_without_tc(TemplateCoordinateTagPolicy::AllNonPrimary, true, true, None, Some([0, 100, 0, i32::MAX, i32::MAX, 0]))]
+    #[case::clip_empty_cigar(TemplateCoordinateTagPolicy::ExistingOnly, true, false, Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, 1, 309, 1]))]
+    #[case::clip_empty_cigar_without_tc(
+        TemplateCoordinateTagPolicy::ExistingOnly,
+        true,
+        false,
+        None,
+        None
+    )]
+    #[case::zipper_empty_cigar(TemplateCoordinateTagPolicy::AllNonPrimary, true, false, Some([0, 100, 0, 1, 309, 1]), Some([0, i32::MAX, 0, i32::MAX, i32::MAX, 0]))]
+    #[case::zipper_empty_cigar_without_tc(TemplateCoordinateTagPolicy::AllNonPrimary, true, false, None, Some([0, i32::MAX, 0, i32::MAX, i32::MAX, 0]))]
+    fn template_coordinate_writer_distinguishes_unresolved_placement(
+        #[case] policy: TemplateCoordinateTagPolicy,
+        #[case] mate_unmapped: bool,
+        #[case] has_cigar: bool,
+        #[case] input_tc: Option<[i32; 6]>,
+        #[case] expected_tc: Option<[i32; 6]>,
+        #[values(true, false)] first: bool,
+        #[values(raw_flags::SECONDARY, raw_flags::SUPPLEMENTARY)] non_primary_flag: u16,
+    ) {
+        let flags = raw_flags::PAIRED
+            | if first { raw_flags::FIRST_SEGMENT } else { raw_flags::LAST_SEGMENT }
+            | if mate_unmapped { raw_flags::MATE_UNMAPPED } else { raw_flags::MATE_REVERSE };
+        let mut primary_builder = RawSamBuilder::new();
+        primary_builder
+            .read_name(b"q")
+            .flags(flags)
+            .ref_id(0)
+            .pos(99)
+            .mate_ref_id(1)
+            .mate_pos(299)
+            .sequence(b"AAAAAAAAAA")
+            .qualities(&[30; 10])
+            .add_string_tag(SamTag::MC, b"10M");
+        if has_cigar {
+            primary_builder.cigar_ops(&[10 << 4]);
+        }
+        let primary = primary_builder.build();
+        let primary_bytes = primary.as_ref().to_vec();
+        let mut non_primary = RawSamBuilder::new()
+            .read_name(b"q")
+            .flags(flags | non_primary_flag)
+            .ref_id(0)
+            .pos(499)
+            .cigar_ops(&[10 << 4])
+            .sequence(b"AAAAAAAAAA")
+            .qualities(&[30; 10])
+            .build();
+        if let Some(tc) = input_tc {
+            fgumi_raw_bam::append_i32_array_tag(non_primary.as_mut_vec(), SamTag::TC, &tc);
+        }
+        let mut records = vec![primary, non_primary];
+        let indices = if first { (Some(0), None) } else { (None, Some(0)) };
+        write_template_coordinate_tags(&mut records, indices, policy);
+        assert_eq!(records[0].as_ref(), primary_bytes);
+        assert_eq!(
+            fgumi_raw_bam::read_tc_template_coordinate(fgumi_raw_bam::aux_data_slice(&records[1])),
+            expected_tc,
+        );
+    }
+
+    /// Clip reconstructs a whole placement from the primary and canonical mate metadata,
+    /// including mate-only placement when the sole primary has become unmapped.
+    #[rstest]
+    #[case::reverse_mate((0, 99, false), (0, 299, true), Some(b"10M".as_slice()), [0, 100, 0, 0, 309, 1], [0, 309, 1, i32::MAX, i32::MAX, 0])]
+    #[case::reverse_primary((0, 99, true), (0, 299, false), Some(b"5S10M".as_slice()), [0, 109, 1, 0, 295, 0], [0, 295, 0, i32::MAX, i32::MAX, 0])]
+    #[case::mate_in_lower_lane((0, 299, false), (0, 99, true), Some(b"10M".as_slice()), [0, 109, 1, 0, 300, 0], [0, 109, 1, i32::MAX, i32::MAX, 0])]
+    #[case::cross_contig_soft_and_hard_mc((1, 99, false), (0, 299, true), Some(b"5H10M5S".as_slice()), [0, 314, 1, 1, 100, 0], [0, 314, 1, i32::MAX, i32::MAX, 0])]
+    #[case::forward_soft_and_hard_mc((0, 99, false), (0, 299, false), Some(b"5H5S10M".as_slice()), [0, 100, 0, 0, 290, 0], [0, 290, 0, i32::MAX, i32::MAX, 0])]
+    #[case::reverse_missing_mc((0, 99, false), (0, 299, true), None, [0, 100, 0, 0, 300, 1], [0, 300, 1, i32::MAX, i32::MAX, 0])]
+    #[case::forward_missing_mc((0, 99, false), (0, 299, false), None, [0, 100, 0, 0, 300, 0], [0, 300, 0, i32::MAX, i32::MAX, 0])]
+    #[case::unclipped_before_contig_start((0, 99, false), (0, 1, false), Some(b"5S10M".as_slice()), [0, -3, 0, 0, 100, 0], [0, -3, 0, i32::MAX, i32::MAX, 0])]
+    #[case::unknown_position_sentinel((0, 99, false), (0, i32::MAX, true), None, [0, 100, 0, 0, i32::MAX, 1], [0, i32::MAX, 1, i32::MAX, i32::MAX, 0])]
+    #[case::missing_mate_reference((0, 99, false), (-1, 299, true), Some(b"10M".as_slice()), [0, 90, 0, 1, 999, 1], [0, 90, 0, 1, 999, 1])]
+    #[case::missing_mate_position((0, 99, false), (0, -1, true), Some(b"10M".as_slice()), [0, 90, 0, 1, 999, 1], [0, 90, 0, 1, 999, 1])]
+    fn template_coordinate_writer_reconstructs_absent_mapped_mate(
+        #[case] primary: (i32, i32, bool),
+        #[case] mate: (i32, i32, bool),
+        #[case] mc: Option<&[u8]>,
+        #[case] mapped_tc: [i32; 6],
+        #[case] unmapped_tc: [i32; 6],
+        #[values(false, true)] unmapped: bool,
+        #[values(true, false)] first: bool,
+        #[values(raw_flags::SECONDARY, raw_flags::SUPPLEMENTARY)] non_primary_flag: u16,
+        #[values(true, false)] tagged: bool,
+    ) {
+        let flags = raw_flags::PAIRED
+            | if first { raw_flags::FIRST_SEGMENT } else { raw_flags::LAST_SEGMENT }
+            | if mate.2 { raw_flags::MATE_REVERSE } else { 0 }
+            | if unmapped {
+                raw_flags::UNMAPPED
+            } else if primary.2 {
+                raw_flags::REVERSE
+            } else {
+                0
+            };
+        let mut builder = RawSamBuilder::new();
+        builder
+            .read_name(b"q")
+            .flags(flags)
+            .ref_id(if unmapped { -1 } else { primary.0 })
+            .pos(if unmapped { -1 } else { primary.1 })
+            .mate_ref_id(mate.0)
+            .mate_pos(mate.1)
+            .sequence(b"AAAAAAAAAA")
+            .qualities(&[30; 10]);
+        if !unmapped {
+            builder.cigar_ops(&[10 << 4]);
+        }
+        if let Some(mc) = mc {
+            builder.add_string_tag(SamTag::MC, mc);
+        }
+        let primary = builder.build();
+        let primary_bytes = primary.as_ref().to_vec();
+        let mut non_primary = RawSamBuilder::new()
+            .read_name(b"q")
+            .flags((flags & !raw_flags::UNMAPPED) | non_primary_flag)
+            .ref_id(0)
+            .pos(499)
+            .cigar_ops(&[10 << 4])
+            .sequence(b"AAAAAAAAAA")
+            .qualities(&[30; 10])
+            .build();
+        if tagged {
+            fgumi_raw_bam::append_i32_array_tag(
+                non_primary.as_mut_vec(),
+                SamTag::TC,
+                &[0, 90, 0, 1, 999, 1],
+            );
+        }
+        let mut records = vec![primary, non_primary];
+        let indices = if first { (Some(0), None) } else { (None, Some(0)) };
+        write_template_coordinate_tags(
+            &mut records,
+            indices,
+            TemplateCoordinateTagPolicy::ExistingOnly,
+        );
+        assert_eq!(records[0].as_ref(), primary_bytes);
+        let expected = tagged.then_some(if unmapped { unmapped_tc } else { mapped_tc });
+        assert_eq!(
+            fgumi_raw_bam::read_tc_template_coordinate(fgumi_raw_bam::aux_data_slice(&records[1])),
+            expected
+        );
+    }
+
     #[test]
     fn heap_size_counts_capacity_and_matches_memory_estimate() {
         let mut template = Template::new();

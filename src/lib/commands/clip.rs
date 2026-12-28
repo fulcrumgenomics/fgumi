@@ -7,7 +7,10 @@
 use crate::clipper::{ClippingMode, RawRecordClipper};
 use crate::metrics::clip::{ClipCounts, ClippingMetricsCollection};
 use crate::sam::SamTag;
-use crate::template::{InsertSizeEnd, compute_insert_size_from_ends};
+use crate::template::{
+    InsertSizeEnd, TemplateCoordinateTagPolicy, compute_insert_size_from_ends,
+    write_template_coordinate_tags,
+};
 use crate::validation::validate_file_exists;
 use anyhow::Result;
 use clap::Parser;
@@ -45,9 +48,11 @@ done in streaming fashion with, for example:
 The output is written in the same order as the input. To produce coordinate-sorted output, pipe the
 result through a separate `fgumi sort`.
 
-Any existing NM, UQ and MD tags are repaired, and mate-pair information is updated. A mapped secondary or
-supplementary record with no bases (SEQ `*`) keeps its NM, UQ and MD unchanged, where fgbio fails; a mapped
-primary record with no bases is an error. A record with bases but no qualities (QUAL `*`) keeps its UQ.
+Any existing NM, UQ and MD tags are repaired, and mate-pair information is updated. Existing `tc` tags on
+secondary/supplementary records are refreshed when the post-clip primary placement is resolved, and
+preserved otherwise. A mapped secondary or supplementary record with no bases (SEQ `*`) keeps its NM,
+UQ and MD unchanged, where fgbio fails; a mapped primary record with no bases is an error. A record with
+bases but no qualities (QUAL `*`) keeps its UQ.
 
 Three clipping modes are supported:
 1. `soft` - soft-clip the bases and qualities.
@@ -337,28 +342,35 @@ impl ClipParams {
             }
         }
 
-        match find_primary_pair_indices(records)? {
+        let primary_indices = find_primary_pair_indices(records)?;
+        let outcome = match primary_indices {
             (Some(i1), Some(i2)) => {
                 let [r1, r2] =
                     records.get_disjoint_mut([i1, i2]).expect("distinct primary indices");
                 let outcome = self.clip_pair(clipper, r1, r2, metrics)?;
                 set_mate_info_raw(r1, r2);
                 fix_supplemental_mate_info(records, i1, i2);
-                Ok(outcome)
+                outcome
             }
             (Some(i1), None) => {
                 self.clip_fragment(clipper, &mut records[i1], metrics)?;
-                Ok((false, false))
+                (false, false)
             }
             // A lone primary R2 (second-of-pair with no first-of-pair mate) — or an empty /
-            // all-secondary-and-supplementary template — is deliberately left unclipped and passed
-            // through untouched. This mirrors fgbio `ClipBam`'s `case _ => ()` (`ClipBam.scala:133`):
-            // fgbio clips only the `(r1, r2)` pair and the `(r1, None)` fragment cases, so a
-            // second-of-pair primary orphaned from its R1 is a malformed template that fgbio does not
-            // clip. Matching that exactly keeps fgumi's output byte-identical to fgbio's rather than
-            // clipping the R2 with fragment/read-one thresholds it should not receive.
-            (None, _) => Ok((false, false)),
-        }
+            // all-secondary-and-supplementary template — is deliberately left unclipped.
+            // This mirrors fgbio `ClipBam`'s `case _ => ()` (`ClipBam.scala:133`): fgbio clips
+            // only the `(r1, r2)` pair and the `(r1, None)` fragment cases, so a second-of-pair
+            // primary orphaned from its R1 must not receive fragment/read-one thresholds.
+            (None, _) => (false, false),
+        };
+        // Fully clipped primaries may now be unmapped. Keep input sort tags consistent with
+        // their current placement, without introducing tags on non-zippered input (#1214).
+        write_template_coordinate_tags(
+            records,
+            primary_indices,
+            TemplateCoordinateTagPolicy::ExistingOnly,
+        );
+        Ok(outcome)
     }
 
     /// Clips a fragment (unpaired) read.
@@ -2964,6 +2976,144 @@ mod tests {
         assert_eq!(metrics.fragment.bases_clipped_three_prime, 2);
         // Remaining aligned bases: 20 - 3 - 2 = 15
         assert_eq!(metrics.fragment.bases, 15);
+    }
+
+    /// Clip must keep existing non-primary sort coordinates in step with the primaries without
+    /// introducing `tc` on input records that did not carry it. A complete unmapped pair has
+    /// the ordinary unknown placement; absent primaries do not establish that placement.
+    #[rstest]
+    #[case::unmaps_r1([10, 0], [true, true], Some([0, 100, 0, 1, 309, 1]), Some([1, 309, 1, i32::MAX, i32::MAX, 0]))]
+    #[case::unmaps_r2([0, 10], [true, true], Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, i32::MAX, i32::MAX, 0]))]
+    #[case::both_still_mapped([2, 2], [true, true], Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, 1, 309, 1]))]
+    #[case::stale_but_still_mapped([2, 2], [true, true], Some([0, 90, 0, 1, 309, 1]), Some([0, 100, 0, 1, 309, 1]))]
+    #[case::no_tc([0, 10], [true, true], None, None)]
+    #[case::no_primaries([2, 2], [false, false], Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, 1, 309, 1]))]
+    #[case::no_primaries_or_tc([2, 2], [false, false], None, None)]
+    #[case::both_unmapped([10, 10], [true, true], Some([0, 100, 0, 1, 309, 1]), Some([i32::MAX, i32::MAX, 0, i32::MAX, i32::MAX, 0]))]
+    #[case::both_unmapped_without_tc([10, 10], [true, true], None, None)]
+    #[case::unmapped_lone_r1_with_absent_mapped_mate([10, 0], [true, false], Some([0, 100, 0, 1, 309, 1]), Some([1, 309, 1, i32::MAX, i32::MAX, 0]))]
+    #[case::lone_r1([2, 0], [true, false], Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, 1, 309, 1]))]
+    #[case::lone_r2([0, 10], [false, true], Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, 1, 309, 1]))]
+    #[case::lone_r1_without_tc([2, 0], [true, false], None, None)]
+    #[case::lone_r2_without_tc([0, 10], [false, true], None, None)]
+    fn test_clip_refreshes_existing_template_coordinates(
+        #[case] clips: [usize; 2],
+        #[case] primaries: [bool; 2],
+        #[case] input_tc: Option<[i32; 6]>,
+        #[case] expected_tc: Option<[i32; 6]>,
+        #[values(fgumi_raw_bam::flags::SECONDARY, fgumi_raw_bam::flags::SUPPLEMENTARY)]
+        non_primary_flag: u16,
+    ) {
+        use fgumi_raw_bam::{SamBuilder, flags, read_tc_template_coordinate};
+
+        let read = |first: bool, non_primary: bool| {
+            SamBuilder::new()
+                .read_name(b"q")
+                .flags(
+                    flags::PAIRED
+                        | if first { flags::FIRST_SEGMENT } else { flags::LAST_SEGMENT }
+                        | if first { flags::MATE_REVERSE } else { flags::REVERSE }
+                        | if non_primary { non_primary_flag } else { 0 },
+                )
+                .ref_id(i32::from(!first))
+                .mate_ref_id(i32::from(first))
+                .mate_pos(if first { 299 } else { 99 })
+                .add_string_tag(SamTag::MC, b"10M")
+                .pos(if non_primary {
+                    499
+                } else if first {
+                    99
+                } else {
+                    299
+                })
+                .mapq(60)
+                .cigar_ops(&[10 << 4])
+                .sequence(b"AAAAAAAAAA")
+                .qualities(&[40; 10])
+                .build()
+        };
+        let mut records = Vec::new();
+        if primaries[0] {
+            records.push(read(true, false));
+        }
+        if primaries[1] {
+            records.push(read(false, false));
+        }
+        let mut tagged = read(true, true);
+        if let Some(tc) = input_tc {
+            fgumi_raw_bam::append_i32_array_tag(tagged.as_mut_vec(), SamTag::TC, &tc);
+        }
+        records.extend([tagged, read(false, true)]);
+        let primary_count = usize::from(primaries[0]) + usize::from(primaries[1]);
+        ClipParams::from_clip(&make_clip(clips[0], 0, clips[1], 0))
+            .clip_template(&mut records, &RawRecordClipper::new(ClippingMode::Hard), None)
+            .expect("clip template");
+
+        let coordinates: Vec<_> = records[primary_count..]
+            .iter()
+            .map(|r| read_tc_template_coordinate(fgumi_raw_bam::aux_data_slice(r)))
+            .collect();
+        assert_eq!(coordinates, vec![expected_tc, None]);
+        let decoded_coordinates: Vec<_> = records[primary_count..]
+            .iter()
+            .map(|r| {
+                fgumi_raw_bam::TemplateCoordinateTag::from_record_aux(
+                    fgumi_raw_bam::aux_data_slice(r),
+                    r.flags(),
+                )
+                .map(|tc| tc.to_values())
+            })
+            .collect();
+        assert_eq!(decoded_coordinates, vec![expected_tc, None], "ordinary tag round trip");
+        assert!(records[..primary_count].iter().all(|r| !r.tags().contains(SamTag::TC)));
+        assert!(records[primary_count..].iter().all(|r| r.pos() == 499));
+    }
+
+    /// An unpaired primary is a complete template, unlike one end of an incomplete pair.
+    #[rstest]
+    #[case::fully_unmapped(10, Some([0, 100, 0, i32::MAX, i32::MAX, 0]), true, Some([i32::MAX, i32::MAX, 0, i32::MAX, i32::MAX, 0]))]
+    #[case::absent_tc(10, None, true, None)]
+    #[case::still_mapped(2, Some([0, 100, 0, i32::MAX, i32::MAX, 0]), false, Some([0, 100, 0, i32::MAX, i32::MAX, 0]))]
+    fn test_clip_unpaired_primary_template_coordinates(
+        #[case] bases: usize,
+        #[case] input_tc: Option<[i32; 6]>,
+        #[case] expected_unmapped: bool,
+        #[case] expected_tc: Option<[i32; 6]>,
+        #[values(fgumi_raw_bam::flags::SECONDARY, fgumi_raw_bam::flags::SUPPLEMENTARY)]
+        non_primary_flag: u16,
+    ) {
+        use fgumi_raw_bam::{SamBuilder, TemplateCoordinateTag};
+        let read = |flag, pos| {
+            SamBuilder::new()
+                .read_name(b"q")
+                .flags(flag)
+                .ref_id(0)
+                .pos(pos)
+                .mapq(60)
+                .cigar_ops(&[10 << 4])
+                .sequence(b"AAAAAAAAAA")
+                .qualities(&[30; 10])
+                .build()
+        };
+        let mut non_primary = read(non_primary_flag, 499);
+        if let Some(tc) = input_tc {
+            fgumi_raw_bam::append_i32_array_tag(non_primary.as_mut_vec(), SamTag::TC, &tc);
+        }
+        let mut records = vec![read(0, 99), non_primary];
+        ClipParams::from_clip(&make_clip(bases, 0, 0, 0))
+            .clip_template(&mut records, &RawRecordClipper::new(ClippingMode::Hard), None)
+            .expect("clip true unpaired template");
+        assert!(!records[0].is_paired());
+        assert_eq!(records[0].is_unmapped(), expected_unmapped);
+        assert_eq!(
+            TemplateCoordinateTag::from_record_aux(
+                fgumi_raw_bam::aux_data_slice(&records[1]),
+                records[1].flags(),
+            )
+            .map(|tc| tc.to_values()),
+            expected_tc,
+        );
+        assert!(!records[0].tags().contains(SamTag::TC));
     }
 
     /// Hard clipping removes bases from SEQ, so the calls on them are dropped from `MM`/`ML`, the
