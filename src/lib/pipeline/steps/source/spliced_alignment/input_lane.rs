@@ -6,11 +6,11 @@
 //! ```text
 //! ReadInputChunks    Serial (reader)  whole compressed blocks of one input
 //!   ↓
-//! InflateInputs      Parallel         a renamed input's blocks → BAM bytes
+//! DecodeInputs      Parallel         a renamed input's blocks → BAM bytes
 //!   ↓
 //! CutInputRecords    Serial           hops length prefixes → whole records
 //!   ↓
-//! RenameRecords      Parallel         validate, rename, frame as stored blocks
+//! FrameRecords      Parallel         validate, rename, frame as stored blocks
 //!   ↓
 //! EmitSplicedBlocks  Serial           number the blocks; warn in record order
 //!   ↓ BgzfBlock, tagged with its input: what the sort's arena front reads
@@ -81,21 +81,21 @@ impl LaneContext {
 }
 
 /// A splice in which some inputs' records are renamed, before its steps are wired.
-pub struct RenameLane {
+pub struct InputLane {
     blocks: SplicedBlocks,
     context: Arc<LaneContext>,
 }
 
 /// The lane's steps, in chain order.
-pub(crate) struct RenameLaneSteps {
+pub(crate) struct InputLaneSteps {
     pub(crate) read: ReadInputChunks,
-    pub(crate) inflate: LaneMap<InflateInputs>,
+    pub(crate) decode: LaneMap<DecodeInputs>,
     pub(crate) cut: CutInputRecords,
-    pub(crate) rename: LaneMap<RenameRecords>,
+    pub(crate) frame: LaneMap<FrameRecords>,
     pub(crate) emit: EmitSplicedBlocks,
 }
 
-impl RenameLane {
+impl InputLane {
     pub(super) fn new(blocks: SplicedBlocks, context: LaneContext) -> Self {
         Self { blocks, context: Arc::new(context) }
     }
@@ -110,9 +110,9 @@ impl RenameLane {
         max_record: usize,
         byte_limit: u64,
         cap: Option<&Arc<PhaseCap>>,
-    ) -> RenameLaneSteps {
+    ) -> InputLaneSteps {
         let Self { blocks, context } = self;
-        RenameLaneSteps {
+        InputLaneSteps {
             read: ReadInputChunks {
                 chunks: Some(ChunkReader { blocks, next: None }),
                 next_serial: 0,
@@ -121,7 +121,7 @@ impl RenameLane {
                 held: HeldSlot::new(),
                 byte_limit,
             },
-            inflate: LaneMap::new(InflateInputs::new(Arc::clone(&context)), byte_limit, cap),
+            decode: LaneMap::new(DecodeInputs::new(Arc::clone(&context)), byte_limit, cap),
             cut: CutInputRecords {
                 context: Arc::clone(&context),
                 max_record,
@@ -129,7 +129,7 @@ impl RenameLane {
                 held: HeldSlot::new(),
                 byte_limit,
             },
-            rename: LaneMap::new(RenameRecords::new(Arc::clone(&context)), byte_limit, cap),
+            frame: LaneMap::new(FrameRecords::new(Arc::clone(&context)), byte_limit, cap),
             emit: EmitSplicedBlocks {
                 warnings: UndeclaredWarnings::new(context),
                 next_serial: 0,
@@ -184,7 +184,7 @@ fn blocks_heap_size(blocks: &[RawBgzfBlock]) -> usize {
 /// what the last step made of an input whose records are to be renamed.
 pub(crate) enum Payload<T> {
     Ready(Vec<RawBgzfBlock>),
-    Rename(T),
+    Convert(T),
 }
 
 /// Compressed blocks of a renamed input, its own header included.
@@ -214,7 +214,7 @@ impl<T: HeapSize> HeapSize for Payload<T> {
     fn heap_size(&self) -> usize {
         match self {
             Self::Ready(blocks) => blocks_heap_size(blocks),
-            Self::Rename(inner) => inner.heap_size(),
+            Self::Convert(inner) => inner.heap_size(),
         }
     }
 }
@@ -254,7 +254,7 @@ struct Chunk {
 
 impl Chunk {
     fn blocks(&self) -> &[RawBgzfBlock] {
-        let (Payload::Ready(blocks) | Payload::Rename(CompressedBlocks(blocks))) = &self.payload;
+        let (Payload::Ready(blocks) | Payload::Convert(CompressedBlocks(blocks))) = &self.payload;
         blocks
     }
 
@@ -264,7 +264,7 @@ impl Chunk {
     fn memory(&self) -> u64 {
         let copies = match &self.payload {
             Payload::Ready(_) => 0,
-            Payload::Rename(_) => 2,
+            Payload::Convert(_) => 2,
         };
         self.blocks()
             .iter()
@@ -317,7 +317,7 @@ impl ChunkReader {
             source,
             end_of_input,
             payload: if rename {
-                Payload::Rename(CompressedBlocks(blocks))
+                Payload::Convert(CompressedBlocks(blocks))
             } else {
                 Payload::Ready(blocks)
             },
@@ -475,12 +475,12 @@ impl<W: LaneWork> Step for LaneMap<W> {
 }
 
 /// Inflates a renamed input's blocks, checking their CRCs if the command does.
-pub(crate) struct InflateInputs {
+pub(crate) struct DecodeInputs {
     context: Arc<LaneContext>,
     decompressor: Decompressor,
 }
 
-impl InflateInputs {
+impl DecodeInputs {
     fn new(context: Arc<LaneContext>) -> Self {
         Self { context, decompressor: Decompressor::new() }
     }
@@ -500,8 +500,8 @@ impl InflateInputs {
     }
 }
 
-impl LaneWork for InflateInputs {
-    const NAME: &'static str = "InflateInputs";
+impl LaneWork for DecodeInputs {
+    const NAME: &'static str = "DecodeInputs";
     type In = Payload<CompressedBlocks>;
     type Out = Payload<BamBytes>;
 
@@ -513,21 +513,21 @@ impl LaneWork for InflateInputs {
         let source = item.source;
         item.try_map(|payload| match payload {
             Payload::Ready(blocks) => Ok(Payload::Ready(blocks)),
-            Payload::Rename(CompressedBlocks(blocks)) => {
+            Payload::Convert(CompressedBlocks(blocks)) => {
                 let bytes = self.inflate(&blocks);
-                self.context.name_error(source, bytes).map(Payload::Rename)
+                self.context.name_error(source, bytes).map(Payload::Convert)
             }
         })
     }
 }
 
 /// Renames each record's RG and PG and frames the records as stored blocks.
-pub(crate) struct RenameRecords {
+pub(crate) struct FrameRecords {
     context: Arc<LaneContext>,
     compressor: InlineBgzfCompressor,
 }
 
-impl RenameRecords {
+impl FrameRecords {
     fn new(context: Arc<LaneContext>) -> Self {
         Self { context, compressor: InlineBgzfCompressor::new(0) }
     }
@@ -554,8 +554,8 @@ impl RenameRecords {
     }
 }
 
-impl LaneWork for RenameRecords {
-    const NAME: &'static str = "RenameRecords";
+impl LaneWork for FrameRecords {
+    const NAME: &'static str = "FrameRecords";
     type In = Payload<RecordSpan>;
     type Out = FramedBlocks;
 
@@ -567,7 +567,7 @@ impl LaneWork for RenameRecords {
         let source = item.source;
         item.try_map(|payload| match payload {
             Payload::Ready(blocks) => Ok(FramedBlocks { blocks, ..FramedBlocks::default() }),
-            Payload::Rename(span) => {
+            Payload::Convert(span) => {
                 let framed = self.rename(source as usize, &span);
                 self.context.name_error(source, framed)
             }
@@ -709,13 +709,13 @@ impl CutInputRecords {
         item.try_map(|payload| {
             let payload = match payload {
                 Payload::Ready(blocks) => Payload::Ready(blocks),
-                Payload::Rename(BamBytes(bytes)) => {
+                Payload::Convert(BamBytes(bytes)) => {
                     let header_length = self.context.header_lengths[source as usize];
                     let cutter = self
                         .current
                         .get_or_insert_with(|| RecordCutter::new(header_length, self.max_record));
                     let span = cutter.cut(bytes);
-                    Payload::Rename(self.context.name_error(source, span)?)
+                    Payload::Convert(self.context.name_error(source, span)?)
                 }
             };
             if end_of_input && let Some(cutter) = self.current.take() {

@@ -4,7 +4,7 @@
 //! cursors. Streams retain their original decoder/replay state. The reader hands
 //! on compressed blocks whatever the input: it inflates only the block holding an
 //! input's header boundary. Inputs whose RG or PG IDs are renamed are inflated and
-//! renamed by the steps of [`rename_lane`]; the ordinary sort front still owns
+//! renamed by the steps of [`input_lane`]; the ordinary sort front still owns
 //! parallel inflate and all key state.
 
 use std::collections::{HashSet, VecDeque};
@@ -27,10 +27,10 @@ use log::{debug, info, warn};
 use noodles::sam::Header;
 
 use super::InputSource;
-use rename_lane::{LaneContext, RenameLane};
+use input_lane::{InputLane, LaneContext};
 use stream_watch::{STALL_THRESHOLD, StreamWatch};
 
-pub(crate) mod rename_lane;
+pub(crate) mod input_lane;
 mod stream_watch;
 
 const INPUT_BUFFER: usize = 256 * 1024;
@@ -388,7 +388,7 @@ impl PreparedInputs {
     }
 
     /// Feed the sort's existing parallel-inflate BAM front, directly or, when any
-    /// input has IDs to rename, through the [`RenameLane`].
+    /// input has IDs to rename, through the [`InputLane`].
     pub(crate) fn into_source(self) -> Result<InputSource> {
         let mut header_bytes = Vec::new();
         fgumi_bam_io::write_bam_header(&mut header_bytes, &self.header)?;
@@ -416,7 +416,7 @@ impl PreparedInputs {
             emitted: 0,
         };
         let blocks = match context {
-            Some(context) => SplicedInput::Renamed(Box::new(RenameLane::new(blocks, context))),
+            Some(context) => SplicedInput::Lane(Box::new(InputLane::new(blocks, context))),
             None => SplicedInput::Blocks(Box::new(WholeBlocks(blocks))),
         };
         Ok(InputSource::SplicedBam { blocks, header: self.header, has_cram: self.has_cram })
@@ -428,7 +428,7 @@ pub enum SplicedInput {
     /// No input has IDs to rename: every block goes to the sort front as it is.
     Blocks(Box<dyn BgzfBlockSource>),
     /// Some input's records are renamed on the worker pool first.
-    Renamed(Box<RenameLane>),
+    Lane(Box<InputLane>),
 }
 
 /// `bytes` as stored (level 0) BGZF blocks.

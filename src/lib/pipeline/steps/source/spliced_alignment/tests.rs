@@ -1,6 +1,6 @@
 use super::*;
 use fgumi_raw_bam::{RawRecord, SamBuilder};
-use rename_lane::validate_record;
+use input_lane::validate_record;
 use rstest::rstest;
 use std::io::{Cursor, Seek, SeekFrom, Write};
 use std::sync::Arc;
@@ -45,7 +45,7 @@ fn blocks(source: InputSource) -> io::Result<Vec<SourcedBlock>> {
     };
     let mut blocks = match blocks {
         SplicedInput::Blocks(blocks) => blocks,
-        SplicedInput::Renamed(lane) => return rename_lane::tests::drain(*lane),
+        SplicedInput::Lane(lane) => return input_lane::tests::drain(*lane),
     };
     let mut out = Vec::new();
     while let Some(block) = blocks.next_block()? {
