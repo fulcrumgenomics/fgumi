@@ -33,12 +33,20 @@ pub(in super::super) fn drain(lane: InputLane) -> io::Result<Vec<SourcedBlock>> 
     Ok(out)
 }
 
+/// What the lane's reader reads, piece by piece.
+pub(in super::super) fn events(lane: InputLane) -> Vec<(u32, SplicedEvent)> {
+    let mut blocks = lane.blocks;
+    std::iter::from_fn(|| blocks.next_event().unwrap()).collect()
+}
+
 /// Two inputs; the second renames RG `A` to `A.1`.
 fn context() -> Arc<LaneContext> {
     let declared_read_groups = HashSet::from(["A".into()]);
     Arc::new(LaneContext {
         labels: vec!["input 1 (a.bam)".into(), "input 2 (b.bam)".into()],
         header_lengths: vec![0, 0],
+        renamed: vec![true, true],
+        header: Header::default(),
         translation: TagTranslation::new(vec![
             InputIdRenames {
                 declared_read_groups: declared_read_groups.clone(),
@@ -155,28 +163,39 @@ fn renamed_records_fill_stored_blocks(#[case] records: usize, #[case] blocks: us
     let (lead, rest) = bodies.split_at(records.min(1));
     let bytes = framed(rest);
     let span = RecordSpan { lead: framed(lead), records: 0..bytes.len(), bytes };
-    let out = FrameRecords::new(context()).rename(1, &span).unwrap();
+    let out = FrameRecords::new(context()).frame(1, &span).unwrap();
     assert!(out.undeclared.firsts.is_empty());
     let sizes: Vec<_> = out.blocks.iter().map(RawBgzfBlock::uncompressed_size).collect();
     assert_eq!(sizes.len(), blocks, "{sizes:?}");
     if let Some((_, full)) = sizes.split_last() {
         assert!(full.iter().all(|&size| size == fgumi_bgzf::BGZF_MAX_BLOCK_SIZE), "{sizes:?}");
     }
-    let BamBytes(bytes) = DecodeInputs::new(context()).inflate(&out.blocks).unwrap();
+    let bytes = DecodeInputs::new(context()).inflate(&out.blocks).unwrap();
     assert!(bytes == framed(&expected), "the records are renamed and nothing else changes");
+}
+
+fn corrupt_block() -> Encoded {
+    let mut blocks = super::super::stored_blocks(b"body").unwrap();
+    let crc = blocks[0].data.len() - 8;
+    blocks[0].data[crc] ^= 1;
+    Encoded::Blocks(blocks)
+}
+
+/// One line of SAM.
+fn sam_lines(line: &str) -> Encoded {
+    let line_offsets = vec![0, u32::try_from(line.len()).unwrap()];
+    Encoded::Sam(SamChunk { batch_serial: 0, bytes: line.into(), line_offsets })
 }
 
 /// The lane's own errors name the input they are about.
 #[rstest]
-#[case::corrupt_block(true)]
-#[case::malformed_record(false)]
-fn worker_errors_name_the_input(#[case] corrupt: bool) {
-    let error = if corrupt {
-        let mut blocks = super::super::stored_blocks(b"body").unwrap();
-        let crc = blocks[0].data.len() - 8;
-        blocks[0].data[crc] ^= 1;
-        let input = item(0, 1, Payload::Convert(CompressedBlocks(blocks)));
-        DecodeInputs::new(context()).run(input).err()
+#[case::corrupt_block(Some(corrupt_block()))]
+#[case::malformed_sam(Some(sam_lines("not a record\n")))]
+#[case::empty_sam_line(Some(sam_lines("\n")))]
+#[case::malformed_record(None)]
+fn worker_errors_name_the_input(#[case] encoded: Option<Encoded>) {
+    let error = if let Some(encoded) = encoded {
+        DecodeInputs::new(context()).run(item(0, 1, Payload::Convert(encoded))).err()
     } else {
         let bytes = framed(&[vec![0xff; 40]]);
         let span = RecordSpan { lead: Vec::new(), records: 0..bytes.len(), bytes };
@@ -196,7 +215,7 @@ fn undeclared_tags_warn_once_per_input_then_total() {
         let bodies: Vec<_> = read_groups.iter().map(|rg| record("r", rg)).collect();
         let bytes = framed(&bodies);
         let span = RecordSpan { lead: Vec::new(), records: 0..bytes.len(), bytes };
-        let framed = work.rename(source as usize, &span).unwrap();
+        let framed = work.frame(source as usize, &span).unwrap();
         warnings.next(source, &framed.undeclared, end)
     };
     let nothing: [String; 0] = [];
@@ -221,7 +240,7 @@ fn parallel_steps_honour_the_phase_cap(#[case] inflate: bool) {
         assert_admission_contract(
             "lane",
             |cap| LaneMap::new(DecodeInputs::new(context()), 1 << 20, cap.as_ref()),
-            item(0, 1, Payload::Convert(CompressedBlocks(Vec::new()))),
+            item(0, 1, Payload::Convert(Encoded::Blocks(Vec::new()))),
         );
     } else {
         assert_admission_contract(
@@ -240,17 +259,34 @@ fn lane_memory_is_an_eighth_up_to_a_cap(#[case] budget: usize, #[case] expected:
     assert_eq!(lane_memory(budget), expected);
 }
 
-/// A renamed chunk is charged for the copies made of it, others are not.
+/// A chunk is charged for what was read and the copies made of it: none if it
+/// passes through.
 #[rstest]
-#[case::renamed(true, 2 * 5000)]
-#[case::passed_through(false, 0)]
-fn chunk_memory_counts_the_copies(#[case] rename: bool, #[case] copies: u64) {
+#[case::passed_through(Payload::Ready, 0)]
+#[case::renamed(|blocks| Payload::Convert(Encoded::Blocks(blocks)), 2 * 5000)]
+#[case::bam(|_| Payload::Convert(Encoded::Bam(vec![7; 5000])), 5000)]
+#[case::sam(
+    |_| Payload::Convert(Encoded::Sam(SamChunk {
+        batch_serial: 0,
+        bytes: vec![7; 5000],
+        line_offsets: vec![0, 5000],
+    })),
+    2 * 5000
+)]
+fn chunk_memory_counts_the_copies(
+    #[case] payload: fn(Vec<RawBgzfBlock>) -> Payload<Encoded>,
+    #[case] copies: u64,
+) {
     let blocks = super::super::stored_blocks(&[7; 5000]).unwrap();
     let compressed: u64 = blocks.iter().map(|block| block.len() as u64).sum();
-    let payload =
-        if rename { Payload::Convert(CompressedBlocks(blocks)) } else { Payload::Ready(blocks) };
+    let payload = payload(blocks);
+    let read = if matches!(payload, Payload::Convert(Encoded::Bam(_) | Encoded::Sam(_))) {
+        5000
+    } else {
+        compressed
+    };
     let chunk = Chunk { source: 0, end_of_input: false, payload };
-    assert_eq!(chunk.memory(), compressed + copies);
+    assert_eq!(chunk.memory(), read + copies);
 }
 
 /// The reader stops while the allowance is taken, keeps the chunk it has read,
@@ -260,21 +296,24 @@ fn reader_waits_for_the_allowance() {
     let blocks = SplicedBlocks {
         inputs: VecDeque::new(),
         active: None,
-        staged: super::super::stored_blocks(&vec![7; 3 * CHUNK_BLOCKS * 65_280]).unwrap().into(),
+        staged: super::super::stored_blocks(&vec![7; 3 * CHUNK_BLOCKS * 65_280])
+            .unwrap()
+            .into_iter()
+            .map(SplicedEvent::Ready)
+            .collect(),
         staged_source: 0,
         verify_crc: true,
         read_buffer: 0,
         async_reader: false,
         watch: None,
         failed: false,
-        emitted: 0,
     };
     let context = Arc::into_inner(context()).unwrap();
     // Less than one chunk: each is admitted alone.
     let InputLaneSteps { mut read, .. } =
         InputLane::new(blocks, context).into_steps(1000, 1 << 20, 1 << 30, None);
     let mut probe = StepProbe::new(&read);
-    let output = probe.take_output::<LaneItem<Payload<CompressedBlocks>>>(0);
+    let output = probe.take_output::<LaneItem<Payload<Encoded>>>(0);
     let mut serials = Vec::new();
     loop {
         let outcome = probe.try_run(&mut read).unwrap();

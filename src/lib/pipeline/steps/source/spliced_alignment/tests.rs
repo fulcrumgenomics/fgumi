@@ -236,6 +236,105 @@ fn spliced_alignment_normalizes_text(#[case] gzip: bool) {
     );
 }
 
+/// The reader hands on what an input holds, for the pool to convert: SAM as text
+/// and unframed BAM as bytes, without its own header only where that is separate.
+#[rstest]
+#[case::sam(false, false, "sam")]
+#[case::gzip_sam(false, true, "sam")]
+#[case::gzip_unframed_bam(true, true, "bam")]
+fn reader_leaves_conversion_to_the_pool(
+    #[case] unframed_bam: bool,
+    #[case] gzip: bool,
+    #[case] expected: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("a.bam");
+    write_bam(&first, &header(), &[record(b"first")], &[]);
+    let line = b"second\t0\tchr1\t5\t60\t4M\t*\t0\t0\tACGT\t????\n";
+    let bytes = if unframed_bam {
+        let mut bytes = Vec::new();
+        fgumi_bam_io::write_bam_header(&mut bytes, &header()).unwrap();
+        fgumi_raw_bam::write_raw_record(&mut bytes, &record(b"second")).unwrap();
+        bytes
+    } else {
+        [&fgumi_bam_io::sam_header_text(&header()).unwrap()[..], line].concat()
+    };
+    let path = dir.path().join("data");
+    if gzip {
+        let file = File::create(&path).unwrap();
+        let mut writer = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        writer.write_all(&bytes).unwrap();
+        writer.finish().unwrap();
+    } else {
+        std::fs::write(&path, &bytes).unwrap();
+    }
+    let prepare = || PreparedInputs::new(&[first.clone(), path.clone()], true, 0).unwrap();
+    let InputSource::SplicedBam { blocks: SplicedInput::Lane(lane), .. } =
+        prepare().into_source().unwrap()
+    else {
+        panic!("an input that is not BGZF needs the lane")
+    };
+    let mut events =
+        input_lane::tests::events(*lane).into_iter().filter(|(source, _)| *source == 1);
+    match events.next().expect("a piece of the second input").1 {
+        SplicedEvent::Piece(Encoded::Sam(lines)) => {
+            assert_eq!((expected, &lines.bytes[..]), ("sam", &line[..]));
+        }
+        SplicedEvent::Piece(Encoded::Bam(found)) => assert_eq!((expected, found), ("bam", bytes)),
+        _ => panic!("the reader converted the input"),
+    }
+    assert!(matches!(events.next(), Some((1, SplicedEvent::End))));
+    let (_, mut records) = decode(prepare().into_source().unwrap()).unwrap();
+    // SAM has no `bin`, so parsing it computes one; `record` leaves it 0.
+    for record in &mut records {
+        record[10..12].fill(0);
+    }
+    assert_eq!(records, [record(b"first").to_vec(), record(b"second").to_vec()]);
+}
+
+/// A BGZF BAM compressed again with gzip still has whole blocks to pass through,
+/// so it does not cost the sort the lane's memory.
+#[test]
+fn gzip_around_bgzf_needs_no_lane() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("a.bam");
+    write_bam(&plain, &header(), &[record(b"twice")], &[]);
+    let wrapped = dir.path().join("b.bam.gz");
+    let mut writer =
+        flate2::write::GzEncoder::new(File::create(&wrapped).unwrap(), flate2::Compression::fast());
+    writer.write_all(&std::fs::read(&plain).unwrap()).unwrap();
+    writer.finish().unwrap();
+    let source = PreparedInputs::new(&[plain, wrapped], true, 0).unwrap().into_source().unwrap();
+    assert!(matches!(&source, InputSource::SplicedBam { blocks: SplicedInput::Blocks(_), .. }));
+    assert_eq!(decode(source).unwrap().1, vec![record(b"twice").to_vec(); 2]);
+}
+
+/// A reader that returns at most `limit` bytes a call, as a pipe may.
+struct ShortReads(Cursor<Vec<u8>>, usize);
+
+impl Read for ShortReads {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let limit = output.len().min(self.1);
+        self.0.read(&mut output[..limit])
+    }
+}
+
+/// Where SAM text is cut must not depend on how much each read returns, or the
+/// sort's runs would differ between runs over the same piped input.
+#[rstest]
+fn sam_chunks_do_not_depend_on_read_sizes(#[values(999, 65_536, 100_001)] limit: usize) {
+    let text: Vec<u8> =
+        (0..60_000).flat_map(|i| format!("line{i}\tpayload\n").into_bytes()).collect();
+    let chunks = |limit: usize| {
+        let mut lines = sam_lines(ShortReads(Cursor::new(text.clone()), limit));
+        std::iter::from_fn(|| lines.read_next_chunk(300_000).unwrap()).collect::<Vec<_>>()
+    };
+    let expected = chunks(usize::MAX);
+    assert!(expected.len() > 2, "several chunks");
+    assert!(chunks(limit) == expected, "cuts moved");
+    assert!(expected.into_iter().flat_map(|(bytes, _)| bytes).eq(text.iter().copied()));
+}
+
 #[test]
 fn spliced_alignment_does_not_retain_regular_file_handles() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,16 +1,19 @@
-//! Renaming RG and PG IDs of multi-input records on the worker pool.
+//! Converting multi-input records, and renaming their RG and PG IDs, on the
+//! worker pool.
 //!
-//! Used when at least one input's IDs clash with another's. The reader only
-//! reads compressed blocks; everything done per byte or per record is parallel:
+//! Used when at least one input is not BGZF or has IDs that clash with
+//! another's. The reader only reads (and gunzips; it also still decodes CRAM);
+//! everything else done per byte or per record is parallel:
 //!
 //! ```text
-//! ReadInputChunks    Serial (reader)  whole compressed blocks of one input
+//! ReadInputChunks    Serial (reader)  compressed blocks, BAM bytes or SAM lines
 //!   ↓
-//! DecodeInputs      Parallel         a renamed input's blocks → BAM bytes
+//! DecodeInputs       Parallel         blocks or SAM lines → BAM bytes
 //!   ↓
-//! CutInputRecords    Serial           hops length prefixes → whole records
+//! CutInputRecords    Serial           BAM bytes → whole records, by length prefix
 //!   ↓
-//! FrameRecords      Parallel         validate, rename, frame as stored blocks
+//! FrameRecords       Parallel         validate and rename if the input's IDs are;
+//!                                     frame as stored blocks
 //!   ↓
 //! EmitSplicedBlocks  Serial           number the blocks; warn in record order
 //!   ↓ BgzfBlock, tagged with its input: what the sort's arena front reads
@@ -18,7 +21,7 @@
 //!
 //! Each step turns one item into one item under the reader's dense serial (the
 //! last splits it into its blocks), so records keep their input order. Blocks of
-//! inputs that are not renamed pass through untouched.
+//! BGZF inputs that are not renamed pass through untouched.
 //!
 //! # Invariants
 //!
@@ -48,8 +51,11 @@ use fgumi_pipeline_io::BgzfBlock;
 use fgumi_pipeline_io::decode_budget::{DecodeBudget, DecodeLease};
 use fgumi_pipeline_io::types::walk_framed_records;
 use log::warn;
+use noodles::sam::Header;
 
 use super::{SplicedBlocks, SplicedEvent, ends_inside_header, name_input, take_stored_blocks};
+use crate::pipeline::steps::parse::sam::encode_sam_chunk;
+use crate::pipeline::steps::types::SamChunk;
 
 /// Blocks per chunk: about 1 MiB of BAM. A constant, not the tuning's
 /// thread-dependent batch size, so that the blocks the lane frames, and with
@@ -70,6 +76,10 @@ pub(super) struct LaneContext {
     pub(super) labels: Vec<String>,
     /// Uncompressed length of each input's own BAM header.
     pub(super) header_lengths: Vec<u64>,
+    /// Whether each input's records are renamed.
+    pub(super) renamed: Vec<bool>,
+    /// The reconciled header; its reference sequences are every input's.
+    pub(super) header: Header,
     pub(super) translation: TagTranslation,
     pub(super) verify_crc: bool,
 }
@@ -80,7 +90,7 @@ impl LaneContext {
     }
 }
 
-/// A splice in which some inputs' records are renamed, before its steps are wired.
+/// A splice with inputs to convert or rename, before its steps are wired.
 pub struct InputLane {
     blocks: SplicedBlocks,
     context: Arc<LaneContext>,
@@ -180,15 +190,22 @@ fn blocks_heap_size(blocks: &[RawBgzfBlock]) -> usize {
     blocks.iter().map(|block| block.data.capacity()).sum()
 }
 
-/// An input's bytes: `Ready` blocks go to the sort as they are; `Rename` holds
-/// what the last step made of an input whose records are to be renamed.
+/// An input's bytes: `Ready` blocks go to the sort as they are; `Convert` holds
+/// what the last step made of an input to be converted or renamed.
 pub(crate) enum Payload<T> {
     Ready(Vec<RawBgzfBlock>),
     Convert(T),
 }
 
-/// Compressed blocks of a renamed input, its own header included.
-pub(crate) struct CompressedBlocks(Vec<RawBgzfBlock>);
+/// A piece of an input as read.
+pub(crate) enum Encoded {
+    /// Compressed blocks of a renamed input, its own header included.
+    Blocks(Vec<RawBgzfBlock>),
+    /// BAM bytes, the input's own header included.
+    Bam(Vec<u8>),
+    /// Whole lines of records.
+    Sam(SamChunk),
+}
 
 /// BAM bytes that may begin and end inside the header or a record.
 pub(crate) struct BamBytes(Vec<u8>);
@@ -219,9 +236,13 @@ impl<T: HeapSize> HeapSize for Payload<T> {
     }
 }
 
-impl HeapSize for CompressedBlocks {
+impl HeapSize for Encoded {
     fn heap_size(&self) -> usize {
-        blocks_heap_size(&self.0)
+        match self {
+            Self::Blocks(blocks) => blocks_heap_size(blocks),
+            Self::Bam(bytes) => bytes.capacity(),
+            Self::Sam(lines) => lines.heap_size(),
+        }
     }
 }
 
@@ -249,31 +270,41 @@ impl HeapSize for FramedBlocks {
 struct Chunk {
     source: u32,
     end_of_input: bool,
-    payload: Payload<CompressedBlocks>,
+    payload: Payload<Encoded>,
 }
 
 impl Chunk {
-    fn blocks(&self) -> &[RawBgzfBlock] {
-        let (Payload::Ready(blocks) | Payload::Convert(CompressedBlocks(blocks))) = &self.payload;
-        blocks
+    /// The chunk's size as read.
+    fn read_size(&self) -> u64 {
+        match &self.payload {
+            Payload::Ready(blocks) | Payload::Convert(Encoded::Blocks(blocks)) => {
+                blocks.iter().map(|block| block.len() as u64).sum()
+            }
+            Payload::Convert(Encoded::Bam(bytes)) => bytes.len() as u64,
+            Payload::Convert(Encoded::Sam(lines)) => lines.bytes.len() as u64,
+        }
     }
 
-    /// The memory the chunk is charged: its compressed blocks and, if it is
-    /// renamed, its inflated bytes and the blocks framed from them, which longer
-    /// IDs make slightly larger than this.
+    /// The memory the chunk is charged: what was read and, unless it passes
+    /// through, its BAM bytes and the blocks framed from them, which longer IDs
+    /// make slightly larger than this. SAM text is taken to be as long as its BAM,
+    /// which is nearly always shorter.
     fn memory(&self) -> u64 {
         let copies = match &self.payload {
             Payload::Ready(_) => 0,
-            Payload::Convert(_) => 2,
+            Payload::Convert(Encoded::Blocks(blocks)) => {
+                2 * blocks.iter().map(|block| block.uncompressed_size() as u64).sum::<u64>()
+            }
+            // The bytes read are the BAM bytes.
+            Payload::Convert(Encoded::Bam(bytes)) => bytes.len() as u64,
+            Payload::Convert(Encoded::Sam(lines)) => 2 * lines.bytes.len() as u64,
         };
-        self.blocks()
-            .iter()
-            .map(|block| block.len() as u64 + copies * block.uncompressed_size() as u64)
-            .sum()
+        self.read_size() + copies
     }
 }
 
-/// Groups a splice's blocks into chunks of one input and one kind.
+/// Groups a splice's blocks into chunks of one input and one kind. Its other
+/// pieces are a chunk each.
 struct ChunkReader {
     blocks: SplicedBlocks,
     /// Read, but belonging to the next chunk.
@@ -286,15 +317,22 @@ impl ChunkReader {
         let mut blocks = Vec::new();
         let mut end_of_input = false;
         while blocks.len() < CHUNK_BLOCKS {
-            let event = match self.next.take() {
+            let (source, event) = match self.next.take() {
                 Some(event) => event,
                 None => match self.blocks.next_event()? {
                     Some(event) => event,
                     None => break,
                 },
             };
-            let source = event.0;
-            let rename = match &event.1 {
+            let (rename, block) = match event {
+                SplicedEvent::Piece(piece) if current.is_none() => {
+                    let payload = Payload::Convert(piece);
+                    return Ok(Some(Chunk { source, end_of_input: false, payload }));
+                }
+                SplicedEvent::Piece(_) => {
+                    self.next = Some((source, event));
+                    break;
+                }
                 SplicedEvent::End => {
                     // The chunk so far, if any, is this input's: an input's end
                     // directly follows its blocks.
@@ -302,22 +340,21 @@ impl ChunkReader {
                     end_of_input = true;
                     break;
                 }
-                SplicedEvent::Ready(_) => false,
-                SplicedEvent::Rename(_) => true,
+                SplicedEvent::Ready(block) => (false, block),
+                SplicedEvent::Rename(block) => (true, block),
             };
             if *current.get_or_insert((source, rename)) != (source, rename) {
-                self.next = Some(event);
+                let event = if rename { SplicedEvent::Rename } else { SplicedEvent::Ready };
+                self.next = Some((source, event(block)));
                 break;
             }
-            if let SplicedEvent::Ready(block) | SplicedEvent::Rename(block) = event.1 {
-                blocks.push(block);
-            }
+            blocks.push(block);
         }
         Ok(current.map(|(source, rename)| Chunk {
             source,
             end_of_input,
             payload: if rename {
-                Payload::Convert(CompressedBlocks(blocks))
+                Payload::Convert(Encoded::Blocks(blocks))
             } else {
                 Payload::Ready(blocks)
             },
@@ -325,23 +362,23 @@ impl ChunkReader {
     }
 }
 
-/// The lane's source: whole compressed blocks, read in input order.
+/// The lane's source: pieces of the inputs, read in input order.
 pub(crate) struct ReadInputChunks {
     chunks: Option<ChunkReader>,
     next_serial: u64,
     budget: Arc<DecodeBudget>,
     /// Read, but waiting for the allowance.
     pending: Option<Chunk>,
-    held: HeldSlot<Unpushed<LaneItem<Payload<CompressedBlocks>>>>,
+    held: HeldSlot<Unpushed<LaneItem<Payload<Encoded>>>>,
     byte_limit: u64,
 }
 
-const BLOCKS: usize = 0;
+const CHUNKS: usize = 0;
 const BYTES_READ: usize = 1;
 
 impl Step for ReadInputChunks {
     type Input = ();
-    type Outputs = OrderedBytesSingle<LaneItem<Payload<CompressedBlocks>>>;
+    type Outputs = OrderedBytesSingle<LaneItem<Payload<Encoded>>>;
 
     fn profile(&self) -> StepProfile {
         ordered_profile("ReadInputChunks", StepKind::Serial, true, self.byte_limit)
@@ -353,7 +390,7 @@ impl Step for ReadInputChunks {
 
     fn counters(&self) -> &'static [CounterSpec] {
         const SPECS: &[CounterSpec] =
-            &[CounterSpec::new("blocks", "blocks"), CounterSpec::new("bytes_read", "bytes")];
+            &[CounterSpec::new("chunks", "chunks"), CounterSpec::new("bytes_read", "bytes")];
         SPECS
     }
 
@@ -372,9 +409,8 @@ impl Step for ReadInputChunks {
                 self.chunks = None;
                 return Ok(StepOutcome::Finished);
             };
-            let blocks = chunk.blocks();
-            ctx.counters.add(BLOCKS, blocks.len() as u64);
-            ctx.counters.add(BYTES_READ, blocks.iter().map(|b| b.len() as u64).sum());
+            ctx.counters.add(CHUNKS, 1);
+            ctx.counters.add(BYTES_READ, chunk.read_size());
             chunk
         };
         let Some(lease) = self.budget.try_acquire(chunk.memory()) else {
@@ -474,7 +510,8 @@ impl<W: LaneWork> Step for LaneMap<W> {
     }
 }
 
-/// Inflates a renamed input's blocks, checking their CRCs if the command does.
+/// Turns an input's pieces into BAM: inflates blocks, checking their CRCs if the
+/// command does, and parses SAM lines.
 pub(crate) struct DecodeInputs {
     context: Arc<LaneContext>,
     decompressor: Decompressor,
@@ -485,7 +522,7 @@ impl DecodeInputs {
         Self { context, decompressor: Decompressor::new() }
     }
 
-    fn inflate(&mut self, blocks: &[RawBgzfBlock]) -> io::Result<BamBytes> {
+    fn inflate(&mut self, blocks: &[RawBgzfBlock]) -> io::Result<Vec<u8>> {
         let mut bytes =
             Vec::with_capacity(blocks.iter().map(RawBgzfBlock::uncompressed_size).sum());
         for block in blocks {
@@ -496,13 +533,13 @@ impl DecodeInputs {
                 self.context.verify_crc,
             )?;
         }
-        Ok(BamBytes(bytes))
+        Ok(bytes)
     }
 }
 
 impl LaneWork for DecodeInputs {
     const NAME: &'static str = "DecodeInputs";
-    type In = Payload<CompressedBlocks>;
+    type In = Payload<Encoded>;
     type Out = Payload<BamBytes>;
 
     fn worker_copy(&self) -> Self {
@@ -513,15 +550,22 @@ impl LaneWork for DecodeInputs {
         let source = item.source;
         item.try_map(|payload| match payload {
             Payload::Ready(blocks) => Ok(Payload::Ready(blocks)),
-            Payload::Convert(CompressedBlocks(blocks)) => {
-                let bytes = self.inflate(&blocks);
-                self.context.name_error(source, bytes).map(Payload::Convert)
+            Payload::Convert(encoded) => {
+                let bytes = match encoded {
+                    Encoded::Blocks(blocks) => self.inflate(&blocks),
+                    Encoded::Bam(bytes) => Ok(bytes),
+                    Encoded::Sam(lines) => encode_sam_chunk(&lines, &self.context.header),
+                };
+                self.context
+                    .name_error(source, bytes)
+                    .map(|bytes| Payload::Convert(BamBytes(bytes)))
             }
         })
     }
 }
 
-/// Renames each record's RG and PG and frames the records as stored blocks.
+/// Frames records as stored blocks, renaming each one's RG and PG if its input's
+/// are renamed.
 pub(crate) struct FrameRecords {
     context: Arc<LaneContext>,
     compressor: InlineBgzfCompressor,
@@ -532,9 +576,13 @@ impl FrameRecords {
         Self { context, compressor: InlineBgzfCompressor::new(0) }
     }
 
-    fn rename(&mut self, input: usize, span: &RecordSpan) -> io::Result<FramedBlocks> {
+    fn frame(&mut self, input: usize, span: &RecordSpan) -> io::Result<FramedBlocks> {
         let mut undeclared = UndeclaredTags::default();
         for records in [&span.lead[..], &span.bytes[span.records.clone()]] {
+            if !self.context.renamed[input] {
+                self.compressor.write_all(records)?;
+                continue;
+            }
             walk_framed_records(records, |record| {
                 validate_record(record)?;
                 let renamed = self
@@ -568,7 +616,7 @@ impl LaneWork for FrameRecords {
         item.try_map(|payload| match payload {
             Payload::Ready(blocks) => Ok(FramedBlocks { blocks, ..FramedBlocks::default() }),
             Payload::Convert(span) => {
-                let framed = self.rename(source as usize, &span);
+                let framed = self.frame(source as usize, &span);
                 self.context.name_error(source, framed)
             }
         })
@@ -623,7 +671,7 @@ impl RecordCutter {
         } else if length > self.max_record {
             format!(
                 "is longer than the {} bytes this sort can hold: raise --max-memory, unless the \
-                 BAM is corrupt",
+                 input is corrupt",
                 self.max_record
             )
         } else {
@@ -690,11 +738,11 @@ impl RecordCutter {
     }
 }
 
-/// `Serial`: cuts each renamed input's bytes into whole records.
+/// `Serial`: cuts BAM bytes into whole records.
 pub(crate) struct CutInputRecords {
     context: Arc<LaneContext>,
     max_record: usize,
-    /// The renamed input being cut.
+    /// The input being cut.
     current: Option<RecordCutter>,
     held: HeldSlot<Unpushed<LaneItem<Payload<RecordSpan>>>>,
     byte_limit: u64,

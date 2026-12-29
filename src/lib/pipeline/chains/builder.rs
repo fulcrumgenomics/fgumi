@@ -963,8 +963,8 @@ pub struct ChainBuilder<'a> {
     sort_plan: Option<SortPlan>,
     /// The sort's resolved `--max-memory` (see [`Self::sort_memory`]).
     sort_memory: Option<usize>,
-    /// What a multi-input sort that renames records spends of its budget on
-    /// doing so while it reads; `0` for every other chain.
+    /// What a multi-input sort that converts inputs or renames their IDs spends of
+    /// its budget on doing so while it reads; `0` for every other chain.
     input_lane_memory: usize,
 
     /// Spill-run accounting of the standalone sort (runs written, consolidations,
@@ -2972,8 +2972,8 @@ impl<'a> ChainBuilder<'a> {
         self.current_tail = Some(t);
     }
 
-    /// Append the steps that rename a multi-input sort's records on the pool, up
-    /// to the tagged blocks its arena front reads. They are sort ingest, so the
+    /// Append the steps that convert a multi-input sort's records and rename their
+    /// IDs on the pool, up to the tagged blocks its arena front reads. They are sort ingest, so the
     /// parallel ones share the phase-1 cap, and their memory comes out of the
     /// sort's budget ([`Self::input_lane_memory`]).
     fn append_input_lane(&mut self, lane: InputLane) -> Result<(StepIdx, BranchIdx)> {
@@ -2982,7 +2982,7 @@ impl<'a> ChainBuilder<'a> {
         self.input_lane_memory = memory;
         let cap = self.sort_plan().and_then(|plan| plan.caps.phase1);
         log::info!(
-            "Renaming read groups or programs takes {} of the sort's memory while reading, \
+            "Converting inputs or renaming their IDs takes {} of the sort's memory while reading, \
              leaving {} for the sort buffer",
             bytesize::ByteSize(memory as u64),
             bytesize::ByteSize((budget - memory) as u64)
@@ -12756,9 +12756,10 @@ mod tests {
         (eligible, chain.build().unwrap(), tmp)
     }
 
-    /// A sort chain over two header-only BAMs declaring `@RG rg` with the given
+    /// A sort chain over two header-only inputs declaring `@RG rg` with the given
     /// samples (so different samples make the second input's ID renamed), its
-    /// DAG, step caps and the budget its arena front was given.
+    /// DAG, step caps and the budget its arena front was given. Each is a BAM, or
+    /// a SAM if its sample is given as `x.sam`.
     fn build_multi_input_sort(
         samples: [&str; 2],
         sort_threads: Option<usize>,
@@ -12768,8 +12769,17 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, sample)| {
-                let path = tmp.path().join(format!("in{i}.bam"));
+                let (sample, sam) = match sample.strip_suffix(".sam") {
+                    Some(sample) => (sample, true),
+                    None => (*sample, false),
+                };
                 let header = format!("@SQ\tSN:chr1\tLN:1000\n@RG\tID:rg\tSM:{sample}\n");
+                if sam {
+                    let path = tmp.path().join(format!("in{i}.sam"));
+                    std::fs::write(&path, header).unwrap();
+                    return path;
+                }
+                let path = tmp.path().join(format!("in{i}.bam"));
                 fgumi_bam_io::create_raw_bam_writer(&path, &header.parse().unwrap(), 1, 1)
                     .unwrap()
                     .finish()
@@ -12796,26 +12806,26 @@ mod tests {
         (built, budget)
     }
 
-    /// A multi-input sort inflates and renames on the pool when, and only when,
-    /// an input's IDs clash, and pays for it out of the sort's budget.
+    /// A multi-input sort converts and renames on the pool when, and only when, an
+    /// input is not BGZF or has IDs that clash, and pays for it out of the sort's
+    /// budget. `x.sam` is an input of sample `x` in SAM.
     #[rstest::rstest]
-    #[case::no_clash(["a", "a"], &["ReadBgzfBlocks Serial"], 0)]
-    #[case::clash(
-        ["a", "b"],
-        &[
-            "ReadInputChunks Serial",
-            "DecodeInputs Parallel",
-            "CutInputRecords Serial",
-            "FrameRecords Parallel",
-            "EmitSplicedBlocks Serial",
-        ],
-        32 * 1024 * 1024
-    )]
-    fn multi_input_sort_renames_on_the_pool(
-        #[case] samples: [&str; 2],
-        #[case] source_steps: &[&str],
-        #[case] lane_memory: usize,
-    ) {
+    #[case::no_clash(["a", "a"], false)]
+    #[case::clash(["a", "b"], true)]
+    #[case::sam(["a", "a.sam"], true)]
+    fn multi_input_sort_converts_on_the_pool(#[case] samples: [&str; 2], #[case] lane: bool) {
+        let (source_steps, lane_memory): (&[&str], _) = if lane {
+            let steps = &[
+                "ReadInputChunks Serial",
+                "DecodeInputs Parallel",
+                "CutInputRecords Serial",
+                "FrameRecords Parallel",
+                "EmitSplicedBlocks Serial",
+            ];
+            (steps, 32 * 1024 * 1024)
+        } else {
+            (&["ReadBgzfBlocks Serial"], 0)
+        };
         let (built, budget) = build_multi_input_sort(samples, None);
         let dag = built.pipeline.dag_at(4);
         let steps: Vec<String> = dag
@@ -12829,7 +12839,7 @@ mod tests {
         assert_eq!(budget, 4 * 64 * 1024 * 1024 - lane_memory);
     }
 
-    /// The rename steps are sort ingest: `--sort-threads` caps them together
+    /// The convert and rename steps are sort ingest: `--sort-threads` caps them together
     /// with the rest of phase 1.
     #[test]
     fn input_lane_shares_the_phase1_cap() {

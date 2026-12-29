@@ -2,10 +2,11 @@
 //!
 //! Regular inputs are reopened with identity checks and independent positional
 //! cursors. Streams retain their original decoder/replay state. The reader hands
-//! on compressed blocks whatever the input: it inflates only the block holding an
-//! input's header boundary. Inputs whose RG or PG IDs are renamed are inflated and
-//! renamed by the steps of [`input_lane`]; the ordinary sort front still owns
-//! parallel inflate and all key state.
+//! on an input's compressed blocks or, if it is not BGZF, its SAM lines or BAM
+//! bytes; it inflates only the block holding a BAM's header boundary. (CRAM and
+//! plain gzip are still decoded by the reader.) Inputs that are not BGZF, or whose
+//! RG or PG IDs are renamed, are converted by the steps of [`input_lane`]; the
+//! ordinary sort front still owns parallel inflate and all key state.
 
 use std::collections::{HashSet, VecDeque};
 use std::fs::{File, Metadata};
@@ -20,20 +21,27 @@ use fgumi_bam_io::header::reconcile::{
     DictionaryValidation, ProgramCollisions, reconcile_headers, validate_dictionary,
 };
 use fgumi_bam_io::header::translate::TagTranslation;
-use fgumi_bam_io::{ChainedReader, InputFormat, TeeReader};
+use fgumi_bam_io::sam_input::{AlignmentStream, classify_stream, read_sam_header};
+use fgumi_bam_io::{ChainedReader, TeeReader, read_prefix};
 use fgumi_bgzf::{Decompressor, RawBgzfBlock};
 use fgumi_pipeline_io::{BgzfBlockSource, SourcedBlock};
-use log::{debug, info, warn};
+use log::{info, warn};
 use noodles::sam::Header;
 
 use super::InputSource;
-use input_lane::{InputLane, LaneContext};
+use super::read_sam_chunks::ReadSamState;
+use crate::pipeline::steps::types::SamChunk;
+use input_lane::{Encoded, InputLane, LaneContext};
 use stream_watch::{STALL_THRESHOLD, StreamWatch};
 
 pub(crate) mod input_lane;
 mod stream_watch;
 
 const INPUT_BUFFER: usize = 256 * 1024;
+
+/// Bytes of BAM, or at least of SAM text, the reader hands on at a time from an
+/// input that is not BGZF.
+const CONVERT_CHUNK: usize = 1024 * 1024;
 
 /// Identity is a replacement/change guard, not an immutable snapshot: callers
 /// must not modify input files concurrently with sorting.
@@ -76,9 +84,13 @@ impl Read for PositionalReader {
 struct PreparedInput {
     path: PathBuf,
     identity: Option<FileIdentity>,
-    replay: Option<Box<dyn Read + Send>>,
+    replay: Option<InputBody>,
+    /// Length of the BAM header its body starts with; `0` for SAM.
     header_length: u64,
+    /// Some of its RG or PG IDs are renamed.
     rewrite: bool,
+    /// Its body is BGZF, so its blocks can go to the sort front as they are. True
+    /// of a BGZF BAM compressed again with gzip, which the reader removes.
     pass_through: bool,
 }
 
@@ -206,36 +218,41 @@ fn open_input(
     }
 }
 
-/// Normalize on the already-open handle. CRAM uses the serial decoder here,
-/// rather than starting one producer thread and a decode queue per prepared file.
-/// Returns the format the input arrived in.
-fn normalize(
-    reader: Box<dyn Read + Send>,
-    path: &Path,
-) -> Result<(Box<dyn Read + Send>, InputFormat)> {
-    let mut reader = BufReader::with_capacity(INPUT_BUFFER, reader);
-    let (prefix, format) = super::take_format_prefix(&mut reader)?;
-    let reader: Box<dyn Read + Send> = Box::new(ChainedReader::new(prefix, reader));
-    #[cfg(feature = "cram")]
-    if format == InputFormat::Cram {
-        let (reader, header) = fgumi_bam_io::cram_input::open_cram_reader(reader, path)?;
-        let mut header_bytes = Vec::new();
-        fgumi_bam_io::write_bam_header(&mut header_bytes, &header)?;
-        let raw = SerialCram { reader, bytes: io::Cursor::new(header_bytes) };
-        return Ok((fgumi_bam_io::frame_unframed_bam(raw), format));
-    }
-    let normalized = fgumi_bam_io::sam_input::normalize_to_bgzf(reader, path)?;
-    Ok((normalized, format))
+/// An open input, by what its bytes are.
+enum InputBody {
+    /// BGZF blocks of a BAM, header first.
+    Bgzf(Box<dyn Read + Send>),
+    /// BAM bytes without BGZF framing, header first.
+    Bam(Box<dyn Read + Send>),
+    /// SAM text: header first as opened, records only once [`read_header`] has run.
+    Sam(Box<dyn Read + Send>),
 }
 
-fn is_cram(format: InputFormat) -> bool {
-    #[cfg(feature = "cram")]
-    return format == InputFormat::Cram;
-    #[cfg(not(feature = "cram"))]
-    {
-        let _ = format;
-        false
-    }
+/// Find out what an already-open input holds, and whether it is CRAM. CRAM uses
+/// the serial decoder here, rather than starting one producer thread and a decode
+/// queue per prepared file.
+fn open_body(reader: Box<dyn Read + Send>, path: &Path) -> Result<(InputBody, bool)> {
+    let reader = Box::new(BufReader::with_capacity(INPUT_BUFFER, reader));
+    Ok(match classify_stream(reader, path)? {
+        AlignmentStream::Bgzf(reader) => (InputBody::Bgzf(reader), false),
+        AlignmentStream::UnframedBam(reader) => (InputBody::Bam(reader), false),
+        AlignmentStream::Text(reader) => (InputBody::Sam(reader), false),
+        AlignmentStream::Cram(reader) => (InputBody::Bam(open_cram(reader, path)?), true),
+    })
+}
+
+/// CRAM `reader` as BAM bytes, header first.
+#[cfg(feature = "cram")]
+fn open_cram(reader: Box<dyn Read + Send>, path: &Path) -> Result<Box<dyn Read + Send>> {
+    let (reader, header) = fgumi_bam_io::cram_input::open_cram_reader(reader, path)?;
+    let mut header_bytes = Vec::new();
+    fgumi_bam_io::write_bam_header(&mut header_bytes, &header)?;
+    Ok(Box::new(SerialCram { reader, bytes: io::Cursor::new(header_bytes) }))
+}
+
+#[cfg(not(feature = "cram"))]
+fn open_cram(_reader: Box<dyn Read + Send>, path: &Path) -> Result<Box<dyn Read + Send>> {
+    Err(fgumi_bam_io::cram_input_unsupported(path))
 }
 
 #[cfg(feature = "cram")]
@@ -275,16 +292,37 @@ impl<R: Read> Read for Counted<R> {
     }
 }
 
-fn read_header(reader: Box<dyn Read + Send>) -> Result<(Header, u64, Box<dyn Read + Send>)> {
-    let tee = TeeReader::new(reader);
-    // Noodles reads one block at a time here, unlike the batched body decoder,
-    // so each retained stream needs only its header-region replay.
-    let bgzf = noodles::bgzf::io::Reader::new(tee);
-    let mut bam = noodles::bam::io::Reader::from(Counted { inner: bgzf, consumed: 0 });
+/// Read the header `body` starts with. Returns it, the length in BAM bytes it
+/// still takes at the start of the returned body, and that body: a BAM's from its
+/// first byte again, a SAM's from its first record.
+fn read_header(body: InputBody, path: &Path) -> Result<(Header, u64, InputBody)> {
+    Ok(match body {
+        InputBody::Bgzf(reader) => {
+            // Noodles reads one block at a time here, unlike the batched body decoder,
+            // so each retained stream needs only its header-region replay.
+            let bgzf = noodles::bgzf::io::Reader::new(TeeReader::new(reader));
+            let (header, length, bgzf) = read_bam_header(bgzf)?;
+            let (prefix, rest) = bgzf.into_inner().into_parts();
+            (header, length, InputBody::Bgzf(Box::new(ChainedReader::new(prefix, rest))))
+        }
+        InputBody::Bam(reader) => {
+            let (header, length, tee) = read_bam_header(TeeReader::new(reader))?;
+            let (prefix, rest) = tee.into_parts();
+            (header, length, InputBody::Bam(Box::new(ChainedReader::new(prefix, rest))))
+        }
+        InputBody::Sam(text) => {
+            let (header, records) = read_sam_header(text, path)?;
+            (header, 0, InputBody::Sam(records))
+        }
+    })
+}
+
+/// The BAM header at the start of `reader`, and how many bytes it took.
+fn read_bam_header<R: Read>(reader: R) -> io::Result<(Header, u64, R)> {
+    let mut bam = noodles::bam::io::Reader::from(Counted { inner: reader, consumed: 0 });
     let header = bam.read_header()?;
     let Counted { inner, consumed } = bam.into_inner();
-    let (prefix, remaining) = inner.into_inner().into_parts();
-    Ok((header, consumed, Box::new(ChainedReader::new(prefix, remaining))))
+    Ok((header, consumed, inner))
 }
 
 impl PreparedInputs {
@@ -313,11 +351,11 @@ impl PreparedInputs {
         let mut has_cram = false;
         for (index, path) in paths.iter().enumerate() {
             crate::termination::check()?;
-            let ((mut header, header_length, replay), identity, format) =
+            let ((mut header, header_length, replay), identity, is_cram) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
                     let (reader, identity) = open_input(index, path, watch.as_ref())?;
-                    let (reader, format) = normalize(reader, path)?;
-                    Ok((read_header(reader)?, identity, format))
+                    let (body, is_cram) = open_body(reader, path)?;
+                    Ok((read_header(body, path)?, identity, is_cram))
                 }))
                 .map_err(|payload| {
                     anyhow::anyhow!(
@@ -335,14 +373,15 @@ impl PreparedInputs {
                 header.comments_mut().clear();
             }
             let stream = identity.is_none();
-            has_cram |= is_cram(format);
+            has_cram |= is_cram;
+            let pass_through = matches!(replay, InputBody::Bgzf(_));
             inputs.push(PreparedInput {
                 path: path.clone(),
                 identity,
                 replay: if stream { Some(replay) } else { None },
                 header_length,
                 rewrite: false,
-                pass_through: format == InputFormat::Bgzf,
+                pass_through,
             });
             headers.push(header);
         }
@@ -388,11 +427,12 @@ impl PreparedInputs {
     }
 
     /// Feed the sort's existing parallel-inflate BAM front, directly or, when any
-    /// input has IDs to rename, through the [`InputLane`].
+    /// input is not BGZF or has IDs to rename, through the [`InputLane`].
     pub(crate) fn into_source(self) -> Result<InputSource> {
         let mut header_bytes = Vec::new();
         fgumi_bam_io::write_bam_header(&mut header_bytes, &self.header)?;
-        let context = self.inputs.iter().any(|input| input.rewrite).then(|| LaneContext {
+        let convert = self.inputs.iter().any(|input| input.rewrite || !input.pass_through);
+        let context = convert.then(|| LaneContext {
             labels: self
                 .inputs
                 .iter()
@@ -400,20 +440,21 @@ impl PreparedInputs {
                 .map(|(index, input)| input_label(index, &input.path))
                 .collect(),
             header_lengths: self.inputs.iter().map(|input| input.header_length).collect(),
+            renamed: self.inputs.iter().map(|input| input.rewrite).collect(),
+            header: self.header.clone(),
             translation: self.translation,
             verify_crc: self.verify_crc,
         });
         let blocks = SplicedBlocks {
             inputs: self.inputs.into_iter().enumerate().collect(),
             active: None,
-            staged: stored_blocks(&header_bytes)?.into(),
+            staged: stored_blocks(&header_bytes)?.into_iter().map(SplicedEvent::Ready).collect(),
             staged_source: 0,
             verify_crc: self.verify_crc,
             read_buffer: self.read_buffer,
             async_reader: self.async_reader,
             watch: self.watch,
             failed: false,
-            emitted: 0,
         };
         let blocks = match context {
             Some(context) => SplicedInput::Lane(Box::new(InputLane::new(blocks, context))),
@@ -425,9 +466,10 @@ impl PreparedInputs {
 
 /// How a chain reads several spliced alignment inputs.
 pub enum SplicedInput {
-    /// No input has IDs to rename: every block goes to the sort front as it is.
+    /// Every input is BGZF and none has IDs to rename: blocks go to the sort front
+    /// as they are.
     Blocks(Box<dyn BgzfBlockSource>),
-    /// Some input's records are renamed on the worker pool first.
+    /// Some inputs are converted, or their records renamed, on the worker pool first.
     Lane(Box<InputLane>),
 }
 
@@ -481,6 +523,72 @@ impl FramedInput {
 struct ActiveInput {
     index: usize,
     path: PathBuf,
+    body: ActiveBody,
+    /// Bytes read from a body that is not BGZF.
+    converted_bytes: u64,
+}
+
+enum ActiveBody {
+    Blocks(BlockInput),
+    Bam(Box<dyn Read + Send>),
+    Sam(ReadSamState),
+}
+
+impl ActiveInput {
+    /// The input's next pieces (rarely none, or more than one), or `None` at its
+    /// end.
+    fn next(&mut self, verify_crc: bool) -> io::Result<Option<Vec<SplicedEvent>>> {
+        let (piece, size, kind) = match &mut self.body {
+            ActiveBody::Blocks(input) => {
+                let event = if input.rename { SplicedEvent::Rename } else { SplicedEvent::Ready };
+                let Some(blocks) = input.next(verify_crc)? else {
+                    let size = input.frames.compressed_bytes;
+                    info!("{}: {size} bytes of BGZF read", self.path.display());
+                    return Ok(None);
+                };
+                return Ok(Some(blocks.into_iter().map(event).collect()));
+            }
+            ActiveBody::Bam(reader) => {
+                let mut bytes = vec![0; CONVERT_CHUNK];
+                let size = read_prefix(reader, &mut bytes)?;
+                bytes.truncate(size);
+                ((size > 0).then_some(Encoded::Bam(bytes)), size, "BAM")
+            }
+            ActiveBody::Sam(lines) => match lines.read_next_chunk(CONVERT_CHUNK)? {
+                Some((bytes, line_offsets)) => {
+                    let size = bytes.len();
+                    let lines = SamChunk { batch_serial: 0, bytes, line_offsets };
+                    (Some(Encoded::Sam(lines)), size, "SAM records")
+                }
+                None => (None, 0, "SAM records"),
+            },
+        };
+        self.converted_bytes += size as u64;
+        if piece.is_none() {
+            // Not the file's size: it is counted after any gzip or CRAM decoding.
+            info!("{}: {} bytes of {kind} read", self.path.display(), self.converted_bytes);
+        }
+        Ok(piece.map(|piece| vec![SplicedEvent::Piece(piece)]))
+    }
+}
+
+/// Fills each read's buffer unless the input ends, so that where [`ReadSamState`]
+/// cuts chunks depends on the text alone, not on how much a pipe returns per read.
+struct FullReads<R>(R);
+
+impl<R: Read> Read for FullReads<R> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        read_prefix(&mut self.0, output)
+    }
+}
+
+/// The lines of SAM text that `reader` holds.
+fn sam_lines(reader: impl Read + Send + 'static) -> ReadSamState {
+    ReadSamState::new(Box::new(BufReader::with_capacity(INPUT_BUFFER, FullReads(reader))))
+}
+
+/// A BGZF input's body.
+struct BlockInput {
     frames: FramedInput,
     /// Its records are renamed later, so its blocks go on whole, header included.
     rename: bool,
@@ -489,7 +597,7 @@ struct ActiveInput {
     decompressor: Decompressor,
 }
 
-impl ActiveInput {
+impl BlockInput {
     /// The input's next blocks (rarely none, or more than one), or `None` at its
     /// end.
     fn next(&mut self, verify_crc: bool) -> io::Result<Option<Vec<RawBgzfBlock>>> {
@@ -497,11 +605,6 @@ impl ActiveInput {
             if self.header_remaining != 0 {
                 return Err(ends_inside_header());
             }
-            info!(
-                "{}: {} normalized BGZF bytes read",
-                self.path.display(),
-                self.frames.compressed_bytes
-            );
             return Ok(None);
         };
         if self.header_remaining == 0 {
@@ -551,19 +654,21 @@ enum SplicedEvent {
     /// A block of an input whose records are to be renamed, its own header
     /// included.
     Rename(RawBgzfBlock),
+    /// Part of an input that is not BGZF.
+    Piece(Encoded),
     /// The current input has ended.
     End,
 }
 
-/// The inputs as one stream of whole BGZF blocks, each tagged with its input's
-/// index: the merged header (tagged as the first input), then each input's body.
-/// A block never holds bytes of two inputs, so the sort's boundary scan can
-/// require each input to end on a record boundary.
+/// The inputs as one stream of BGZF blocks and pieces to be made into blocks, each
+/// tagged with its input's index: the merged header (tagged as the first input),
+/// then each input's body. None holds bytes of two inputs, so the sort's boundary
+/// scan can require each input to end on a record boundary.
 struct SplicedBlocks {
     inputs: VecDeque<(usize, PreparedInput)>,
     active: Option<ActiveInput>,
-    /// Blocks of one input (or the merged header) not yet returned.
-    staged: VecDeque<RawBgzfBlock>,
+    /// Pieces of one input (or the merged header) not yet returned.
+    staged: VecDeque<SplicedEvent>,
     /// The input `staged` belongs to.
     staged_source: u32,
     verify_crc: bool,
@@ -571,18 +676,21 @@ struct SplicedBlocks {
     async_reader: bool,
     watch: Option<StreamWatch>,
     failed: bool,
-    emitted: u64,
 }
 
 impl SplicedBlocks {
     fn activate(&mut self, index: usize, mut input: PreparedInput) -> Result<()> {
         let stream = input.identity.is_none();
-        let reader = if let Some(replay) = input.replay.take() {
+        let body = if let Some(replay) = input.replay.take() {
             replay
         } else {
             let (reader, identity) = open_input(index, &input.path, self.watch.as_ref())?;
             ensure!(identity == input.identity, "input changed since header preparation");
-            normalize(reader, &input.path)?.0
+            match open_body(reader, &input.path)?.0 {
+                // Its header is not part of its body.
+                text @ InputBody::Sam(_) => read_header(text, &input.path)?.2,
+                body => body,
+            }
         };
         // Earlier streams have ended, so the last one can no longer wait on a
         // program blocked writing another.
@@ -594,26 +702,22 @@ impl SplicedBlocks {
         if self.async_reader && !(stream && self.read_buffer > 0) {
             info!("{}: async reader enabled", input_label(index, &input.path));
         }
-        let reader = body_reader(reader, stream, self.read_buffer, self.async_reader)?;
-        debug!(
-            "Input {} ({}) begins at spliced compressed offset {}",
-            index + 1,
-            input.path.display(),
-            self.emitted
-        );
-        let frames = FramedInput {
-            reader: Box::new(BufReader::with_capacity(INPUT_BUFFER, reader)),
-            last_eof: false,
-            compressed_bytes: 0,
+        let read = |reader| body_reader(reader, stream, self.read_buffer, self.async_reader);
+        let body = match body {
+            InputBody::Bgzf(reader) => ActiveBody::Blocks(BlockInput {
+                frames: FramedInput {
+                    reader: Box::new(BufReader::with_capacity(INPUT_BUFFER, read(reader)?)),
+                    last_eof: false,
+                    compressed_bytes: 0,
+                },
+                rename: input.rewrite,
+                header_remaining: if input.rewrite { 0 } else { input.header_length },
+                decompressor: Decompressor::new(),
+            }),
+            InputBody::Bam(reader) => ActiveBody::Bam(read(reader)?),
+            InputBody::Sam(reader) => ActiveBody::Sam(sam_lines(read(reader)?)),
         };
-        self.active = Some(ActiveInput {
-            index,
-            path: input.path,
-            frames,
-            rename: input.rewrite,
-            header_remaining: if input.rewrite { 0 } else { input.header_length },
-            decompressor: Decompressor::new(),
-        });
+        self.active = Some(ActiveInput { index, path: input.path, body, converted_bytes: 0 });
         Ok(())
     }
 
@@ -630,21 +734,17 @@ impl SplicedBlocks {
 
     fn read_event(&mut self) -> io::Result<Option<(u32, SplicedEvent)>> {
         loop {
-            if let Some(block) = self.staged.pop_front() {
-                self.emitted += block.len() as u64;
-                let rename = self.active.as_ref().is_some_and(|active| active.rename);
-                let event =
-                    if rename { SplicedEvent::Rename(block) } else { SplicedEvent::Ready(block) };
+            if let Some(event) = self.staged.pop_front() {
                 return Ok(Some((self.staged_source, event)));
             }
             crate::termination::check().map_err(io::Error::other)?;
             if let Some(active) = &mut self.active {
                 self.staged_source = u32::try_from(active.index).map_err(io::Error::other)?;
-                let blocks = active.next(self.verify_crc).map_err(|error| {
+                let events = active.next(self.verify_crc).map_err(|error| {
                     name_input(&input_label(active.index, &active.path), &error)
                 })?;
-                if let Some(blocks) = blocks {
-                    self.staged.extend(blocks);
+                if let Some(events) = events {
+                    self.staged.extend(events);
                 } else {
                     self.active = None;
                     return Ok(Some((self.staged_source, SplicedEvent::End)));
@@ -666,7 +766,7 @@ fn name_input(label: &str, error: &io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{label}: {error}"))
 }
 
-/// A splice none of whose inputs is renamed, as the sort front's block source.
+/// A splice of BGZF inputs, none renamed, as the sort front's block source.
 struct WholeBlocks(SplicedBlocks);
 
 impl BgzfBlockSource for WholeBlocks {
@@ -677,8 +777,8 @@ impl BgzfBlockSource for WholeBlocks {
                     return Ok(Some(SourcedBlock { block, source }));
                 }
                 Some((_, SplicedEvent::End)) => {}
-                Some((_, SplicedEvent::Rename(_))) => {
-                    unreachable!("a splice with a renamed input is read by the rename lane")
+                Some((_, SplicedEvent::Rename(_) | SplicedEvent::Piece(_))) => {
+                    unreachable!("a splice with an input to convert is read by the input lane")
                 }
                 None => return Ok(None),
             }

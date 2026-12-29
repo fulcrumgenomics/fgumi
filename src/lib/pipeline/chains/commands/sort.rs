@@ -235,7 +235,7 @@ impl SortPhase {
         match name {
             // The chain-native input reads (`PlanInputReads → PreadInputSlices →
             // FrameBgzfBlocks`) are the read half of this phase.
-            // A multi-input sort that renames IDs reads through `ReadInputChunks →
+            // A multi-input sort that converts or renames reads through `ReadInputChunks →
             // … → EmitSplicedBlocks` instead.
             "PlanInputReads" | "PreadInputSlices" | "FrameBgzfBlocks" | "ReadInputChunks"
             | "DecodeInputs" | "CutInputRecords" | "FrameRecords" | "EmitSplicedBlocks"
