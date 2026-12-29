@@ -708,11 +708,12 @@ fn duplex_min_reads_arg(min_reads: &[usize]) -> String {
 /// `min_ab = min_reads.get(1).unwrap_or(last)`, `min_ba =
 /// min_reads.get(2).or(last)`. Mirrors `builder.rs`'s inline-metrics wiring
 /// exactly so the separate-pass ground truth uses the same thresholds the
-/// fused/standalone paths derive internally.
+/// fused/standalone paths derive internally. Both are at least 1, since a
+/// molecule needs reads from both strands to be a duplex.
 fn duplex_ab_ba(min_reads: &[usize]) -> (usize, usize) {
     let last = *min_reads.last().expect("non-empty min_reads");
-    let ab = min_reads.get(1).copied().unwrap_or(last);
-    let ba = min_reads.get(2).copied().unwrap_or(last);
+    let ab = min_reads.get(1).copied().unwrap_or(last).max(1);
+    let ba = min_reads.get(2).copied().unwrap_or(last).max(1);
     (ab, ba)
 }
 
@@ -910,6 +911,48 @@ fn duplex_non_default_min_reads() {
             suffix,
             "duplex standalone vs truth (non-default min-reads)",
         );
+    }
+}
+
+/// A `--min-reads` that also calls single-strand molecules must not count them as duplexes in the
+/// yield metrics: of one two-strand and one single-strand molecule, one is a duplex.
+#[rstest]
+#[case::no_strand_minimum(&[1, 0, 0])]
+#[case::one_strand_minimum(&[1, 1, 0])]
+fn duplex_min_reads_that_call_single_strand_molecules(#[case] min_reads: &[usize]) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let header = create_minimal_header("chr1", 10_000);
+    let bam_path = dir.path().join("in.bam");
+    let mut records = Vec::new();
+    for (name, umi) in
+        [("a0", "AAAAAAAA-CCCCCCCC"), ("a1", "AAAAAAAA-CCCCCCCC"), ("s0", "GGGGGGGG-TTTTTTTT")]
+    {
+        let (r1, r2) = duplex_pair(name, umi, 100, 10, 200, 10);
+        records.extend([r1, r2]);
+    }
+    let (mut left, mut right) = duplex_pair("b0", "CCCCCCCC-AAAAAAAA", 100, 10, 200, 10);
+    for read in [&mut left, &mut right] {
+        read.set_flags(read.flags() ^ (flags::FIRST_SEGMENT | flags::LAST_SEGMENT));
+    }
+    records.extend([left, right]);
+    write_bam(&bam_path, &header, &records);
+
+    let fused_prefix = run_duplex_fused(dir.path(), &bam_path, "ss", 2, min_reads, None);
+    let (grouped, ground_truth_prefix) =
+        duplex_ground_truth(dir.path(), &bam_path, min_reads, None);
+    let standalone_prefix =
+        run_duplex_standalone(dir.path(), &grouped, "ss", Some(2), min_reads, None);
+
+    for prefix in [&fused_prefix, &standalone_prefix] {
+        for suffix in DUPLEX_SUFFIXES {
+            assert_metrics_file_eq(prefix, &ground_truth_prefix, suffix, "single-strand molecules");
+        }
+        let table = std::fs::read_to_string(suffixed(prefix, "duplex_yield_metrics.txt")).unwrap();
+        let mut rows = table.lines().map(|line| line.split('\t').collect::<Vec<_>>());
+        let columns = rows.next().expect("header");
+        let all_reads = rows.last().expect("row for all reads");
+        let value = |name| all_reads[columns.iter().position(|column| *column == name).unwrap()];
+        assert_eq!((value("ds_families"), value("ds_duplexes")), ("2", "1"));
     }
 }
 

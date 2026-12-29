@@ -7044,12 +7044,14 @@ impl<'a> ChainBuilder<'a> {
         // `min_reads.get(1).unwrap_or(last)` one-liner the caller uses (never
         // raw `min_reads[1]`/`[2]`). `validate_numeric` (which runs
         // `validate_min_reads`) ran above, so both `.expect(...)`s are infallible here.
+        // Both are at least 1, since `--min-reads 1,0,0` also calls molecules that are not duplexes.
         let last_min_read =
             *duplex.min_reads.last().expect("validated non-empty by validate_min_reads");
-        let min_ab_reads = duplex.min_reads.get(1).copied().unwrap_or(last_min_read);
+        let min_ab_reads = duplex.min_reads.get(1).copied().unwrap_or(last_min_read).max(1);
         let min_ba_reads =
             fgumi_consensus::DuplexConsensusCaller::min_yx_reads_for(&duplex.min_reads)
-                .expect("validated non-empty by validate_min_reads");
+                .expect("validated non-empty by validate_min_reads")
+                .max(1);
 
         let t1_captures = self.consensus_metrics_captures.take();
         if let Some(existing) = &t1_captures {
