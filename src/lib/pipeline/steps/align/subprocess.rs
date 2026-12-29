@@ -3888,17 +3888,15 @@ mod tests {
         #[case] expected_message: &str,
         #[case] expected_tokens: usize,
     ) {
-        use std::process::{Command, Stdio};
+        use std::os::fd::OwnedFd;
         use std::sync::mpsc::sync_channel;
 
-        let mut exited = Command::new("true")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn true");
-        let stdin = exited.stdin.take().expect("true stdin");
-        exited.wait().expect("wait for true");
+        // A pipe whose read end this test closes itself. A child's read end can
+        // stay open for milliseconds after `wait` returns on a loaded macOS
+        // machine, and a write in that window succeeds.
+        let (read_end, write_end) = io::pipe().expect("create pipe");
+        drop(read_end);
+        let stdin = OwnedFd::from(write_end).into();
 
         let (in_tx, in_rx) = sync_channel::<BamTemplateBatch>(1);
         in_tx
