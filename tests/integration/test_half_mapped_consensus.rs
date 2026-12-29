@@ -11,6 +11,7 @@ use noodles::sam::alignment::record_buf::data::field::value::Array;
 use rstest::rstest;
 use tempfile::TempDir;
 
+use crate::helpers::assertions::assert_rx_tag;
 use crate::helpers::cli::{run_args_and_capture_logs, utf8_path as p};
 use crate::helpers::read_bam_output;
 
@@ -96,6 +97,14 @@ fn call(command: &str, pairs: &[String], args: &[&str]) -> Vec<RecordBuf> {
     records
 }
 
+/// The names and flags of `records`, sorted.
+fn names_and_flags(records: &[RecordBuf]) -> Vec<(String, u16)> {
+    let mut reads: Vec<_> =
+        records.iter().map(|r| (r.name().unwrap().to_string(), r.flags().bits())).collect();
+    reads.sort();
+    reads
+}
+
 fn depth(record: &RecordBuf, tag: SamTag) -> i64 {
     record.data().get(&tag.to_noodles_tag()).and_then(Value::as_int).unwrap_or(0)
 }
@@ -140,10 +149,29 @@ fn the_consensus_umi_is_that_of_the_pairs(#[values("simplex", "duplex", "codec")
     let records = call(command, &pairs, &["--min-reads", min_reads]);
     assert!(!records.is_empty());
     for record in records {
-        match record.data().get(&SamTag::RX.to_noodles_tag()) {
-            Some(Value::String(umi)) => assert_eq!(umi.to_string(), "AAAA-CCCC"),
-            other => panic!("no UMI: {other:?}"),
-        }
+        assert_rx_tag(&record, "AAAA-CCCC");
+    }
+}
+
+/// Nor does a duplex UMI use that segment where the half-mapped pairs are of the other strand.
+#[rstest]
+#[case::strand_a("A", "AAAA-CCCC", "GTGT-AAAA")]
+#[case::strand_b("B", "CCCC-AAAA", "AAAA-GTGT")]
+fn the_duplex_umi_is_that_of_the_pairs_of_the_other_strand(
+    #[case] full_strand: &str,
+    #[case] full_umi: &str,
+    #[case] half_umi: &str,
+) {
+    let half_strand = if full_strand == "A" { "B" } else { "A" };
+    let mut pairs = vec![pair("full", full_strand, full_umi, Ends::Both)];
+    pairs.extend((0..3).map(|i| pair(&format!("half{i}"), half_strand, half_umi, Ends::Lower)));
+    if full_strand == "B" {
+        pairs.rotate_left(1);
+    }
+    let records = call("duplex", &pairs, &["--min-reads", "1,1,0"]);
+    assert_eq!(records.len(), 2);
+    for record in records {
+        assert_rx_tag(&record, "AAAA-CCCC");
     }
 }
 
@@ -165,6 +193,7 @@ fn the_consensus_umi_is_that_of_the_pairs(#[values("simplex", "duplex", "codec")
     Some([[[2, 1], [2, 1]], [[1, 2], [1, 2]]])
 )]
 #[case::too_few_reads(&[Ends::Lower], "3,1,0", None)]
+#[case::too_few_reads_upper_end(&[Ends::Upper], "3,1,0", None)]
 fn half_mapped_pairs_give_one_end_duplex_support(
     #[case] ends: &[Ends],
     #[case] min_reads: &str,
@@ -190,12 +219,56 @@ fn half_mapped_pairs_give_one_end_duplex_support(
         if full_strand == "A" { a_full.to_vec() } else { b_full.to_vec() }
     });
     assert_eq!(records.len(), expected.len());
+    // R1 is the lower end, except in a molecule of strand B alone, where it is that of the /B R1s.
+    let mut sequences = [&b"ACGTACGTAC"[..], b"GTACGTACGT"];
+    if full_strand == "B" && ends.is_empty() {
+        sequences.reverse();
+    }
+    for ((record, flags), sequence) in records.iter().zip([77, 141]).zip(sequences) {
+        assert_eq!(record.flags().bits(), flags);
+        assert_eq!(record.sequence().as_ref(), sequence);
+    }
     for (record, [a, b]) in records.iter().zip(expected) {
         assert_eq!([depth(record, SamTag::AD), depth(record, SamTag::BD)], [a, b]);
         for (tag, depth) in [(SamTag::AD_BASES, a), (SamTag::BD_BASES, b)] {
             let expected = (depth > 0).then(|| vec![i16::try_from(depth).unwrap(); 10]);
             assert_eq!(per_base(record, tag), expected, "{tag:?}");
         }
+    }
+}
+
+/// A half-mapped read that disagrees with the other strand lowers the quality of its end only.
+///
+/// The expected values are those of fgbio 4.1.0 `CallDuplexConsensusReads --min-reads 1 1 0` on
+/// these reads without the unmapped one.
+#[test]
+fn a_disagreeing_half_mapped_read_lowers_the_quality_of_its_end() {
+    let pairs = [
+        pair("full1", "A", "AAAA-CCCC", Ends::Both),
+        pair("full2", "A", "AAAA-CCCC", Ends::Both),
+        pair("half", "B", "CCCC-AAAA", Ends::Lower).replace("ACGTACGTAC", "ACGTTCGTAC"),
+    ];
+    let records = call("duplex", &pairs, &["--min-reads", "1,1,0"]);
+    let [r1, r2] = &records[..] else { panic!("{} records", records.len()) };
+    assert_eq!(r1.sequence().as_ref(), b"ACGTACGTAC");
+    assert_eq!(r1.quality_scores().as_ref(), [81, 81, 81, 81, 9, 81, 81, 81, 81, 81]);
+    assert_eq!(r2.sequence().as_ref(), b"GTACGTACGT");
+    assert_eq!(r2.quality_scores().as_ref(), [45; 10]);
+    for (record, [ae, be, ce]) in [(r1, [0.0, 0.0, 1.0 / 30.0]), (r2, [0.0; 3])] {
+        for (tag, expected) in [(SamTag::AE, ae), (SamTag::BE, be), (SamTag::CE, ce)] {
+            match record.data().get(&tag.to_noodles_tag()) {
+                Some(Value::Float(rate)) => assert!((rate - expected).abs() < 1e-6, "{tag:?}"),
+                other => panic!("{tag:?} is not a float: {other:?}"),
+            }
+        }
+    }
+    for (record, tag, expected) in [
+        (r1, SamTag::AE_BASES, Some(vec![0; 10])),
+        (r1, SamTag::BE_BASES, Some(vec![0; 10])),
+        (r2, SamTag::AE_BASES, Some(vec![0; 10])),
+        (r2, SamTag::BE_BASES, None),
+    ] {
+        assert_eq!(per_base(record, tag), expected, "{tag:?}");
     }
 }
 
@@ -277,29 +350,40 @@ fn codec_drops_unmapped_reads_of_a_molecule_with_pairs() {
     };
     let expected = called("false");
     assert_eq!(expected.0.len(), 1, "one codec consensus read");
-    assert_eq!(expected.1.len(), 1, "the mapped read of the half-mapped pair");
+    assert_eq!(names_and_flags(&expected.1), [("half".to_string(), 73)]);
     assert_eq!(called("true"), expected);
 }
 
-/// A molecule whose one-end call from both strands falls short of `--min-reads` is rejected
-/// whole, as it is with no half-mapped pairs, less the unmapped read it drops.
-#[test]
-fn a_one_end_call_below_the_minimum_is_rejected() {
+/// A molecule whose one-end call falls short of `--min-reads` at the end called from one strand is
+/// rejected whole, less the unmapped read it drops. The half-mapped read is an R1, so the molecule
+/// passes the check of its raw R1 count and is rejected by that of the consensus depth.
+#[rstest]
+#[case::below_the_minimum(
+    "3,2,0",
+    &[],
+    &[("full1", 97), ("full1", 145), ("full2", 97), ("full2", 145), ("half", 89)]
+)]
+#[case::at_the_minimum("2,2,0", &[("l1:0", 77), ("l1:0", 141)], &[])]
+fn a_one_end_call_below_the_minimum_is_rejected(
+    #[case] min_reads: &str,
+    #[case] called: &[(&str, u16)],
+    #[case] rejected: &[(&str, u16)],
+) {
     let dir = TempDir::new().unwrap();
     let file = |name: &str| dir.path().join(name);
     let (input, output, rejects) = (file("in.sam"), file("out.bam"), file("rejects.bam"));
     let pairs = [
         pair("full1", "A", "AAAA-CCCC", Ends::Both),
         pair("full2", "A", "AAAA-CCCC", Ends::Both),
-        pair("half", "B", "CCCC-AAAA", Ends::Lower),
+        pair("half", "B", "CCCC-AAAA", Ends::Upper),
     ];
     fs::write(&input, HEADER.to_string() + &pairs.concat()).unwrap();
-    for (min_reads, called) in [("3,2,0", false), ("2,2,0", true)] {
-        let args = ["duplex", "-i", p(&input), "-o", p(&output), "--rejects", p(&rejects)];
-        let args = [&args[..], &["--min-reads", min_reads, "--allow-unmapped=true"]].concat();
-        run_args_and_capture_logs(&args.iter().map(OsStr::new).collect::<Vec<_>>());
-        assert_eq!(read_bam_output(&output).1.len(), if called { 2 } else { 0 }, "{min_reads}");
-        assert_eq!(read_bam_output(&rejects).1.len(), if called { 0 } else { 5 }, "{min_reads}");
+    let args = ["duplex", "-i", p(&input), "-o", p(&output), "--rejects", p(&rejects)];
+    let args = [&args[..], &["--min-reads", min_reads, "--allow-unmapped=true"]].concat();
+    run_args_and_capture_logs(&args.iter().map(OsStr::new).collect::<Vec<_>>());
+    for (file, expected) in [(&output, called), (&rejects, rejected)] {
+        let expected: Vec<_> = expected.iter().map(|(n, f)| ((*n).to_string(), *f)).collect();
+        assert_eq!(names_and_flags(&read_bam_output(file).1), expected);
     }
 }
 

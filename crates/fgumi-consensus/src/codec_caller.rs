@@ -1799,8 +1799,8 @@ impl CodecConsensusCaller {
         // RX tag (UmiBases) - extract from all records in the MI group and build consensus.
         // This uses all_records (not just filtered source_raws) to match fgbio, which
         // includes reads excluded from sequence consensus (non-FR, etc.) when building the
-        // UMI consensus. Where the group has a mapped pair, only the reads of mapped pairs are
-        // used, as in simplex and duplex.
+        // UMI consensus. Unlike fgbio, where the group has a mapped pair, only the reads of
+        // mapped pairs are used, as in simplex and duplex.
         let umi_source = crate::umi_source_filter(all_records.iter().map(RawRecord::flags));
         let umis: Vec<String> = all_records
             .iter()

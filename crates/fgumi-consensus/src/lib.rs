@@ -82,6 +82,9 @@ pub fn is_mapped_pair(flags: u16) -> bool {
 
 /// Selects the reads whose UMIs build the consensus UMI: the reads of mapped pairs, or every
 /// read when none is part of a mapped pair. Takes the flags of all the reads of the consensus.
+///
+/// fgbio uses the UMIs of every read. They are left out here because the UMI segment of a read
+/// that did not map has no alignment to support it.
 #[cfg(feature = "simplex")]
 pub(crate) fn umi_source_filter(flags: impl IntoIterator<Item = u16>) -> impl Fn(u16) -> bool {
     let any_mapped_pair = flags.into_iter().any(is_mapped_pair);

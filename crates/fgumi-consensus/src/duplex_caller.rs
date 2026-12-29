@@ -1478,20 +1478,8 @@ impl DuplexConsensusCaller {
             source_reads_a.iter().chain(source_reads_b).map(|r| r.flags()),
         );
 
-        for raw in source_reads_a.iter().filter(|raw| umi_source(raw.flags())) {
-            if let Some(rx_bytes) = raw.tags().find_string(SamTag::RX) {
-                let rx = String::from_utf8_lossy(rx_bytes).to_string();
-                let is_first = raw.flags() & flags::FIRST_SEGMENT != 0;
-                if is_first == first_of_pair {
-                    all_umis.push(rx);
-                } else {
-                    let reversed: Vec<&str> = rx.split('-').rev().collect();
-                    all_umis.push(reversed.join("-"));
-                }
-            }
-        }
-
-        for raw in source_reads_b.iter().filter(|raw| umi_source(raw.flags())) {
+        let source_reads = source_reads_a.iter().chain(source_reads_b);
+        for raw in source_reads.filter(|raw| umi_source(raw.flags())) {
             if let Some(rx_bytes) = raw.tags().find_string(SamTag::RX) {
                 let rx = String::from_utf8_lossy(rx_bytes).to_string();
                 let is_first = raw.flags() & flags::FIRST_SEGMENT != 0;
