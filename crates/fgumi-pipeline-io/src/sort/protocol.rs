@@ -232,7 +232,8 @@ pub enum SortChunkEvent {
     /// pre-sorted piece (contiguous input ranges, emitted in input order, so
     /// the merge keeps ties stable) when its order splits the final run, and
     /// as one residual otherwise (coordinate). A final run the front spilled
-    /// for a range merge (`RunSeal::FinalSpill`) is a `Spill` instead, and no
+    /// (`RunSeal::FinalSpill`: for a range merge, or, unindexed, for a gated
+    /// upstream sort with a run on disk) is a `Spill` instead, and no
     /// residual follows.
     Residual { chunk: MemoryChunkErased, records_ingested_so_far: u64 },
     /// Terminal sentinel carrying the final counts (number of `Spill` chunks =

@@ -13,6 +13,7 @@ use fgumi_sort::{
 };
 
 use crate::output_compress::{OutputBlock, OutputCompressor, OutputDepth};
+use crate::sort::memory_gate::GateMain;
 use crate::sort::merge_job::{GatherSizing, MergeJob, MergeResult, MergeTicket};
 use crate::sort::merge_mode::{MergeMode, SerialReason};
 use crate::sort::protocol::{MemoryChunkErased, SortPhase2Event};
@@ -1200,6 +1201,9 @@ pub struct SortMerge<O: MergeOutput = RecordBatchOutput> {
     /// `AllAnnounced` (before this merge leaves setup). Set with the demand by
     /// [`Self::with_spill_supply`]; `None`, or an unset cell, merges serially.
     merge_mode: Option<Arc<OnceLock<MergeMode>>>,
+    /// The memory hand-off gate this merge publishes its hold to, as the
+    /// upstream sort of a chain (see [`Self::with_memory_gate_main`]).
+    gate: Option<GateMain>,
     /// Test-only override of the range plan's sizing, so a small fixture cuts
     /// many ranges.
     #[cfg(test)]
@@ -1380,9 +1384,33 @@ impl<O: MergeOutput> SortMerge<O> {
             decomp: None,
             window_budget: super::spill_decompress::reorder_window_budget(output_byte_limit),
             merge_mode: None,
+            gate: None,
             #[cfg(test)]
             range_sizing_override: None,
         }
+    }
+
+    /// Publish this merge's memory hold to the chain's hand-off gate when it
+    /// leaves setup, and `0` when it finishes, as the upstream sort of a
+    /// chain whose downstream sorts size their runs from the gate.
+    ///
+    /// The hold is published in `transition_to_merging`, before any batch is
+    /// emitted: on the range path once the range plan is built (its
+    /// transition has collected the retired phase-1 arena's pages on this
+    /// thread first), on the serial path before the fast path or the driver
+    /// is built, after collecting this thread's freed pages when every run is
+    /// on disk (the last run's arena was freed on a pool worker). What it
+    /// holds is the gate's `merge_hold_for`: the whole budget with a resident
+    /// chunk, the range fit's memory, else the serial merge's read-ahead
+    /// ceiling over its runs (read-ahead, carried frames and decoded blocks;
+    /// `ReadAheadBudget::ceiling`). The release
+    /// is in the dispatch that reports `Finished`, before the merge's output
+    /// is marked drained. A merge that fails or is cancelled publishes
+    /// nothing more.
+    #[must_use]
+    pub fn with_memory_gate_main(mut self, main: GateMain) -> Self {
+        self.gate = Some(main);
+        self
     }
 
     /// Merge `fgumi merge`'s BAM inputs instead of a sort's spill runs (see
@@ -2231,19 +2259,38 @@ impl<O: MergeOutput> SortMerge<O> {
         self.processed = total_records;
         self.chunk_count = slots.len();
         let mode = self.merge_mode.as_ref().and_then(|m| m.get()).cloned();
-        if let Some(MergeMode::Range { budget, inputs, fit, index_bytes }) = mode {
-            self.transition_to_range_mode(slots, &memory_chunks, total_records, &fit)?;
-            self.log_range_mode(&budget, &inputs, &fit, index_bytes);
+        // The hold's inputs, read before `slots` and `memory_chunks` are
+        // consumed.
+        let resident = memory_chunks.total_len();
+        let runs = slots.len();
+        if let Some(MergeMode::Range { budget, inputs, fit, index_bytes }) = &mode {
+            self.transition_to_range_mode(slots, &memory_chunks, total_records, fit)?;
+            if let Some(gate) = &self.gate {
+                gate.publish_merge_hold(mode.as_ref(), resident, runs);
+            }
+            self.log_range_mode(budget, inputs, fit, *index_bytes);
             return Ok(());
         }
         if self.sort_stats {
             // Unset only when the planner failed (the run is ending) or no
             // planner joined this merge (`fgumi merge`, unit tests).
-            let reason = match mode {
-                Some(MergeMode::Serial(reason)) => reason,
+            let reason = match &mode {
+                Some(MergeMode::Serial(reason)) => reason.clone(),
                 _ => SerialReason::NoPolicy,
             };
             log::info!("Sort merge mode: serial ({reason})");
+        }
+        if let Some(gate) = &self.gate {
+            if resident == 0 && runs > 0 {
+                // A gated sort spilled its last run, so the run's arena was
+                // freed on whichever pool worker dropped its last reference.
+                // The block front's arena was allocated on this thread
+                // (`ReadBlocks` shares it), and its pages return only at a
+                // collect here. The twin of the range transition's collect
+                // (`transition_to_range_mode`).
+                fgumi_sort::force_mi_collect();
+            }
+            gate.publish_merge_hold(mode.as_ref(), resident, runs);
         }
         let bytes_cap_for_init = usize::try_from(self.output_byte_limit).unwrap_or(usize::MAX);
         let initial_bytes_for_init = INITIAL_OUTPUT_BUFFER_BYTES.min(bytes_cap_for_init);
@@ -2453,7 +2500,14 @@ impl<O: MergeOutput> Step for SortMerge<O> {
                 Ok(self.emit_gather_mode(ctx, &mut records_this_call))
             }
             SortMergeState::RangeMode(_) => self.emit_range_mode(ctx, &mut records_this_call),
-            SortMergeState::Done => Ok(StepOutcome::Finished),
+            SortMergeState::Done => {
+                // The merge holds nothing more: tell the downstream sorts
+                // before the output is marked drained.
+                if let Some(gate) = &self.gate {
+                    gate.release();
+                }
+                Ok(StepOutcome::Finished)
+            }
             SortMergeState::WaitingForSetup { .. } => {
                 unreachable!("Phase 1 must have left state non-WaitingForSetup")
             }

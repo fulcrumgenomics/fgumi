@@ -6,7 +6,9 @@
 //! planned, and publishes the decision through [`super::SpillSupply`].
 //!
 //! Range mode spills the final run, so the merge reads only spill runs and
-//! holds no sort buffer. `range_fit` sizes it in one place: it chooses the
+//! holds no sort buffer. The upstream sort of a chain with a memory hand-off
+//! gate ([`super::memory_gate`]) also spills it, unindexed, before a
+//! multi-run serial merge. `range_fit` sizes it in one place: it chooses the
 //! index stride `N`, the range size `T` and the window of live ranges per
 //! worker. The target is decode amplification `A = 1 + kNF / T` of 1.05
 //! (`A_TARGET_RECIP`), bounded at 1.25 (`A_MAX_RECIP`); a live range holds
@@ -675,8 +677,10 @@ pub enum SerialReason {
         /// The minimum.
         need: usize,
     },
-    /// A spill run carries no run index (a BGZF spill, a queryname sort, or a
-    /// consolidated run one of whose inputs had none).
+    /// A spill run carries no run index (a BGZF spill, a queryname sort, a
+    /// consolidated run one of whose inputs had none, or the final run of a
+    /// gated upstream sort, spilled unindexed (stride 0) when the EOF fit
+    /// failed although its earlier runs are indexed).
     SlotNotIndexed {
         /// The lowest such run's file id.
         file_id: u32,
