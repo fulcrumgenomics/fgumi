@@ -11,9 +11,11 @@ use ahash::RandomState;
 /// dominates CPU; giving each map a fixed seed skips the counter entirely (measured: `group`
 /// throughput +12-37% at 16 threads on a 53M-record BAM, every output byte-identical).
 ///
-/// The seed is arbitrary and reproducible across runs. Output never depends on it: every consumer
-/// sorts before assigning molecule IDs or mints IDs in input order, so map iteration order cannot
-/// reach the result. This is a throughput fix, not a determinism fix.
+/// The seed was chosen arbitrarily, but do not change it: the template-coordinate sort orders
+/// cells by [`hash_cell_barcode`] under this state, and order checks and grouping recompute that
+/// hash from files already sorted. No output depends on the seed through a map: every such
+/// consumer sorts before assigning molecule IDs or mints IDs in input order, so map iteration
+/// order cannot reach the result, and for maps this is a throughput fix, not a determinism fix.
 ///
 /// This is the single home for the fixed seed table; `fgumi_sort::cb_hasher` and the per-crate
 /// `hashing` re-exports all delegate here.
@@ -27,6 +29,17 @@ pub fn deterministic_state() -> RandomState {
         0xfede_dcba_0987_6543,
         0x0011_2233_4455_6677,
     )
+}
+
+/// The hash the template-coordinate sort orders cells by, 0 for a read without a cell barcode.
+///
+/// The sort and the position grouper must agree on it, so both call this with a `state` from
+/// [`deterministic_state`]. The value also depends on the `ahash` version and on whether the
+/// build uses AES instructions.
+#[inline]
+#[must_use]
+pub fn hash_cell_barcode(state: &RandomState, barcode: Option<&[u8]>) -> u64 {
+    barcode.map_or(0, |barcode| state.hash_one(barcode))
 }
 
 #[cfg(test)]

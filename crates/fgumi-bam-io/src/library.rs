@@ -159,7 +159,7 @@ impl LibraryIndex {
 
     /// Hash a byte slice using `AHash`. Returns 0 for `None`.
     ///
-    /// This is the single hashing implementation used by all `hash_*` methods.
+    /// This is the hashing implementation used by [`Self::hash_rg`] and [`Self::hash_name`].
     #[must_use]
     pub fn hash_bytes(bytes: Option<&[u8]>) -> u64 {
         use ahash::AHasher;
@@ -180,10 +180,13 @@ impl LibraryIndex {
         Self::hash_bytes(Some(rg_bytes))
     }
 
-    /// Hash a cell barcode for `GroupKey`.
+    /// Hash a cell barcode for `GroupKey`. Returns 0 for `None`.
+    ///
+    /// This is the hash the template-coordinate sort orders cells by, so the position grouper
+    /// can tell which cells the sort may have interleaved.
     #[must_use]
     pub fn hash_cell_barcode(cell_bytes: Option<&[u8]>) -> u64 {
-        Self::hash_bytes(cell_bytes)
+        fgumi_dna::hash_cell_barcode(&fgumi_dna::deterministic_state(), cell_bytes)
     }
 
     /// Hash a read name for `GroupKey`.

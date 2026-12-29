@@ -192,9 +192,8 @@ pub struct GroupByPosition {
     accumulator: Vec<RawPositionGroup>,
     /// Held output slot when downstream rejected the most recent push.
     held: HeldSlot<Unpushed<BatchedRawPositionGroups>>,
-    /// Set once the final-flush path has called the (non-idempotent)
-    /// `grouper.finish()`; guards against a second call across the
-    /// multi-pass completion drain.
+    /// Set once the final-flush path has drained `grouper.finish()`;
+    /// guards against a second drain across the multi-pass completion.
     finalized: bool,
     /// Whether emitted batches record the first record of the next group.
     track_next_group_start: bool,
@@ -382,15 +381,16 @@ impl GroupByPosition {
         }
 
         // 5. No input this call. If upstream is drained, flush the inner
-        // grouper's final partial group once (guarded by `finalized` —
-        // `grouper.finish()` is not idempotent), emit any leftover groups as
-        // a final batch, and report `Finished` once nothing remains. `held` is
-        // empty here (step 1 returned `Contention` otherwise); `emit_batch`
-        // parks a bounced final push in `held` for step 1 to retry next pass.
+        // grouper's final partial groups once (guarded by `finalized`; several
+        // cells can be pending when their barcodes interleave), emit any
+        // leftover groups as a final batch, and report `Finished` once nothing
+        // remains. `held` is empty here (step 1 returned `Contention`
+        // otherwise); `emit_batch` parks a bounced final push in `held` for
+        // step 1 to retry next pass.
         if ctx.input.is_drained() {
             if !self.finalized {
                 self.finalized = true;
-                if let Some(final_group) = self.grouper.finish()? {
+                while let Some(final_group) = self.grouper.finish()? {
                     self.accumulator.push(final_group);
                 }
             }
@@ -588,6 +588,55 @@ mod tests {
                 .map(|(raw, key)| fgumi_bam_io::DecodedRecord::from_raw_bytes(raw, key))
                 .collect(),
         )
+    }
+
+    /// Cells whose barcodes interleave can leave several groups open when the input ends. The
+    /// step must emit them all, within the batch cap, each followed by its successor's start.
+    #[test]
+    fn end_of_input_emits_every_interleaved_cell() {
+        use fgumi_pipeline_core::InputHandle as _;
+
+        const CELL: u64 = 1 << 20;
+        let records: Vec<_> = [("a", CELL), ("b", CELL | 1), ("c", CELL | 2), ("d", CELL | 1)]
+            .into_iter()
+            .map(|(name, cell_hash)| {
+                let key = fgumi_bam_io::GroupKey { cell_hash, ..position_key_at(100) };
+                (single_end_record(name.as_bytes()), key)
+            })
+            .collect();
+        let start = |i: usize| NextGroupStart::Record(records[i].0.as_ref().to_vec());
+
+        let mut step =
+            GroupByPosition::with_target_batch_count(1 << 20, 1).tracking_next_group_start();
+        let mut probe = fgumi_pipeline_core::testing::StepProbe::new(&step);
+        let output = probe.take_output::<BatchedRawPositionGroups>(0);
+        probe.push_input(decoded_batch_with_keys(0, records.clone()));
+        probe.close_input();
+        while probe.try_run(&mut step).unwrap() != StepOutcome::Finished {}
+
+        let batches: Vec<_> = std::iter::from_fn(|| output.pop())
+            .map(|batch| {
+                let names: Vec<Vec<String>> = (batch.groups.iter())
+                    .map(|group| {
+                        let name = |r: &fgumi_bam_io::DecodedRecord| {
+                            String::from_utf8_lossy(fgumi_raw_bam::read_name(r.raw_bytes()))
+                                .into_owned()
+                        };
+                        group.records.iter().map(name).collect()
+                    })
+                    .collect();
+                (names, batch.next_group_start)
+            })
+            .collect();
+        let group = |names: &[&str]| vec![names.iter().map(ToString::to_string).collect()];
+        assert_eq!(
+            batches,
+            [
+                (group(&["a"]), start(1)),
+                (group(&["b", "d"]), start(2)),
+                (group(&["c"]), NextGroupStart::EndOfInput),
+            ]
+        );
     }
 
     /// The recorded next-group start is the next queued group's first record,

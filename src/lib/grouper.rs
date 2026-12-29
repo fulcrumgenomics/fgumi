@@ -7,6 +7,7 @@
 //! Groupers receive pre-decoded raw-byte records.
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::io;
 
 use noodles::sam::alignment::RecordBuf;
@@ -141,8 +142,6 @@ impl Grouper for SingleRawRecordGrouper {
 // ============================================================================
 // TemplateGrouper
 // ============================================================================
-
-use std::collections::VecDeque;
 
 /// A Grouper that batches BAM records into Templates by QNAME.
 ///
@@ -486,13 +485,24 @@ impl OrderVerifier {
 /// include them — they are then coalesced into their template's group by QNAME
 /// adjacency to the preceding accumulated record (requires template-coordinate
 /// sorted input so each template's reads are contiguous).
+///
+/// # Interleaved cells
+///
+/// The sort key for headers with many references keeps only part of the cell-barcode hash
+/// ([`TidLayout::Wide`]), so templates of cells that agree on that part can interleave at one
+/// position. Such cells are gathered side by side, one group per cell, and completed when the
+/// run of them ends, in order of their first record. Any other change of cell completes the
+/// group at once, so only colliding cells are ever held together.
+///
+/// The hash is recomputed here, and its values depend on the `ahash` version and on whether the
+/// build uses AES instructions, so a collision in a file sorted by a build that hashes
+/// differently is missed.
 pub struct RecordPositionGrouper {
-    /// Current position key being accumulated (tuple for fast comparison).
-    current_position_key: Option<PositionKeyTuple>,
-    /// Full `GroupKey` for emitting with the group.
-    current_group_key: Option<GroupKey>,
-    /// Records at the current position.
-    current_records: Vec<DecodedRecord>,
+    /// The groups still accumulating records, in order of their first record: one, unless
+    /// colliding cells are gathered.
+    open: VecDeque<RawPositionGroup>,
+    /// The index in `open` of the group holding the previous record.
+    current: usize,
     /// Whether to include secondary and supplementary reads in groups.
     /// When true, secondary/supplementary reads are kept and coalesced into their
     /// template's group by QNAME adjacency to the preceding accumulated record.
@@ -534,9 +544,8 @@ impl RecordPositionGrouper {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            current_position_key: None,
-            current_group_key: None,
-            current_records: Vec::new(),
+            open: VecDeque::new(),
+            current: 0,
             include_secondary_supplementary: false,
             verifier: None,
         }
@@ -629,27 +638,46 @@ impl RecordPositionGrouper {
         Ok(())
     }
 
-    /// The raw bytes of the first record of the group still being accumulated.
+    /// The raw bytes of the first record still held.
     ///
-    /// Groups are contiguous runs of the input, so this is the first record of
-    /// the group that follows every group emitted so far.
+    /// Groups are completed in order of their first record, so this is the first record of
+    /// the group that follows every group emitted so far, and no record of a later group
+    /// comes before it in the input.
     #[must_use]
     pub(crate) fn pending_first_record(&self) -> Option<&[u8]> {
-        self.current_records.first().map(DecodedRecord::raw_bytes)
+        self.open.front()?.records.first().map(DecodedRecord::raw_bytes)
     }
 
-    /// Feed a single record to the grouper, returning a completed group if the record
+    /// Whether the sort can interleave the templates of two position keys: they differ only in
+    /// the cell, and only in bits of its hash that [`TidLayout::Wide`] leaves out. Under
+    /// [`TidLayout::Narrow`] such cells do not interleave, and gathering them is harmless.
+    fn may_interleave(a: PositionKeyTuple, b: PositionKeyTuple) -> bool {
+        let sorted =
+            |(tid1, pos1, strand1, tid2, pos2, strand2, library, cell): PositionKeyTuple| {
+                let cell = cell >> TidLayout::WIDE_CB_DROPPED_BITS;
+                (tid1, pos1, strand1, tid2, pos2, strand2, library, cell)
+            };
+        sorted(a) == sorted(b)
+    }
+
+    /// Feed a single record to the grouper, returning the completed groups if the record
     /// starts a new position. Equivalent to `add_records(vec![decoded])` but avoids the
-    /// per-call allocation — useful in streaming hot loops.
+    /// per-call input allocation — useful in streaming hot loops.
     ///
     /// # Errors
     /// Returns an error if MC-tag validation fails on a paired primary record.
-    pub fn add_record(&mut self, decoded: DecodedRecord) -> io::Result<Option<RawPositionGroup>> {
-        self.process_record(decoded)
+    pub fn add_record(&mut self, decoded: DecodedRecord) -> io::Result<Vec<RawPositionGroup>> {
+        let mut completed = Vec::new();
+        self.process_record(decoded, &mut completed)?;
+        Ok(completed)
     }
 
-    /// Process a single decoded record, potentially emitting a completed group.
-    fn process_record(&mut self, decoded: DecodedRecord) -> io::Result<Option<RawPositionGroup>> {
+    /// Process a single decoded record, appending any groups it completes to `completed`.
+    fn process_record(
+        &mut self,
+        decoded: DecodedRecord,
+        completed: &mut Vec<RawPositionGroup>,
+    ) -> io::Result<()> {
         // Strict sort-order verification (`--verify`), if enabled. Runs *before*
         // the secondary/supplementary skip so every record — including the
         // sec/supp reads that grouping otherwise drops — is order-checked,
@@ -672,7 +700,7 @@ impl RecordPositionGrouper {
         if !self.include_secondary_supplementary {
             let record = decoded.record();
             if record.is_secondary() || record.is_supplementary() {
-                return Ok(None);
+                return Ok(());
             }
             // A primary has a name-only key when it is flagged mapped but cannot
             // be placed. Leaving it out would lose it silently.
@@ -686,54 +714,38 @@ impl RecordPositionGrouper {
 
         let record_pos_key = decoded.key.position_key();
 
-        match self.current_position_key {
-            Some(current_pos) if current_pos == record_pos_key => {
-                // Same position — accumulate
-                self.current_records.push(decoded);
-                Ok(None)
-            }
-            Some(_)
-                if self.current_records.last().is_some_and(|last| {
+        if let Some(group) = self.open.get_mut(self.current) {
+            let current_pos_key = group.group_key.position_key();
+            // Records of one template can key differently: a secondary/supplementary without
+            // `tc` has a name-only key, an unmapped mate without `MC` is keyed at its mate's
+            // alignment start rather than its 5' position, and the RG or CB may differ. Keep
+            // them in one group so the template stays whole.
+            let same_template = || {
+                group.records.last().is_some_and(|last| {
                     // Hash match is a fast pre-check; confirm QNAME bytes to guard
                     // against hash collisions merging unrelated templates.
                     last.key.name_hash == decoded.key.name_hash
                         && fgumi_raw_bam::read_name(last.raw_bytes())
                             == fgumi_raw_bam::read_name(decoded.raw_bytes())
-                }) =>
-            {
-                // Different position but same template (name_hash + QNAME match with
-                // previous record). Records of one template can key differently: a
-                // secondary/supplementary without `tc` has a name-only key, an unmapped
-                // mate without `MC` is keyed at its mate's alignment start rather than
-                // its 5' position, and the RG or CB may differ. Keep them in one group so the template stays whole.
-                self.current_records.push(decoded);
-                Ok(None)
+                })
+            };
+            if current_pos_key == record_pos_key || same_template() {
+                group.records.push(decoded);
+                return Ok(());
             }
-            Some(_) => {
-                // Different position — emit current group, start new one
-                let finished_records = std::mem::take(&mut self.current_records);
-                let finished_key = self
-                    .current_group_key
-                    .take()
-                    .expect("current_group_key set when current_position_key is set");
-
-                let group = RawPositionGroup { group_key: finished_key, records: finished_records };
-
-                // Start new position group
-                self.current_position_key = Some(record_pos_key);
-                self.current_group_key = Some(decoded.key);
-                self.current_records.push(decoded);
-
-                Ok(Some(group))
-            }
-            None => {
-                // First record
-                self.current_position_key = Some(record_pos_key);
-                self.current_group_key = Some(decoded.key);
-                self.current_records.push(decoded);
-                Ok(None)
+            if !Self::may_interleave(current_pos_key, record_pos_key) {
+                completed.extend(self.open.drain(..));
             }
         }
+
+        // Resume this position key's group if it is still open, else start one.
+        let is_open = |group: &RawPositionGroup| group.group_key.position_key() == record_pos_key;
+        self.current = self.open.iter().position(is_open).unwrap_or(self.open.len());
+        if self.current == self.open.len() {
+            self.open.push_back(RawPositionGroup { group_key: decoded.key, records: Vec::new() });
+        }
+        self.open[self.current].records.push(decoded);
+        Ok(())
     }
 }
 
@@ -749,39 +761,18 @@ impl Grouper for RecordPositionGrouper {
     fn add_records(&mut self, records: Vec<DecodedRecord>) -> io::Result<Vec<Self::Group>> {
         let mut completed_groups = Vec::new();
         for decoded in records {
-            if let Some(group) = self.process_record(decoded)? {
-                completed_groups.push(group);
-            }
+            self.process_record(decoded, &mut completed_groups)?;
         }
         Ok(completed_groups)
     }
 
+    /// Returns one remaining group per call, then `None`: interleaved cells can leave several.
     fn finish(&mut self) -> io::Result<Option<Self::Group>> {
-        if self.current_records.is_empty() {
-            return Ok(None);
-        }
-
-        // Unconditional, not a `debug_assert!`: the assertion compiled out in
-        // release builds, so the `if let` below simply failed and the buffered
-        // records were dropped on the floor while `has_pending()` went on
-        // reporting them. Buffered records with no key to emit them under are a
-        // bug in this grouper, and reporting it is the only way the caller can
-        // tell that data was left behind.
-        let Some(key) = self.current_group_key.take() else {
-            return Err(io::Error::other(format!(
-                "RecordPositionGrouper reached EOF with {} buffered record(s) but no group key; \
-                 the records cannot be emitted and must not be discarded",
-                self.current_records.len()
-            )));
-        };
-
-        let records = std::mem::take(&mut self.current_records);
-        self.current_position_key = None;
-        Ok(Some(RawPositionGroup { group_key: key, records }))
+        Ok(self.open.pop_front())
     }
 
     fn has_pending(&self) -> bool {
-        !self.current_records.is_empty()
+        !self.open.is_empty()
     }
 }
 
@@ -2160,35 +2151,146 @@ mod tests {
         assert!(!grouper.has_pending(), "a flushed grouper must report nothing pending");
     }
 
-    /// Records that cannot be emitted must be reported, not dropped.
-    ///
-    /// The flush used to sit behind a `debug_assert!` that the group key was
-    /// set. In a release build the assertion compiles out, the `if let
-    /// Some(key)` fails, and `finish` returns `Ok(None)` with the records still
-    /// buffered — silent data loss that `has_pending()` then reports forever.
-    /// The check is unconditional now, so the loss is an error in every build
-    /// profile. Only the internals can reach this state, which is exactly why
-    /// the old assertion could not observe it in a release binary.
+    /// A forward, unpaired primary named `name` at chr1:`pos` of library `library`, in the
+    /// cell with barcode hash `cell_hash`.
+    fn make_cell_record(name: &str, pos: i32, library: u16, cell_hash: u64) -> DecodedRecord {
+        let name_hash = fgumi_bam_io::LibraryIndex::hash_name(Some(name.as_bytes()));
+        let key = GroupKey::single(0, pos, 0, library, cell_hash, name_hash);
+        make_sec_supp_decoded(0, name.as_bytes(), key)
+    }
+
+    /// Two barcode hashes the wide sort key cannot tell apart, and one it can: they differ in
+    /// the highest bit it drops and the lowest it keeps.
+    const CELL_A: u64 = 0x1234_5678_9ABC_0000;
+    const CELL_B: u64 = CELL_A ^ (1 << (TidLayout::WIDE_CB_DROPPED_BITS - 1));
+    const CELL_C: u64 = CELL_A ^ (1 << TidLayout::WIDE_CB_DROPPED_BITS);
+
+    /// Cells whose barcodes the sort cannot tell apart interleave at one position; each still
+    /// makes one group there, in order of its first record. Another position, another library
+    /// or a cell the sort does tell apart ends the run for good, and input split at any record
+    /// groups the same.
+    #[rstest]
+    #[case::interleaved(
+        &[("r1", 100, 0, CELL_A), ("r2", 100, 0, CELL_B), ("r3", 100, 0, CELL_A), ("r4", 100, 0, CELL_B)],
+        &["r1 r3", "r2 r4"]
+    )]
+    #[case::three_cells(
+        &[("r1", 100, 0, CELL_A), ("r2", 100, 0, CELL_B), ("r3", 100, 0, CELL_A | 2),
+          ("r4", 100, 0, CELL_B), ("r5", 100, 0, CELL_A)],
+        &["r1 r5", "r2 r4", "r3"]
+    )]
+    #[case::three_cells_then_next_position(
+        &[("r1", 100, 0, CELL_A), ("r2", 100, 0, CELL_B), ("r3", 100, 0, CELL_A | 2),
+          ("r4", 100, 0, CELL_B), ("r5", 101, 0, CELL_A)],
+        &["r1", "r2 r4", "r3", "r5"]
+    )]
+    #[case::next_position_ends_the_run(
+        &[("r1", 100, 0, CELL_A), ("r2", 100, 0, CELL_B), ("r3", 101, 0, CELL_A), ("r4", 100, 0, CELL_A)],
+        &["r1", "r2", "r3", "r4"]
+    )]
+    #[case::next_library_ends_the_run(
+        &[("r1", 100, 0, CELL_A), ("r2", 100, 0, CELL_B), ("r3", 100, 1, CELL_A), ("r4", 100, 0, CELL_A)],
+        &["r1", "r2", "r3", "r4"]
+    )]
+    #[case::next_cell_ends_the_run(
+        &[("r1", 100, 0, CELL_A), ("r2", 100, 0, CELL_B), ("r3", 100, 0, CELL_C), ("r4", 100, 0, CELL_A)],
+        &["r1", "r2", "r3", "r4"]
+    )]
+    fn interleaved_cells_make_one_group_each(
+        #[case] input: &[(&str, i32, u16, u64)],
+        #[case] expected: &[&str],
+        #[values(false, true)] include_secondary_supplementary: bool,
+    ) {
+        for split in 0..=input.len() {
+            let mut grouper =
+                RecordPositionGrouper { include_secondary_supplementary, ..Default::default() };
+            let mut groups = Vec::new();
+            for part in [&input[..split], &input[split..]] {
+                let records =
+                    part.iter().map(|&(name, pos, lib, cb)| make_cell_record(name, pos, lib, cb));
+                groups.extend(grouper.add_records(records.collect()).expect("records group"));
+                // `dedup` bounds what is still to come by the first record held.
+                let held: Vec<_> = grouper.open.iter().flat_map(|group| &group.records).collect();
+                let first_held =
+                    input.iter().find(|&&(name, ..)| held.iter().any(|r| record_name(r) == name));
+                assert_eq!(
+                    grouper.pending_first_record().map(fgumi_raw_bam::read_name),
+                    first_held.map(|&(name, ..)| name.as_bytes()),
+                    "input split at {split}"
+                );
+            }
+            while let Some(group) = grouper.finish().expect("finish succeeds") {
+                groups.push(group);
+            }
+            assert!(!grouper.has_pending(), "nothing is left behind");
+
+            for group in &groups {
+                let key = group.group_key.position_key();
+                assert!(group.records.iter().all(|r| r.key.position_key() == key));
+            }
+            let names: Vec<String> = groups.iter().map(group_read_names).collect();
+            assert_eq!(names, expected, "input split at {split}");
+        }
+    }
+
+    /// The read names of a group's records, in order, separated by spaces.
+    fn group_read_names(group: &RawPositionGroup) -> String {
+        let names: Vec<_> = group.records.iter().map(record_name).collect();
+        names.join(" ")
+    }
+
+    fn record_name(record: &DecodedRecord) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(fgumi_raw_bam::read_name(record.raw_bytes()))
+    }
+
+    /// A record without its own position joins the template it follows, even when that
+    /// template's cell was set aside and resumed.
     #[test]
-    fn test_record_position_grouper_finish_rejects_records_it_cannot_emit() {
-        let mut grouper = RecordPositionGrouper::new();
-        let decoded = decoded_via_decode(PRIMARY_PAIRED, 99, Some("4M"), b"readA");
-        grouper.add_records(vec![decoded]).expect("one record accumulates");
+    fn interleaved_cells_keep_a_template_whole() {
+        let mut grouper = RecordPositionGrouper::with_secondary_supplementary();
+        let mut supplementary = make_cell_record("r3", 100, 0, CELL_A);
+        supplementary.key =
+            GroupKey { name_hash: supplementary.key.name_hash, ..Default::default() };
+        let records = vec![
+            make_cell_record("r1", 100, 0, CELL_A),
+            make_cell_record("r2", 100, 0, CELL_B),
+            make_cell_record("r3", 100, 0, CELL_A),
+            supplementary,
+            make_cell_record("r4", 100, 0, CELL_B),
+        ];
+        let mut groups = grouper.add_records(records).expect("records group");
+        while let Some(group) = grouper.finish().expect("finish succeeds") {
+            groups.push(group);
+        }
+        let names: Vec<String> = groups.iter().map(group_read_names).collect();
+        assert_eq!(names, ["r1 r3 r3", "r2 r4"]);
+    }
 
-        // Drive the inconsistency the `debug_assert!` claimed to rule out.
-        grouper.current_group_key = None;
+    /// Decode must hash a barcode as the sort does: the grouper recognises cells the sort
+    /// cannot tell apart from the decoded hash alone.
+    #[rstest]
+    #[case::short(b"A")]
+    #[case::ten_x(b"ACGTACGTACGTACGT-1")]
+    #[case::long(b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT")]
+    fn decoded_cell_hash_is_the_sort_hash(#[case] barcode: &[u8]) {
+        let mut b = RawSamBuilder::new();
+        b.read_name(b"r1").sequence(b"ACGT").qualities(&[30; 4]);
+        b.add_string_tag(ORDER_CELL_TAG, barcode);
+        let record = b.build();
+        let libraries = LibraryLookup::from_header(&noodles::sam::Header::default());
+        let sort_lane = |layout| {
+            let cell_tag = Some(ORDER_CELL_TAG);
+            let key =
+                extract_template_key_inline(&record, &libraries, cell_tag, &cb_hasher(), layout);
+            key.cb_hash
+        };
 
-        let err = grouper
-            .finish()
-            .expect_err("buffered records with no group key must not be discarded silently");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("1 buffered record"),
-            "the error must name how many records were left unflushed, got: {msg}"
-        );
-        assert!(
-            grouper.has_pending(),
-            "the records must still be held, not discarded, when finish fails"
+        let decoded = fgumi_bam_io::LibraryIndex::hash_cell_barcode(Some(barcode));
+        assert_eq!(decoded, sort_lane(TidLayout::Narrow));
+        let wide_bits = u64::BITS - TidLayout::WIDE_CB_DROPPED_BITS;
+        assert_eq!(
+            decoded >> TidLayout::WIDE_CB_DROPPED_BITS,
+            sort_lane(TidLayout::Wide) & ((1 << wide_bits) - 1)
         );
     }
 

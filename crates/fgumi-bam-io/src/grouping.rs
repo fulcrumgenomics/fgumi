@@ -50,7 +50,7 @@ pub struct GroupKey {
     // Grouping metadata
     /// Library index (pre-computed from RG tag via header lookup).
     pub library_idx: u16,
-    /// Hash of cell barcode (0 if none).
+    /// Hash of cell barcode (0 if none), the same value the template-coordinate sort keys on.
     pub cell_hash: u64,
 
     // For name-based grouping within position groups
@@ -791,7 +791,7 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
 /// Groups a stream of in-order [`DecodedRecord`]s into completed groups.
 ///
 /// Implementors maintain partial groups across `add_records` calls and emit
-/// completed ones; `finish` flushes any trailing partial group at EOF. Used
+/// completed ones; `finish` flushes the trailing partial groups at EOF. Used
 /// by the pipeline's Group step and the standalone grouping commands.
 pub trait Grouper: Send {
     /// The type of group produced by this grouper.
@@ -814,7 +814,8 @@ pub trait Grouper: Send {
 
     /// Signal that no more input will arrive (EOF).
     ///
-    /// Returns any remaining partial group.
+    /// Returns a remaining partial group, or `None` when none is left. A grouper can hold
+    /// several, so call this until it returns `None`.
     ///
     /// # Errors
     ///
