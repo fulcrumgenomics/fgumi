@@ -3,8 +3,9 @@
 //! These tests invoke `Zipper::execute()` in-process, except
 //! `test_zipper_bam_stdin_input`, which exercises the `std::io::stdin()` pipe
 //! path inside zipper and only exists at the process boundary, and
-//! `test_zipper_refuses_a_pair_aligned_as_two_unpaired_reads`, which checks the
-//! exit status and error text that a user sees.
+//! `test_zipper_refuses_a_pair_aligned_as_two_unpaired_reads`,
+//! `test_zipper_sort_order_warning` and `test_runall_align_sort_order_warning`,
+//! which check the exit status and messages that a user sees.
 
 use clap::Parser;
 use fgumi_lib::commands::command::Command as FgumiCommand;
@@ -16,13 +17,16 @@ use noodles::sam;
 use noodles::sam::alignment::io::Write as AlignmentWrite;
 use noodles::sam::alignment::record::data::field::Tag;
 use noodles::sam::alignment::record_buf::RecordBuf;
+use rstest::rstest;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
 
-use crate::helpers::bam_generator::{create_minimal_header, create_test_reference, to_record_buf};
+use crate::helpers::bam_generator::{
+    create_minimal_header, create_test_reference, to_record_buf, write_bam,
+};
 use crate::helpers::cutover::{decompressed_records_without_pg, fnv1a};
 
 /// Create a queryname-sorted unmapped BAM with UMI tags (RX/QX).
@@ -1388,4 +1392,136 @@ fn zipper_passes_header_comments_through(
     let comments: Vec<String> = header.comments().iter().map(ToString::to_string).collect();
     assert_eq!(comments, [unmapped_comments, mapped_comments].concat());
     assert_eq!(records.len(), 4);
+}
+
+/// The sort-order warning follows what each input's header declares, on both the
+/// serial (`--threads 1`) and chain (`--threads 4`) paths. The unmapped file must
+/// declare that it is sorted or grouped by read name. The mapped file, whose header
+/// comes from the aligner, is only reported when it declares a conflicting order.
+#[rstest]
+#[case::both_queryname("SO:queryname", "SO:queryname", &[])]
+#[case::both_query_grouped("SO:unsorted\tGO:query", "SO:unsorted\tGO:query", &[])]
+#[case::aligner_header_unsorted("SO:unsorted\tGO:query", "SO:unsorted", &[])]
+#[case::aligner_header_without_order("SO:unsorted\tGO:query", "", &[])]
+#[case::unmapped_unsorted("SO:unsorted", "SO:unsorted", &["unmapped"])]
+#[case::unmapped_coordinate("SO:coordinate", "SO:queryname", &["unmapped"])]
+#[case::mapped_coordinate("SO:queryname", "SO:coordinate", &["mapped"])]
+#[case::both_coordinate_go_query("SO:coordinate\tGO:query", "SO:coordinate\tGO:query", &["unmapped", "mapped"])]
+fn test_zipper_sort_order_warning(
+    #[case] unmapped_order: &str,
+    #[case] mapped_order: &str,
+    #[case] expected_warned: &[&str],
+    #[values("1", "4")] threads: &str,
+) {
+    let temp_dir = TempDir::new().unwrap();
+    let unmapped_bam = temp_dir.path().join("unmapped.bam");
+    let mapped_bam = temp_dir.path().join("mapped.bam");
+    let output_bam = temp_dir.path().join("output.bam");
+    let ref_path = create_test_reference(temp_dir.path());
+
+    let header_from = |order: &str, rest: &str| -> sam::Header {
+        let separator = if order.is_empty() { "" } else { "\t" };
+        format!("@HD\tVN:1.6{separator}{order}\n{rest}").parse().expect("valid SAM header")
+    };
+    let mut unmapped = SamBuilder::new();
+    unmapped
+        .read_name(b"read1")
+        .sequence(b"ACGTACGT")
+        .qualities(&[30; 8])
+        .flags(flags::UNMAPPED)
+        .add_string_tag(SamTag::RX, b"AACCGGTT");
+    write_bam(&unmapped_bam, &header_from(unmapped_order, ""), &[unmapped.build()]);
+    let mut mapped = SamBuilder::new();
+    mapped
+        .read_name(b"read1")
+        .sequence(b"ACGTACGT")
+        .qualities(&[30; 8])
+        .ref_id(0)
+        .pos(99)
+        .mapq(60)
+        .cigar_ops(&[8 << 4]); // 8M
+    let mapped_header = header_from(mapped_order, "@SQ\tSN:chr1\tLN:10000\n");
+    write_bam(&mapped_bam, &mapped_header, &[mapped.build()]);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .env("RUST_LOG", "info")
+        .arg("zipper")
+        .arg("--input")
+        .arg(&mapped_bam)
+        .arg("--unmapped")
+        .arg(&unmapped_bam)
+        .arg("--reference")
+        .arg(&ref_path)
+        .arg("--output")
+        .arg(&output_bam)
+        .args(["--threads", threads])
+        .output()
+        .expect("failed to run fgumi zipper");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "zipper failed:\n{stderr}");
+
+    let warned: Vec<&str> = ["unmapped", "mapped"]
+        .into_iter()
+        .filter(|name| {
+            stderr.lines().any(|line| {
+                line.contains("WARN")
+                    && line.contains(&format!(" {name} file "))
+                    && line.contains("sorted or grouped by read name")
+            })
+        })
+        .collect();
+    assert_eq!(warned, expected_warned, "unexpected sort-order warnings:\n{stderr}");
+    assert_eq!(
+        stderr.matches("your output may be incorrect").count(),
+        expected_warned.len(),
+        "unexpected number of sort-order warnings:\n{stderr}"
+    );
+}
+
+/// `runall --start-from align` applies the same check to its unmapped input. The
+/// stand-in aligner drains its input, then prints one aligned read.
+#[rstest]
+#[case::query_grouped("SO:unsorted\tGO:query", 0)]
+#[case::unsorted("SO:unsorted", 1)]
+#[case::coordinate("SO:coordinate", 1)]
+fn test_runall_align_sort_order_warning(#[case] order: &str, #[case] expected_warnings: usize) {
+    let temp_dir = TempDir::new().unwrap();
+    let unmapped_bam = temp_dir.path().join("unmapped.bam");
+    let output_bam = temp_dir.path().join("output.bam");
+    let ref_path = create_test_reference(temp_dir.path());
+    let header: sam::Header = format!("@HD\tVN:1.6\t{order}\n").parse().expect("valid SAM header");
+    let mut unmapped = SamBuilder::new();
+    unmapped
+        .read_name(b"read1")
+        .sequence(b"ACGTACGT")
+        .qualities(&[30; 8])
+        .flags(flags::UNMAPPED)
+        .add_string_tag(SamTag::RX, b"AACCGGTT");
+    write_bam(&unmapped_bam, &header, &[unmapped.build()]);
+
+    let aligner = r"cat > /dev/null; printf '@SQ\tSN:chr1\tLN:10000\nread1\t0\tchr1\t100\t60\t8M\t*\t0\t0\tACGTACGT\t????????\n' # {ref}";
+    let output = Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .env("RUST_LOG", "info")
+        .args(["runall", "--start-from", "align", "--stop-after", "zipper"])
+        .arg("-i")
+        .arg(&unmapped_bam)
+        .arg("--ref")
+        .arg(&ref_path)
+        .arg("-o")
+        .arg(&output_bam)
+        .args(["--aligner::command", aligner])
+        .output()
+        .expect("failed to run fgumi runall");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "runall failed:\n{stderr}");
+
+    let warnings = stderr
+        .lines()
+        .filter(|line| {
+            line.contains("WARN")
+                && line.contains(" unmapped file ")
+                && line.contains("sorted or grouped by read name")
+        })
+        .count();
+    assert_eq!(warnings, expected_warnings, "unexpected sort-order warnings:\n{stderr}");
 }

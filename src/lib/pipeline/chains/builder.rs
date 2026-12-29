@@ -1712,7 +1712,7 @@ impl<'a> ChainBuilder<'a> {
         use crate::pipeline::steps::source::InputSource;
         use crate::pipeline::steps::source::read_bam::read_bam_from_reader;
         use crate::pipeline::steps::source::spliced_alignment::SplicedInput;
-        use crate::sam::check_sort;
+        use crate::sam::{check_mapped_sort, check_sort};
 
         let source = self.pending_source.take().expect("add_source called twice");
 
@@ -1895,7 +1895,7 @@ impl<'a> ChainBuilder<'a> {
                 };
 
                 check_sort(&unmapped_header, &unmapped_path, "unmapped");
-                check_sort(&mapped_header, &mapped_path, "mapped");
+                check_mapped_sort(&mapped_header, &mapped_path, "mapped");
 
                 self.zipper_pg_renames = Arc::new(crate::commands::zipper::program_id_renames(
                     &unmapped_header,
@@ -4752,7 +4752,7 @@ impl<'a> ChainBuilder<'a> {
         let align_floor = stage_worker_floor(Stage::Align, Some(align_opts));
         let reference = align_opts.reference.clone();
 
-        // Validate the unmapped BAM source has queryname sort order — but only
+        // Warn unless the unmapped BAM source is sorted or grouped by name — but only
         // when Align reads directly from the chain source (a file). When an
         // upstream stage already produced `BamTemplateBatch` (extract → align,
         // correct → align), Align's input is that in-pipeline tail — wired below
