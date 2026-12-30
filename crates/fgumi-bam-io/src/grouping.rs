@@ -703,14 +703,18 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
 
     // Own position (1-based, matching noodles) — zero-allocation CIGAR iteration
     let reverse = (flg & fgumi_raw_bam::flags::REVERSE) != 0;
-    let own_pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(raw);
-    // A mapped record with an empty or truncated CIGAR has no computable
-    // unclipped 5' position, so `unclipped_5prime_from_raw_bam` returns the
-    // `i32::MAX` sentinel. Fall back to the name-only key rather than letting the
-    // sentinel reach a position slot. The name-only key holds no position, so
-    // these records share one position key whatever their coordinates. An
-    // unmapped read has no CIGAR to resolve and is keyed below.
-    if own_pos == i32::MAX {
+    let is_paired = (flg & fgumi_raw_bam::flags::PAIRED) != 0;
+    let mate_mapped = is_paired && (flg & fgumi_raw_bam::flags::MATE_UNMAPPED) == 0;
+    let own_pos = fgumi_raw_bam::grouping_5prime_from_raw_bam(raw);
+    // Without a position (the `i32::MAX` sentinel, which must not reach a position
+    // slot) the key is name-only. So is that of a mapped read without a CIGAR
+    // whose mate is mapped too: the mate cannot learn this end's 5' position from
+    // `MC`, so the two could not be given one key. (An unmapped read has no CIGAR
+    // to resolve and is keyed below.)
+    let is_unmapped = (flg & fgumi_raw_bam::flags::UNMAPPED) != 0;
+    if own_pos == i32::MAX
+        || (!is_unmapped && mate_mapped && RawRecordView::new(raw).n_cigar_op() == 0)
+    {
         return (GroupKey { name_hash, ..GroupKey::default() }, None);
     }
 
@@ -729,9 +733,7 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
     let cell_hash =
         if let Some(cb) = aux_tags.cell { LibraryIndex::hash_cell_barcode(Some(cb)) } else { 0 };
 
-    // Mate info — guard against MATE_UNMAPPED (matching noodles path)
-    let is_paired = (flg & fgumi_raw_bam::flags::PAIRED) != 0;
-    let mate_mapped = is_paired && (flg & fgumi_raw_bam::flags::MATE_UNMAPPED) == 0;
+    // Mate info (`mate_mapped` guards against MATE_UNMAPPED, matching noodles path)
     let mate_reverse = (flg & fgumi_raw_bam::flags::MATE_REVERSE) != 0;
     let mate_strand = u8::from(mate_reverse);
     let raw_mate_ref_id = fgumi_raw_bam::mate_ref_id(raw);
@@ -743,14 +745,14 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
         .filter(|_| mate_mapped)
         .map(|mc| fgumi_raw_bam::mate_unclipped_5prime_1based(raw_mate_pos, mate_reverse, mc));
 
-    if (flg & fgumi_raw_bam::flags::UNMAPPED) != 0 {
+    if is_unmapped {
         // Match the sort's mate-based placement, including its alignment-start fallback without MC.
         let pos = mate_pos_result.unwrap_or_else(|| raw_mate_pos.saturating_add(1));
         let mate_placed =
             mate_mapped && raw_mate_ref_id >= 0 && raw_mate_pos >= 0 && pos != i32::MAX;
         // Without a placed mate the read has no coordinate at all, even if its
         // flags claim a mapped mate. Give it the terminal key, never the
-        // name-only one, which `fgumi group` skips without counting the read.
+        // name-only one, which `fgumi group` rejects.
         let (ref_id, pos, strand) = if mate_placed {
             (raw_mate_ref_id, pos, mate_strand)
         } else {
@@ -1107,30 +1109,78 @@ mod tests {
         assert_eq!(key.pos1, GroupKey::default().pos1, "no i32::MAX sentinel may leak in");
     }
 
-    /// The PRIMARY path has the same sentinel hazard: a mapped, unpaired primary
-    /// with an empty CIGAR has no computable unclipped 5' position, so it must
-    /// fall back to the name-only key too. Without the guard the `i32::MAX`
-    /// sentinel would reach `pos1` and merge distinct templates sharing
-    /// ref/strand/library/cell (`position_key` excludes `name_hash`).
-    #[test]
-    fn primary_with_empty_cigar_falls_back_to_name_only() {
+    /// A mapped primary with no CIGAR has no clips to undo, so it is keyed at its
+    /// alignment start on either strand, as template-coordinate sort keys it. An
+    /// unmapped mate without `MC` is keyed at the same place.
+    #[rstest]
+    #[case::unpaired_forward(0)]
+    #[case::unpaired_reverse(flags::REVERSE)]
+    #[case::mate_unmapped(flags::PAIRED | flags::FIRST_SEGMENT | flags::MATE_UNMAPPED)]
+    #[case::mate_unmapped_reverse(
+        flags::PAIRED | flags::FIRST_SEGMENT | flags::MATE_UNMAPPED | flags::REVERSE
+    )]
+    fn primary_without_a_cigar_is_keyed_at_its_alignment_start(#[case] flag: u16) {
         let lib = library_index_with_two_groups();
+        let record = |flag: u16| {
+            let mut b = SamBuilder::new();
+            b.ref_id(0)
+                .pos(5000)
+                .flags(flag)
+                .read_name(b"no_cigar")
+                .cigar_ops(&[])
+                .sequence(b"ACGT")
+                .qualities(&[30; 4])
+                .mate_ref_id(0)
+                .mate_pos(5000)
+                .add_string_tag(SamTag::RG, b"RG1");
+            compute_group_key_from_raw(b.build().as_ref(), &lib, None)
+        };
 
-        // Default flags (0) => mapped, unpaired, primary.
+        let key = record(flag);
+
+        let strand = u8::from(flag & flags::REVERSE != 0);
+        let library = lib.get(LibraryIndex::hash_rg(b"RG1"));
+        assert_eq!(key, GroupKey::single(0, 5001, strand, library, 0, key.name_hash));
+        if flag & flags::MATE_UNMAPPED != 0 {
+            let mate_reverse = if strand == 1 { flags::MATE_REVERSE } else { 0 };
+            let mate = flags::PAIRED | flags::LAST_SEGMENT | flags::UNMAPPED | mate_reverse;
+            assert_eq!(record(mate), key);
+        }
+    }
+
+    /// A mapped primary that cannot be placed keeps the name-only key: a pair of
+    /// mapped reads needs both 5' positions, and an end without a CIGAR has none to
+    /// report in its mate's `MC`; a read without coordinates has no alignment
+    /// start; and a CIGAR that overruns the record marks the record as corrupt.
+    #[rstest]
+    #[case::mate_mapped(flags::PAIRED | flags::LAST_SEGMENT, 0, 5000, 0)]
+    #[case::no_reference(0, -1, 5000, 0)]
+    #[case::no_position(0, 0, -1, 0)]
+    #[case::truncated_cigar(0, 0, 5000, 100)]
+    fn unplaceable_mapped_primary_falls_back_to_name_only(
+        #[case] flag: u16,
+        #[case] ref_id: i32,
+        #[case] pos: i32,
+        #[case] n_cigar_op: u16,
+    ) {
+        let lib = library_index_with_two_groups();
         let mut b = SamBuilder::new();
-        b.ref_id(0)
-            .pos(5000)
-            .read_name(b"primary_no_cigar")
+        b.ref_id(ref_id)
+            .pos(pos)
+            .flags(flag)
+            .read_name(b"no_cigar")
             .cigar_ops(&[])
             .sequence(b"ACGT")
-            .qualities(&[30, 30, 30, 30]);
-        let rec = b.build();
+            .qualities(&[30; 4])
+            .mate_ref_id(0)
+            .mate_pos(4000)
+            .add_string_tag(SamTag::MC, b"4M");
+        let mut raw = b.build().as_ref().to_vec();
+        raw[12..14].copy_from_slice(&n_cigar_op.to_le_bytes());
 
-        let key = compute_group_key_from_raw(rec.as_ref(), &lib, None);
+        let key = compute_group_key_from_raw(&raw, &lib, None);
 
         assert_eq!(key, GroupKey { name_hash: key.name_hash, ..GroupKey::default() });
-        assert_eq!(key.name_hash, LibraryIndex::hash_name(Some(b"primary_no_cigar")));
-        assert_eq!(key.pos1, GroupKey::default().pos1, "no i32::MAX sentinel may leak in");
     }
 
     /// `library_idx` is part of key equality: the same position read under a

@@ -112,7 +112,8 @@ pub(crate) enum TemplateCoordinateTagPolicy {
 /// reporting a mapped absent mate uses its mate reference, position, strand and MC to reconstruct
 /// that mate's coordinate, falling back to the mate position without MC, as the sorter does. If
 /// the present primary is unmapped, only the reconstructed mate contributes to the placement.
-/// Missing mate reference/position or an uncomputable mapped primary end leaves input tags intact.
+/// Missing mate reference/position or a mapped primary with no position leaves input tags intact;
+/// one without a CIGAR is placed at its alignment start.
 /// A complete unmapped primary set (both mates, or one unpaired primary) refreshes both coordinate
 /// slots to unknown. Otherwise no mapped primary leaves tags intact, including zipper's behavior.
 /// An explicitly unmapped mate remains a resolved one-primary placement.
@@ -135,7 +136,7 @@ pub(crate) fn write_template_coordinate_tags(
             (!record.is_unmapped()).then(|| {
                 (
                     record.ref_id(),
-                    fgumi_raw_bam::unclipped_5prime_from_raw_bam(record),
+                    fgumi_raw_bam::grouping_5prime_from_raw_bam(record),
                     (record.flags() & fgumi_raw_bam::flags::REVERSE) != 0,
                 )
             })
@@ -147,8 +148,9 @@ pub(crate) fn write_template_coordinate_tags(
         (None, None) => false,
     };
     let primaries = (primary_info(primary_indices.0), primary_info(primary_indices.1));
-    // A mapped read with no computable end is not an unmapped primary: its input tc may
-    // still be the only usable coordinate keeping non-primary records beside it after sort.
+    // A mapped read with no position (see `grouping_5prime_from_raw_bam`) is not an unmapped
+    // primary: its input tc may still be the only usable coordinate keeping non-primary
+    // records beside it after sort.
     if policy == TemplateCoordinateTagPolicy::ExistingOnly
         && [primaries.0, primaries.1]
             .into_iter()
@@ -1478,7 +1480,8 @@ mod tests {
     }
 
     /// Clip retains both coordinates of a mapped absent mate, but an explicitly unmapped mate
-    /// contributes no coordinate. Zipper retains its existing single-primary behavior.
+    /// contributes no coordinate. Zipper retains its existing single-primary behavior. A
+    /// primary without a CIGAR is placed at its alignment start, as the sort places it.
     #[rstest]
     #[case::clip_mapped_mate(TemplateCoordinateTagPolicy::ExistingOnly, false, true, Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, 1, 309, 1]))]
     #[case::clip_mapped_mate_without_tc(
@@ -1500,7 +1503,7 @@ mod tests {
     #[case::zipper_mapped_mate_without_tc(TemplateCoordinateTagPolicy::AllNonPrimary, false, true, None, Some([0, 100, 0, i32::MAX, i32::MAX, 0]))]
     #[case::zipper_unmapped_mate(TemplateCoordinateTagPolicy::AllNonPrimary, true, true, Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, i32::MAX, i32::MAX, 0]))]
     #[case::zipper_unmapped_mate_without_tc(TemplateCoordinateTagPolicy::AllNonPrimary, true, true, None, Some([0, 100, 0, i32::MAX, i32::MAX, 0]))]
-    #[case::clip_empty_cigar(TemplateCoordinateTagPolicy::ExistingOnly, true, false, Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, 1, 309, 1]))]
+    #[case::clip_empty_cigar(TemplateCoordinateTagPolicy::ExistingOnly, true, false, Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, i32::MAX, i32::MAX, 0]))]
     #[case::clip_empty_cigar_without_tc(
         TemplateCoordinateTagPolicy::ExistingOnly,
         true,
@@ -1508,8 +1511,8 @@ mod tests {
         None,
         None
     )]
-    #[case::zipper_empty_cigar(TemplateCoordinateTagPolicy::AllNonPrimary, true, false, Some([0, 100, 0, 1, 309, 1]), Some([0, i32::MAX, 0, i32::MAX, i32::MAX, 0]))]
-    #[case::zipper_empty_cigar_without_tc(TemplateCoordinateTagPolicy::AllNonPrimary, true, false, None, Some([0, i32::MAX, 0, i32::MAX, i32::MAX, 0]))]
+    #[case::zipper_empty_cigar(TemplateCoordinateTagPolicy::AllNonPrimary, true, false, Some([0, 100, 0, 1, 309, 1]), Some([0, 100, 0, i32::MAX, i32::MAX, 0]))]
+    #[case::zipper_empty_cigar_without_tc(TemplateCoordinateTagPolicy::AllNonPrimary, true, false, None, Some([0, 100, 0, i32::MAX, i32::MAX, 0]))]
     fn template_coordinate_writer_distinguishes_unresolved_placement(
         #[case] policy: TemplateCoordinateTagPolicy,
         #[case] mate_unmapped: bool,
@@ -1557,6 +1560,41 @@ mod tests {
         assert_eq!(
             fgumi_raw_bam::read_tc_template_coordinate(fgumi_raw_bam::aux_data_slice(&records[1])),
             expected_tc,
+        );
+    }
+
+    /// A mapped primary with neither coordinates nor a CIGAR has no position: clip leaves the
+    /// input tag alone, and zipper writes the unknown sentinel.
+    #[rstest]
+    #[case::clip(TemplateCoordinateTagPolicy::ExistingOnly, [0, 100, 0, 1, 309, 1])]
+    #[case::zipper(TemplateCoordinateTagPolicy::AllNonPrimary, [-1, i32::MAX, 0, i32::MAX, i32::MAX, 0])]
+    fn template_coordinate_writer_handles_a_primary_without_a_position(
+        #[case] policy: TemplateCoordinateTagPolicy,
+        #[case] expected_tc: [i32; 6],
+        #[values(raw_flags::SECONDARY, raw_flags::SUPPLEMENTARY)] non_primary_flag: u16,
+    ) {
+        let record = |flag, reference, position, cigar: &[u32]| {
+            RawSamBuilder::new()
+                .read_name(b"q")
+                .flags(flag)
+                .ref_id(reference)
+                .pos(position)
+                .cigar_ops(cigar)
+                .sequence(b"AAAAAAAAAA")
+                .qualities(&[30; 10])
+                .build()
+        };
+        let mut non_primary = record(non_primary_flag, 0, 499, &[10 << 4]);
+        fgumi_raw_bam::append_i32_array_tag(
+            non_primary.as_mut_vec(),
+            SamTag::TC,
+            &[0, 100, 0, 1, 309, 1],
+        );
+        let mut records = vec![record(0, -1, -1, &[]), non_primary];
+        write_template_coordinate_tags(&mut records, (Some(0), None), policy);
+        assert_eq!(
+            fgumi_raw_bam::read_tc_template_coordinate(fgumi_raw_bam::aux_data_slice(&records[1])),
+            Some(expected_tc),
         );
     }
 

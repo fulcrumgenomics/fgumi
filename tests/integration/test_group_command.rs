@@ -17,7 +17,7 @@ use tempfile::TempDir;
 use crate::helpers::assertions::assert_bam_sorted;
 use crate::helpers::bam_generator::{
     create_minimal_header, create_umi_family, create_umi_family_at_pos, planted_umi_families,
-    to_record_buf,
+    to_record_buf, write_bam,
 };
 use crate::helpers::cli::run_and_capture_logs;
 use crate::helpers::umi_routing::pool_routing;
@@ -1664,4 +1664,131 @@ fn test_group_unmapped_reads_join_one_molecule(
     assert_eq!(written, expected);
     let mi = SamTag::MI.to_noodles_tag();
     assert!(output.iter().all(|r| r.data().get(&mi) == output[0].data().get(&mi)));
+}
+
+/// Write `(name, 0-based position, flags)` records without a CIGAR,
+/// all with one UMI, sorted by `fgumi sort`. A mate lies at its read's position.
+fn sorted_bam_without_cigars(dir: &std::path::Path, records: &[(&str, i32, u16)]) -> PathBuf {
+    let records: Vec<RawRecord> = records
+        .iter()
+        .map(|&(name, pos, flag)| {
+            let mut builder = SamBuilder::new();
+            builder
+                .read_name(name.as_bytes())
+                .sequence(&[b'A'; 20])
+                .qualities(&[30; 20])
+                .flags(flag)
+                .ref_id(0)
+                .pos(pos)
+                .mapq(60)
+                .add_string_tag(SamTag::RX, b"ACGTACGT");
+            if flag & flags::PAIRED != 0 {
+                builder.mate_ref_id(0).mate_pos(pos).add_int_tag(SamTag::MQ, 60);
+            }
+            builder.build()
+        })
+        .collect();
+    let (input, sorted) = (dir.join("input.bam"), dir.join("sorted.bam"));
+    write_bam(&input, &create_minimal_header("chr1", 10_000), &records);
+    run_and_capture_logs("sort", &input, &sorted, &["--order", "template-coordinate"]);
+    sorted
+}
+
+/// Mapped reads without a CIGAR are grouped at their alignment start and strand,
+/// not left out of the output. In `h1` and `h2` only R1 is mapped.
+#[rstest]
+#[case::unpaired(
+    &[("a", 49, 0), ("b", 99, 0), ("c", 99, 0), ("d", 99, flags::REVERSE), ("e", 199, 0)],
+    &["a", "b,c", "d", "e"]
+)]
+#[case::mate_unmapped(
+    &[("h1", 99, 73), ("h1", 99, 133), ("h2", 99, 73), ("h2", 99, 133), ("h3", 199, 73), ("h3", 199, 133)],
+    &["h1,h1,h2,h2", "h3,h3"]
+)]
+#[case::reverse_mate_unmapped(
+    &[("h1", 99, 89), ("h1", 99, 165), ("h2", 199, 89), ("h2", 199, 165)],
+    &["h1,h1", "h2,h2"]
+)]
+fn test_group_keeps_mapped_reads_without_a_cigar(
+    #[case] records: &[(&str, i32, u16)],
+    #[case] expected: &[&str],
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let input = sorted_bam_without_cigars(dir.path(), records);
+
+    let output = run_group_records(dir.path(), "out", &input, &["--verify", "--threads", threads]);
+
+    let mut molecules = std::collections::BTreeMap::<String, Vec<String>>::new();
+    let mi = SamTag::MI.to_noodles_tag();
+    for record in &output {
+        molecules
+            .entry(format!("{:?}", record.data().get(&mi).unwrap()))
+            .or_default()
+            .push(record.name().unwrap().to_string());
+    }
+    let mut families: Vec<_> = molecules.into_values().map(|names| names.join(",")).collect();
+    families.sort();
+    assert_eq!(families, expected);
+}
+
+/// A mapped pair cannot be placed when either end lacks a CIGAR; `group` and
+/// `dedup` must say which read is at fault, not lose or misplace the pair.
+#[rstest]
+#[case::both_ends(&[], &[])]
+#[case::lower_end(&[], &[20 << 4])]
+#[case::upper_end(&[20 << 4], &[])]
+fn test_mapped_pair_without_a_cigar_is_rejected(
+    #[case] lower: &[u32],
+    #[case] upper: &[u32],
+    #[values("group", "dedup")] command: &str,
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let (input, sorted) = (dir.path().join("input.bam"), dir.path().join("sorted.bam"));
+    let records = [(99, 65, lower, 199, upper), (199, 129, upper, 99, lower)].map(
+        |(pos, flag, cigar, mate_pos, mate_cigar)| {
+            let mut builder = SamBuilder::new();
+            builder
+                .read_name(b"lost")
+                .sequence(&[b'A'; 20])
+                .qualities(&[30; 20])
+                .flags(flag)
+                .ref_id(0)
+                .pos(pos)
+                .mapq(60)
+                .cigar_ops(cigar)
+                .mate_ref_id(0)
+                .mate_pos(mate_pos)
+                .add_int_tag(SamTag::MQ, 60)
+                .add_string_tag(SamTag::RX, b"ACGTACGT");
+            if !mate_cigar.is_empty() {
+                builder.add_string_tag(SamTag::MC, b"20M");
+            }
+            builder.build()
+        },
+    );
+    write_bam(&input, &create_minimal_header("chr1", 10_000), &records);
+    run_and_capture_logs("sort", &input, &sorted, &["--order", "template-coordinate"]);
+    let output = dir.path().join("out.bam");
+    let args = [
+        command,
+        "-i",
+        sorted.to_str().unwrap(),
+        "-o",
+        output.to_str().unwrap(),
+        "--strategy",
+        "identity",
+        "--threads",
+        threads,
+    ];
+
+    let result = if command == "group" {
+        GroupReadsByUmi::try_parse_from(args).unwrap().execute("test")
+    } else {
+        fgumi_lib::commands::dedup::MarkDuplicates::try_parse_from(args).unwrap().execute("test")
+    };
+
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("'lost'") && error.contains("CIGAR"), "{error}");
 }
