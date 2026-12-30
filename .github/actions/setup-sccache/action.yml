@@ -26,13 +26,88 @@ description: >-
 # Only the server start falls back. A failed install still fails the job: the
 # action's post step runs `sccache --show-stats` and fails without a binary.
 
+# With `archive`, sccache keeps its cache on local disk, restored here as one
+# archive, instead of requesting each object from the GitHub Actions cache. A
+# test build looks up about 900 objects, and GitHub allows a repository 1,500
+# cache downloads a minute, so parallel jobs can exceed it, and refused lookups
+# become misses. The job saves the archive itself, after its builds, under the
+# `archive-key` output.
+#
+# The one request for the archive can be refused too, and the restore action then
+# reports a miss without retrying. The limit resets within a minute, so a miss is
+# retried twice, a minute apart. It costs two minutes when there is no archive
+# yet, against a build from nothing when there is one.
+
+inputs:
+  archive:
+    description: Name of the one-archive cache to use; empty to use the GitHub Actions cache per object.
+    default: ""
+outputs:
+  archive-key:
+    description: The key to save the archive under.
+    value: ${{ steps.archive.outputs.key }}
+  archive-dir:
+    description: The directory to save.
+    value: ${{ steps.archive.outputs.dir }}
+  archive-hit:
+    description: Whether an archive with exactly this key was restored.
+    value: ${{ steps.restore.outputs.cache-hit == 'true' || steps.restore-2.outputs.cache-hit == 'true' || steps.restore-3.outputs.cache-hit == 'true' }}
+
 runs:
   using: composite
   steps:
+    - name: Name the sccache archive
+      id: archive
+      if: inputs.archive != ''
+      shell: bash
+      env:
+        PREFIX: sccache-${{ inputs.archive }}-${{ runner.os }}-${{ runner.arch }}-
+      run: |
+        {
+          echo "prefix=$PREFIX"
+          echo "key=$PREFIX$GITHUB_SHA"
+          echo "dir=$RUNNER_TEMP/sccache"
+        } >> "$GITHUB_OUTPUT"
+    - name: Restore the newest sccache archive
+      id: restore
+      if: inputs.archive != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.archive.outputs.dir }}
+        key: ${{ steps.archive.outputs.key }}
+        restore-keys: ${{ steps.archive.outputs.prefix }}
+    - name: Wait for the cache rate limit to reset
+      id: wait-2
+      if: inputs.archive != '' && steps.restore.outputs.cache-matched-key == ''
+      shell: bash
+      run: sleep 61
+    - name: Restore the newest sccache archive (retry 1)
+      id: restore-2
+      if: steps.wait-2.outcome == 'success'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.archive.outputs.dir }}
+        key: ${{ steps.archive.outputs.key }}
+        restore-keys: ${{ steps.archive.outputs.prefix }}
+    - name: Wait for the cache rate limit to reset
+      id: wait-3
+      if: inputs.archive != '' && steps.restore.outputs.cache-matched-key == '' && steps.restore-2.outputs.cache-matched-key == ''
+      shell: bash
+      run: sleep 61
+    - name: Restore the newest sccache archive (retry 2)
+      id: restore-3
+      if: steps.wait-3.outcome == 'success'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.archive.outputs.dir }}
+        key: ${{ steps.archive.outputs.key }}
+        restore-keys: ${{ steps.archive.outputs.prefix }}
     - name: Install sccache
       uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       with:
         version: v0.19.0
     - name: Start the sccache server, or fall back to an uncached build
       shell: bash
+      env:
+        ARCHIVE_DIR: ${{ steps.archive.outputs.dir }}
       run: bash "$GITHUB_ACTION_PATH/start-server.sh"
