@@ -99,16 +99,17 @@ A molecule is then collapsed regardless of whether it makes duplex, which is use
 the duplex consensus BAM is also meant to stand in for the simplex one. Molecules that made
 duplex are still distinguishable afterward: a single-strand consensus carries `bD:i:0`,
 meaning no reads on the second strand. Filter on `aD`/`bD` (or with `fgumi filter
---min-reads`) if you need only true duplex molecules. The tags are per read: where half-mapped
-pairs give the second strand reads at one end only, one read of the consensus pair is duplex and
-the other carries `bD:i:0`.
+--min-reads`) if you need only true duplex molecules. The tags are per read: where a strand
+has usable reads left at one end only (see [Caveats](consensus-calling.md#caveats)), one read of
+the consensus pair can be duplex and the other carry `bD:i:0`.
 
 This matches `fgbio CallDuplexConsensusReads --min-reads 1 1 0`, which produces the same
 consensus reads. Note that fgbio does not document a value of 0 — neither
 `CallDuplexConsensusReads` nor `FilterConsensusReads` describes it — but it does implement
 it, and fgumi's output for `1,1,0` is identical to fgbio's except for some molecules with
-half-mapped pairs, or in which alignment filtering leaves a strand with reads at one end only
-(see [Caveats](consensus-calling.md#caveats)).
+half-mapped pairs (see [Caveats](consensus-calling.md#caveats)). fgbio 4.1.1 and earlier can also
+keep a different alignment group when two tie
+([fgbio#1196](https://github.com/fulcrumgenomics/fgbio/pull/1196)).
 
 A *first* value of 0 is accepted too, and behaves the same as 1: the check it controls is
 `total >= min-reads` over a group that already has at least one read. Unlike `fgumi simplex`

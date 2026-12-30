@@ -1,4 +1,5 @@
-//! Consensus calling of molecules that have both fully mapped and half-mapped pairs.
+//! Consensus calling of molecules that have both fully mapped and half-mapped pairs, or in which a
+//! strand has reads left at one end only.
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -269,6 +270,136 @@ fn a_disagreeing_half_mapped_read_lowers_the_quality_of_its_end() {
         (r2, SamTag::BE_BASES, None),
     ] {
         assert_eq!(per_base(record, tag), expected, "{tag:?}");
+    }
+}
+
+/// A fully mapped pair in molecule 0 with the given CIGARs for its lower and upper reads.
+fn pair_with_cigars(name: &str, strand: &str, [lower, upper]: [&str; 2]) -> String {
+    let umi = if strand == "A" { "AAAA-CCCC" } else { "CCCC-AAAA" };
+    let with_cigars = |line: &str| {
+        let is_lower = line.contains("\tchr1\t501\t");
+        let (own, mate) = if is_lower { (lower, upper) } else { (upper, lower) };
+        line.replace("\t60\t10M\t", &format!("\t60\t{own}\t"))
+            .replace("MC:Z:10M", &format!("MC:Z:{mate}"))
+            + "\n"
+    };
+    pair(name, strand, umi, Ends::Both).lines().map(with_cigars).collect()
+}
+
+/// An end that alignment filtering leaves with reads of one strand is called from that strand, as
+/// in fgbio, whatever happens at the other end.
+///
+/// The expected `[aD, bD]` are those of R1, the lower end, and R2, the upper end.
+#[rstest]
+#[case::one_strand_loses_the_lower_end(
+    &[("A", ["10M", "10M"]), ("A", ["10M", "10M"]), ("B", ["5M1D5M", "10M"])],
+    [[2, 0], [2, 1]]
+)]
+#[case::one_strand_loses_the_upper_end(
+    &[("A", ["10M", "10M"]), ("A", ["10M", "10M"]), ("B", ["10M", "5M1D5M"])],
+    [[2, 1], [2, 0]]
+)]
+#[case::the_first_strand_loses_the_lower_end(
+    &[("A", ["10M", "10M"]), ("B", ["5M1D5M", "10M"]), ("B", ["5M1D5M", "10M"])],
+    [[2, 0], [1, 2]]
+)]
+#[case::the_first_strand_loses_the_upper_end(
+    &[("A", ["10M", "10M"]), ("B", ["10M", "5M1D5M"]), ("B", ["10M", "5M1D5M"])],
+    [[1, 2], [2, 0]]
+)]
+#[case::the_first_strand_loses_both_ends(
+    &[("A", ["10M", "10M"]), ("B", ["5M1D5M", "5M1D5M"]), ("B", ["5M1D5M", "5M1D5M"])],
+    [[2, 0], [2, 0]]
+)]
+#[case::the_first_strand_loses_the_lower_end_and_the_second_the_upper(
+    &[
+        ("A", ["10M", "10M"]),
+        ("A", ["10M", "10M"]),
+        ("B", ["5M1D5M", "4M1D6M"]),
+        ("B", ["5M1D5M", "5M1D5M"]),
+        ("B", ["5M1D5M", "6M1D4M"]),
+    ],
+    [[3, 0], [2, 0]]
+)]
+#[case::the_first_strand_loses_the_upper_end_and_the_second_the_lower(
+    &[
+        ("B", ["10M", "10M"]),
+        ("B", ["10M", "10M"]),
+        ("A", ["5M1D5M", "4M1D6M"]),
+        ("A", ["5M1D5M", "5M1D5M"]),
+        ("A", ["5M1D5M", "6M1D4M"]),
+    ],
+    [[3, 0], [2, 0]]
+)]
+fn an_end_left_with_one_strand_by_an_indel_is_called(
+    #[case] cigars: &[(&str, [&str; 2])],
+    #[case] expected: [[i64; 2]; 2],
+) {
+    let pairs: Vec<_> = cigars
+        .iter()
+        .enumerate()
+        .map(|(i, (strand, cigars))| pair_with_cigars(&format!("q{i}"), strand, *cigars))
+        .collect();
+    let records = call("duplex", &pairs, &["--min-reads", "2,1,0"]);
+    let depths: Vec<_> =
+        records.iter().map(|r| [depth(r, SamTag::AD), depth(r, SamTag::BD)]).collect();
+    assert_eq!(depths, expected);
+    let bases: Vec<_> = records.iter().map(|r| r.sequence().as_ref().to_vec()).collect();
+    assert_eq!(bases, [b"ACGTACGTAC".to_vec(), b"GTACGTACGT".to_vec()]);
+    assert!(call("duplex", &pairs, &["--min-reads", "2,1,1"]).is_empty());
+}
+
+/// An end where every base of a strand's reads is below `--min-input-base-quality` is called from
+/// the other strand, as in fgbio.
+#[rstest]
+#[case::lower("\tchr1\t501\t", [[1, 0], [1, 1]])]
+#[case::upper("\tchr1\t701\t", [[1, 1], [1, 0]])]
+fn an_end_left_with_one_strand_by_low_quality_is_called(
+    #[values("A", "B")] low_quality_strand: &str,
+    #[case] low_quality_end: &str,
+    #[case] expected: [[i64; 2]; 2],
+) {
+    let pairs = [("A", "AAAA-CCCC"), ("B", "CCCC-AAAA")].map(|(strand, umi)| {
+        let lines = pair(strand, strand, umi, Ends::Both);
+        let lines = lines.lines().map(|line| {
+            let is_low = strand == low_quality_strand && line.contains(low_quality_end);
+            line.replace("IIIIIIIIII", if is_low { "##########" } else { "IIIIIIIIII" }) + "\n"
+        });
+        lines.collect::<String>()
+    });
+    let records = call("duplex", &pairs, &["--min-reads", "1,1,0"]);
+    let depths: Vec<_> =
+        records.iter().map(|r| [depth(r, SamTag::AD), depth(r, SamTag::BD)]).collect();
+    assert_eq!(depths, expected);
+    let bases: Vec<_> = records.iter().map(|r| r.sequence().as_ref().to_vec()).collect();
+    assert_eq!(bases, [b"ACGTACGTAC".to_vec(), b"GTACGTACGT".to_vec()]);
+}
+
+/// A molecule made only of half-mapped pairs is called from the strand that has reads at both
+/// ends where alignment filtering removes the other, whichever strand that is, as in fgbio.
+#[rstest]
+fn half_mapped_pairs_alone_are_called_where_an_indel_removes_a_strand(
+    #[values("A", "B")] kept_strand: &str,
+) {
+    let lost_strand = if kept_strand == "A" { "B" } else { "A" };
+    let umi = |strand: &str| if strand == "A" { "AAAA-CCCC" } else { "CCCC-AAAA" };
+    let kept = |name: &str, ends| pair(name, kept_strand, umi(kept_strand), ends);
+    let lost =
+        |name: &str, ends| pair(name, lost_strand, umi(lost_strand), ends).replace("10M", "5M1D5M");
+    let pairs = [
+        kept("kept1", Ends::Lower),
+        kept("kept2", Ends::Lower),
+        kept("kept3", Ends::Upper),
+        kept("kept4", Ends::Upper),
+        lost("lost1", Ends::Lower),
+        lost("lost2", Ends::Upper),
+    ];
+    let records = call("duplex", &pairs, &["--min-reads", "1,1,0"]);
+    let [r1, r2] = &records[..] else { panic!("{} records", records.len()) };
+    for (record, bases) in [(r1, b"ACGTACGTAC"), (r2, b"GTACGTACGT")] {
+        assert_eq!(record.sequence().as_ref(), bases);
+        assert_eq!([depth(record, SamTag::AD), depth(record, SamTag::BD)], [2, 0]);
+        assert_rx_tag(record, "AAAA-CCCC");
     }
 }
 
