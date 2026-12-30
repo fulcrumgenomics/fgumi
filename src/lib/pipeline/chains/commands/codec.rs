@@ -266,8 +266,9 @@ fn run_codec_consensus_batch(
     let mut rejects_bytes: Vec<u8> = Vec::new();
 
     let mut total_input_records: u64 = 0;
-    for MiGroup { mi, records } in groups {
+    for MiGroup { mi, mut records } in groups {
         state.caller.clear();
+        crate::commands::common::drop_unmapped_ends(&mut records);
         total_input_records += records.len() as u64;
 
         // Use the typed entry point so recoverable "duplex disagreement" errors

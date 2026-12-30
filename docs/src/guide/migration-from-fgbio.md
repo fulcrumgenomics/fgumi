@@ -217,6 +217,18 @@ Four edge cases differ:
   that passes the `--min-reads` checks and the strand-orientation (potential UMI collision)
   check.
 
+### Half-Mapped Pairs in Consensus Calling
+
+fgbio passes the unmapped read of a half-mapped pair (one read mapped, its mate not) to its
+consensus callers. `simplex`, `duplex` and `codec` drop it, unless `--allow-unmapped` is given and
+the molecule has no fully mapped pair. Two results can differ from fgbio's:
+
+- The consensus `RX` is built only from fully mapped pairs, where the consensus read has any.
+- With a third `--min-reads` value of 0, `duplex` calls a molecule whose second strand has reads at
+  one end only if the molecule also has a fully mapped pair, and rejects it otherwise.
+
+See [Caveats](consensus-calling.md#caveats).
+
 ### Duplex UMI Orientation
 
 `duplex-metrics` pairs the two halves of each duplex UMI by strand family, as fgbio's

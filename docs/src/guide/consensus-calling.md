@@ -88,10 +88,26 @@ Any consensus base with quality below the minimum threshold is masked to `N`.
 - `simplex` and `codec` do not accept a `--sort-order` flag; consensus reads are emitted as
   unmapped and should be sorted by the downstream pipeline (`fgumi realign` or `fgumi zipper`,
   then `fgumi sort`)
-- By default, reads that are unmapped and lack a mapped mate — along with all secondary and
-  supplementary alignments — are dropped before consensus calling, matching fgbio's
-  `ConsensusCallingIterator`. Pass `--allow-unmapped` to `simplex`, `duplex`, or `codec` to call
+- By default, all unmapped reads are dropped before consensus calling, along with all secondary and
+  supplementary alignments. This includes an unmapped read whose mate is mapped, which fgbio keeps.
+  Pass `--allow-unmapped` to `simplex`, `duplex`, or `codec` to call
   consensus on fully-unmapped input (e.g. ribosome/protein display, or cell-free DNA fragments
   that fall outside the target region but still share UMIs with mapped molecules). This mirrors
-  `fgumi group --allow-unmapped`. `--allow-unmapped` relaxes **only** the unmapped-without-mapped-mate
-  rule; secondary and supplementary alignments are always dropped before grouping, regardless of the flag.
+  `fgumi group --allow-unmapped`. `--allow-unmapped` admits **only** unmapped primary reads;
+  secondary and supplementary alignments are always dropped before grouping, regardless of the flag.
+- A molecule can hold half-mapped pairs (one read mapped, its mate not) beside pairs with both
+  reads mapped. Each consensus read's UMI is then built only from the fully mapped pairs among its
+  source reads, or from all its source reads when none is from a fully mapped pair, in `simplex`,
+  `duplex` and `codec`. As in fgbio, the source reads are those left at that end after alignment
+  filtering, except in `codec`, which uses every read of the molecule. fgbio builds the UMI from all
+  of them, half-mapped pairs included, so `RX` can differ for such a molecule. With `--allow-unmapped`,
+  all unmapped reads of such a molecule, including those of fully unmapped pairs that share its
+  MI, are dropped before consensus calling and are neither counted in the statistics nor written
+  to `--rejects`. A molecule with no fully mapped pair keeps all its reads.
+- In `duplex`, a third `--min-reads` value of 0 also calls a molecule that has a fully mapped
+  pair and whose other strand has reads at one end only, from half-mapped pairs. That end is
+  called from both strands and the other end from one strand, whose depths and errors are written
+  to the `a*` tags as in fgbio, so `a*` can describe a different strand on R1 than on R2. Without a
+  fully mapped pair, such a molecule is rejected; fgbio calls it. fgbio also keeps the unmapped reads
+  of half-mapped pairs if they are in its input, and then either counts their bases or rejects the
+  molecule because its reads disagree in orientation.
