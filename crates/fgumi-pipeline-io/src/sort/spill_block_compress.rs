@@ -107,6 +107,9 @@ pub struct SpillBlockCompress {
     frame_ends: Vec<usize>,
     held: HeldSlot<Unpushed<SpillBlockEvent>>,
     output_byte_limit: u64,
+    /// Whether the output queue is fixed-limit
+    /// ([`Self::with_fixed_output_limit`]). Default `false`.
+    fixed_output_limit: bool,
     /// Admission cap shared with the other phase-1 pool steps (set by the
     /// chain builder via `with_phase_cap`; `None` = uncapped).
     cap: Option<StepCap>,
@@ -132,6 +135,7 @@ impl SpillBlockCompress {
             frame_ends: Vec::new(),
             held: HeldSlot::new(),
             output_byte_limit,
+            fixed_output_limit: false,
             cap: None,
             buf_pool: None,
             run_index: false,
@@ -158,6 +162,16 @@ impl SpillBlockCompress {
     #[must_use]
     pub fn named(mut self, name: &'static str) -> Self {
         self.name = name;
+        self
+    }
+
+    /// Whether the output queue is [`QueueSpec::FixedByteBounded`]: outside
+    /// the run's queue budget and never rebalanced. Default `false`
+    /// (budgeted); `true` only on a side sort (a stage tee's sorted output).
+    /// Carried by every worker copy.
+    #[must_use]
+    pub fn with_fixed_output_limit(mut self, fixed: bool) -> Self {
+        self.fixed_output_limit = fixed;
         self
     }
 
@@ -446,6 +460,7 @@ impl Clone for SpillBlockCompress {
             frame_ends: Vec::new(),
             held: HeldSlot::new(),
             output_byte_limit: self.output_byte_limit,
+            fixed_output_limit: self.fixed_output_limit,
             cap: self.cap.clone(),
             buf_pool: self.buf_pool.clone(),
             run_index: self.run_index,
@@ -463,7 +478,10 @@ impl Step for SpillBlockCompress {
             name: self.name,
             kind: StepKind::Parallel,
             sticky: false,
-            output_queues: vec![QueueSpec::ByteBounded { limit_bytes: self.output_byte_limit }],
+            output_queues: vec![QueueSpec::byte_bounded(
+                self.output_byte_limit,
+                self.fixed_output_limit,
+            )],
             branch_ordering: vec![BranchOrdering::ByItemOrdinal],
         }
     }

@@ -1083,12 +1083,17 @@ fn slot_set_complete(
 /// wire `SortMerge → BgzfCompress` with no intervening serialize step
 /// (lever 1). The merge core — `LoserTree` driver, source ordering, tie-break,
 /// cooperative `try_run` body — is identical for both.
+// Independent configuration switches, not an encoded state machine.
+#[allow(clippy::struct_excessive_bools)]
 pub struct SortMerge<O: MergeOutput = RecordBatchOutput> {
     state: SortMergeState<O::Builder>,
     held: HeldSlot<Unpushed<O::Item>>,
     sort_order: SortOrder,
     target_batch_count: usize,
     output_byte_limit: u64,
+    /// Whether the record output queue (branch 0) is fixed-limit
+    /// ([`Self::with_fixed_output_limit`]). Default `false`.
+    fixed_output_limit: bool,
     /// Optional sink for the end-of-run sort summary, filled when the merge
     /// reaches `Done`. The standalone-sort summary finalize hook reads it to
     /// log records processed/written and the spill-chunk count.
@@ -1204,6 +1209,9 @@ pub struct SortMerge<O: MergeOutput = RecordBatchOutput> {
     /// The memory hand-off gate this merge publishes its hold to, as the
     /// upstream sort of a chain (see [`Self::with_memory_gate_main`]).
     gate: Option<GateMain>,
+    /// Logged once at `info` when the merge leaves setup
+    /// ([`Self::with_start_notice`]).
+    start_notice: Option<String>,
     /// Test-only override of the range plan's sizing, so a small fixture cuts
     /// many ranges.
     #[cfg(test)]
@@ -1355,6 +1363,7 @@ impl<O: MergeOutput> SortMerge<O> {
             sort_order,
             target_batch_count: target_batch_count.max(1),
             output_byte_limit,
+            fixed_output_limit: false,
             stats_slot: None,
             spill_stats: None,
             sort_stats: false,
@@ -1385,6 +1394,7 @@ impl<O: MergeOutput> SortMerge<O> {
             window_budget: super::spill_decompress::reorder_window_budget(output_byte_limit),
             merge_mode: None,
             gate: None,
+            start_notice: None,
             #[cfg(test)]
             range_sizing_override: None,
         }
@@ -1410,6 +1420,31 @@ impl<O: MergeOutput> SortMerge<O> {
     #[must_use]
     pub fn with_memory_gate_main(mut self, main: GateMain) -> Self {
         self.gate = Some(main);
+        self
+    }
+
+    /// Log `notice` once at `info` when the merge leaves setup (its input has
+    /// ended and it starts merging): a side sort's merge says its output is
+    /// now being written.
+    #[must_use]
+    pub fn with_start_notice(mut self, notice: String) -> Self {
+        self.start_notice = Some(notice);
+        self
+    }
+
+    /// The start notice, the first time it is asked for; `None` after that or
+    /// when there is none.
+    fn take_start_notice(&mut self) -> Option<String> {
+        self.start_notice.take()
+    }
+
+    /// Whether the record output queue (branch 0) is
+    /// [`QueueSpec::FixedByteBounded`]: outside the run's queue budget and
+    /// never rebalanced. Default `false` (budgeted); `true` only on a side
+    /// sort (a stage tee's sorted output). The job branch is fixed either way.
+    #[must_use]
+    pub fn with_fixed_output_limit(mut self, fixed: bool) -> Self {
+        self.fixed_output_limit = fixed;
         self
     }
 
@@ -2238,6 +2273,9 @@ impl<O: MergeOutput> SortMerge<O> {
         if !matches!(&self.state, SortMergeState::WaitingForSetup { .. }) {
             return Ok(());
         }
+        if let Some(notice) = self.take_start_notice() {
+            log::info!("{notice}");
+        }
         let SortMergeState::WaitingForSetup {
             mut slots,
             slot_index: _,
@@ -2381,9 +2419,12 @@ impl<O: MergeOutput> Step for SortMerge<O> {
             // The merge runs off the work-stealing pool, on the sort's shared
             // COORDINATION driver thread (N+2) — the same thread that ran the
             // phase-1 admit/sort/frame steps, which have Finished and left the
-            // driver's live set by the time the phase-2 merge runs, so the merge
-            // effectively gets a dedicated thread in phase 2 (mirrors main's main
-            // thread). Its cooperative `try_run` body is UNCHANGED —
+            // driver's live set by the time the phase-2 merge runs, so in a
+            // chain with one sort the merge effectively gets a dedicated thread
+            // in phase 2 (mirrors main's main thread). In a `runall` chain with
+            // a coordinate-sorted side output the side sort's phase-1 steps
+            // share this driver too and run while this merge does, so the two
+            // take turns on the thread. Its cooperative `try_run` body is UNCHANGED —
             // `run_detached_driver` drives it with the same `run_worker_loop` the
             // pool uses (Park backoff), parking on `Contention`/`NoProgress`
             // (winner-slot momentarily empty / output full) instead of the pool
@@ -2398,7 +2439,7 @@ impl<O: MergeOutput> Step for SortMerge<O> {
             kind: StepKind::Detached,
             sticky: false,
             output_queues: vec![
-                QueueSpec::ByteBounded { limit_bytes: self.output_byte_limit },
+                QueueSpec::byte_bounded(self.output_byte_limit, self.fixed_output_limit),
                 // Fixed: a window of descriptors, not a share of the queue
                 // budget, so the data edges keep their full share.
                 QueueSpec::FixedByteBounded { limit_bytes: self.job_edge_limit() },
@@ -2408,8 +2449,10 @@ impl<O: MergeOutput> Step for SortMerge<O> {
     }
 
     fn detached_group(&self) -> DetachedGroup {
-        // Co-located with the phase-1 coordination steps on ONE driver thread —
-        // phase 1 and phase 2 are temporally disjoint, so this is the true N+2.
+        // Co-located with the phase-1 coordination steps on ONE driver thread.
+        // Within one sort phase 1 and phase 2 are temporally disjoint, so this is
+        // the true N+2; with a side sort, that sort's phase 1 overlaps this merge
+        // on the same driver (see `SORT_COORD_GROUP`).
         DetachedGroup::Shared(crate::sort::SORT_COORD_GROUP)
     }
 

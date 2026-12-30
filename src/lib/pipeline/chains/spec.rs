@@ -46,6 +46,19 @@ impl SideBoundary {
     }
 }
 
+/// The order a side output's records are written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SideOrder {
+    /// As the boundary's stage produced them (template-coordinate for the
+    /// grouped reads, the consensus caller's order for the consensus reads).
+    #[default]
+    AsProduced,
+    /// Sorted by coordinate on the way to the file, by a second sort in the
+    /// chain (`runall --group::output-order coordinate`). Only for the group
+    /// boundary: the consensus reads are unmapped.
+    Coordinate,
+}
+
 /// One opt-in intermediate output: a copy of the reads at a stage boundary,
 /// written while they stream on to the next stage (`runall --group::output`,
 /// `runall --consensus::output`).
@@ -63,6 +76,40 @@ pub struct SideOutput {
     /// The flag that set `compression_level` (e.g. `--group::compression-level`,
     /// or `--compression-level` when it is inherited), named by the CRAM warning.
     pub level_flag: &'static str,
+    /// The order the records are written in (`--group::output-order`).
+    pub order: SideOrder,
+    /// Write an index beside the file (`--group::write-index`): a `.bai`, or
+    /// a `.crai` for a `.cram` name. Coordinate order only.
+    pub write_index: bool,
+}
+
+impl SideOutput {
+    /// The index written beside the file when one was asked for: `.bai`, or
+    /// `.crai` for a `.cram` name, with its sidecar path.
+    #[must_use]
+    pub fn index(&self) -> Option<(crate::pipeline::chains::sink_spec::IndexKind, PathBuf)> {
+        use crate::pipeline::chains::sink_spec::IndexKind;
+        self.write_index.then(|| {
+            let kind = if fgumi_bam_io::is_cram_path(&self.path) {
+                IndexKind::Crai
+            } else {
+                IndexKind::Bai
+            };
+            (kind, kind.sidecar(&self.path))
+        })
+    }
+
+    /// How an output-collision error names the index sidecar: the flag that
+    /// asked for it, with its kind. Only the grouped BAM can carry an index
+    /// (`--group::write-index`).
+    #[must_use]
+    pub fn index_label(&self) -> &'static str {
+        if fgumi_bam_io::is_cram_path(&self.path) {
+            "--group::write-index (.crai sidecar)"
+        } else {
+            "--group::write-index (.bai sidecar)"
+        }
+    }
 }
 
 /// Declarative chain specification. Both standalone commands and
