@@ -147,7 +147,7 @@ fn the_consensus_umi_is_that_of_the_pairs(#[values("simplex", "duplex", "codec")
     };
     let min_reads = if command == "duplex" { "1,1,0" } else { "1" };
     let records = call(command, &pairs, &["--min-reads", min_reads]);
-    assert!(!records.is_empty());
+    assert_eq!(records.len(), if command == "codec" { 1 } else { 2 });
     for record in records {
         assert_rx_tag(&record, "AAAA-CCCC");
     }
@@ -292,7 +292,7 @@ fn a_one_end_read_name_that_does_not_fit_fails() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(!result.status.success());
-    assert!(stderr.contains("could not write the consensus record for read"), "{stderr}");
+    assert!(stderr.contains("could not write the consensus record for read 'pppp"), "{stderr}");
 }
 
 /// A molecule made only of half-mapped pairs is not called from one end of a strand, even where
