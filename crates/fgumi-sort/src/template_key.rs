@@ -577,7 +577,7 @@ pub fn extract_template_key_inline(
     let aux = fgumi_raw_bam::extract_template_aux_tags(bam_bytes, cell_tag);
     let mi = TemplateKey::mi_field(aux.mi);
     let library = lib_lookup.ordinal_from_rg(aux.rg);
-    let cb_hash = aux.cell.map_or(0u64, |cb_bytes| cb_hasher.hash_one(cb_bytes));
+    let cb_hash = fgumi_dna::hash_cell_barcode(cb_hasher, aux.cell);
 
     // Extract fields from raw bytes
     let v = fgumi_raw_bam::RawRecordView::new(bam_bytes);

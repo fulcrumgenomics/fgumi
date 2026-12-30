@@ -622,10 +622,10 @@ pub enum TidLayout {
     /// cells. Two barcodes collide with odds of about 2^-46 per pair, so about n^2 / 2^47 for n
     /// distinct barcodes (about 7e-5 for a million). Colliding cells compare equal on this lane,
     /// so at a shared coordinate their templates interleave by MI and name instead of forming
-    /// one run per cell. A position grouper that closes a group whenever the full cell hash
-    /// changes then splits such a cell's templates across groups, which can give one molecule
-    /// more than one MI. The `cb_hash` lane then always varies, so a sort keeps it (see
-    /// [`select_template_variant`](crate::template_key::select_template_variant)).
+    /// one run per cell. A consumer that needs each cell's templates together must gather
+    /// them itself, as the position grouper of `fgumi group` and `fgumi dedup` does; see
+    /// [`TidLayout::WIDE_CB_DROPPED_BITS`]. The `cb_hash` lane then always varies, so a sort
+    /// keeps it (see [`select_template_variant`](crate::template_key::select_template_variant)).
     Wide,
 }
 
@@ -633,6 +633,10 @@ impl TidLayout {
     /// The most reference sequences the narrow layout keys: tids 0 to 65,534 fit a 16-bit lane,
     /// and `0xFFFF` is reserved for the unmapped-mate sentinel (`i32::MAX`).
     pub const NARROW_MAX_REFS: usize = 0xFFFF;
+
+    /// How many low bits of the cell-barcode hash [`TidLayout::Wide`] leaves out of its key.
+    /// Cells whose hashes differ only in these bits compare equal on the barcode lane.
+    pub const WIDE_CB_DROPPED_BITS: u32 = 18;
 
     /// The layout for a header with `n_refs` reference sequences: [`TidLayout::Narrow`] up to
     /// [`TidLayout::NARROW_MAX_REFS`], else [`TidLayout::Wide`].
@@ -769,7 +773,7 @@ impl TemplateKey {
         (u64::from(!neg1) << 63)
             | (u64::from(!neg2) << 62)
             | ((u64::from(library) & 0xFFFF) << 46)
-            | (cb_hash >> 18)
+            | (cb_hash >> TidLayout::WIDE_CB_DROPPED_BITS)
     }
 
     /// Pack the `secondary` lane: pos2 (bits 63-32), !neg1 (bit 17), !neg2

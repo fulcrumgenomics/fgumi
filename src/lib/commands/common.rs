@@ -2569,11 +2569,11 @@ pub(crate) enum InputOrdering {
 ///
 /// Template-coordinate is the ordering `group` is built around. The streaming
 /// `RecordPositionGrouper` emits a group whenever the position key changes
-/// between consecutive records, so any input where records sharing a position
-/// key aren't already adjacent (queryname-sorted, coordinate-sorted,
-/// FASTQ-order, etc.) would be split into many small groups and assigned
-/// distinct `MoleculeIds` -- silently wrong. Template-coordinate sort is what
-/// makes adjacency match the grouping key.
+/// between consecutive records (except between cells the sort may interleave),
+/// so any input where records sharing a position key aren't already adjacent
+/// (queryname-sorted, coordinate-sorted, FASTQ-order, etc.) would be split into
+/// many small groups and assigned distinct `MoleculeIds` -- silently wrong.
+/// Template-coordinate sort is what makes adjacency match the grouping key.
 ///
 /// `--allow-unmapped` places every unmapped read in a single position group, so
 /// the position adjacency that template-coordinate sort exists to provide is not

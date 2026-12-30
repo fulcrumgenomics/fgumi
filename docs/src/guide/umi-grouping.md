@@ -195,7 +195,7 @@ fgumi sort --order template-coordinate --input aligned.bam --output sorted.bam
 ```
 
 The streaming grouper relies on records that share a position key being consecutive in the
-input, which is what template-coordinate sort guarantees. Other orderings (queryname,
+input, which is what template-coordinate sort provides. Other orderings (queryname,
 coordinate, FASTQ-order) can split mapped molecules across small groups and assign distinct
 `MI` values to reads that should share one.
 
@@ -205,6 +205,12 @@ keeping templates from different cells at the same locus separate:
 ```bash
 fgumi sort --order template-coordinate --input aligned.bam --output sorted.bam
 ```
+
+With more than 65,535 reference sequences, the sort key holds only part of each cell barcode's
+hash, so on rare occasions the templates of two cells interleave at one position. `fgumi group`
+and `fgumi dedup` still group each cell separately, provided the input was sorted by the same
+build of `fgumi`: a build for a different CPU, or another version, may hash barcodes differently
+and split such a cell's molecules.
 
 Template-coordinate order sorts reads by:
 1. The earlier unclipped 5' coordinate of the read pair

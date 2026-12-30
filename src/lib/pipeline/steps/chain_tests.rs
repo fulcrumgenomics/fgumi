@@ -2016,11 +2016,11 @@ fn serialize_processed_groups_frames_every_record_and_injects_mi(#[values(1, 4)]
 /// `ReplaySource → GroupByPosition` drives the position grouper through the
 /// framework. Like the MI grouper, its unit tests exercise helpers directly and
 /// leave `try_run`/`emit_batch` — the ordinal minting, the batch cap, and the
-/// `finish()`-once drain path — unrun.
+/// `finish()` drain path — unrun.
 ///
 /// Positions arrive in runs, so a group closes only when the position changes;
 /// the last run has no successor and can only be emitted by the drain arm
-/// calling the (non-idempotent) `grouper.finish()`, guarded by `finalized`.
+/// calling `grouper.finish()`, guarded by `finalized`.
 #[rstest]
 fn group_by_position_emits_contiguous_batches_ending_in_a_partial(#[values(1, 4)] threads: usize) {
     use crate::pipeline::steps::group::position::{BatchedRawPositionGroups, GroupByPosition};

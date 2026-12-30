@@ -877,6 +877,7 @@ dependencies = [
  "criterion",
  "crossbeam-channel",
  "fgumi-bgzf",
+ "fgumi-dna",
  "fgumi-htslib",
  "fgumi-raw-bam",
  "fgumi-tag",

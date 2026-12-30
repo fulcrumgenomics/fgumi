@@ -70,9 +70,9 @@ pub struct GroupBam {
     pending_batches: VecDeque<Vec<Template>>,
     /// Pending output (when push is rejected).
     held: HeldSlot<Unpushed<BamTemplateBatch>>,
-    /// Set once the final-flush path has called the (non-idempotent)
-    /// `grouper.finish()`; guards against a second call across the
-    /// multi-pass completion drain.
+    /// Set once the final-flush path has called `grouper.finish()`, which
+    /// returns all remaining templates in one call; guards against a second
+    /// call across the multi-pass completion drain.
     finalized: bool,
     output_byte_limit: u64,
     name: &'static str,
