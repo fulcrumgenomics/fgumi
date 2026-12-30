@@ -2740,6 +2740,7 @@ mod tests {
                 DecodedRecord::from_raw_bytes(r1, GroupKey::default()),
                 DecodedRecord::from_raw_bytes(r2, GroupKey::default()),
             ],
+            gathered: false,
         };
         let filter_config = TemplateFilterConfig { min_mapq: 10, ..default_filter_config() };
         let processed = process_position_group(
@@ -4713,6 +4714,7 @@ mod tests {
         let group = RawPositionGroup {
             group_key: GroupKey::default(),
             records: vec![decoded_a, decoded_b],
+            gathered: false,
         };
 
         let filter_config = TemplateFilterConfig::default();

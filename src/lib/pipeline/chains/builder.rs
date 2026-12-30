@@ -6924,15 +6924,11 @@ impl<'a> ChainBuilder<'a> {
         // Wire GroupByPosition → ProcessOrdered → MiAssign (always appended).
         // With --verify, the position grouper strictly checks template-coordinate
         // order as records stream through the serial step.
-        let mut group_by_position = GroupByPosition::new(self.tuning.per_step_byte_limit);
+        let mut group_by_position = GroupByPosition::new(self.tuning.per_step_byte_limit)
+            .for_input(&self.header, self.pending_header_handle.as_ref(), group.verify)
+            .grouping_unmapped(group.allow_unmapped);
         if !group.allow_unmapped {
             group_by_position = group_by_position.splitting_unmapped();
-        }
-        if group.verify {
-            group_by_position = match &self.pending_header_handle {
-                Some(header) => group_by_position.verifying_runtime(header.clone()),
-                None => group_by_position.verifying(&self.header),
-            };
         }
         let tail = self.pipeline.append_step(group_by_position, tail);
         let tail = self.pipeline.append_step(process_step, tail);
@@ -9245,15 +9241,10 @@ impl<'a> ChainBuilder<'a> {
         // serial step.
         let mut group_by_position =
             GroupByPosition::with_secondary_supplementary(self.tuning.per_step_byte_limit)
-                .tracking_next_group_start();
+                .tracking_next_group_start()
+                .for_input(&self.header, self.pending_header_handle.as_ref(), dedup.verify);
         if !dedup.include_unmapped {
             group_by_position = group_by_position.splitting_unmapped();
-        }
-        if dedup.verify {
-            group_by_position = match &self.pending_header_handle {
-                Some(header) => group_by_position.verifying_runtime(header.clone()),
-                None => group_by_position.verifying(&self.header),
-            };
         }
         let tail = self.pipeline.append_step(group_by_position, tail);
         let tail = self.pipeline.append_step(process_step, tail);

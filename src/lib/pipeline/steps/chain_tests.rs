@@ -1881,6 +1881,7 @@ fn processed_group(
         distinct_mi_count: u64::from(mi.id().is_some()),
         windows: None,
         order_keys: None,
+        gathered: false,
     }
 }
 

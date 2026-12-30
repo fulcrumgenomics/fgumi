@@ -46,6 +46,17 @@ pub fn unknown_library() -> Arc<str> {
     Arc::clone(&UNKNOWN_LIBRARY)
 }
 
+/// The ids of the read groups whose `LB` is literally [`unknown_library`]'s name.
+///
+/// [`LibraryIndex`] files them with the read groups that have no `LB`; the template-coordinate
+/// sort keeps the two apart.
+pub fn named_unknown_read_groups(header: &Header) -> impl Iterator<Item = &[u8]> {
+    header.read_groups().iter().filter_map(|(id, rg)| {
+        let library = rg.other_fields().get(&rg_tag::LIBRARY)?;
+        (*library == **UNKNOWN_LIBRARY).then_some(id.as_ref())
+    })
+}
+
 /// Builds a library lookup table from a SAM header.
 ///
 /// Iterates through all `@RG` lines in the header and creates a mapping from

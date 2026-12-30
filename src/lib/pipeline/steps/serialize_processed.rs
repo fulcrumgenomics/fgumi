@@ -173,7 +173,8 @@ pub(crate) fn new_serialize_state() -> SerializeState {
 ///
 /// A group's templates are already in `MI` order, which is template-coordinate
 /// order unless its records have different sort keys. Such a group (one with
-/// `order_keys`) is sorted here, keeping its molecules whole.
+/// `order_keys`) is sorted here, keeping its molecules whole, together with all
+/// the other groups gathered from the same position.
 ///
 /// The one serialize loop for grouped reads: the terminal step
 /// ([`build_serialize_processed_groups_step`]) and any stage tee of the same
@@ -209,22 +210,24 @@ pub(crate) fn serialize_processed_groups(
     let mut output = Vec::with_capacity(
         usize::try_from(total_input_records.saturating_mul(800)).unwrap_or(usize::MAX),
     );
-    for processed in groups {
-        let group_start = output.len();
-        emit_templates_raw_with_mi(
-            &processed.templates,
-            0, // already mi_assign'd upstream — base offset is 0
-            processed.windows.as_ref(),
-            assign_tag_bytes,
-            &mut state.scratch,
-            &mut state.mi_buf,
-            |bytes| {
-                output.extend_from_slice(bytes);
-                Ok(())
-            },
-        )?;
-        if let Some(keys) = &processed.order_keys {
-            keys.sort_group(&mut output[group_start..])?;
+    for position in groups.chunk_by(|_, next| next.gathered) {
+        let start = output.len();
+        for processed in position {
+            emit_templates_raw_with_mi(
+                &processed.templates,
+                0, // already mi_assign'd upstream — base offset is 0
+                processed.windows.as_ref(),
+                assign_tag_bytes,
+                &mut state.scratch,
+                &mut state.mi_buf,
+                |bytes| {
+                    output.extend_from_slice(bytes);
+                    Ok(())
+                },
+            )?;
+        }
+        if let Some(keys) = position.iter().find_map(|group| group.order_keys.as_ref()) {
+            keys.sort_group(&mut output[start..])?;
         }
     }
     Ok((output, total_input_records))
@@ -370,6 +373,7 @@ mod tests {
             distinct_mi_count: 2,
             windows,
             order_keys: None,
+            gathered: false,
         }
     }
 

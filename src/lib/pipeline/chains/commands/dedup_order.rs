@@ -9,9 +9,9 @@
 //!
 //! The order is repaired by streaming, not by sorting the whole output:
 //!
-//! - The position grouper cuts the input into contiguous runs, so the first
-//!   input record of the group after `g` sorts no later than any record of
-//!   that group or of any group after it. Dedup changes only the duplicate flag
+//! - The position grouper emits groups in order of their first record, so the
+//!   first input record of the group after `g` sorts no later than any record
+//!   of that group or of any group after it. Dedup changes only the duplicate flag
 //!   and `MI`, so a record's coordinate prefix (every key lane before `MI`) is
 //!   the same in the output as in the input. That first record's prefix is
 //!   therefore a lower bound — `g`'s [`ReleaseBound`] — on every output record
@@ -62,6 +62,8 @@
 //! `fgumi group` needs only [`OrderKeys`]. It writes no MI-free record, and `MI`
 //! grows from group to group, so ordering each group on its own
 //! ([`OrderKeys::sort_group`]) orders the whole output, with the same exception.
+//! Groups gathered from one position (`RawPositionGroup::gathered`) are not
+//! contiguous runs, so it orders those together.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
@@ -70,14 +72,13 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use fgumi_bam_io::{DecodedRecord, GroupKey, unknown_library};
+use fgumi_bam_io::{DecodedRecord, GroupKey, named_unknown_read_groups};
 use fgumi_raw_bam::{RawRecordView, flags};
 use fgumi_sort::{
     LibraryLookup, StampedKind, TemplateKey, TidLayout, cb_hasher, extract_template_key_inline,
 };
 use fgumi_umi::MoleculeId;
 use noodles::sam::Header;
-use noodles::sam::header::record::value::map::read_group::tag as rg_tag;
 
 use crate::commands::sort::{TMP_DIRS_ENV, resolve_tmp_dirs};
 use crate::grouper::ORDER_CELL_TAG;
@@ -150,11 +151,7 @@ impl Libraries {
         // `LibraryIndex` files a read group without `LB` under the unknown
         // library's name, so an explicit `LB` of that name shares its index;
         // the sort's `LibraryLookup` keeps the two apart.
-        let names_unknown = header.read_groups().values().any(|rg| {
-            rg.other_fields()
-                .get(&rg_tag::LIBRARY)
-                .is_some_and(|library| *library == *unknown_library())
-        });
+        let names_unknown = named_unknown_read_groups(header).next().is_some();
         Self {
             lookup: LibraryLookup::from_header(header),
             layout: TidLayout::for_header(header),
@@ -188,7 +185,8 @@ impl OrderKeys {
         Ok(((key.primary, key.secondary, key.cb_hash), key.tertiary))
     }
 
-    /// Order one position group's framed records (see [`order_group`]).
+    /// Order the framed records of one position group, or of all those gathered from one
+    /// position (see [`order_group`]).
     pub(crate) fn sort_group(&self, framed: &mut [u8]) -> io::Result<()> {
         let mut records = Vec::new();
         let mut end = 0;
@@ -296,8 +294,9 @@ impl RecordMeta {
     }
 }
 
-/// Order one group's `records`, which are contiguous in `bytes`, and move their
-/// bytes to match: by (prefix, `MI` lane), with each molecule whole at its anchor.
+/// Order the `records` of one group, or of several gathered from one position, which are
+/// contiguous in `bytes`, and move their bytes to match: by (prefix, `MI` lane), with each
+/// molecule whole at its anchor.
 fn order_group(bytes: &mut [u8], records: &mut [RecordMeta]) {
     if records.iter().any(|meta| meta.prefix != records[0].prefix) {
         order_mixed_group(bytes, records);
@@ -744,6 +743,7 @@ pub(super) mod tests {
     use crate::sam::SamTag;
     use fgumi_pipeline_core::InputHandle;
     use fgumi_sort::TemplateKeyForm;
+    use noodles::sam::header::record::value::map::read_group::tag as rg_tag;
     use proptest::prelude::*;
     use rstest::rstest;
 

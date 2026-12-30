@@ -45,7 +45,9 @@ pub use grouping::{
     DecodedRecord, GroupKey, GroupKeyConfig, Grouper, KeyMode, compute_group_key_from_raw,
     key_and_umi_for_mode, key_for_mode, name_hash_key,
 };
-pub use library::{LibraryIndex, LibraryLookup, build_library_lookup, unknown_library};
+pub use library::{
+    LibraryIndex, LibraryLookup, build_library_lookup, named_unknown_read_groups, unknown_library,
+};
 pub use mem_estimate::MemoryEstimate;
 pub use output::{OutputFile, OutputSink, close_buffered, open_output_sink, persist_after_close};
 pub use paths::{

@@ -212,6 +212,7 @@ pub(crate) fn build_group_process_step(
                 let census_start = assign_census.then(std::time::Instant::now);
                 let mut census_calls: Vec<crate::umi::census::AssignCall> = Vec::new();
                 let mut filter_counts = TemplateFilterCounts::new();
+                let gathered = group.gathered;
                 let order_keys = match &order_keys {
                     Some(keys) if !keys.shares_prefix(&group.records)? => Some(Arc::clone(keys)),
                     _ => None,
@@ -238,6 +239,7 @@ pub(crate) fn build_group_process_step(
                         distinct_mi_count: 0,
                         windows: None,
                         order_keys: None,
+                        gathered,
                     });
                     continue;
                 }
@@ -343,6 +345,7 @@ pub(crate) fn build_group_process_step(
                     distinct_mi_count,
                     windows,
                     order_keys,
+                    gathered,
                 });
             }
 
@@ -472,6 +475,7 @@ mod tests {
             distinct_mi_count,
             windows: None,
             order_keys: None,
+            gathered: false,
         }
     }
 

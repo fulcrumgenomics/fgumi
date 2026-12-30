@@ -218,6 +218,14 @@ and `fgumi dedup` still group each cell separately, provided the input was sorte
 build of `fgumi`: a build for a different CPU, or another version, may hash barcodes differently
 and split such a cell's molecules.
 
+Read groups with no `LB` and read groups with `LB:unknown` are one library to `fgumi group` and
+`fgumi dedup`, as in fgbio, but two to the sort. If a file has both, molecules are assigned
+correctly. But where several cells or a third library share a position, `simplex-metrics`,
+`duplex-metrics` and `--metrics` of the consensus commands can count a cell's reads from the two as
+separate coordinate groups, where `fgumi runall` counts them as one. `runall` can also write the
+consensus reads in another order than the separate commands.
+Give every read group an `LB` to avoid both.
+
 The unclipped 5' coordinate counts terminal soft clips and ignores hard clips: on the forward
 strand it is the alignment start minus the leading soft clips, and on the reverse strand the
 alignment end plus the trailing soft clips. It can fall before the start of the reference. Every

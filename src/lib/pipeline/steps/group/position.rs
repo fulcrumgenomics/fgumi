@@ -37,7 +37,10 @@
 //! (one position group ≈ 5–10 templates on typical workloads). It is a hard cap
 //! on the emitted batch, not just a trigger — `emit_batch` drains at most that
 //! many groups, because `add_records` can complete more in one call than the
-//! target and the accumulator is only checked after extending.
+//! target and the accumulator is only checked after extending. The exception is
+//! `fgumi group` at a position gathered for the unknown library
+//! (`RawPositionGroup::gathered`), whose groups are written in one order and so
+//! stay in one batch.
 //!
 //! Byte-based sizing is deliberately *not* a second threshold here. An earlier
 //! revision of this doc described a `target_batch_bytes` derived from the
@@ -51,6 +54,7 @@ use std::io;
 
 use crate::grouper::{ProcessedPositionGroup, RawPositionGroup, RecordPositionGrouper};
 use crate::pipeline::core::Unpushed;
+use crate::pipeline::core::header::HeaderHandle;
 use crate::pipeline::core::held::HeldSlot;
 use crate::pipeline::core::item::{HeapSize, Ordered};
 use crate::pipeline::core::outputs::OrderedBytesSingle;
@@ -120,9 +124,9 @@ impl HeapSize for BatchedRawPositionGroups {
 
 /// The input that follows a batch's last group.
 ///
-/// Groups are contiguous runs of the input, so in a sorted input the first
-/// record of the next group bounds every record still to come from below. Parts of the
-/// fully unmapped reads (`GroupByPosition::splitting_unmapped`) are not contiguous, but
+/// Groups are emitted in order of their first record, so in a sorted input the
+/// first record of the next group bounds every record still to come from below.
+/// Parts of the fully unmapped reads (`GroupByPosition::splitting_unmapped`) can overlap, but
 /// the reads all sort to one position and none is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NextGroupStart {
@@ -181,7 +185,10 @@ impl Ordered for BatchedProcessedPositionGroups {
 /// state stays buffered until the held slot drains.
 pub struct GroupByPosition {
     grouper: RecordPositionGrouper,
-    verification_header: Option<crate::pipeline::core::header::HeaderHandle>,
+    /// The header to configure `grouper` from once it resolves; see [`Self::for_input`].
+    runtime_header: Option<HeaderHandle>,
+    /// Whether to check template-coordinate order strictly.
+    verify: bool,
     /// Self-managed monotonic ordinal — each emitted *batch* gets the
     /// next value. Required for `BranchOrdering::ByItemOrdinal`'s
     /// `ReorderStage` to see contiguous serials.
@@ -236,16 +243,6 @@ impl GroupByPosition {
         )
     }
 
-    /// Enable strict template-coordinate sort-order verification (`--verify`) on
-    /// the inner grouper. `header` supplies the read-group -> library-ordinal
-    /// mapping used to build the template-coordinate keys. Composes with either
-    /// constructor (`new` / `with_secondary_supplementary`).
-    #[must_use]
-    pub fn verifying(mut self, header: &noodles::sam::Header) -> Self {
-        self.grouper.enable_verify(header);
-        self
-    }
-
     /// Record, on every emitted batch, the first record of the group that
     /// follows it (or that none does). `fgumi dedup` uses it to bound the sort
     /// keys of the records still to come.
@@ -263,15 +260,40 @@ impl GroupByPosition {
         self
     }
 
-    /// Enable verification using the aligner's completed library ordering.
-    /// The handle is probed at runtime before any records are grouped.
+    /// Configure the inner grouper for the input's header, which every command's chain must do:
+    /// which read groups share the unknown library, and, with `verify`, strict
+    /// template-coordinate order checks (`--verify`).
+    ///
+    /// `runtime_header` is the aligner's completed header in a fused chain, used in place of
+    /// `header` once it resolves, before any records are grouped.
     #[must_use]
-    pub fn verifying_runtime(
+    pub fn for_input(
         mut self,
-        header: crate::pipeline::core::header::HeaderHandle,
+        header: &noodles::sam::Header,
+        runtime_header: Option<&HeaderHandle>,
+        verify: bool,
     ) -> Self {
-        self.verification_header = Some(header);
+        self.verify = verify;
+        self.runtime_header = runtime_header.cloned();
+        if self.runtime_header.is_none() {
+            self.use_header(header);
+        }
         self
+    }
+
+    /// Whether reads with no position are grouped by UMI (`fgumi group --allow-unmapped`)
+    /// rather than filtered out or passed through.
+    #[must_use]
+    pub fn grouping_unmapped(mut self, group_unmapped: bool) -> Self {
+        self.grouper.set_group_unmapped(group_unmapped);
+        self
+    }
+
+    fn use_header(&mut self, header: &noodles::sam::Header) {
+        self.grouper.gather_unknown_library(header);
+        if self.verify {
+            self.grouper.enable_verify(header);
+        }
     }
 
     fn with_grouper(
@@ -281,7 +303,8 @@ impl GroupByPosition {
     ) -> Self {
         Self {
             grouper,
-            verification_header: None,
+            runtime_header: None,
+            verify: false,
             next_ordinal: 0,
             accumulator: Vec::with_capacity(target_batch_count),
             held: HeldSlot::new(),
@@ -314,15 +337,15 @@ impl Step for GroupByPosition {
     }
 
     fn try_run(&mut self, ctx: &mut StepCtx<'_, Self>) -> io::Result<StepOutcome> {
-        if let Some(handle) = &self.verification_header {
+        if let Some(handle) = self.runtime_header.clone() {
             let Some(header) = handle.try_get() else {
                 if ctx.input.is_drained() {
                     return Err(io::Error::other("group input drained before its header resolved"));
                 }
                 return Ok(StepOutcome::NoProgress);
             };
-            self.grouper.enable_verify(header?);
-            self.verification_header = None;
+            self.use_header(header?);
+            self.runtime_header = None;
         }
 
         // Batch total for this call, accumulated across every input batch
@@ -392,7 +415,7 @@ impl GroupByPosition {
 
         // 5. No input this call. If upstream is drained, flush the inner
         // grouper's final partial groups once (guarded by `finalized`; several
-        // cells can be pending when their barcodes interleave), emit any
+        // groups can be pending when cells or libraries interleave), emit any
         // leftover groups as a final batch, and report `Finished` once nothing
         // remains. `held` is empty here (step 1 returned `Contention`
         // otherwise); `emit_batch` parks a bounced final push in `held` for
@@ -415,14 +438,22 @@ impl GroupByPosition {
 
 impl GroupByPosition {
     /// Take at most `target_batch_count` groups off the accumulator, leaving
-    /// any excess for the next batch.
+    /// any excess for the next batch. Groups gathered from one position stay in
+    /// one batch even above that count, since `fgumi group` writes them in one
+    /// order; the grouper held them together already. `fgumi dedup`, which tracks
+    /// the next group, orders records across batches and needs no exception.
     ///
     /// Split out from `emit_batch` so the cap is testable without standing up a
     /// pipeline: `emit_batch` needs a `StepCtx`, and the property worth pinning
     /// — that one oversized `add_records` result becomes several bounded batches
     /// rather than one unbounded one — is entirely in this decision.
     fn drain_one_batch(&mut self) -> Vec<RawPositionGroup> {
-        let take = self.accumulator.len().min(self.target_batch_count);
+        let mut take = self.accumulator.len().min(self.target_batch_count);
+        while !self.track_next_group_start
+            && self.accumulator.get(take).is_some_and(|group| group.gathered)
+        {
+            take += 1;
+        }
         self.accumulator.drain(..take).collect()
     }
 
@@ -443,7 +474,8 @@ impl GroupByPosition {
         }
     }
 
-    /// Package at most `target_batch_count` accumulated groups into one batch.
+    /// Package at most `target_batch_count` accumulated groups into one batch,
+    /// but for the exception in [`Self::drain_one_batch`].
     ///
     /// The cap is why this drains rather than taking the whole accumulator: a
     /// single `add_records` call can complete more groups than the target — the
@@ -478,13 +510,17 @@ mod tests {
     #[case::waiting(false, false, None)]
     #[case::drained_without_header(true, false, Some("group input drained"))]
     #[case::poisoned_header(false, true, Some("aligner failed"))]
-    fn runtime_verification_header_readiness(
+    fn runtime_header_readiness(
         #[case] drained: bool,
         #[case] poisoned: bool,
         #[case] error: Option<&str>,
     ) {
         let handle = crate::pipeline::core::header::HeaderHandle::new();
-        let mut step = GroupByPosition::new(1024).verifying_runtime(handle.clone());
+        let mut step = GroupByPosition::new(1024).for_input(
+            &noodles::sam::Header::default(),
+            Some(&handle),
+            true,
+        );
         let probe = fgumi_pipeline_core::testing::StepProbe::new(&step);
         if drained {
             probe.close_input();
@@ -530,6 +566,7 @@ mod tests {
             .map(|_| RawPositionGroup {
                 group_key: fgumi_bam_io::GroupKey::default(),
                 records: Vec::new(),
+                gathered: false,
             })
             .collect();
 
@@ -549,11 +586,40 @@ mod tests {
         assert!(step.drain_one_batch().is_empty(), "draining an empty accumulator is a no-op");
     }
 
+    /// Groups gathered from one position leave in one batch, whatever the cap; the groups
+    /// around them do not join it.
+    #[rstest::rstest]
+    #[case::none_gathered(false, &[false; 5], &[2, 2, 1])]
+    #[case::gathered_across_the_cap(false, &[false, false, true, true, false], &[4, 1])]
+    #[case::gathered_within_the_cap(false, &[false, true, false, false, true], &[2, 3])]
+    #[case::ordered_downstream(true, &[false, false, true, true, false], &[2, 2, 1])]
+    fn draining_keeps_a_gathered_position_together(
+        #[case] track_next_group_start: bool,
+        #[case] gathered: &[bool],
+        #[case] expected: &[usize],
+    ) {
+        let mut step = GroupByPosition::with_target_batch_count(1 << 20, 2);
+        step.track_next_group_start = track_next_group_start;
+        step.accumulator = gathered
+            .iter()
+            .map(|&gathered| RawPositionGroup {
+                group_key: fgumi_bam_io::GroupKey::default(),
+                records: Vec::new(),
+                gathered,
+            })
+            .collect();
+        let sizes: Vec<usize> = std::iter::from_fn(|| Some(step.drain_one_batch().len()))
+            .take_while(|&n| n > 0)
+            .collect();
+        assert_eq!(sizes, expected);
+    }
+
     #[test]
     fn batched_raw_groups_carries_ordinal() {
         let groups = vec![RawPositionGroup {
             group_key: fgumi_bam_io::GroupKey::default(),
             records: Vec::new(),
+            gathered: false,
         }];
         let wrapped = BatchedRawPositionGroups::new(42, groups);
         assert_eq!(wrapped.ordinal(), 42);
@@ -647,6 +713,38 @@ mod tests {
                 (group(&["c"]), NextGroupStart::EndOfInput),
             ]
         );
+    }
+
+    /// A header that resolves at run time, as after an aligner, configures the grouper too.
+    #[test]
+    fn runtime_header_gathers_the_unknown_library() {
+        use fgumi_pipeline_core::InputHandle as _;
+
+        let records = [("a", "absent", 1), ("b", "absent", 2), ("c", "named", 1)].map(
+            |(name, read_group, cell_hash)| {
+                let mut b = fgumi_raw_bam::SamBuilder::new();
+                b.read_name(name.as_bytes()).ref_id(0).pos(100).cigar_ops(&[4 << 4]);
+                b.sequence(b"ACGT").qualities(&[30; 4]);
+                b.add_string_tag(fgumi_raw_bam::SamTag::RG, read_group.as_bytes());
+                (b.build(), fgumi_bam_io::GroupKey { cell_hash, ..position_key_at(100) })
+            },
+        );
+        let handle = HeaderHandle::new();
+        let header = noodles::sam::Header::default();
+        let mut step = GroupByPosition::new(1 << 20).for_input(&header, Some(&handle), false);
+        let named_unknown = "@RG\tID:absent\tSM:s\n@RG\tID:named\tSM:s\tLB:unknown\n";
+        handle.set(named_unknown.parse().unwrap()).unwrap();
+
+        let mut probe = fgumi_pipeline_core::testing::StepProbe::new(&step);
+        let output = probe.take_output::<BatchedRawPositionGroups>(0);
+        probe.push_input(decoded_batch_with_keys(0, records.to_vec()));
+        probe.close_input();
+        while probe.try_run(&mut step).unwrap() != StepOutcome::Finished {}
+        let sizes: Vec<usize> = std::iter::from_fn(|| output.pop())
+            .flat_map(|batch| batch.groups)
+            .map(|group| group.records.len())
+            .collect();
+        assert_eq!(sizes, [2, 1]);
     }
 
     /// The recorded next-group start is the next queued group's first record,

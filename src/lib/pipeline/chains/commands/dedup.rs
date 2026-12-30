@@ -648,7 +648,11 @@ mod tests {
             vec![record(supplementary, b"TT"), record(R1, b"AC"), record(R2, b"AC")],
             vec![record(R1, b"GGT"), record(R2, b"")],
         ]
-        .map(|records| RawPositionGroup { group_key: records[0].key, records });
+        .map(|records| RawPositionGroup {
+            group_key: records[0].key,
+            records,
+            gathered: false,
+        });
         let prefix = |group: usize, record: usize| {
             keys.prefix(groups[group].records[record].raw_bytes()).unwrap()
         };
@@ -716,7 +720,7 @@ mod tests {
         let keys = OrderKeys::new(HeaderHandle::from_header(header.clone()));
         let group = |(flag, cigar, rg, cell): KeyedRead| {
             let record = decoded(&header, flag, cigar, cell.as_bytes(), rg.as_bytes());
-            RawPositionGroup { group_key: record.key, records: vec![record] }
+            RawPositionGroup { group_key: record.key, records: vec![record], gathered: false }
         };
         let mut groups = vec![group(reads.0), group(reads.1)];
         let next = if next_batch {
