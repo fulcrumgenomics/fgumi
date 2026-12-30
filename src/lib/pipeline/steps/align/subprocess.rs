@@ -608,6 +608,32 @@ impl SubprocessAlignStep {
     }
 }
 
+/// Checks that the aligner can be fed `template`: a complete primary pair when
+/// `require_complete_pairs` (STAR), otherwise anything but a lone mate.
+///
+/// The merge rejects a lone mate too; stopping here saves aligning first, and keeps the
+/// aligner's batches from splitting a later pair. The realign stage has already given
+/// each lone mate a placeholder.
+///
+/// # Errors
+///
+/// Returns an error naming the template if it fails the check.
+fn check_pairing(template: &Template, require_complete_pairs: bool) -> anyhow::Result<()> {
+    use fgumi_raw_bam::flags::{FIRST_SEGMENT, LAST_SEGMENT, PAIRED};
+    if !require_complete_pairs {
+        return template.require_mate();
+    }
+    let mask = PAIRED | FIRST_SEGMENT | LAST_SEGMENT;
+    let complete = template.r1().is_some_and(|r| r.flags() & mask == PAIRED | FIRST_SEGMENT)
+        && template.r2().is_some_and(|r| r.flags() & mask == PAIRED | LAST_SEGMENT);
+    anyhow::ensure!(
+        complete,
+        "STAR requires a complete primary pair for template '{}'",
+        String::from_utf8_lossy(template.name()),
+    );
+    Ok(())
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // Writer thread
 // ──────────────────────────────────────────────────────────────────────────
@@ -691,20 +717,10 @@ fn writer_loop(
         encoded.clear();
         let mut n_templates = 0usize;
         for template in batch.templates() {
-            if require_complete_pairs {
-                use fgumi_raw_bam::flags::{FIRST_SEGMENT, LAST_SEGMENT, PAIRED};
-                let mask = PAIRED | FIRST_SEGMENT | LAST_SEGMENT;
-                let complete =
-                    template.r1().is_some_and(|r| r.flags() & mask == PAIRED | FIRST_SEGMENT)
-                        && template.r2().is_some_and(|r| r.flags() & mask == PAIRED | LAST_SEGMENT);
-                if !complete {
-                    let msg = format!(
-                        "align-and-merge writer: STAR requires a complete primary pair for template '{}'",
-                        String::from_utf8_lossy(template.name()),
-                    );
-                    shared.record_error(io::Error::other(msg.clone()));
-                    return Err(io::Error::other(msg));
-                }
+            if let Err(e) = check_pairing(template, require_complete_pairs) {
+                let msg = format!("align-and-merge writer: {e:#}");
+                shared.record_error(io::Error::other(msg.clone()));
+                return Err(io::Error::other(msg));
             }
             let mut wrote_any = false;
             for record in &template.records {
@@ -756,25 +772,6 @@ fn writer_loop(
                 shared.record_error(io::Error::other(msg.clone()));
                 return Err(io::Error::other(msg));
             }
-            // KNOWN DIVERGENCE — resolve in the align-and-merge WIRING PR.
-            // Outside STAR (which requires complete pairs above), this guard
-            // only rejects a template where EVERY record is filtered
-            // (no primary at all). A *partially* filtered template — e.g. a
-            // re-aligned BAM by mistake where one mate has a primary and the
-            // other is only SECONDARY/SUPPLEMENTARY — writes fewer FASTQ records
-            // than the unmapped template physically carries, and nothing
-            // downstream re-checks the per-template record count, so the reader
-            // pairs a short mapped template against the full unmapped one and
-            // merge_raw can mismerge. The queryname hard-check in the reader
-            // (see the pairing guard) already converts the common reorder case
-            // into a loud error, so this is a narrow residual edge — and it is
-            // unreachable on real input (`fgumi extract` output carries no
-            // secondaries). The correct fix compares *primaries written* against
-            // the unmapped template's expected mate count
-            // (`r1.is_some() + r2.is_some()`), NOT `records.len()` (which counts
-            // secondaries and would false-positive on the exact re-aligned-BAM
-            // shape the SECONDARY/SUPPLEMENTARY filter is designed to tolerate).
-            // Deferred so the wiring PR's byte-parity tests gate it.
             n_templates += 1;
         }
 
@@ -3532,8 +3529,10 @@ mod tests {
     #[case::star_unpaired_r1(true, &[0, PAIRED | LAST_SEGMENT], false)]
     #[case::star_pair(true, &[PAIRED | FIRST_SEGMENT, PAIRED | LAST_SEGMENT], true)]
     #[case::command_single(false, &[0], true)]
-    #[case::command_orphan(false, &[PAIRED | FIRST_SEGMENT], true)]
-    fn writer_requires_complete_pairs_only_when_configured(
+    #[case::command_pair(false, &[PAIRED | FIRST_SEGMENT, PAIRED | LAST_SEGMENT], true)]
+    #[case::command_lone_r1(false, &[PAIRED | FIRST_SEGMENT], false)]
+    #[case::command_lone_r2(false, &[PAIRED | LAST_SEGMENT], false)]
+    fn writer_rejects_lone_mates_and_requires_pairs_when_configured(
         #[case] require_complete_pairs: bool,
         #[case] flags: &[u16],
         #[case] accepted: bool,
@@ -3577,15 +3576,14 @@ mod tests {
             assert!(captured.contains("pair_check"));
         } else {
             let error = result.unwrap_err().to_string();
-            assert!(
-                error.contains("complete primary pair") && error.contains("pair_check"),
-                "{error}"
-            );
+            let reason =
+                if require_complete_pairs { "complete primary pair" } else { "flagged as paired" };
+            assert!(error.contains(reason) && error.contains("pair_check"), "{error}");
             assert_eq!(shared.take_error().unwrap().to_string(), error);
             assert_eq!(
                 captured,
                 std::str::from_utf8(UNALIGNED_SAM_HEADER).unwrap(),
-                "no record of a batch containing an incomplete template may reach STAR"
+                "no record of a batch containing an incomplete template may reach the aligner"
             );
             assert!(token_rx.recv().is_err());
         }

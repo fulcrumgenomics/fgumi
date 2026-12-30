@@ -46,10 +46,12 @@ fgumi correct \
 Use fgumi's streaming pipeline to align with BWA and sort into template-coordinate order in a single pass:
 
 ```bash
+set -o pipefail  # the pipeline fails if any step fails, not only the last
 fgumi fastq --input unaligned.bam \
   | bwa mem -p ref.fa - \
   | fgumi zipper --unmapped unaligned.bam \
-  | fgumi sort --output sorted.bam --order template-coordinate
+  | fgumi sort --output sorted.bam --order template-coordinate \
+  || { rm -f sorted.bam; false; }  # remove the partial output
 ```
 
 This pipes reads through:
@@ -68,10 +70,12 @@ For single-cell data, the `CB` cell barcode tag is automatically included in the
 template-coordinate sort key, keeping templates from different cells at the same locus separate:
 
 ```bash
+set -o pipefail  # the pipeline fails if any step fails, not only the last
 fgumi fastq --input unaligned.bam \
   | bwa mem -p ref.fa - \
   | fgumi zipper --unmapped unaligned.bam \
-  | fgumi sort --output sorted.bam --order template-coordinate
+  | fgumi sort --output sorted.bam --order template-coordinate \
+  || { rm -f sorted.bam; false; }  # remove the partial output
 ```
 
 ### 3b. (Optional) Merge Multiple BAMs

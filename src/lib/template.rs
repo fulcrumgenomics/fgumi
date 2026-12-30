@@ -789,6 +789,31 @@ impl Template {
         )
     }
 
+    /// Requires that this template of unaligned reads is not a lone mate
+    /// ([`Self::lone_mate_segment`]). A lone mate usually means the input is not
+    /// grouped by read name, so the two ends of a pair were read as two templates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the read if it is one end of a pair whose mate is absent.
+    pub(crate) fn require_mate(&self) -> Result<()> {
+        let Some(segment) = self.lone_mate_segment() else {
+            return Ok(());
+        };
+        let (present, absent) = if segment & fgumi_raw_bam::flags::FIRST_SEGMENT == 0 {
+            ("R2", "R1")
+        } else {
+            ("R1", "R2")
+        };
+        bail!(
+            "Unmapped read '{}' {present} is flagged as paired, but its mate ({absent}) is not next \
+             to it. Every pair in the unmapped input must be complete, with its reads together \
+             (sorted or grouped by read name). `fgumi filter --filter-by-template false` can \
+             leave reads without their mates.",
+            String::from_utf8_lossy(self.name())
+        );
+    }
+
     /// Removes every record of one end (`first`: R1; otherwise R2), its primary,
     /// supplementary and secondary records, and re-indexes the rest, which keep
     /// their order. The other end is then a lone mate (see

@@ -562,11 +562,13 @@ There filter runs before alignment, on the unaligned consensus reads. With separ
 **Stage 2: Align, filter, and sort in a single pipe:**
 
 ```bash
+set -o pipefail  # the pipeline fails if any step fails, not only the last
 fgumi fastq --input consensus.bam \
   | bwa mem -t 16 -p -K 150000000 -Y ref.fa - \
   | fgumi zipper --unmapped consensus.bam --reference ref.fa \
   | fgumi filter --input /dev/stdin --ref ref.fa --min-reads 3 --reverse-per-base-tags --output - \
-  | fgumi sort --input /dev/stdin --output filtered.bam --order coordinate --threads 4
+  | fgumi sort --input /dev/stdin --output filtered.bam --order coordinate --threads 4 \
+  || { rm -f filtered.bam; false; }  # remove the partial output
 ```
 
 Note: These two stages cannot be joined into one shell pipe because `fgumi zipper --unmapped` needs random access to the consensus BAM; `fgumi runall --realign` (above) runs them as one command instead. For most use cases, the R&D pipeline with intermediate files provides better debuggability and flexibility.

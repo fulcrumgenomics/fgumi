@@ -51,8 +51,8 @@ pub(crate) struct MergeConfig {
     /// Whether the input may hold lone mates: templates holding one end of a
     /// pair whose mate is absent ([`Template::lone_mate_segment`]), as after
     /// per-record filtering. Set by the realign stage, whose input may be
-    /// per-record filtered consensus reads; the raw-read align stage's input
-    /// comes from extract and holds whole pairs.
+    /// per-record filtered consensus reads; the raw-read align stage and
+    /// `zipper` reject a lone mate ([`Template::require_mate`]).
     ///
     /// Before the aligner, the realign stage gives each lone mate a placeholder
     /// mate ([`add_lone_mate_placeholder`]), so the aligner sees only whole
@@ -422,24 +422,17 @@ mod tests {
     /// with a placeholder mate. With `lone_mates` the merge copies its tags,
     /// removes the placeholder's end, and leaves the lone mate one end of a
     /// pair whose mate is unmapped, placed at the read itself (or `*`/0 when
-    /// the read is unmapped too), its supplementary piece kept. Without it (the
-    /// raw-read align stage, which sends no placeholder) a lone R2 finds no
-    /// mapped R2 and keeps none of its tags.
+    /// the read is unmapped too), its supplementary piece kept.
     #[rstest::rstest]
-    #[case::lone_r1(fgumi_raw_bam::flags::FIRST_SEGMENT, true, true)]
-    #[case::lone_r2(fgumi_raw_bam::flags::LAST_SEGMENT, true, true)]
-    #[case::lone_r1_unmapped(fgumi_raw_bam::flags::FIRST_SEGMENT, true, false)]
-    #[case::lone_r2_unmapped(fgumi_raw_bam::flags::LAST_SEGMENT, true, false)]
-    #[case::lone_r2_unhandled(fgumi_raw_bam::flags::LAST_SEGMENT, false, true)]
-    fn merge_zipper_batch_restores_a_lone_mate(
-        #[case] segment: u16,
-        #[case] lone_mates: bool,
-        #[case] real_mapped: bool,
-    ) {
+    #[case::lone_r1(fgumi_raw_bam::flags::FIRST_SEGMENT, true)]
+    #[case::lone_r2(fgumi_raw_bam::flags::LAST_SEGMENT, true)]
+    #[case::lone_r1_unmapped(fgumi_raw_bam::flags::FIRST_SEGMENT, false)]
+    #[case::lone_r2_unmapped(fgumi_raw_bam::flags::LAST_SEGMENT, false)]
+    fn merge_zipper_batch_restores_a_lone_mate(#[case] segment: u16, #[case] real_mapped: bool) {
         use fgumi_raw_bam::flags::{
             MATE_REVERSE, MATE_UNMAPPED, PAIRED, PROPER_PAIR, SUPPLEMENTARY, UNMAPPED,
         };
-        let cfg = MergeConfig { lone_mates, skip_tc_tags: false, ..make_test_cfg() };
+        let cfg = MergeConfig { lone_mates: true, skip_tc_tags: false, ..make_test_cfg() };
         let tags = ZipperTags::from_tag_info(&cfg.tag_info);
         let mut unmapped = Template::from_records(vec![make_record_with_string_tag(
             b"cons",
@@ -448,14 +441,10 @@ mod tests {
             b"ACGT",
         )])
         .expect("unmapped template");
-        // Only the realign stage, which sets `lone_mates`, adds the placeholder.
         assert!(add_lone_mate_placeholder(&mut unmapped).expect("placeholder"));
-        if !lone_mates {
-            unmapped.remove_end(segment != fgumi_raw_bam::flags::FIRST_SEGMENT).expect("remove");
-        }
         let zb = ZipperBatch {
             serial: 0,
-            mapped: vec![aligned_lone_mate(segment, real_mapped, lone_mates)],
+            mapped: vec![aligned_lone_mate(segment, real_mapped, true)],
             unmapped: BamTemplateBatch::new(0, vec![unmapped]),
         };
         let out = merge_zipper_batch(zb, &cfg, &tags).expect("merge ok");
@@ -465,10 +454,6 @@ mod tests {
             let aux = fgumi_raw_bam::fields::aux_data_slice(record);
             let rx = fgumi_raw_bam::tags::find_string_tag(aux, crate::sam::SamTag::RX);
             let flags = record.flags();
-            if !lone_mates {
-                assert_eq!(rx, None, "unhandled, a lone R2 keeps no tags");
-                continue;
-            }
             assert_eq!(rx, Some(&b"ACGT"[..]), "the lone mate's tags transfer");
             assert!(
                 fgumi_raw_bam::tags::find_int_tag(aux, crate::sam::SamTag::LP).is_none(),
@@ -485,18 +470,44 @@ mod tests {
                 assert!(fgumi_raw_bam::find_tag_type(aux, tag).is_none(), "{tag}");
             }
         }
-        if lone_mates {
-            let first = segment == fgumi_raw_bam::flags::FIRST_SEGMENT;
-            assert_eq!(merged.r1.is_some(), first, "indexed under its own end");
-            assert_eq!(merged.r2.is_some(), !first, "indexed under its own end");
-            let supplementals =
-                if first { merged.r1_supplementals } else { merged.r2_supplementals };
-            let want = real_mapped.then_some((1, 2));
-            assert_eq!(supplementals, want, "its supplementary stays with it");
-            if real_mapped {
-                assert_ne!(merged.records[1].flags() & SUPPLEMENTARY, 0);
-            }
+        let first = segment == fgumi_raw_bam::flags::FIRST_SEGMENT;
+        assert_eq!(merged.r1.is_some(), first, "indexed under its own end");
+        assert_eq!(merged.r2.is_some(), !first, "indexed under its own end");
+        let supplementals = if first { merged.r1_supplementals } else { merged.r2_supplementals };
+        let want = real_mapped.then_some((1, 2));
+        assert_eq!(supplementals, want, "its supplementary stays with it");
+        if real_mapped {
+            assert_ne!(merged.records[1].flags() & SUPPLEMENTARY, 0);
         }
+    }
+
+    /// Without a placeholder (the raw-read align stage) a lone mate is an error: a lone
+    /// R2 used to keep none of its tags.
+    #[rstest::rstest]
+    #[case::lone_r1(fgumi_raw_bam::flags::FIRST_SEGMENT, "R1")]
+    #[case::lone_r2(fgumi_raw_bam::flags::LAST_SEGMENT, "R2")]
+    fn merge_zipper_batch_rejects_a_lone_mate_without_a_placeholder(
+        #[case] segment: u16,
+        #[case] name: &str,
+    ) {
+        use fgumi_raw_bam::flags::{MATE_UNMAPPED, PAIRED, UNMAPPED};
+        let cfg = make_test_cfg();
+        let tags = ZipperTags::from_tag_info(&cfg.tag_info);
+        let unmapped = Template::from_records(vec![make_record_with_string_tag(
+            b"cons",
+            PAIRED | UNMAPPED | MATE_UNMAPPED | segment,
+            crate::sam::SamTag::RX,
+            b"ACGT",
+        )])
+        .expect("unmapped template");
+        let zb = ZipperBatch {
+            serial: 0,
+            mapped: vec![aligned_lone_mate(segment, true, false)],
+            unmapped: BamTemplateBatch::new(0, vec![unmapped]),
+        };
+        let error =
+            merge_zipper_batch(zb, &cfg, &tags).map(drop).expect_err("rejected").to_string();
+        assert!(error.contains(&format!("'cons' {name} is flagged as paired")), "{error}");
     }
 
     /// Only a lone mate gets a placeholder: a whole pair and a fragment are

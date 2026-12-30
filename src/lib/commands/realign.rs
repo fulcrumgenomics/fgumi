@@ -198,7 +198,9 @@ A consensus end whose mate is absent (removed by a per-record `fgumi filter
 --filter-by-template false`) is sent to the aligner with a one-base placeholder mate,
 so the aligner's batches (`-K`, cut only after an even number of reads) still hold
 whole pairs; the placeholder is removed again. The end keeps its consensus tags and
-its R1/R2 flag, with its mate marked unmapped and placed at the read itself.
+its R1/R2 flag, with its mate marked unmapped and placed at the read itself. If the
+input also holds unpaired reads, a batch can end between an end and its placeholder,
+and realign then stops with an error.
 
 `--xa-max-hits` sets bwa's `-h`: only hits listed in `XA` can be promoted, so widening
 it widens the candidate set. bwa omits `XA` entirely when more than `-h` hits score

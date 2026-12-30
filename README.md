@@ -180,10 +180,12 @@ fgumi correct \
 
 3. **Align and sort** reads using fgumi fastq + zipper + sort pipeline:
 ```bash
+set -o pipefail  # the pipeline fails if any step fails, not only the last
 fgumi fastq --input unaligned.bam \
   | bwa mem -p ref.fa - \
   | fgumi zipper --unmapped unaligned.bam \
-  | fgumi sort --output sorted.bam --order template-coordinate
+  | fgumi sort --output sorted.bam --order template-coordinate \
+  || { rm -f sorted.bam; false; }  # remove the partial output
 ```
 
 4. **Group** reads by UMI:

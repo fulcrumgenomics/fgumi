@@ -222,9 +222,15 @@ impl AlignPrepareStep {
     /// into two singles.
     ///
     /// # Errors
-    /// Whitespace read name, a name ending in `/<digit>`, no primary records, or
-    /// (out of contract) more than two primary reads.
+    /// Whitespace read name, a name ending in `/<digit>`, no primary records, one
+    /// end of a pair without its mate, or (out of contract) more than two primary
+    /// reads.
     fn template_to_placements(&mut self, template: Template) -> io::Result<()> {
+        // As in the subprocess writer: the merge rejects a lone mate too, but only after
+        // aligning it.
+        template
+            .require_mate()
+            .map_err(|e| io::Error::other(format!("align-and-merge (in-process): {e:#}")))?;
         let name = template.name();
         // kseq's KS_SEP_SPACE splits on C `isspace`, which (unlike
         // `u8::is_ascii_whitespace`) also includes vertical tab (0x0B).
@@ -640,6 +646,23 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("no primary records"), "message: {msg}");
         assert!(msg.contains("secondary_only"), "message names the queryname: {msg}");
+    }
+
+    /// A lone mate is rejected before it is aligned, as in the subprocess writer.
+    #[rstest]
+    #[case::lone_r1(flags::FIRST_SEGMENT, "R1")]
+    #[case::lone_r2(flags::LAST_SEGMENT, "R2")]
+    fn lone_mate_is_rejected(#[case] segment: u16, #[case] end: &str) {
+        let mut b = SamBuilder::new();
+        b.read_name(b"lone")
+            .flags(flags::PAIRED | flags::UNMAPPED | segment)
+            .sequence(b"ACGT")
+            .qualities(&[30u8; 4]);
+        let template = Template::from_records(vec![b.build()]).expect("lone mate");
+        let mut step = step_unbounded(1_000_000, 8);
+        step.pending_input.push_back(template);
+        let err = step.advance().expect_err("a lone mate must be rejected").to_string();
+        assert!(err.contains(&format!("'lone' {end} is flagged as paired")), "message: {err}");
     }
 
     #[rstest]
