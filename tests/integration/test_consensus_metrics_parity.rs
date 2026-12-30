@@ -950,7 +950,7 @@ fn duplex_min_reads_that_call_single_strand_molecules(#[case] min_reads: &[usize
         let table = std::fs::read_to_string(suffixed(prefix, "duplex_yield_metrics.txt")).unwrap();
         let mut rows = table.lines().map(|line| line.split('\t').collect::<Vec<_>>());
         let columns = rows.next().expect("header");
-        let all_reads = rows.last().expect("row for all reads");
+        let all_reads = rows.next_back().expect("row for all reads");
         let value = |name| all_reads[columns.iter().position(|column| *column == name).unwrap()];
         assert_eq!((value("ds_families"), value("ds_duplexes")), ("2", "1"));
     }
