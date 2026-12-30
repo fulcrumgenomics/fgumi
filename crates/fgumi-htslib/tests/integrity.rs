@@ -548,8 +548,8 @@ fn ordinary_mapped_slices_leave_room_for_parallel_decode() {
     let mut reader = CramReader::open(&full, Some(&fa)).unwrap();
     let job = reader.next_slice().unwrap().unwrap();
     let estimate = job.decoded_size_estimate().unwrap();
-    // Two ordinary short-read slices fit a 512 MiB decoded allowance.
-    assert!(estimate < 256 * 1024 * 1024, "ordinary slice estimate: {estimate}");
+    // Sixteen ordinary short-read slices fit a 512 MiB decoded allowance.
+    assert!(estimate < 32 * 1024 * 1024, "ordinary slice estimate: {estimate}");
     assert!(estimate >= job.decode().unwrap().bytes.len() as u64 * 3);
 }
 

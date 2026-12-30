@@ -432,12 +432,11 @@ impl SliceJob {
 
     /// Practical metadata-based estimate for admitting a slice before decode.
     ///
-    /// Charges the container's bases, uncompressed blocks, record overhead,
-    /// repeated tag labels and scratch/copy slack. The regenerated-MD reserve
-    /// is capped at four times the bases and blocks, so ordinary mapped slices
-    /// can still decode concurrently. Exceptional repeated long deletions can
-    /// exceed it. This is not a hard allocation or RSS bound: codecs and shared
-    /// reference caches can also allocate independently.
+    /// Charges the container's bases, uncompressed blocks, record overhead and
+    /// repeated tag labels, and four times the bases and blocks more for
+    /// regenerated MD, scratch and copies. Exceptional repeated long deletions
+    /// can exceed it. This is not a hard allocation or RSS bound: codecs and
+    /// shared reference caches can also allocate independently.
     ///
     /// # Errors
     ///
