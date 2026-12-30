@@ -47,6 +47,16 @@ pub struct DecodeLease {
     bytes: u64,
 }
 
+impl DecodeLease {
+    /// Return all but `bytes` of the charge, once the item is known to take less.
+    /// A charge never grows.
+    pub fn shrink_to(&mut self, bytes: u64) {
+        let returned = self.bytes.saturating_sub(bytes);
+        self.bytes -= returned;
+        self.budget.used.fetch_sub(returned, Ordering::Release);
+    }
+}
+
 impl Drop for DecodeLease {
     fn drop(&mut self) {
         self.budget.used.fetch_sub(self.bytes, Ordering::Release);
@@ -73,5 +83,17 @@ mod tests {
         assert_eq!(second.is_some(), admitted);
         drop((first, second));
         assert_eq!(budget.used(), 0, "leases return their charge");
+    }
+
+    #[rstest::rstest]
+    #[case::smaller(3, 3)]
+    #[case::never_grows(9, 8)]
+    fn shrinking_returns_the_difference(#[case] bytes: u64, #[case] charged: u64) {
+        let budget = DecodeBudget::new(10);
+        let mut lease = budget.try_acquire(8).unwrap();
+        lease.shrink_to(bytes);
+        assert_eq!(budget.used(), charged);
+        drop(lease);
+        assert_eq!(budget.used(), 0);
     }
 }

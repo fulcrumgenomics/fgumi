@@ -1,5 +1,6 @@
 //! End-to-end coverage for repeated sort inputs, with fixtures generated in Rust.
 
+use crate::helpers::cram::normalize_cram_record;
 use clap::Parser;
 use fgumi_lib::commands::command::Command as _;
 use fgumi_lib::commands::sort::Sort;
@@ -135,6 +136,10 @@ fn run_cli(args: &[OsString], stdin: Stdio) -> Run {
     let mut child = Command::new(FGUMI)
         .args(args)
         .env("RUST_LOG", "info")
+        // Not the host's CRAM reference.
+        .env_remove("FGUMI_REFERENCE")
+        .env_remove("REF_PATH")
+        .env_remove("REF_CACHE")
         .stdin(stdin)
         .stderr(fs::File::create(&stderr).unwrap())
         .stdout(fs::File::create(&stdout).unwrap())
@@ -1445,10 +1450,52 @@ fn renaming_refuses_a_record_the_sort_cannot_hold() {
     );
 }
 
+/// A damaged CRAM fails and is named. With no reference configured, a slice that
+/// cannot be decoded also says how to give one.
+#[cfg(feature = "cram")]
+#[rstest]
+#[case::truncated(true, "ends without its EOF container")]
+#[case::corrupt_slice(false, "no reference configured")]
+fn rejects_a_damaged_cram_input(#[case] truncate: bool, #[case] problem: &str) {
+    let dir = TempDir::new().unwrap();
+    let bam = dir.path().join("a.bam");
+    let body = framed(&clash_records(1, "rg"));
+    write_cut_bam(&bam, &clash_header(1, false), &body, &[]);
+    let cram = write_as(&bam, "cram");
+    let mut bytes = fs::read(&cram).unwrap();
+    let length = bytes.len();
+    if truncate {
+        // The EOF container of CRAM 3.
+        bytes.truncate(length - 38);
+    } else {
+        bytes[length / 2] ^= 0xff;
+    }
+    fs::write(&cram, bytes).unwrap();
+    let output = dir.path().join("out.bam");
+    let args = sort_args(&[&bam, &cram], &output, "coordinate");
+    let run = run_cli(&args, Stdio::null());
+    let stderr = run.stderr;
+    assert!(!run.success, "{stderr}");
+    let named = format!("input 2 ({}): ", cram.display());
+    assert!(stderr.contains(&named) && stderr.contains(problem), "{stderr}");
+    assert!(!output.exists());
+}
+
 /// Rewrite the BAM at `bam` in `format`, beside it.
 fn write_as(bam: &Path, format: &str) -> PathBuf {
     use std::io::{Read as _, Write as _};
     let path = bam.with_extension(format);
+    #[cfg(feature = "cram")]
+    if format == "cram" {
+        let (header, records) = read_bam_output(bam);
+        let text = String::from_utf8(fgumi_bam_io::sam_header_text(&header).unwrap()).unwrap();
+        let records: Vec<_> = records
+            .iter()
+            .map(|record| fgumi_raw_bam::encode_record_buf_to_raw(record, &header).unwrap())
+            .collect();
+        crate::helpers::cram::write_cram(&path, &text, &records);
+        return path;
+    }
     let mut bytes = Vec::new();
     if format.starts_with("sam") {
         crate::helpers::transcode_bam_to_sam(bam, &path);
@@ -1477,6 +1524,71 @@ fn converting_on_the_pool_equals_sorting_bams(
     #[values(false, true)] clash: bool,
     #[values("1M", "64M")] memory: &str,
 ) {
+    assert_converting_equals_sorting_bams(format, clash, memory);
+}
+
+/// As [`converting_on_the_pool_equals_sorting_bams`], for CRAM.
+#[cfg(feature = "cram")]
+#[rstest]
+fn decoding_cram_on_the_pool_equals_sorting_bams(
+    #[values(false, true)] clash: bool,
+    #[values("1M", "64M")] memory: &str,
+) {
+    assert_converting_equals_sorting_bams("cram", clash, memory);
+}
+
+/// Several slices of one CRAM decoded at a time, and a second CRAM after it, give
+/// what sorting the same records from BAMs gives, ties in input order included.
+#[cfg(feature = "cram")]
+#[test]
+fn decoding_several_cram_slices_at_once_equals_sorting_bams() {
+    const RECORDS: usize = 45_000;
+    let dir = TempDir::new().unwrap();
+    let text = "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr1\tLN:1000000\n";
+    let [bams, crams] = ["bam", "cram"]
+        .map(|format| [0, 1].map(|input| dir.path().join(format!("in{input}.{format}"))));
+    for input in 0..2 {
+        let records: Vec<_> = (0..RECORDS)
+            .map(|i| {
+                SamBuilder::new()
+                    .read_name(format!("read{input}-{i}").as_bytes())
+                    .sequence(&[b"ACGT"[i % 4]; 40])
+                    .qualities(&[30; 40])
+                    .ref_id(0)
+                    // Few positions, so many ties, which must stay in input order.
+                    .pos(i32::try_from(i * 31 % 400).unwrap())
+                    .mapq(60)
+                    .cigar_ops(&[40 << 4])
+                    .build()
+            })
+            .collect();
+        write_cut_bam(&bams[input], &text.parse().unwrap(), &framed(&records), &[]);
+        // Slices hold 10,000 records.
+        crate::helpers::cram::write_cram(&crams[input], text, &records);
+    }
+    let sorted = |inputs: &[PathBuf; 2], threads: &str| {
+        let output = dir.path().join("out.bam");
+        let inputs: Vec<_> = inputs.iter().map(PathBuf::as_path).collect();
+        let mut args = sort_args(&inputs, &output, "coordinate");
+        // An eighth of the memory holds several slices.
+        for (flag, value) in [("--threads", threads), ("--max-memory", "2G")] {
+            let at = args.iter().position(|arg| arg == flag).unwrap() + 1;
+            args[at] = value.into();
+        }
+        args.extend(["--memory-per-thread".into(), "false".into()]);
+        let run = run_cli(&args, Stdio::null());
+        assert!(run.success, "{}", run.stderr);
+        let records = read_bam_output(&output).1.into_iter();
+        records.map(|r| normalize_cram_record(r, true)).collect::<Vec<_>>()
+    };
+    let expected = sorted(&bams, "4");
+    assert_eq!(expected.len(), 2 * RECORDS);
+    for threads in ["1", "8"] {
+        assert!(sorted(&crams, threads) == expected, "records differ at {threads} threads");
+    }
+}
+
+fn assert_converting_equals_sorting_bams(format: &str, clash: bool, memory: &str) {
     let dir = TempDir::new().unwrap();
     let bams = [0, 1].map(|i| {
         let path = dir.path().join(format!("in{i}.bam"));
@@ -1497,7 +1609,12 @@ fn converting_on_the_pool_equals_sorting_bams(
         assert_eq!(run.stderr.contains("renamed to rg.1"), clash, "{}", run.stderr);
         let spilled = crate::helpers::chain_spec::logged_count(&run.stderr, "Spill runs:");
         assert_eq!(spilled.is_some_and(|runs| runs > 0), memory == "1M", "{}", run.stderr);
-        read_bam_output(&output).1
+        let records = read_bam_output(&output).1;
+        if format == "cram" {
+            records.into_iter().map(|r| normalize_cram_record(r, true)).collect()
+        } else {
+            records
+        }
     };
     let expected = sorted([&bams[0], &bams[1]], "4", Stdio::null());
     assert_eq!(expected.len(), 16_000);

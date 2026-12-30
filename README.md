@@ -252,7 +252,7 @@ fgumi supports multi-threading and memory management for optimal performance:
 > See the [Performance Tuning Guide](https://github.com/fulcrumgenomics/fgumi/blob/main/docs/src/guide/performance-tuning.md)
 > for detailed guidance, including scenario-based configurations and troubleshooting.
 
-With `cram` enabled, readers reserve estimated decoded memory before dispatching slices, separately from compressed-input and decoded-output queues. Pipeline readers use the per-step queue allowance; readers outside the pipeline share a 256 MiB allowance per input. An oversized slice runs alone. These estimates include bases, uncompressed blocks, record overhead, and expansion slack, but are not hard RSS limits: unusually large repeated deletions, codec scratch space, and shared reference caches can exceed them.
+With `cram` enabled, readers reserve estimated decoded memory before dispatching slices, separately from compressed-input and decoded-output queues. Pipeline readers use the per-step queue allowance; a sort of several inputs instead uses an eighth of its memory, at most 512 MiB, for all of them; readers outside the pipeline share a 256 MiB allowance per input. An oversized slice runs alone. These estimates include bases, uncompressed blocks, record overhead, and expansion slack, but are not hard RSS limits: unusually large repeated deletions, codec scratch space, and shared reference caches can exceed them.
 
 ## Performance
 

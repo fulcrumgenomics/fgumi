@@ -4,6 +4,8 @@
 //! zipper / aligner floor above it), and absent from steps the sort does not
 //! own. An unset flag creates no cap at all.
 
+#[cfg(feature = "cram")]
+use crate::helpers::cram::write_cram;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -468,23 +470,6 @@ fn sam_sourced_sort_caps_every_ingest_step_with_the_phase1_counter() {
         assert!(std::ptr::eq(parse, cap(step)), "{step} must share the parse step's counter");
     }
     built.run().expect("SAM-sourced sort runs");
-}
-
-/// Write `records` to a reference-free CRAM at `path` under `header_text`.
-#[cfg(feature = "cram")]
-fn write_cram(path: &Path, header_text: &str, records: &[RawRecord]) {
-    use fgumi_htslib::{CramWriteOptions, CramWriter};
-
-    let options = CramWriteOptions { no_ref: true, ..CramWriteOptions::default() };
-    let mut writer = CramWriter::create(path, header_text, &options).expect("create CRAM");
-    for record in records {
-        writer.write_raw(record.as_ref()).expect("write CRAM record");
-    }
-    let (jobs, finisher) = writer.seal().expect("seal CRAM");
-    for job in jobs {
-        job.encode().expect("encode").write().expect("write container");
-    }
-    finisher.finish().expect("finish CRAM");
 }
 
 /// A CRAM-sourced sort decodes slices on the pool in `DecodeCramSlices` and
