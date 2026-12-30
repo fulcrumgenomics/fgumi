@@ -59,13 +59,16 @@ pub struct GroupKey {
 }
 
 impl GroupKey {
-    /// Sentinel value for unknown reference ID (unpaired reads). The same value
-    /// `tc` carries for a template with one mapped primary.
+    /// Sentinel value for unknown reference ID: the second end of a template with
+    /// one mapped primary (the same value `tc` carries for it), and the first end
+    /// of a key that holds no coordinate. Of the latter, a primary with neither
+    /// itself nor its mate placed has a known `strand1`; a name-only key has
+    /// [`UNKNOWN_STRAND`](Self::UNKNOWN_STRAND) there.
     pub const UNKNOWN_REF: i32 = fgumi_raw_bam::TemplateCoordinateTag::UNKNOWN_REF;
-    /// Sentinel value for unknown position (unpaired reads). The same value `tc`
-    /// carries for a template with one mapped primary.
+    /// Sentinel value for unknown position, wherever the reference ID is
+    /// [`UNKNOWN_REF`](Self::UNKNOWN_REF).
     pub const UNKNOWN_POS: i32 = fgumi_raw_bam::TemplateCoordinateTag::UNKNOWN_POS;
-    /// Sentinel value for unknown strand (unpaired reads).
+    /// Sentinel value for unknown strand. In `strand1` it marks a name-only key.
     pub const UNKNOWN_STRAND: u8 = u8::MAX;
 
     /// Create a `GroupKey` for a paired-end read with mate info.
@@ -637,6 +640,7 @@ fn record_relative_umi(
 /// reader / raw-record pipeline). Callers must not pass arbitrary external bytes;
 /// raw-field accessors will panic on malformed or truncated input.
 #[must_use]
+#[allow(clippy::too_many_lines)] // Keep coordinate branches beside their shared aux/UMI scan.
 pub(crate) fn compute_group_key_and_umi_from_raw(
     raw: &[u8],
     library_index: &LibraryIndex,
@@ -700,13 +704,12 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
     // Own position (1-based, matching noodles) — zero-allocation CIGAR iteration
     let reverse = (flg & fgumi_raw_bam::flags::REVERSE) != 0;
     let own_pos = fgumi_raw_bam::unclipped_5prime_from_raw_bam(raw);
-
     // A mapped record with an empty or truncated CIGAR has no computable
     // unclipped 5' position, so `unclipped_5prime_from_raw_bam` returns the
     // `i32::MAX` sentinel. Fall back to the name-only key rather than letting the
-    // sentinel reach a position slot — otherwise distinct templates sharing
-    // ref/strand/library/cell would collide on `i32::MAX` (`position_key`
-    // excludes `name_hash`). Matches the secondary/supplementary fallback above.
+    // sentinel reach a position slot. The name-only key holds no position, so
+    // these records share one position key whatever their coordinates. An
+    // unmapped read has no CIGAR to resolve and is keyed below.
     if own_pos == i32::MAX {
         return (GroupKey { name_hash, ..GroupKey::default() }, None);
     }
@@ -721,40 +724,47 @@ pub(crate) fn compute_group_key_and_umi_from_raw(
     let aux_tags = fgumi_raw_bam::extract_aux_string_tags(aux_data, cell_tag_bytes, umi_tag);
     let umi = record_relative_umi(aux_offset, aux_tags.umi_position);
 
-    let library_idx = if let Some(rg) = aux_tags.rg {
-        let rg_hash = LibraryIndex::hash_rg(rg);
-        library_index.get(rg_hash)
-    } else {
-        0
-    };
+    let library_idx = aux_tags.rg.map_or(0, |rg| library_index.get(LibraryIndex::hash_rg(rg)));
 
     let cell_hash =
         if let Some(cb) = aux_tags.cell { LibraryIndex::hash_cell_barcode(Some(cb)) } else { 0 };
 
-    // Check if paired
-    let is_paired = (flg & fgumi_raw_bam::flags::PAIRED) != 0;
-    if !is_paired {
-        return (
-            GroupKey::single(own_ref_id, own_pos, strand, library_idx, cell_hash, name_hash),
-            umi,
-        );
-    }
-
     // Mate info — guard against MATE_UNMAPPED (matching noodles path)
-    let mate_unmapped = (flg & fgumi_raw_bam::flags::MATE_UNMAPPED) != 0;
+    let is_paired = (flg & fgumi_raw_bam::flags::PAIRED) != 0;
+    let mate_mapped = is_paired && (flg & fgumi_raw_bam::flags::MATE_UNMAPPED) == 0;
     let mate_reverse = (flg & fgumi_raw_bam::flags::MATE_REVERSE) != 0;
     let mate_strand = u8::from(mate_reverse);
     let raw_mate_ref_id = fgumi_raw_bam::mate_ref_id(raw);
     let raw_mate_pos = fgumi_raw_bam::mate_pos(raw);
 
     // Get mate unclipped 5' position via MC tag (skip if mate is unmapped)
-    let mate_pos_result = if mate_unmapped {
-        None
-    } else {
-        aux_tags
-            .mc
-            .map(|mc| fgumi_raw_bam::mate_unclipped_5prime_1based(raw_mate_pos, mate_reverse, mc))
-    };
+    let mate_pos_result = aux_tags
+        .mc
+        .filter(|_| mate_mapped)
+        .map(|mc| fgumi_raw_bam::mate_unclipped_5prime_1based(raw_mate_pos, mate_reverse, mc));
+
+    if (flg & fgumi_raw_bam::flags::UNMAPPED) != 0 {
+        // Match the sort's mate-based placement, including its alignment-start fallback without MC.
+        let pos = mate_pos_result.unwrap_or_else(|| raw_mate_pos.saturating_add(1));
+        let mate_placed =
+            mate_mapped && raw_mate_ref_id >= 0 && raw_mate_pos >= 0 && pos != i32::MAX;
+        // Without a placed mate the read has no coordinate at all, even if its
+        // flags claim a mapped mate. Give it the terminal key, never the
+        // name-only one, which `fgumi group` skips without counting the read.
+        let (ref_id, pos, strand) = if mate_placed {
+            (raw_mate_ref_id, pos, mate_strand)
+        } else {
+            (GroupKey::UNKNOWN_REF, GroupKey::UNKNOWN_POS, 0)
+        };
+        return (GroupKey::single(ref_id, pos, strand, library_idx, cell_hash, name_hash), umi);
+    }
+
+    if !is_paired {
+        return (
+            GroupKey::single(own_ref_id, own_pos, strand, library_idx, cell_hash, name_hash),
+            umi,
+        );
+    }
 
     let key = match mate_pos_result {
         Some(mp) => GroupKey::paired(
@@ -842,6 +852,115 @@ mod tests {
         LibraryIndex::from_header(&header.build()).expect("builds")
     }
 
+    /// An unmapped primary uses its mapped mate, including clips, library/cell, and cached UMI.
+    #[rstest]
+    #[case::forward(Some(&b"20M"[..]), false, 100)]
+    #[case::forward_clipped(Some(&b"5S20M"[..]), false, 95)]
+    #[case::reverse_clipped(Some(&b"20M5S"[..]), true, 124)]
+    #[case::no_mc_forward(None, false, 100)]
+    #[case::no_mc_reverse(None, true, 100)]
+    fn unmapped_primary_uses_mapped_mate_key(
+        #[case] mc: Option<&[u8]>,
+        #[case] reverse: bool,
+        #[case] expected_pos: i32,
+        #[values(flags::FIRST_SEGMENT, flags::LAST_SEGMENT)] segment: u16,
+        #[values(false, true)] own_position_present: bool,
+    ) {
+        let library = library_index_with_two_groups();
+        let cb = noodles::sam::alignment::record::data::field::Tag::CELL_BARCODE_ID;
+        let mut builder = SamBuilder::new();
+        builder
+            .read_name(b"unmapped-mate")
+            .sequence(&[b'A'; 20])
+            .qualities(&[30; 20])
+            .ref_id(if own_position_present { 0 } else { -1 })
+            .pos(if own_position_present { 500 } else { -1 })
+            .mate_ref_id(1)
+            .mate_pos(99)
+            .flags(
+                flags::PAIRED
+                    | flags::UNMAPPED
+                    | segment
+                    | if reverse { flags::MATE_REVERSE } else { 0 },
+            )
+            .add_string_tag(SamTag::RG, b"RG1")
+            .add_string_tag(SamTag::CB, b"ACGTACGTA")
+            .add_string_tag(SamTag::RX, b"AAAA");
+        if let Some(mc) = mc {
+            builder.add_string_tag(SamTag::MC, mc);
+        }
+        let record = builder.build();
+        let (key, umi) = compute_group_key_and_umi_from_raw(
+            record.as_ref(),
+            &library,
+            Some(cb),
+            Some(*SamTag::RX),
+        );
+        assert_eq!(
+            key.position_key(),
+            (
+                1,
+                expected_pos,
+                u8::from(reverse),
+                GroupKey::UNKNOWN_REF,
+                GroupKey::UNKNOWN_POS,
+                GroupKey::UNKNOWN_STRAND,
+                library.get(LibraryIndex::hash_rg(b"RG1")),
+                LibraryIndex::hash_cell_barcode(Some(b"ACGTACGTA"))
+            ),
+        );
+        let (offset, len) = umi.expect("cached UMI");
+        let offset = usize::try_from(offset).unwrap();
+        assert_eq!(&record.as_ref()[offset..offset + usize::from(len)], b"AAAA");
+    }
+
+    /// Fully unmapped primaries sort last, even when their stored position is mapped-looking.
+    #[rstest]
+    #[case::unpaired(flags::UNMAPPED)]
+    #[case::unpaired_reverse(flags::UNMAPPED | flags::REVERSE)]
+    #[case::paired(flags::PAIRED | flags::UNMAPPED | flags::MATE_UNMAPPED | flags::FIRST_SEGMENT)]
+    #[case::mate_claimed_mapped_but_unplaced(flags::PAIRED | flags::UNMAPPED | flags::FIRST_SEGMENT)]
+    fn fully_unmapped_primary_has_terminal_key(
+        #[case] flag: u16,
+        #[values(false, true)] own_position_present: bool,
+    ) {
+        let library = library_index_with_two_groups();
+        let cb = noodles::sam::alignment::record::data::field::Tag::CELL_BARCODE_ID;
+        let mut builder = SamBuilder::new();
+        builder
+            .read_name(b"fully-unmapped")
+            .sequence(&[b'A'; 20])
+            .qualities(&[30; 20])
+            .ref_id(if own_position_present { 0 } else { -1 })
+            .pos(if own_position_present { 0 } else { -1 })
+            .flags(flag)
+            .add_string_tag(SamTag::RG, b"RG1")
+            .add_string_tag(SamTag::CB, b"ACGTACGTA")
+            .add_string_tag(SamTag::RX, b"AAAA");
+        let record = builder.build();
+        let (key, umi) = compute_group_key_and_umi_from_raw(
+            record.as_ref(),
+            &library,
+            Some(cb),
+            Some(*SamTag::RX),
+        );
+        assert_eq!(
+            key,
+            GroupKey::single(
+                GroupKey::UNKNOWN_REF,
+                GroupKey::UNKNOWN_POS,
+                0,
+                library.get(LibraryIndex::hash_rg(b"RG1")),
+                LibraryIndex::hash_cell_barcode(Some(b"ACGTACGTA")),
+                LibraryIndex::hash_name(Some(b"fully-unmapped")),
+            )
+        );
+        let (offset, len) = umi.expect("cached UMI retained");
+        let offset = usize::try_from(offset).unwrap();
+        assert_eq!(&record.as_ref()[offset..offset + usize::from(len)], b"AAAA");
+        assert!(key > GroupKey::single(0, 0, 0, key.library_idx, key.cell_hash, 0));
+    }
+
     /// Build one mapped mate of a pair carrying `RG`, `CB` and `MC`.
     fn paired_record_with_tags(
         pos: i32,
@@ -874,10 +993,8 @@ mod tests {
 
     /// The fully-populated branch: paired, mate mapped, `MC` present, `RG`
     /// resolving through a non-default `LibraryIndex`, and a cell barcode read via
-    /// `cell_tag`. Every other test in this module lands on a fallback (secondary,
-    /// supplementary, or paired-without-`MC`) with `LibraryIndex::default()` and
-    /// `cell_tag: None`, so `library_idx`, `cell_hash` and the mate slot are
-    /// otherwise never exercised — and all three participate in key equality.
+    /// `cell_tag`. Pins the mapped-pair path independently of the single-end and
+    /// unmapped-mate paths: library, cell and mate slots all participate in key equality.
     #[test]
     fn paired_with_mc_populates_mate_library_and_cell_fields() {
         let lib = library_index_with_two_groups();

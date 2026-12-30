@@ -18,15 +18,19 @@ use crate::commands::dedup::{
     DuplicationLadderRecorder, ProcessedDedupGroup, process_position_group, write_dedup_metrics,
     write_duplication_ladder, write_family_size_histogram,
 };
+use crate::grouper::RawPositionGroup;
 use crate::logging::OperationTimer;
 use crate::per_thread_accumulator::PerThreadAccumulator;
 use crate::pipeline::chains::FinalizeHook;
-use crate::pipeline::steps::group::position::BatchedRawPositionGroups;
+use crate::pipeline::chains::commands::dedup_order::{
+    DedupSerializedBatch, GroupOrder, OrderKeys, OrderPrefix, ReleaseBound, assigned_mi_lane,
+    is_primary,
+};
+use crate::pipeline::steps::group::position::{BatchedRawPositionGroups, NextGroupStart};
 use crate::pipeline::steps::process::{
     MiAssign, ProcessOrdered, ProcessWithWorkerState, mi_assign, process_ordered,
     process_with_worker_state,
 };
-use crate::pipeline::steps::types::DecompressedBlock;
 use crate::sam::SamTag;
 use crate::template_filter::TemplateFilterConfig;
 use fgumi_bam_io::LibraryIndex;
@@ -255,6 +259,7 @@ pub(crate) fn build_process_step(
     accumulators: Arc<PerThreadAccumulator<CollectedDedupMetrics>>,
     // The run's one `--threads`-sized pool, shared by every batch's assigner.
     assigner_pool: fgumi_umi::AssignerPool,
+    order_keys: Arc<OrderKeys>,
 ) -> ProcessOrdered<
     BatchedRawPositionGroups,
     BatchedProcessedDedupGroups,
@@ -267,16 +272,17 @@ pub(crate) fn build_process_step(
         "DedupProcess",
         limit_bytes,
         move |item: BatchedRawPositionGroups| -> std::io::Result<BatchedProcessedDedupGroups> {
-            let BatchedRawPositionGroups { batch_serial, groups } = item;
+            let BatchedRawPositionGroups { batch_serial, groups, next_group_start } = item;
+            let orders = group_orders(&groups, &next_group_start, &order_keys)?;
             let mut processed_batch: Vec<ProcessedDedupGroup> = Vec::with_capacity(groups.len());
             let assigner = effective_strategy.new_assigner_with_pool(
                 effective_edits,
                 index_threshold,
                 assigner_pool.clone(),
             );
-            for group in groups {
+            for (group, order) in groups.into_iter().zip(orders) {
                 assigner.reset();
-                let processed = process_position_group(
+                let mut processed = process_position_group(
                     group,
                     &filter_config,
                     assigner.as_ref(),
@@ -285,9 +291,10 @@ pub(crate) fn build_process_step(
                     no_umi,
                     passthrough,
                 )?;
+                processed.order = Some(order);
                 accumulators.with_slot(|acc| {
-                    // A position group is always single-library, so its counts
-                    // belong entirely to `processed.library_idx`.
+                    // Keep the original grouping-key metrics bucket, including
+                    // the default-library bucket for unresolved CIGARs.
                     acc.dedup_counts_by_library
                         .entry(processed.library_idx)
                         .or_default()
@@ -301,6 +308,94 @@ pub(crate) fn build_process_step(
             Ok(BatchedProcessedDedupGroups { batch_serial, groups: processed_batch })
         },
     )
+}
+
+/// Each group's [`GroupOrder`], extracting one key per group where possible.
+///
+/// # Errors
+/// Returns [`std::io::ErrorKind::InvalidData`] if a group, or the one after the
+/// batch, lies before the group it follows. Every pair of neighbouring groups is
+/// checked, so the input's positions never go backwards past this step.
+fn group_orders(
+    groups: &[RawPositionGroup],
+    next_group_start: &NextGroupStart,
+    keys: &OrderKeys,
+) -> std::io::Result<Vec<GroupOrder>> {
+    let last = match next_group_start {
+        NextGroupStart::Record(raw) => {
+            let prefix = keys.prefix(raw)?;
+            if let Some(first) = groups.last().and_then(|group| group.records.first()) {
+                check_position_order(
+                    keys,
+                    first.raw_bytes(),
+                    keys.prefix(first.raw_bytes())?,
+                    raw,
+                    prefix,
+                )?;
+            }
+            ReleaseBound::Before(prefix)
+        }
+        NextGroupStart::EndOfInput => ReleaseBound::EndOfInput,
+        NextGroupStart::Untracked => {
+            return Err(std::io::Error::other(
+                "dedup position groups arrived without their next-group boundary",
+            ));
+        }
+    };
+    let mut orders: Vec<GroupOrder> = Vec::with_capacity(groups.len());
+    let mut previous_first: Option<(&[u8], OrderPrefix)> = None;
+    for group in groups {
+        let first = group
+            .records
+            .first()
+            .ok_or_else(|| std::io::Error::other("dedup received an empty position group"))?;
+        let first_prefix = keys.prefix(first.raw_bytes())?;
+        if let Some((raw, prefix)) = previous_first.replace((first.raw_bytes(), first_prefix)) {
+            check_position_order(keys, raw, prefix, first.raw_bytes(), first_prefix)?;
+        }
+        if let Some(previous) = orders.last_mut() {
+            previous.release_bound = ReleaseBound::Before(first_prefix);
+        }
+        let primary_prefix = if !keys.shares_prefix(&group.records)? {
+            None
+        } else if is_primary(first.raw_bytes()) {
+            Some(first_prefix)
+        } else {
+            let primary = group.records.iter().find(|record| is_primary(record.raw_bytes()));
+            primary.map(|record| keys.prefix(record.raw_bytes())).transpose()?
+        };
+        // The next group's first record, or the batch's boundary, sets this.
+        orders.push(GroupOrder { release_bound: last, primary_prefix });
+    }
+    Ok(orders)
+}
+
+/// Reject a group that starts at an earlier position than the group before it.
+///
+/// Only the positions of the template's two ends are compared. Tools disagree on
+/// the order of strands, libraries and cell barcodes at one position, and dedup
+/// does not depend on it.
+fn check_position_order(
+    keys: &OrderKeys,
+    previous: &[u8],
+    previous_prefix: OrderPrefix,
+    next: &[u8],
+    next_prefix: OrderPrefix,
+) -> std::io::Result<()> {
+    if keys.position(previous_prefix)? <= keys.position(next_prefix)? {
+        return Ok(());
+    }
+    let name = |raw| String::from_utf8_lossy(fgumi_raw_bam::read_name(raw)).into_owned();
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "input is not in template-coordinate sort order, although its header says so: record \
+             '{}' sorts before the earlier record '{}'. Sort the input first with \
+             `fgumi sort --order template-coordinate`.",
+            name(next),
+            name(previous),
+        ),
+    ))
 }
 
 /// Build the `MiAssignDedup` step: serial, `ByItemOrdinal`, assigns
@@ -376,7 +471,9 @@ fn assign_mi_offsets(
 }
 
 /// Build the `DedupSerialize` step: parallel, `ByItemOrdinal`, serializes
-/// each processed batch to raw BAM bytes with MI tags applied. Only included
+/// each processed batch to raw BAM bytes with MI tags applied, keying each
+/// record and ordering each group's records for the `DedupOrder` step that
+/// follows (see [`dedup_order`](super::dedup_order)). Only included
 /// in the chain when the stage is `StagePosition::Terminal`; for
 /// `StagePosition::Intermediate` the chain tail stays as
 /// [`BatchedProcessedDedupGroups`] for the next stage's input.
@@ -388,10 +485,14 @@ pub(crate) fn build_serialize_step(
     remove_duplicates: bool,
     assign_tag_bytes: [u8; 2],
     progress: Arc<AtomicU64>,
+    order_keys: Arc<OrderKeys>,
 ) -> ProcessWithWorkerState<
     BatchedProcessedDedupGroups,
-    DecompressedBlock,
-    impl Fn(&mut DedupSerializeState, BatchedProcessedDedupGroups) -> std::io::Result<DecompressedBlock>
+    DedupSerializedBatch,
+    impl Fn(
+        &mut DedupSerializeState,
+        BatchedProcessedDedupGroups,
+    ) -> std::io::Result<DedupSerializedBatch>
     + Send
     + Sync
     + 'static,
@@ -402,7 +503,7 @@ pub(crate) fn build_serialize_step(
 
     process_with_worker_state::<
         BatchedProcessedDedupGroups,
-        DecompressedBlock,
+        DedupSerializedBatch,
         _,
         DedupSerializeState,
         _,
@@ -412,39 +513,46 @@ pub(crate) fn build_serialize_step(
         DedupSerializeState::new,
         move |state: &mut DedupSerializeState,
               item: BatchedProcessedDedupGroups|
-              -> std::io::Result<DecompressedBlock> {
+              -> std::io::Result<DedupSerializedBatch> {
             let BatchedProcessedDedupGroups { batch_serial, groups } = item;
             let total_records: usize = groups
                 .iter()
                 .map(|g| g.templates.iter().map(|t| t.records().len()).sum::<usize>())
                 .sum();
-            let mut output = Vec::with_capacity(total_records * 800);
+            let mut output =
+                DedupSerializedBatch::new(batch_serial, total_records * 800, total_records);
             let mut total_input_records: u64 = 0;
             for processed in &groups {
                 total_input_records += processed.input_record_count;
+                let order = processed.order.ok_or_else(|| {
+                    std::io::Error::other("dedup position group arrived without its output order")
+                })?;
                 for template in &processed.templates {
                     let mi = template.mi;
                     let has_mi = mi.is_assigned();
                     if has_mi {
                         mi.write_with_offset(0, state.mi_buf_mut());
                     }
+                    let primary_key = order.primary_prefix.zip(assigned_mi_lane(mi));
                     for raw in template.records() {
                         if remove_duplicates
                             && (RawRecordView::new(raw).flags() & DUPLICATE_FLAG) != 0
                         {
                             continue;
                         }
+                        let known = primary_key.filter(|_| is_primary(raw));
                         if has_mi {
                             // `apply_mi_tag` clears scratch, writes raw,
                             // and applies the MI tag — encapsulates the
                             // split-borrow needed for scratch + mi_buf.
                             let tagged = state.apply_mi_tag(raw, assign_tag_bytes);
-                            fgumi_raw_bam::write_framed_record(&mut output, tagged)?;
+                            output.push_record(tagged, known, &order_keys)?;
                         } else {
-                            fgumi_raw_bam::write_framed_record(&mut output, raw)?;
+                            output.push_record(raw, known, &order_keys)?;
                         }
                     }
                 }
+                output.finish_group(order.release_bound);
             }
 
             let prev = progress.fetch_add(total_input_records, Ordering::Relaxed);
@@ -452,7 +560,7 @@ pub(crate) fn build_serialize_step(
                 log::info!("Processed {} records", prev + total_input_records);
             }
 
-            Ok(DecompressedBlock { batch_serial, bytes: output })
+            Ok(output)
         },
     )
 }
@@ -460,6 +568,9 @@ pub(crate) fn build_serialize_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::chains::commands::dedup_order::tests::{
+        M20, R1, R2, decoded, header_with_libraries,
+    };
     use crate::template::Template;
     use fgumi_umi::MoleculeId;
 
@@ -518,6 +629,106 @@ mod tests {
             library_idx: 0,
             input_record_count: 0,
             distinct_mi_count,
+            order: None,
+        }
+    }
+
+    /// Each group is bounded by the next group's first record, in the next batch
+    /// for the last one, and a group led by a supplementary record takes its
+    /// shared prefix from a primary.
+    #[test]
+    fn group_orders_reads_bounds_and_shared_prefixes() {
+        use crate::pipeline::core::header::HeaderHandle;
+
+        let header = header_with_libraries(&[("a", None)]);
+        let keys = OrderKeys::new(HeaderHandle::from_header(header.clone()));
+        let record = |flag: u16, cell: &[u8]| decoded(&header, flag, M20, cell, b"a");
+        let supplementary = R1 | fgumi_raw_bam::flags::SUPPLEMENTARY;
+        let groups = [
+            vec![record(supplementary, b"TT"), record(R1, b"AC"), record(R2, b"AC")],
+            vec![record(R1, b"GGT"), record(R2, b"")],
+        ]
+        .map(|records| RawPositionGroup { group_key: records[0].key, records });
+        let prefix = |group: usize, record: usize| {
+            keys.prefix(groups[group].records[record].raw_bytes()).unwrap()
+        };
+        assert_ne!(prefix(0, 0), prefix(0, 1), "the supplementary sorts on its own key");
+
+        let next_batch = record(R1, b"TTT").raw_bytes().to_vec();
+        let next_prefix = keys.prefix(&next_batch).unwrap();
+        for (next, last_bound) in [
+            (NextGroupStart::Record(next_batch), ReleaseBound::Before(next_prefix)),
+            (NextGroupStart::EndOfInput, ReleaseBound::EndOfInput),
+        ] {
+            assert_eq!(
+                group_orders(&groups, &next, &keys).unwrap(),
+                [
+                    GroupOrder {
+                        release_bound: ReleaseBound::Before(prefix(1, 0)),
+                        primary_prefix: Some(prefix(0, 1)),
+                    },
+                    GroupOrder { release_bound: last_bound, primary_prefix: None },
+                ]
+            );
+        }
+        assert!(group_orders(&groups, &NextGroupStart::Untracked, &keys).is_err());
+    }
+
+    /// A test read's flags, CIGAR, read group and cell barcode.
+    type KeyedRead = (u16, &'static [u32], &'static str, &'static str);
+
+    /// `5S20M`: five bases to the left of `M20` at the same alignment start.
+    const CLIPPED: &[u32] = &[(5 << 4) | 4, 20 << 4];
+    /// `20M5S`: a reverse read's 5' end is five bases to the right of `M20`'s.
+    const END_CLIPPED: &[u32] = &[20 << 4, (5 << 4) | 4];
+
+    /// `19S1M`: on the reverse strand, its 5' end is where `M20`'s is on the forward one.
+    const SAME_END: &[u32] = &[(19 << 4) | 4, 1 << 4];
+    const R1_REVERSE: u16 = R1 | fgumi_raw_bam::flags::REVERSE;
+
+    /// Group positions may not go backwards, within a batch or into the next one.
+    /// Strands, libraries and cell barcodes at one position may, since other tools order
+    /// them differently.
+    #[rstest::rstest]
+    #[case::ascending(((R1, CLIPPED, "a", "AC"), (R1, M20, "a", "AC")), true)]
+    #[case::first_end_goes_back(((R1, M20, "a", "AC"), (R1, CLIPPED, "a", "AC")), false)]
+    #[case::second_end_goes_back(((R2, END_CLIPPED, "a", "AC"), (R2, M20, "a", "AC")), false)]
+    #[case::cells(((R1, M20, "a", "AC"), (R1, M20, "a", "GT")), true)]
+    #[case::cells_swapped(((R1, M20, "a", "GT"), (R1, M20, "a", "AC")), true)]
+    #[case::strands_swapped(((R1, M20, "a", "AC"), (R1_REVERSE, SAME_END, "a", "AC")), true)]
+    #[case::libraries_swapped(((R1, M20, "b", "AC"), (R1, M20, "a", "AC")), true)]
+    fn group_orders_rejects_positions_that_go_back(
+        #[case] reads: (KeyedRead, KeyedRead),
+        #[case] accepted: bool,
+        #[values(false, true)] next_batch: bool,
+        // Past 65,535 references the sort key packs positions differently.
+        #[values(1, 65_536)] references: usize,
+    ) {
+        use crate::pipeline::core::header::HeaderHandle;
+        use noodles::sam::header::record::value::{Map, map::ReferenceSequence};
+
+        let mut header = header_with_libraries(&[("a", Some("x")), ("b", Some("y"))]);
+        let length = std::num::NonZero::new(1000).unwrap();
+        for i in 0..references {
+            let reference = Map::<ReferenceSequence>::new(length);
+            header.reference_sequences_mut().insert(format!("c{i}").into(), reference);
+        }
+        let keys = OrderKeys::new(HeaderHandle::from_header(header.clone()));
+        let group = |(flag, cigar, rg, cell): KeyedRead| {
+            let record = decoded(&header, flag, cigar, cell.as_bytes(), rg.as_bytes());
+            RawPositionGroup { group_key: record.key, records: vec![record] }
+        };
+        let mut groups = vec![group(reads.0), group(reads.1)];
+        let next = if next_batch {
+            NextGroupStart::Record(groups.pop().unwrap().records[0].raw_bytes().to_vec())
+        } else {
+            NextGroupStart::EndOfInput
+        };
+
+        let orders = group_orders(&groups, &next, &keys);
+        assert_eq!(orders.is_ok(), accepted, "{orders:?}");
+        if let Err(error) = orders {
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         }
     }
 

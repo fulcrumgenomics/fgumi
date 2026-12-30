@@ -162,8 +162,9 @@ fn build_mixed_orientation_bam(path: &Path) {
     // sensitivity while cutting the per-run record count that dominates runtime.
     for group_idx in 0..24 {
         let base_pos = 1_000 + group_idx * 1_000;
-        for (u_idx, umi) in umis.iter().enumerate() {
-            for is_rf in [false, true] {
+        // The RF templates' 5' ends lie inside the FR ones', so they sort after them.
+        for is_rf in [false, true] {
+            for (u_idx, umi) in umis.iter().enumerate() {
                 counter += 1;
                 let name = format!("read_g{group_idx}_u{u_idx}_{is_rf}_{counter}");
                 emit(name, umi, base_pos, is_rf);
