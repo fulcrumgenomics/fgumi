@@ -16,13 +16,14 @@ use anyhow::{Context as _, Result, bail};
 use clap::Parser;
 #[cfg(test)]
 use fgumi_bam_io::create_bam_reader;
-use fgumi_bam_io::header::reconcile::{InputIdRenames, ProgramCollisions, reconcile_headers};
+use fgumi_bam_io::header::reconcile::{InputIdRenames, reconcile_headers, validate_dictionary};
 use fgumi_bam_io::header::translate::{TagTranslation, TagTranslationCounts};
 use log::{info, warn};
 use noodles::sam::Header;
 use parking_lot::Mutex;
 
 use crate::commands::command::Command;
+use crate::commands::common::{log_combined_programs, log_id_renames};
 use crate::commands::sort::SortOrderArg;
 
 /// Merge pre-sorted BAM files.
@@ -43,17 +44,24 @@ Similar to `samtools merge`, but supports template-coordinate order.
 
 Input files must all be sorted in the specified sort order.
 
-@RG and @PG records from all inputs are combined. A record that appears with
-identical content in several inputs is written once; records count as identical
-only if the @PG their `PP` (@PG) or `PG` (@RG) names is identical too. When
-inputs reuse an ID for different records (e.g. read group `A` with different
+Every input must have the same reference names and lengths, in the same order.
+
+@RG and @PG records from all inputs are combined, as `fgumi sort` does for
+several inputs. A record that appears with identical content in several inputs
+is written once. @PG records that differ only in their command line (`CL`), as
+those of scattered runs do, count as identical, and the first input's is kept;
+each such @PG is logged. Runs of different fgumi or samtools subcommands (e.g.
+`fgumi sort` and `fgumi dedup`) stay separate. Records are identical only if
+the @PG their `PP` (@PG) or `PG` (@RG) names is identical too. When inputs
+reuse an ID for different records (e.g. read group `A` with different
 libraries), each distinct later record is written under a fresh ID (`A.1`,
 `A.2`, ...), and the `RG`/`PG` tags on that input's reads, the `PP` of its @PG
 records and the `PG` of its @RG records are rewritten to match, so every read
-keeps its own read group and program. Each rename is logged. Unlike `samtools
-merge`, identical records are combined without `-c`/`-p`, and fresh IDs are
-deterministic. The output gets one @PG for this merge, chained to the last
-input's program chain; `samtools merge` adds one per input chain.
+keeps its own read group and program (a combined @PG apart from its `CL`). Each
+rename is logged. Unlike `samtools merge`, identical records are combined
+without `-c`/`-p`, and fresh IDs are deterministic. The output gets one @PG for
+this merge, chained to the last input's program chain; `samtools merge` adds
+one per input chain.
 
 EXAMPLES:
 
@@ -257,7 +265,9 @@ impl Command for Merge {
         // against --order; MERGE3-01 fast check).
         let MergedHeader { header, input_renames } =
             merge_headers_from(&input_paths, headers, self.order)?;
-        log_renames(&input_paths, &input_renames);
+        for (path, renames) in input_paths.iter().zip(&input_renames) {
+            log_id_renames(path, renames);
+        }
         // Record this merge with one @PG, as every fgumi command does, chained to the last
         // program chain end in merged-header order, which is the last input's when inputs
         // carry separate chains. `samtools merge` instead adds one @PG per chain end; fgumi
@@ -653,11 +663,12 @@ struct MergedHeader {
 ///
 /// Uses the first input's reference sequences and header line as the base.
 /// Combines read groups and program records from all inputs, in input order: a
-/// record with the same ID and content as one already written is written once,
-/// and a record whose ID is already used for different content is written under a
-/// fresh ID (see `reconcile_headers`). Returns, per input, the IDs that were renamed,
+/// record with the same ID and content (ignoring a @PG's `CL`, apart from its
+/// subcommand) as one already written is written once, and a record whose ID is
+/// already used for different content is written under a fresh ID (see
+/// `reconcile_headers`). Returns, per input, the IDs that were renamed,
 /// so its reads can be rewritten to follow them. Validates that all inputs share the
-/// same reference sequences (names and order) and that each input's declared sort
+/// same reference sequences (names, lengths and order) and that each input's declared sort
 /// order is compatible with `order` (MERGE3-01 fast check).
 #[cfg(test)]
 fn merge_headers(input_paths: &[PathBuf], order: SortOrderArg) -> Result<MergedHeader> {
@@ -690,54 +701,20 @@ fn merge_headers_from(
         check_input_declared_order(header, order, &path.display().to_string())?;
     }
 
-    let first_header = &headers[0];
-
-    // Verify reference sequences match across all inputs
-    let first_refs = first_header.reference_sequences();
-    for (i, (path, header)) in input_paths[1..].iter().zip(headers[1..].iter()).enumerate() {
-        let other_refs = header.reference_sequences();
-        if first_refs.len() != other_refs.len() {
-            bail!(
-                "Reference sequence count mismatch: {} has {} references, {} has {}",
-                input_paths[0].display(),
-                first_refs.len(),
+    // Verify the sequence dictionaries match across all inputs
+    for (index, (path, header)) in input_paths.iter().zip(&headers).enumerate().skip(1) {
+        validate_dictionary(&headers[0], header, index).with_context(|| {
+            format!(
+                "The sequence dictionary of {} does not match that of {}",
                 path.display(),
-                other_refs.len()
-            );
-        }
-        for ((name1, _), (name2, _)) in first_refs.iter().zip(other_refs.iter()) {
-            if name1 != name2 {
-                bail!(
-                    "Reference sequence mismatch at input {}: '{}' has '{}', '{}' has '{}'",
-                    i + 2,
-                    input_paths[0].display(),
-                    String::from_utf8_lossy(name1.as_ref()),
-                    path.display(),
-                    String::from_utf8_lossy(name2.as_ref()),
-                );
-            }
-        }
+                input_paths[0].display()
+            )
+        })?;
     }
 
-    let reconciled = reconcile_headers(&headers, ProgramCollisions::Rename)?;
+    let reconciled = reconcile_headers(&headers)?;
+    log_combined_programs(&reconciled.combined_program_ids);
     Ok(MergedHeader { header: reconciled.header, input_renames: reconciled.input_renames })
-}
-
-/// Logs, per input, each @RG/@PG ID written under a different ID in the merged header.
-fn log_renames(input_paths: &[PathBuf], input_renames: &[InputIdRenames]) {
-    for (path, renames) in input_paths.iter().zip(input_renames) {
-        for (record_type, ids) in [("@RG", &renames.read_groups), ("@PG", &renames.programs)] {
-            let mut ids: Vec<_> = ids.iter().collect();
-            ids.sort();
-            for (from, to) in ids {
-                info!(
-                    "{}: {record_type} {from} differs from an earlier input's {from}; \
-                     writing it, and this input's reads' tags, as {to}",
-                    path.display()
-                );
-            }
-        }
-    }
 }
 
 /// Rewrites the `RG` and `PG` tags of each input's reads to the IDs that input's read
@@ -1000,15 +977,15 @@ mod tests {
         assert_eq!(lib, Some("Lib_RG1".to_string()));
     }
 
-    /// Create a BAM with the given reference sequence names and return its path.
-    fn write_bam_with_refs(dir: &std::path::Path, name: &str, ref_names: &[&str]) -> PathBuf {
+    /// Create a BAM with the given reference sequences (name, length) and return its path.
+    fn write_bam_with_refs(dir: &std::path::Path, name: &str, refs: &[(&str, usize)]) -> PathBuf {
         use noodles::sam::header::record::value::map::ReferenceSequence;
 
         let mut header_builder = Header::builder();
 
-        for ref_name in ref_names {
+        for (ref_name, length) in refs {
             let map = Map::<ReferenceSequence>::new(
-                NonZeroUsize::new(200_000_000).expect("non-zero reference length"),
+                NonZeroUsize::new(*length).expect("non-zero reference length"),
             );
             header_builder = header_builder.add_reference_sequence(BString::from(*ref_name), map);
         }
@@ -1023,28 +1000,42 @@ mod tests {
         path
     }
 
-    #[test]
-    fn test_merge_headers_rejects_different_ref_count() {
+    #[rstest::rstest]
+    #[case::count(&[("chr1", 1000)], "Reference sequence count mismatch at input 2, sequence 2 ('chr2'): expected 2 references, found 1")]
+    #[case::extra_sequence(
+        &[("chr1", 1000), ("chr2", 2000), ("chr3", 3000)],
+        "Reference sequence count mismatch at input 2, sequence 3 ('chr3'): expected 2 references, found 3"
+    )]
+    #[case::name(
+        &[("chr1", 1000), ("chrX", 2000)],
+        "Reference sequence mismatch at input 2, sequence 2: expected 'chr2', found 'chrX'"
+    )]
+    #[case::order(
+        &[("chr2", 2000), ("chr1", 1000)],
+        "Reference sequence mismatch at input 2, sequence 1: expected 'chr1', found 'chr2'"
+    )]
+    #[case::length(
+        &[("chr1", 1000), ("chr2", 2001)],
+        "Reference sequence length mismatch at input 2, sequence 2 ('chr2'): expected 2000, found 2001"
+    )]
+    fn test_merge_headers_rejects_different_dictionaries(
+        #[case] second: &[(&str, usize)],
+        #[case] expected: &str,
+    ) {
         let dir = tempfile::tempdir().expect("failed to create temp dir");
-        let bam_a = write_bam_with_refs(dir.path(), "a", &["chr1", "chr2"]);
-        let bam_b = write_bam_with_refs(dir.path(), "b", &["chr1"]);
+        let bam_a = write_bam_with_refs(dir.path(), "a", &[("chr1", 1000), ("chr2", 2000)]);
+        let bam_b = write_bam_with_refs(dir.path(), "b", second);
 
-        let result = merge_headers(&[bam_a, bam_b], SortOrderArg::Coordinate);
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("Reference sequence count mismatch"), "unexpected error: {msg}");
-    }
-
-    #[test]
-    fn test_merge_headers_rejects_different_ref_names() {
-        let dir = tempfile::tempdir().expect("failed to create temp dir");
-        let bam_a = write_bam_with_refs(dir.path(), "a", &["chr1", "chr2"]);
-        let bam_b = write_bam_with_refs(dir.path(), "b", &["chr1", "chrX"]);
-
-        let result = merge_headers(&[bam_a, bam_b], SortOrderArg::Coordinate);
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("Reference sequence mismatch"), "unexpected error: {msg}");
+        let err = merge_headers(&[bam_a.clone(), bam_b.clone()], SortOrderArg::Coordinate)
+            .expect_err("mismatched dictionaries must be rejected");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(expected), "unexpected error: {msg}");
+        let paths = format!(
+            "The sequence dictionary of {} does not match that of {}",
+            bam_b.display(),
+            bam_a.display()
+        );
+        assert!(msg.contains(&paths), "must name both inputs: {msg}");
     }
 
     #[test]

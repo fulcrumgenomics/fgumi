@@ -12,25 +12,6 @@ use noodles::sam::header::record::value::map::{Program, ReadGroup};
 
 use super::{suffixed_id, with_renamed_reference};
 
-/// How colliding program records are compared after translating their references.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ProgramCollisions {
-    /// Combine only identical records; rename any differing record.
-    #[default]
-    Rename,
-    /// Combine records that differ only in their command line, keeping the first.
-    CombineIgnoringCommandLine,
-}
-
-/// Fields required to match in an input's ordered sequence dictionary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DictionaryValidation {
-    /// Compare sequence names and order (the historical merge policy).
-    NamesOnly,
-    /// Also compare sequence lengths.
-    NamesAndLengths,
-}
-
 /// The reconciled header and each input's translation, in input order.
 #[derive(Debug)]
 pub struct ReconciledHeader {
@@ -65,7 +46,8 @@ impl InputIdRenames {
     }
 }
 
-/// Validates an input's dictionary against the first input's dictionary.
+/// Validates that an input's dictionary has the first input's sequence names and
+/// lengths, in the same order.
 ///
 /// `input_index` is zero-based; diagnostics use one-based input and sequence numbers.
 /// This is separate from reconciliation so callers can validate and discard large
@@ -73,12 +55,7 @@ impl InputIdRenames {
 ///
 /// # Errors
 /// Returns the input index and first mismatching sequence (or count mismatch).
-pub fn validate_dictionary(
-    first: &Header,
-    other: &Header,
-    input_index: usize,
-    validation: DictionaryValidation,
-) -> Result<()> {
+pub fn validate_dictionary(first: &Header, other: &Header, input_index: usize) -> Result<()> {
     let first_refs = first.reference_sequences();
     let other_refs = other.reference_sequences();
     for (sequence_index, ((name1, seq1), (name2, seq2))) in
@@ -93,7 +70,7 @@ pub fn validate_dictionary(
                 String::from_utf8_lossy(name2),
             );
         }
-        if validation == DictionaryValidation::NamesAndLengths && seq1.length() != seq2.length() {
+        if seq1.length() != seq2.length() {
             bail!(
                 "Reference sequence length mismatch at input {}, sequence {} ('{}'): expected {}, found {}",
                 input_index + 1,
@@ -124,18 +101,18 @@ pub fn validate_dictionary(
 /// Reconciles read groups and programs from parsed headers in input order.
 ///
 /// Preserves the first header (including its dictionary, header line and comments),
-/// replacing only its read groups and programs. Identical records combine; conflicting
-/// records receive deterministic suffixes avoiding every input's declared IDs. Program
+/// replacing only its read groups and programs. Identical records combine, as do programs
+/// that differ only in their command line (`CL`), keeping the first, unless the command
+/// lines run different fgumi or samtools subcommands. Conflicting records
+/// receive deterministic suffixes avoiding every input's declared IDs. `sort` and `merge`
+/// share this one policy, so they write the same records for the same inputs. Program
 /// `PP` references settle iteratively before read group `PG` references are translated.
 /// No dictionary or sort-order validation is performed here. Later headers may contain
 /// only read groups and programs after their dictionaries have been validated separately.
 ///
 /// # Errors
 /// Returns an error when no headers are supplied.
-pub fn reconcile_headers(
-    headers: &[Header],
-    program_collisions: ProgramCollisions,
-) -> Result<ReconciledHeader> {
+pub fn reconcile_headers(headers: &[Header]) -> Result<ReconciledHeader> {
     let Some(first_header) = headers.first() else {
         bail!("No input headers to reconcile");
     };
@@ -162,7 +139,7 @@ pub fn reconcile_headers(
             &mut minted_program_ids,
             &mut reserved_program_ids,
             |pg, renames| with_renamed_reference(pg, program_tag::PREVIOUS_PROGRAM_ID, renames),
-            |a, b| programs_equivalent(a, b, program_collisions),
+            programs_equivalent,
         );
         // Report only combinations that discarded a different CL, not identical records.
         for (id, pg) in &input_programs {
@@ -201,17 +178,73 @@ pub fn reconcile_headers(
     Ok(ReconciledHeader { header, input_renames, combined_program_ids })
 }
 
-/// Compares all program fields except CL when the caller requests it.
-fn programs_equivalent(a: &Map<Program>, b: &Map<Program>, policy: ProgramCollisions) -> bool {
-    if policy == ProgramCollisions::Rename {
-        return a == b;
-    }
+/// Whether two programs match in every field except their command line (`CL`), which
+/// differs between runs of one step on different files, and ran the same [`subcommand`].
+fn programs_equivalent(a: &Map<Program>, b: &Map<Program>) -> bool {
     let fields_match = |a: &Map<Program>, b: &Map<Program>| {
         a.other_fields().iter().all(|(tag, value)| {
             *tag == program_tag::COMMAND_LINE || b.other_fields().get(tag) == Some(value)
         })
     };
-    fields_match(a, b) && fields_match(b, a)
+    fields_match(a, b) && fields_match(b, a) && subcommand(a) == subcommand(b)
+}
+
+/// What tells apart the subcommands that fgumi or samtools @PG lines ran, read from
+/// their `CL`; `None` for any other program. Both tools write the same `PN` and `VN`,
+/// and by default the same `ID`, for every subcommand, so only `CL` tells their steps
+/// apart.
+///
+/// This is the subcommand alone, unless a `--reference` comes before it with a path that
+/// may have spaces. `CL` does not quote its arguments, so where such a path ends is not
+/// known, and everything from it on is compared instead. That keeps two runs of one
+/// subcommand separate rather than combine different ones.
+fn subcommand(program: &Map<Program>) -> Option<Vec<&[u8]>> {
+    let name = program.other_fields().get(&program_tag::NAME)?;
+    if name != "fgumi" && name != "samtools" {
+        return None;
+    }
+    let command_line: &[u8] = program.other_fields().get(&program_tag::COMMAND_LINE)?;
+    let words: Vec<&[u8]> =
+        command_line.split(|&byte| byte == b' ').filter(|word| !word.is_empty()).collect();
+    // The program's own path may have spaces too. Its later words cannot start with `/`,
+    // unlike an input's absolute path.
+    let program_end = words
+        .iter()
+        .take_while(|_| words[0].contains(&b'/'))
+        .take_while(|word| !word.starts_with(b"-"))
+        .enumerate()
+        .position(|(index, word)| {
+            (index == 0 || !word.starts_with(b"/"))
+                && word.rsplit(|&byte| byte == b'/').next() == Some(name.as_ref())
+        })
+        .unwrap_or(0);
+    let mut arguments = words.into_iter().skip(program_end + 1);
+    while let Some(argument) = arguments.next() {
+        // fgumi's one option before the subcommand that takes a value.
+        let reference = if argument == b"--reference" {
+            arguments.next()?
+        } else if argument.starts_with(b"--reference=") {
+            argument
+        } else if argument.starts_with(b"-") {
+            continue;
+        } else {
+            return Some(vec![argument]);
+        };
+        if !has_fasta_extension(reference) {
+            return Some(std::iter::once(reference).chain(arguments).collect());
+        }
+    }
+    None
+}
+
+/// Whether a path ends as a FASTA file's does, compressed or not.
+fn has_fasta_extension(path: &[u8]) -> bool {
+    let path = path.to_ascii_lowercase();
+    let path = [b".gz".as_slice(), b".bgz"]
+        .iter()
+        .find_map(|extension| path.strip_suffix(*extension))
+        .unwrap_or(&path);
+    [b".fa".as_slice(), b".fasta", b".fna"].iter().any(|extension| path.ends_with(extension))
 }
 
 /// Header-order storage with ID lookup, without adding an ordered-map dependency.
@@ -334,24 +367,23 @@ mod tests {
     use noodles::sam::header::record::value::map::read_group::tag as rg_tag;
 
     #[rstest::rstest]
-    #[case::cl_only_combines(ProgramCollisions::CombineIgnoringCommandLine, "@PG\tID:P\tPN:align\tVN:1\tCL:second", false, vec!["P"])]
-    #[case::rename_policy_keeps_cl_significant(ProgramCollisions::Rename, "@PG\tID:P\tPN:align\tVN:1\tCL:second", true, vec![])]
-    #[case::identical_is_not_reported(ProgramCollisions::CombineIgnoringCommandLine, "@PG\tID:P\tPN:align\tVN:1\tCL:first", false, vec![])]
-    #[case::missing_cl_combines(ProgramCollisions::CombineIgnoringCommandLine, "@PG\tID:P\tPN:align\tVN:1", false, vec!["P"])]
-    #[case::pn_difference_renames(ProgramCollisions::CombineIgnoringCommandLine, "@PG\tID:P\tPN:other\tVN:1\tCL:second", true, vec![])]
-    #[case::vn_difference_renames(ProgramCollisions::CombineIgnoringCommandLine, "@PG\tID:P\tPN:align\tVN:2\tCL:second", true, vec![])]
-    #[case::pp_difference_renames(ProgramCollisions::CombineIgnoringCommandLine, "@PG\tID:P\tPN:align\tVN:1\tCL:second\tPP:other", true, vec![])]
-    #[case::custom_field_difference_renames(ProgramCollisions::CombineIgnoringCommandLine, "@PG\tID:P\tPN:align\tVN:1\tCL:second\tDS:other", true, vec![])]
-    #[case::self_referencing_pp_is_translated(ProgramCollisions::CombineIgnoringCommandLine, "@PG\tID:P\tPN:align\tVN:1\tCL:second\tPP:P", true, vec![])]
+    #[case::cl_only_combines("@PG\tID:P\tPN:align\tVN:1\tCL:second", false, vec!["P"])]
+    #[case::identical_is_not_reported("@PG\tID:P\tPN:align\tVN:1\tCL:first", false, vec![])]
+    #[case::missing_cl_combines("@PG\tID:P\tPN:align\tVN:1", false, vec!["P"])]
+    #[case::missing_vn_renames("@PG\tID:P\tPN:align\tCL:second", true, vec![])]
+    #[case::pn_difference_renames("@PG\tID:P\tPN:other\tVN:1\tCL:second", true, vec![])]
+    #[case::vn_difference_renames("@PG\tID:P\tPN:align\tVN:2\tCL:second", true, vec![])]
+    #[case::pp_difference_renames("@PG\tID:P\tPN:align\tVN:1\tCL:second\tPP:other", true, vec![])]
+    #[case::custom_field_difference_renames("@PG\tID:P\tPN:align\tVN:1\tCL:second\tDS:other", true, vec![])]
+    #[case::self_referencing_pp_is_translated("@PG\tID:P\tPN:align\tVN:1\tCL:second\tPP:P", true, vec![])]
     fn reconcile_program_collision_policy(
-        #[case] policy: ProgramCollisions,
         #[case] second: &str,
         #[case] renamed: bool,
         #[case] combined: Vec<&str>,
     ) {
         let first = parse_header(&["@PG\tID:P\tPN:align\tVN:1\tCL:first"]);
         let second = parse_header(&[second]);
-        let result = reconcile_headers(&[first.clone(), second.clone()], policy).unwrap();
+        let result = reconcile_headers(&[first.clone(), second.clone()]).unwrap();
         assert_eq!(result.header.programs().as_ref().len(), if renamed { 2 } else { 1 });
         assert_eq!(
             result.header.programs().as_ref().get(b"P".as_slice()),
@@ -381,6 +413,136 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::fgumi_same(
+        "fgumi",
+        Some("fgumi sort -i a.bam"),
+        Some("/bin/fgumi sort -i b.bam"),
+        true
+    )]
+    #[case::fgumi_different(
+        "fgumi",
+        Some("fgumi sort -i a.bam"),
+        Some("fgumi dedup -i a.bam"),
+        false
+    )]
+    #[case::fgumi_verbose("fgumi", Some("fgumi sort"), Some("fgumi -v sort"), true)]
+    #[case::fgumi_reference_same(
+        "fgumi",
+        Some("fgumi sort"),
+        Some("fgumi --reference r.fa sort"),
+        true
+    )]
+    #[case::fgumi_reference_different(
+        "fgumi",
+        Some("fgumi --reference r.fa sort"),
+        Some("fgumi --reference r.fa dedup"),
+        false
+    )]
+    #[case::fgumi_reference_with_equals(
+        "fgumi",
+        Some("fgumi --reference=r.fa sort"),
+        Some("fgumi --reference=r.fa dedup"),
+        false
+    )]
+    #[case::fgumi_reference_with_space(
+        "fgumi",
+        Some("fgumi --reference my new ref.fa sort -i a"),
+        Some("fgumi --reference my new ref.fa dedup -i a"),
+        false
+    )]
+    #[case::fgumi_reference_with_equals_and_space(
+        "fgumi",
+        Some("fgumi --reference=my ref.fa sort"),
+        Some("fgumi --reference=my ref.fa dedup"),
+        false
+    )]
+    #[case::fgumi_reference_with_space_then_verbose(
+        "fgumi",
+        Some("fgumi --reference my ref.fa -v sort"),
+        Some("fgumi --reference my ref.fa -v dedup"),
+        false
+    )]
+    #[case::fgumi_reference_with_dash(
+        "fgumi",
+        Some("fgumi --reference a - b.fa sort"),
+        Some("fgumi --reference a - b.fa dedup"),
+        false
+    )]
+    #[case::fgumi_reference_with_option_like_word(
+        "fgumi",
+        Some("fgumi --reference my ref -v1.fa sort -i a"),
+        Some("fgumi --reference my ref -v1.fa dedup -i a"),
+        false
+    )]
+    #[case::fgumi_reference_compressed(
+        "fgumi",
+        Some("fgumi --reference r.FASTA.gz sort -i a"),
+        Some("fgumi -v --reference=r.fna sort -i b"),
+        true
+    )]
+    #[case::fgumi_reference_same_step(
+        "fgumi",
+        Some("fgumi --reference r.fa sort -i a"),
+        Some("fgumi --reference r.fa sort -i b"),
+        true
+    )]
+    #[case::fgumi_path_with_space(
+        "fgumi",
+        Some("/my new apps/fgumi sort -i a"),
+        Some("/my new apps/fgumi dedup -i a"),
+        false
+    )]
+    #[case::fgumi_path_with_space_same_step(
+        "fgumi",
+        Some("/my new apps/fgumi sort -i a"),
+        Some("fgumi sort -i b"),
+        true
+    )]
+    #[case::fgumi_binary_renamed(
+        "fgumi",
+        Some("fgumi-dev sort -i in/fgumi"),
+        Some("fgumi-dev dedup -i in/fgumi"),
+        false
+    )]
+    #[case::fgumi_unknown("fgumi", Some("fgumi sort"), None, false)]
+    #[case::samtools_same("samtools", Some("samtools view a"), Some("samtools view b"), true)]
+    #[case::samtools_renamed_with_input_like_program(
+        "samtools",
+        Some("samtools-dev sort /data/samtools"),
+        Some("samtools-dev sort /data/chunk.bam"),
+        true
+    )]
+    #[case::samtools_renamed_in_path_with_input_like_program(
+        "samtools",
+        Some("/bin/samtools-dev sort /data/samtools"),
+        Some("/bin/samtools-dev sort /data/chunk.bam"),
+        true
+    )]
+    #[case::samtools_renamed_with_relative_input_like_program(
+        "samtools",
+        Some("samtools-dev sort in/samtools"),
+        Some("samtools-dev sort in/chunk.bam"),
+        true
+    )]
+    #[case::samtools_different("samtools", Some("samtools view a"), Some("samtools sort a"), false)]
+    #[case::other_program("align", Some("align a.fq"), Some("align b.fq"), true)]
+    fn different_subcommands_are_not_combined(
+        #[case] name: &str,
+        #[case] first: Option<&str>,
+        #[case] second: Option<&str>,
+        #[case] combined: bool,
+    ) {
+        let headers = [first, second].map(|command_line| {
+            let command_line = command_line.map(|cl| format!("\tCL:{cl}")).unwrap_or_default();
+            parse_header(&[&format!("@PG\tID:P\tPN:{name}\tVN:1{command_line}")])
+        });
+        let result = reconcile_headers(&headers).unwrap();
+        let renamed = !result.input_renames[1].programs.is_empty();
+        assert_eq!(renamed, !combined);
+        assert_eq!(result.header.programs().as_ref().len(), if combined { 1 } else { 2 });
+    }
+
+    #[rstest::rstest]
     #[case::root_cl_only(
         vec!["@PG\tID:bwa\tCL:first", "@PG\tID:zipper\tPP:bwa", "@PG\tID:sort\tPP:zipper", "@RG\tID:A\tPG:sort"],
         vec!["@PG\tID:sort\tPP:zipper", "@PG\tID:zipper\tPP:bwa", "@PG\tID:bwa\tCL:second", "@RG\tID:A\tPG:sort"],
@@ -397,11 +559,7 @@ mod tests {
         #[case] combined: Vec<&str>,
     ) {
         let first = parse_header(&first_lines);
-        let result = reconcile_headers(
-            &[first.clone(), parse_header(&second_lines)],
-            ProgramCollisions::CombineIgnoringCommandLine,
-        )
-        .unwrap();
+        let result = reconcile_headers(&[first.clone(), parse_header(&second_lines)]).unwrap();
         assert_eq!(result.header, first);
         assert!(result.input_renames.iter().all(InputIdRenames::is_empty));
         assert_eq!(
@@ -427,8 +585,7 @@ mod tests {
                 ])
             })
             .collect();
-        let result =
-            reconcile_headers(&headers, ProgramCollisions::CombineIgnoringCommandLine).unwrap();
+        let result = reconcile_headers(&headers).unwrap();
         assert_eq!(result.header, headers[0]);
         assert!(result.input_renames.iter().all(InputIdRenames::is_empty));
         assert_eq!(
@@ -438,58 +595,38 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::strict_match(
-        DictionaryValidation::NamesAndLengths,
-        "@SQ\tSN:chr1\tLN:1000\n@SQ\tSN:chr2\tLN:2000\n",
-        None
-    )]
-    #[case::names_match(
-        DictionaryValidation::NamesOnly,
-        "@SQ\tSN:chr1\tLN:1000\n@SQ\tSN:chr2\tLN:2000\n",
-        None
-    )]
-    #[case::merge_ignores_lengths(
-        DictionaryValidation::NamesOnly,
+    #[case::same_names_and_lengths("@SQ\tSN:chr1\tLN:1000\n@SQ\tSN:chr2\tLN:2000\n", None)]
+    #[case::different_length(
         "@SQ\tSN:chr1\tLN:1000\n@SQ\tSN:chr2\tLN:3000\n",
-        None
-    )]
-    #[case::sort_checks_lengths(
-        DictionaryValidation::NamesAndLengths,
-        "@SQ\tSN:chr1\tLN:1000\n@SQ\tSN:chr2\tLN:3000\n",
-        Some("length mismatch")
+        Some("length mismatch at input 3, sequence 2 ('chr2'): expected 2000, found 3000")
     )]
     #[case::missing_sequence(
-        DictionaryValidation::NamesAndLengths,
         "@SQ\tSN:chr1\tLN:1000\n",
-        Some("count mismatch")
+        Some("count mismatch at input 3, sequence 2 ('chr2'): expected 2 references, found 1")
+    )]
+    #[case::extra_sequence(
+        "@SQ\tSN:chr1\tLN:1000\n@SQ\tSN:chr2\tLN:2000\n@SQ\tSN:chr3\tLN:3000\n",
+        Some("count mismatch at input 3, sequence 3 ('chr3'): expected 2 references, found 3")
     )]
     #[case::different_name(
-        DictionaryValidation::NamesAndLengths,
         "@SQ\tSN:chr1\tLN:1000\n@SQ\tSN:chrX\tLN:2000\n",
-        Some("sequence mismatch")
+        Some("sequence mismatch at input 3, sequence 2: expected 'chr2', found 'chrX'")
     )]
     #[case::different_order(
-        DictionaryValidation::NamesAndLengths,
         "@SQ\tSN:chr2\tLN:2000\n@SQ\tSN:chr1\tLN:1000\n",
-        Some("sequence mismatch")
+        Some("sequence mismatch at input 3, sequence 1: expected 'chr1', found 'chr2'")
     )]
-    fn reconcile_dictionary_policy(
-        #[case] policy: DictionaryValidation,
+    fn dictionaries_must_match_in_names_lengths_and_order(
         #[case] other: &str,
         #[case] error: Option<&str>,
     ) {
         let first: Header = "@SQ\tSN:chr1\tLN:1000\n@SQ\tSN:chr2\tLN:2000\n".parse().unwrap();
-        let result = validate_dictionary(&first, &other.parse().unwrap(), 2, policy);
+        let result = validate_dictionary(&first, &other.parse().unwrap(), 2);
         match error {
             None => assert!(result.is_ok(), "{result:?}"),
             Some(error) => {
                 let message = result.unwrap_err().to_string();
                 assert!(message.contains(error), "{message}");
-                assert!(message.contains("input 3"), "{message}");
-                assert!(
-                    message.contains("chr"),
-                    "first mismatching sequence must be named: {message}"
-                );
             }
         }
     }
@@ -500,8 +637,7 @@ mod tests {
     fn reconcile_preserves_first_metadata(#[case] slim: bool) {
         let first: Header = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n@CO\tfirst comment\n@CO\tsecond comment\n@RG\tID:A\tLB:x\n".parse().unwrap();
         let second: Header = if slim { "@RG\tID:B\tLB:y\n" } else { "@HD\tVN:1.5\tSO:queryname\n@SQ\tSN:ignored\tLN:500\n@CO\tignored comment\n@RG\tID:B\tLB:y\n" }.parse().unwrap();
-        let result =
-            reconcile_headers(&[first.clone(), second], ProgramCollisions::Rename).unwrap();
+        let result = reconcile_headers(&[first.clone(), second]).unwrap();
         let mut expected = first;
         expected.read_groups_mut().insert(
             BString::from("B"),
@@ -529,8 +665,7 @@ mod tests {
                 "@RG\tID:A\tPG:Q",
             ]),
         ];
-        let result =
-            reconcile_headers(&headers, ProgramCollisions::CombineIgnoringCommandLine).unwrap();
+        let result = reconcile_headers(&headers).unwrap();
         assert_eq!(
             read_group_and_program_lines(&result.header),
             [
@@ -560,8 +695,7 @@ mod tests {
             parse_header(&["@PG\tID:P\tVN:2"]),
             parse_header(&["@PG\tID:P.1\tVN:3"]),
         ];
-        let result =
-            reconcile_headers(&headers, ProgramCollisions::CombineIgnoringCommandLine).unwrap();
+        let result = reconcile_headers(&headers).unwrap();
         assert_eq!(
             read_group_and_program_lines(&result.header),
             ["@PG\tID:P\tVN:1", "@PG\tID:P.2\tVN:2", "@PG\tID:P.1\tVN:3",]
@@ -575,7 +709,7 @@ mod tests {
 
     #[test]
     fn reconcile_rejects_no_headers() {
-        assert!(reconcile_headers(&[], ProgramCollisions::Rename).is_err());
+        assert!(reconcile_headers(&[]).is_err());
     }
 
     fn parse_header(lines: &[&str]) -> Header {
@@ -646,12 +780,12 @@ mod tests {
     )]
     #[case::program_rename_rewrites_pp(
         vec![
-            vec!["@PG\tID:bwa\tCL:bwa ref1.fa"],
-            vec!["@PG\tID:bwa\tCL:bwa ref2.fa", "@PG\tID:fgumi\tPP:bwa\tCL:fgumi zipper"],
+            vec!["@PG\tID:bwa\tVN:1"],
+            vec!["@PG\tID:bwa\tVN:2", "@PG\tID:fgumi\tPP:bwa\tCL:fgumi zipper"],
         ],
         vec![
-            "@PG\tID:bwa\tCL:bwa ref1.fa",
-            "@PG\tID:bwa.1\tCL:bwa ref2.fa",
+            "@PG\tID:bwa\tVN:1",
+            "@PG\tID:bwa.1\tVN:2",
             "@PG\tID:fgumi\tPP:bwa.1\tCL:fgumi zipper",
         ],
         vec![(vec![], vec![]), (vec![], vec![("bwa", "bwa.1")])],
@@ -660,27 +794,27 @@ mod tests {
     // would compare it before `bwa` is renamed and wrongly combine it.
     #[case::program_rename_cascades_through_pp(
         vec![
-            vec!["@PG\tID:bwa\tCL:bwa ref1.fa", "@PG\tID:samtools\tPP:bwa\tCL:samtools view"],
-            vec!["@PG\tID:samtools\tPP:bwa\tCL:samtools view", "@PG\tID:bwa\tCL:bwa ref2.fa"],
+            vec!["@PG\tID:bwa\tVN:1", "@PG\tID:samtools\tPP:bwa\tCL:samtools view"],
+            vec!["@PG\tID:samtools\tPP:bwa\tCL:samtools view", "@PG\tID:bwa\tVN:2"],
         ],
         vec![
-            "@PG\tID:bwa\tCL:bwa ref1.fa",
+            "@PG\tID:bwa\tVN:1",
             "@PG\tID:samtools\tPP:bwa\tCL:samtools view",
             "@PG\tID:samtools.1\tPP:bwa.1\tCL:samtools view",
-            "@PG\tID:bwa.1\tCL:bwa ref2.fa",
+            "@PG\tID:bwa.1\tVN:2",
         ],
         vec![(vec![], vec![]), (vec![], vec![("bwa", "bwa.1"), ("samtools", "samtools.1")])],
     )]
     #[case::read_group_follows_renamed_program(
         vec![
-            vec!["@RG\tID:A\tLB:x\tPG:bwa", "@PG\tID:bwa\tCL:bwa ref1.fa"],
-            vec!["@RG\tID:A\tLB:x\tPG:bwa", "@PG\tID:bwa\tCL:bwa ref2.fa"],
+            vec!["@RG\tID:A\tLB:x\tPG:bwa", "@PG\tID:bwa\tVN:1"],
+            vec!["@RG\tID:A\tLB:x\tPG:bwa", "@PG\tID:bwa\tVN:2"],
         ],
         vec![
             "@RG\tID:A\tLB:x\tPG:bwa",
             "@RG\tID:A.1\tLB:x\tPG:bwa.1",
-            "@PG\tID:bwa\tCL:bwa ref1.fa",
-            "@PG\tID:bwa.1\tCL:bwa ref2.fa",
+            "@PG\tID:bwa\tVN:1",
+            "@PG\tID:bwa.1\tVN:2",
         ],
         vec![(vec![], vec![]), (vec![("A", "A.1")], vec![("bwa", "bwa.1")])],
     )]
@@ -701,14 +835,14 @@ mod tests {
     // `bwa.1`, so the reuse must be decided after the cascade, not before it.
     #[case::later_inputs_share_a_renamed_pp_chain(
         vec![
-            vec!["@PG\tID:bwa\tCL:bwa ref1.fa", "@PG\tID:samtools\tPP:bwa\tCL:samtools view"],
-            vec!["@PG\tID:bwa\tCL:bwa ref2.fa", "@PG\tID:samtools\tPP:bwa\tCL:samtools view"],
-            vec!["@PG\tID:samtools\tPP:bwa\tCL:samtools view", "@PG\tID:bwa\tCL:bwa ref2.fa"],
+            vec!["@PG\tID:bwa\tVN:1", "@PG\tID:samtools\tPP:bwa\tCL:samtools view"],
+            vec!["@PG\tID:bwa\tVN:2", "@PG\tID:samtools\tPP:bwa\tCL:samtools view"],
+            vec!["@PG\tID:samtools\tPP:bwa\tCL:samtools view", "@PG\tID:bwa\tVN:2"],
         ],
         vec![
-            "@PG\tID:bwa\tCL:bwa ref1.fa",
+            "@PG\tID:bwa\tVN:1",
             "@PG\tID:samtools\tPP:bwa\tCL:samtools view",
-            "@PG\tID:bwa.1\tCL:bwa ref2.fa",
+            "@PG\tID:bwa.1\tVN:2",
             "@PG\tID:samtools.1\tPP:bwa.1\tCL:samtools view",
         ],
         vec![
@@ -723,8 +857,7 @@ mod tests {
         #[case] expected_renames: Vec<RenamedIds>,
     ) {
         let headers: Vec<Header> = inputs.iter().map(|lines| parse_header(lines)).collect();
-        let merged = reconcile_headers(&headers, ProgramCollisions::Rename)
-            .expect("reconciliation should succeed");
+        let merged = reconcile_headers(&headers).expect("reconciliation should succeed");
 
         assert_eq!(read_group_and_program_lines(&merged.header), expected_lines);
         let owned = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {

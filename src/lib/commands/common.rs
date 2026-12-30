@@ -167,6 +167,31 @@ pub(crate) fn load_methylation_reference(
     Ok(Some((reference, Arc::new(ref_names))))
 }
 
+/// Logs each @PG ID whose inputs' records differed only in `CL` and were combined
+/// (see `reconcile_headers`).
+pub(crate) fn log_combined_programs(ids: &[bstr::BString]) {
+    for id in ids {
+        info!(
+            "@PG {id}: combining input definitions that differ only in CL; keeping the first \
+             input's"
+        );
+    }
+}
+
+/// Logs each @RG/@PG ID of the input at `path` that is written under a different ID.
+pub(crate) fn log_id_renames(
+    path: &Path,
+    renames: &fgumi_bam_io::header::reconcile::InputIdRenames,
+) {
+    for (kind, ids) in [("RG", &renames.read_groups), ("PG", &renames.programs)] {
+        let mut ids: Vec<_> = ids.iter().collect();
+        ids.sort();
+        for (from, to) in ids {
+            info!("{}: @{kind} {from} renamed to {to}", path.display());
+        }
+    }
+}
+
 /// Add a @PG record to an existing header, using the current fgumi version.
 ///
 /// Wraps [`fgumi_bam_io::header::add_pg_record`] with the binary's version string.

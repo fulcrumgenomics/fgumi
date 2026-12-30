@@ -306,8 +306,8 @@ fn cl_only_scatter_program_chains_combine_without_splitting_rg(#[case] chunks: u
     for (i, path) in paths.iter().enumerate() {
         let header = format!(
             "{HEADER}@PG\tID:align\tPN:bwa-mem3\tVN:1\tCL:align chunk{i}\n\
-             @PG\tID:zip\tPN:fgumi\tVN:1\tPP:align\tCL:zip chunk{i}\n\
-             @PG\tID:sort\tPN:fgumi\tVN:1\tPP:zip\tCL:sort chunk{i}\n\
+             @PG\tID:zip\tPN:fgumi\tVN:1\tPP:align\tCL:fgumi zipper chunk{i}\n\
+             @PG\tID:sort\tPN:fgumi\tVN:1\tPP:zip\tCL:fgumi sort chunk{i}\n\
              @RG\tID:rg\tSM:sample\tLB:library\tPG:sort\n"
         );
         let record =
@@ -324,8 +324,8 @@ fn cl_only_scatter_program_chains_combine_without_splitting_rg(#[case] chunks: u
     assert_eq!(header.programs().as_ref().len(), 4, "one three-program chain plus this sort's PG");
     for (id, parent, cl) in [
         ("align", None, "align chunk0"),
-        ("zip", Some("align"), "zip chunk0"),
-        ("sort", Some("zip"), "sort chunk0"),
+        ("zip", Some("align"), "fgumi zipper chunk0"),
+        ("sort", Some("zip"), "fgumi sort chunk0"),
     ] {
         let program = header.programs().as_ref().get(id.as_bytes()).unwrap();
         assert_eq!(program.other_fields().get(&pg_tag::COMMAND_LINE).unwrap().to_string(), cl);

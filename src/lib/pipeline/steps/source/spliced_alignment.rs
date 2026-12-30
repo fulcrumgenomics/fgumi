@@ -17,9 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use fgumi_bam_io::header::reconcile::{
-    DictionaryValidation, ProgramCollisions, reconcile_headers, validate_dictionary,
-};
+use fgumi_bam_io::header::reconcile::{reconcile_headers, validate_dictionary};
 use fgumi_bam_io::header::translate::TagTranslation;
 use fgumi_bam_io::sam_input::{AlignmentStream, classify_stream, read_sam_header};
 use fgumi_bam_io::{ChainedReader, TeeReader, read_prefix};
@@ -30,6 +28,7 @@ use noodles::sam::Header;
 
 use super::InputSource;
 use super::read_sam_chunks::ReadSamState;
+use crate::commands::common::{log_combined_programs, log_id_renames};
 use crate::pipeline::steps::types::SamChunk;
 use input_lane::{Encoded, InputLane, LaneContext};
 use stream_watch::{STALL_THRESHOLD, StreamWatch};
@@ -366,7 +365,7 @@ impl PreparedInputs {
                 })?
                 .with_context(|| format!("prepare {}", input_label(index, path)))?;
             if let Some(first) = headers.first() {
-                validate_dictionary(first, &header, index, DictionaryValidation::NamesAndLengths)
+                validate_dictionary(first, &header, index)
                     .with_context(|| input_label(index, path))?;
                 header.reference_sequences_mut().clear();
                 *header.header_mut() = None;
@@ -385,13 +384,8 @@ impl PreparedInputs {
             });
             headers.push(header);
         }
-        let reconciled =
-            reconcile_headers(&headers, ProgramCollisions::CombineIgnoringCommandLine)?;
-        for id in &reconciled.combined_program_ids {
-            info!(
-                "@PG {id}: combining input definitions that differ only in CL; keeping the first command line"
-            );
-        }
+        let reconciled = reconcile_headers(&headers)?;
+        log_combined_programs(&reconciled.combined_program_ids);
         for (index, (input, renames)) in
             inputs.iter_mut().zip(&reconciled.input_renames).enumerate()
         {
@@ -399,13 +393,7 @@ impl PreparedInputs {
             let mode =
                 if input.pass_through && !input.rewrite { "pass-through" } else { "transcode" };
             info!("Input {}: {} ({mode})", index + 1, input.path.display());
-            for (kind, names) in [("RG", &renames.read_groups), ("PG", &renames.programs)] {
-                let mut names: Vec<_> = names.iter().collect();
-                names.sort();
-                for (old, new) in names {
-                    info!("{}: @{kind} {old} renamed to {new}", input.path.display());
-                }
-            }
+            log_id_renames(&input.path, renames);
         }
         Ok(Self {
             header: reconciled.header,

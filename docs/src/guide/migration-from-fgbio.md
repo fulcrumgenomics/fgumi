@@ -78,9 +78,11 @@ samtools renames every record whose `ID` is already taken, even an identical one
 `-c`/`-p`, which instead keep the first record and drop the rest. fgumi compares content: an
 identical record (e.g. the same read group in every lane BAM of one sample) is written once,
 and a record that reuses an `ID` for different content is written under a fresh `ID` (`A.1`,
-`A.2`, ...), with the `RG`/`PG` tags of that input's reads rewritten to match. Records count as
-identical only if the `@PG` their `PP` (or an `@RG`'s `PG`) names is identical too. The fresh
-IDs are deterministic, where samtools appends a random suffix.
+`A.2`, ...), with the `RG`/`PG` tags of that input's reads rewritten to match. `@PG` records that
+differ only in their command line (`CL`), as those of scattered runs do, count as identical, and
+the first input's is kept; runs of different fgumi or samtools subcommands stay separate. Records
+count as identical only if the `@PG` their `PP` (or an `@RG`'s `PG`) names is identical too. The
+fresh IDs are deterministic, where samtools appends a random suffix.
 
 If you produce a queryname-sorted output from `fgumi merge` (or from any
 other source — `fgumi extract`, `samtools sort -n`, etc.), insert a
