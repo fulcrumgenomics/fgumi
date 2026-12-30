@@ -12,6 +12,7 @@ use std::io;
 use noodles::sam::alignment::RecordBuf;
 
 use crate::batch_weight::BatchWeight;
+use crate::pipeline::chains::commands::dedup_order::OrderKeys;
 use crate::template::{Template, TemplateBatch};
 use fgumi_bam_io::{DecodedRecord, Grouper, MemoryEstimate};
 use fgumi_metrics::TemplateFilterCounts;
@@ -319,6 +320,10 @@ pub struct ProcessedPositionGroup {
     /// Per-segment realign windows (`group --realign-window`), keyed by the
     /// `MoleculeId` ids currently held in `templates`; `None` when the flag is off.
     pub(crate) windows: Option<crate::realign::window_group::SegmentWindows>,
+    /// Set when the group will be written from template-coordinate input and its
+    /// records may have different sort keys (`MI` aside): serializing then orders
+    /// them with these keys.
+    pub(crate) order_keys: Option<std::sync::Arc<OrderKeys>>,
 }
 
 // ============================================================================

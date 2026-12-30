@@ -317,7 +317,7 @@ impl Ordered for RecordBatch {
 /// # Errors
 ///
 /// `framed` ends inside a record or its length prefix, or `f` fails.
-pub(crate) fn walk_framed_records(
+pub fn walk_framed_records(
     framed: &[u8],
     mut f: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<u64> {

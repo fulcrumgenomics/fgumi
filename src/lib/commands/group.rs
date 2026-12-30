@@ -284,6 +284,11 @@ template-coordinate order, sorted by:
    4. The assigned UMI tag
    5. Read Name
 
+The reads of one molecule are always written consecutively. If its reads differ in library or
+cell barcode (LB:unknown and a missing LB, or CB on only one read of a pair) and another read
+sorts between them, the molecule is written whole where its first read belongs, and
+`fgumi sort --verify` can report the output as unsorted there.
+
 During grouping, reads and templates are filtered out as follows:
 
 1. Templates are filtered if all reads for the template are unmapped (unless --allow-unmapped)
