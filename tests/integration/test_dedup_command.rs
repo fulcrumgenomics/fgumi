@@ -2306,6 +2306,107 @@ fn test_dedup_unresolved_interleaved_templates(
     );
 }
 
+/// Fully unmapped pairs are counted once each, however many there are and whether or not a
+/// pair's reads are adjacent, and reach the output only under `--include-unmapped`.
+#[rstest]
+#[case::rejected(&[], (5000, 0))]
+#[case::included(&["--include-unmapped"], (0, 5000))]
+fn test_dedup_counts_many_fully_unmapped_pairs_once(
+    #[case] args: &[&str],
+    #[case] expected_filtered_and_passthrough: (u64, u64),
+    #[values(false, true)] interleaved: bool,
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.bam");
+    let output = dir.path().join("output.bam");
+    let metrics = dir.path().join("metrics.tsv");
+    let read = |name: String, segment: u16| {
+        let mut builder = SamBuilder::new();
+        builder
+            .read_name(name.as_bytes())
+            .sequence(&[b'A'; 20])
+            .qualities(&[30; 20])
+            .flags(flags::PAIRED | flags::UNMAPPED | flags::MATE_UNMAPPED | segment)
+            .add_string_tag(SamTag::RX, b"ACGTACGT");
+        builder.build()
+    };
+    // Interleaved, the pairs come two at a time: R1, R1, R2, R2.
+    let order: [(usize, u16); 4] = if interleaved {
+        [
+            (0, flags::FIRST_SEGMENT),
+            (1, flags::FIRST_SEGMENT),
+            (0, flags::LAST_SEGMENT),
+            (1, flags::LAST_SEGMENT),
+        ]
+    } else {
+        [
+            (0, flags::FIRST_SEGMENT),
+            (0, flags::LAST_SEGMENT),
+            (1, flags::FIRST_SEGMENT),
+            (1, flags::LAST_SEGMENT),
+        ]
+    };
+    let records: Vec<_> = (0..5000)
+        .step_by(2)
+        .flat_map(|i| order.map(|(offset, segment)| read(format!("u{:04}", i + offset), segment)))
+        .collect();
+    write_bam_tc_header_unsorted(&input, &records);
+
+    let mut all_args = vec!["--threads", threads, "--metrics", metrics.to_str().unwrap()];
+    all_args.extend(args);
+    dedup_verify_result(&input, &output, &all_args).unwrap();
+
+    let rows: Vec<DeduplicationMetrics> = DelimFile::default().read_tsv(&metrics).unwrap();
+    let all = rows.iter().find(|row| row.library == "All Reads").unwrap();
+    assert_eq!(
+        (all.filtered_unmapped, all.passthrough_templates),
+        expected_filtered_and_passthrough
+    );
+    let names: Vec<String> = match expected_filtered_and_passthrough.1 {
+        0 => Vec::new(),
+        _ => (0..5000).map(|i| format!("u{i:04}")).collect(),
+    };
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert_records_written(&input, &output, pair_identities(&names), |_| true);
+}
+
+/// An unmapped read whose mate is flagged mapped, but has no position, sorts before the fully
+/// unmapped reads although it is grouped with them. Sorted input holding one is accepted.
+#[rstest]
+fn test_dedup_accepts_a_sorted_unmapped_read_with_an_unplaced_mapped_mate(
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.bam");
+    let output = dir.path().join("output.bam");
+    let metrics = dir.path().join("metrics.tsv");
+    let read = |name: &str, flags: u16| {
+        let mut builder = SamBuilder::new();
+        builder
+            .read_name(name.as_bytes())
+            .sequence(&[b'A'; 20])
+            .qualities(&[30; 20])
+            .flags(flags::PAIRED | flags::UNMAPPED | flags)
+            .add_string_tag(SamTag::RX, b"ACGTACGT");
+        builder.build()
+    };
+    let mut records = vec![read("odd", flags::FIRST_SEGMENT)];
+    for i in 0..5000 {
+        for segment in [flags::FIRST_SEGMENT, flags::LAST_SEGMENT] {
+            records.push(read(&format!("u{i:04}"), flags::MATE_UNMAPPED | segment));
+        }
+    }
+    write_bam_tc_header_unsorted(&input, &records);
+    assert_bam_sorted(&input, "template-coordinate", None);
+
+    let args = ["--threads", threads, "--metrics", metrics.to_str().unwrap()];
+    dedup_verify_result(&input, &output, &args).unwrap();
+    let rows: Vec<DeduplicationMetrics> = DelimFile::default().read_tsv(&metrics).unwrap();
+    let all = rows.iter().find(|row| row.library == "All Reads").unwrap();
+    assert_eq!(all.filtered_unmapped, 5001);
+}
+
 /// `(queryname, segment)` naming one record of a template: segment 2 for R2, else 1.
 type RecordIdentity = (String, u8);
 

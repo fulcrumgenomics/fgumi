@@ -121,7 +121,9 @@ impl HeapSize for BatchedRawPositionGroups {
 /// The input that follows a batch's last group.
 ///
 /// Groups are contiguous runs of the input, so in a sorted input the first
-/// record of the next group bounds every record still to come from below.
+/// record of the next group bounds every record still to come from below. Parts of the
+/// fully unmapped reads (`GroupByPosition::splitting_unmapped`) are not contiguous, but
+/// the reads all sort to one position and none is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NextGroupStart {
     /// The grouper was not asked to record it.
@@ -250,6 +252,14 @@ impl GroupByPosition {
     #[must_use]
     pub fn tracking_next_group_start(mut self) -> Self {
         self.track_next_group_start = true;
+        self
+    }
+
+    /// Emit the fully unmapped reads in small parts, for a downstream step that rejects
+    /// them; see [`RecordPositionGrouper::split_unmapped`].
+    #[must_use]
+    pub(crate) fn splitting_unmapped(mut self) -> Self {
+        self.grouper.split_unmapped();
         self
     }
 
