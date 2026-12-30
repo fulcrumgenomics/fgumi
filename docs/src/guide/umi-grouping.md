@@ -36,8 +36,8 @@ Reads and templates are filtered before grouping to prevent splitting reads from
 
 By default, templates where all reads are unmapped are excluded from grouping. Pass `--allow-unmapped`
 to include them. This is useful for workflows where some templates genuinely fail to align
-(e.g. cell-free DNA fragments that fall outside the target region) but should still be counted
-and may share UMIs with mapped templates from the same molecule:
+(e.g. cell-free DNA fragments that fall outside the target region) but should still be counted.
+They are grouped by UMI within each library and cell barcode, apart from mapped templates:
 
 ```bash
 fgumi group \
@@ -49,14 +49,21 @@ fgumi group \
 
 `--allow-unmapped` includes fully unmapped templates and also accepts query-grouped input
 (`SO:queryname` or `GO:query`); it does not choose the UMI assigner. Query-grouped input may
-contain mapped templates, but query grouping alone can split their families; use
-template-coordinate order to group them by position.
+contain mapped templates, but query grouping alone can split their families. The unmapped reads of
+each library and cell barcode must be together: if several libraries or cells alternate, or mapped
+templates lie between the unmapped reads, `fgumi group` stops with an error. Sort such input with
+`fgumi sort --order template-coordinate`, which also groups mapped templates by position.
+
+An unmapped read flagged as having a mapped mate, but with no mate position, does not sort with the
+other unmapped reads, so sorted input can fail too. The error names such a read; correct the flags
+with, for example, `samtools fixmate`, and sort again.
 
 In template-coordinate input, the fully unmapped templates of a library (and cell) form one position
 group, so with `--allow-unmapped` memory grows with their number. Without it they are discarded as
 they are read.
 
-Earlier releases also used it, like the since-removed `--parallel-group-min-templates`, at
+Earlier releases also used `--allow-unmapped`, like the since-removed
+`--parallel-group-min-templates`, at
 `--threads` greater than 1 to select a parallel UMI assigner. Every strategy now gives identical
 output at every `--threads` value, so the MI numbering of a multi-threaded run that used either
 flag, `--strategy paired` included, can differ from an earlier release, and runs can be slower
@@ -546,9 +553,9 @@ back to the end of their contig and molecules across contigs back to their lower
 By default, `fgumi group` requires template-coordinate sorted input: the header must advertise
 `SO:unsorted`, `GO:query`, and `SS:template-coordinate`. With `--allow-unmapped`, query-grouped
 input (`SO:queryname` or `GO:query`, including output from `fgumi extract`) is also accepted.
-Mapped templates are accepted in that input too, but query grouping alone can split their
-families. `fgumi group` does **not** sort internally; to group mapped templates by position,
-pre-sort with:
+In that input the unmapped reads of each library and cell barcode must be together, and query
+grouping alone can split the families of mapped templates. `fgumi group` does **not** sort
+internally; to group mapped templates by position, pre-sort with:
 
 ```bash
 fgumi sort --order template-coordinate --input aligned.bam --output sorted.bam

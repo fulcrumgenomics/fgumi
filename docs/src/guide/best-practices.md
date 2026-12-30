@@ -71,8 +71,9 @@ constrain the sort order, and `fgumi dedup` requires a tag that no mate-fixing t
 - Both commands require **template-coordinate sorted** input — the header must advertise
   `SO:unsorted`, `GO:query`, and `SS:template-coordinate` — so that a template's records are
   adjacent and position grouping matches the grouping key. (`fgumi group --allow-unmapped` is
-  the one exception: it also accepts merely query-grouped input, since fully unmapped reads are
-  grouped by UMI alone.) Produce that ordering with `fgumi sort --order template-coordinate`.
+  the one exception: it also accepts merely query-grouped input, if the unmapped reads of each
+  library and cell barcode are together.) Produce template-coordinate order with
+  `fgumi sort --order template-coordinate`.
 - `fgumi dedup` additionally **requires the `tc` tag on every secondary and supplementary
   read**, and aborts at the end of the run reporting how many lacked it. `fgumi zipper` writes
   `tc` during the merge of the unmapped and mapped BAMs, unless it is run with
@@ -437,7 +438,7 @@ fgumi group \
 ```
 
 By default, templates where all reads are unmapped are excluded. `--allow-unmapped` includes
-them so their UMIs are still tracked and grouped with any mapped reads from the same molecule.
+them, grouped by UMI within each library and cell barcode, apart from mapped reads.
 
 ### Step 1.5: (Optional) QC Metrics Before Consensus
 

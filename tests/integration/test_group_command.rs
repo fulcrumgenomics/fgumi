@@ -2297,3 +2297,97 @@ fn unknown_and_missing_library_output_stays_sorted_without_a_cell(
     assert_eq!(read_group_records(&output).len(), 16);
     assert_bam_sorted(&output, "template-coordinate", Some("mi,cb"));
 }
+
+/// Unmapped reads of alternating cells are refused when only query-grouped, since each change of
+/// cell would split its molecule, and grouped by cell once sorted.
+#[rstest]
+fn alternating_unmapped_cells_must_be_sorted(#[values("1", "4")] threads: &str) {
+    let dir = TempDir::new().unwrap();
+    let records: Vec<RawRecord> = (0..6)
+        .map(|i| {
+            let mut b = SamBuilder::new();
+            b.read_name(format!("read{i}").as_bytes())
+                .flags(4)
+                .sequence(b"ACGTACGT")
+                .qualities(&[30; 8])
+                .add_string_tag(SamTag::CB, CELLS[i % 2].as_bytes())
+                .add_string_tag(SamTag::RX, b"ACGTACGT");
+            b.build()
+        })
+        .collect();
+    let header: noodles::sam::Header =
+        "@HD\tVN:1.6\tSO:queryname\n@SQ\tSN:chr1\tLN:10000\n".parse().unwrap();
+    let (input, sorted) = (dir.path().join("in.bam"), dir.path().join("sorted.bam"));
+    write_bam(&input, &header, &records);
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .args(["group", "--strategy", "identity", "--allow-unmapped", "--threads", threads])
+        .arg("--input")
+        .arg(&input)
+        .arg("--output")
+        .arg(dir.path().join("refused.bam"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unmapped read 'read2'"), "{stderr}");
+    assert!(stderr.contains("fgumi sort --order template-coordinate"), "{stderr}");
+
+    run_and_capture_logs("sort", &input, &sorted, &["--order", "template-coordinate"]);
+    let args = ["--strategy", "identity", "--allow-unmapped", "--threads", threads];
+    let grouped = dir.path().join("grouped.bam");
+    run_and_capture_logs("group", &sorted, &grouped, &args);
+    let mut molecules = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for record in read_group_records(&grouped) {
+        let mi = format!("{:?}", record.data().get(&SamTag::MI.to_noodles_tag()).unwrap());
+        molecules.entry(mi).or_default().push(record.name().unwrap().to_string());
+    }
+    // The cells sort by the hash of their barcodes, so either may come first.
+    let mut molecules: Vec<Vec<String>> = molecules.into_values().collect();
+    for reads in &mut molecules {
+        reads.sort();
+    }
+    molecules.sort();
+    assert_eq!(molecules, [["read0", "read2", "read4"], ["read1", "read3", "read5"]]);
+}
+
+/// A pair flagged as mapped, but with no position, sorts before the mapped reads and other
+/// unmapped pairs after them. Sorting again would not help, so the error names the pair.
+#[rstest]
+fn misflagged_unmapped_pair_is_named(#[values("1", "4")] threads: &str) {
+    let dir = TempDir::new().unwrap();
+    let read = |name: &str, flag: u16| {
+        let mut b = SamBuilder::new();
+        b.read_name(name.as_bytes()).sequence(b"ACGTACGT").qualities(&[30; 8]).flags(flag);
+        if flag == 0 {
+            b.ref_id(0).pos(99).mapq(60).cigar_ops(&[8 << 4]);
+        }
+        b.add_string_tag(SamTag::RX, b"ACGTACGT");
+        b.build()
+    };
+    let unmapped = flags::PAIRED | flags::UNMAPPED;
+    let records = [
+        read("misflagged", unmapped | flags::FIRST_SEGMENT),
+        read("misflagged", unmapped | flags::LAST_SEGMENT),
+        read("mapped", 0),
+        read("unmapped", unmapped | flags::MATE_UNMAPPED | flags::FIRST_SEGMENT),
+        read("unmapped", unmapped | flags::MATE_UNMAPPED | flags::LAST_SEGMENT),
+    ];
+    let (input, sorted) = (dir.path().join("in.bam"), dir.path().join("sorted.bam"));
+    write_bam(&input, &create_minimal_header("chr1", 10_000), &records);
+    run_and_capture_logs("sort", &input, &sorted, &["--order", "template-coordinate"]);
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .args(["group", "--strategy", "identity", "--allow-unmapped", "--threads", threads])
+        .arg("--input")
+        .arg(&sorted)
+        .arg("--output")
+        .arg(dir.path().join("refused.bam"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unmapped read 'unmapped'"), "{stderr}");
+    assert!(stderr.contains("Read 'misflagged' is one of the earlier reads"), "{stderr}");
+    assert!(stderr.contains("samtools fixmate"), "{stderr}");
+}

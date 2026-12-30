@@ -2585,7 +2585,7 @@ pub(crate) enum InputOrdering {
     /// so mapped templates group by position as intended.
     TemplateCoordinate,
     /// Query-grouped but not template-coordinate sorted. Accepted only under
-    /// `--allow-unmapped`, which groups unmapped reads by UMI alone.
+    /// `--allow-unmapped`, whose unmapped reads share one position.
     QueryGroupedUnmapped,
     /// Neither ordering holds, so a template's records may not be adjacent.
     Unusable,
@@ -2601,10 +2601,11 @@ pub(crate) enum InputOrdering {
 /// many small groups and assigned distinct `MoleculeIds` -- silently wrong.
 /// Template-coordinate sort is what makes adjacency match the grouping key.
 ///
-/// `--allow-unmapped` places every unmapped read in a single position group, so
-/// the position adjacency that template-coordinate sort exists to provide is not
-/// needed: every unmapped record lands in that one group regardless of order.
-/// Requiring a template-coordinate sort there would tell a user with unaligned
+/// Unmapped reads, which `--allow-unmapped` groups, all share one position, so
+/// if they are also of one library and cell and nothing is mapped, they form one
+/// group in any order. (Where several libraries, cells or mapped templates
+/// alternate, the grouper stops with an error that says to sort.) Always
+/// requiring a template-coordinate sort there would tell a user with unaligned
 /// data to sort by coordinates that do not exist, which is not actionable -- it
 /// blocked the unaligned-only workflow (ribosome display, for example)
 /// outright.
@@ -2617,8 +2618,7 @@ pub(crate) enum InputOrdering {
 /// Mapped reads in a query-grouped (rather than template-coordinate) input are
 /// not position-adjacent, so each mapped template forms its own position group
 /// and therefore its own family. That under-groups rather than merging unrelated
-/// molecules, and `--allow-unmapped` already warns that it groups by UMI alone;
-/// the caller's warning names the case explicitly so it is not a surprise.
+/// molecules; the caller's warning names the case explicitly so it is not a surprise.
 pub(crate) fn classify_input_ordering(header: &Header, allow_unmapped: bool) -> InputOrdering {
     if crate::sam::is_template_coordinate_sorted(header) {
         InputOrdering::TemplateCoordinate
@@ -2653,13 +2653,17 @@ pub(crate) fn require_group_input_ordering(
             info!("Input is template-coordinate sorted");
         }
         InputOrdering::QueryGroupedUnmapped => {
-            info!("Input is query-grouped; grouping unmapped reads by UMI only");
+            info!(
+                "Input is query-grouped; grouping unmapped reads by UMI within each library \
+                 and cell barcode"
+            );
             if !header.reference_sequences().is_empty() {
                 warn!(
                     "Input declares reference sequences but is not template-coordinate \
                      sorted. Any mapped templates will not be position-grouped, so each \
-                     will form its own family. Sort with --order template-coordinate if \
-                     the input contains mapped reads you want grouped by position."
+                     will form its own family, and any that lie between unmapped reads of \
+                     one library and cell barcode are an error. Sort with \
+                     --order template-coordinate if the input contains mapped reads you want grouped by position."
                 );
             }
         }
@@ -2670,7 +2674,7 @@ pub(crate) fn require_group_input_ordering(
                      sorted or query-grouped, so that a template's records are adjacent \
                      (header must advertise SO:queryname or GO:query).\n\n\
                      To sort your BAM file, run:\n  \
-                     fgumi sort -i input.bam -o sorted.bam --order queryname"
+                     fgumi sort -i input.bam -o sorted.bam --order template-coordinate"
                 );
             }
             bail!(

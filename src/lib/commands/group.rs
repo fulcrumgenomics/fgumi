@@ -273,7 +273,8 @@ have the same end positions are then sub-grouped by UMI sequence.
 By default, input must be template-coordinate sorted (header must advertise
 SO:unsorted, GO:query, and SS:template-coordinate). With --allow-unmapped, query-grouped
 input (SO:queryname or GO:query) is also accepted, including input with mapped reads.
-Query grouping alone can split mapped families; to group them by position, sort upstream sources
+Query grouping alone can split mapped families, and is an error if the unmapped reads of a
+library and cell barcode are not together. To avoid both, sort upstream sources
 (`fgumi extract`, `samtools sort -n`, `fgumi merge --order queryname`, etc.)
 with `fgumi sort -i input.bam -o sorted.bam --order template-coordinate`
 before piping into this tool. For template-coordinate input, output remains in
@@ -513,12 +514,14 @@ pub struct GroupReadsByUmi {
     /// Groups unmapped reads by UMI only within each library/cell barcode.
     /// Useful for ribosome display or other protocols with unmapped reads.
     /// Queryname-sorted or query-grouped FASTQ-order input (e.g. `fgumi extract`
-    /// output) is accepted. Mapped templates are accepted too, but query grouping alone
-    /// can split their families; use `fgumi sort --order template-coordinate` to group
-    /// mapped templates by position. Half-mapped pairs in query-grouped input are grouped as
+    /// output) is accepted if the unmapped reads of each library and cell barcode are together.
+    /// If they are not (several libraries or cells alternate, or mapped templates lie between the
+    /// unmapped reads), the command stops with an error; run
+    /// `fgumi sort --order template-coordinate` first. Mapped templates are also grouped by
+    /// position only in that order, and half-mapped pairs in query-grouped input are grouped as
     /// with `--no-half-mapped-join`.
     ///
-    /// IMPORTANT: All unmapped reads are placed in a single position group,
+    /// IMPORTANT: All unmapped reads of a library and cell are placed in one position group,
     /// meaning reads with identical/similar UMIs will be grouped together
     /// even if they originate from different genomic locations. This may
     /// cause over-grouping if UMI diversity is low.
@@ -641,7 +644,8 @@ pub struct GroupOptions {
     /// Include non-PF reads.
     #[arg(short = 'n', long = "include-non-pf-reads", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub include_non_pf_reads: bool,
-    /// Allow fully unmapped templates and query-grouped input (`SO:queryname` or `GO:query`).
+    /// Allow fully unmapped templates and query-grouped input (`SO:queryname` or `GO:query`), in
+    /// which the unmapped reads of each library and cell barcode must be together.
     /// Use template-coordinate order to group mapped templates by position; half-mapped pairs in
     /// query-grouped input are not joined.
     #[arg(long = "allow-unmapped", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
@@ -6651,14 +6655,12 @@ mod tests {
         Ok(temp_file)
     }
 
-    /// `--allow-unmapped` puts every unmapped read in one position group, so the
-    /// position adjacency template-coordinate sort provides is unnecessary --
-    /// query grouping is enough. Telling such a user to sort by coordinates that
-    /// do not exist is not actionable, which is the gap this closes.
+    /// Query-grouped input is accepted under `--allow-unmapped`; see
+    /// [`classify_input_ordering`](crate::commands::common::classify_input_ordering)
+    /// for why, and for when it must be sorted instead.
     ///
-    /// Query grouping is still required, and for a different reason than sort
-    /// order: templates are assembled by comparing each record's name to the
-    /// previous one, so without adjacency an R1/R2 pair splits into two partial
+    /// Query grouping is still required: templates are assembled by comparing
+    /// each record's name to the previous one, so without adjacency an R1/R2 pair splits into two partial
     /// templates. The rejection cases pin that.
     ///
     /// Whether the header declares reference sequences is deliberately *not*
@@ -6721,11 +6723,12 @@ mod tests {
         } else {
             let msg = format!("{:#}", result.unwrap_err());
             if allow_unmapped {
-                // Not query-grouped: the remediation is a queryname sort, not a
-                // template-coordinate one, since coordinates may not exist.
+                // Not query-grouped. Queryname order would do for one library and
+                // cell with nothing mapped; template-coordinate order always does,
+                // even with no reference sequences.
                 assert!(
-                    msg.contains("query-grouped") && msg.contains("--order queryname"),
-                    "with --allow-unmapped the error should ask for query grouping: {msg}",
+                    msg.contains("query-grouped") && msg.contains("--order template-coordinate"),
+                    "with --allow-unmapped the error should name both orders accepted: {msg}",
                 );
             } else {
                 assert!(
@@ -6891,9 +6894,20 @@ mod tests {
         let output_records = read_bam_records(&paths.output)?;
         assert_eq!(output_records.len(), 8, "Should have all 8 records (4 pairs)");
 
-        // Should have 2 unique MI groups (3 with same UMI, 1 with different)
-        let unique_groups = count_unique_mi_tags(&output_records);
-        assert_eq!(unique_groups, 2, "Should have 2 unique UMI groups");
+        // read_a, read_b and read_c share a UMI, so they are one molecule; read_d is another.
+        let mut molecules = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for record in &output_records {
+            let mi = get_string_tag(record, "MI").expect("record has an MI tag");
+            let name = record.name().expect("record has a name").to_string();
+            molecules.entry(mi).or_default().push(name);
+        }
+        let mut molecules: Vec<Vec<String>> = molecules.into_values().collect();
+        for reads in &mut molecules {
+            reads.sort();
+            reads.dedup();
+        }
+        molecules.sort();
+        assert_eq!(molecules, [vec!["read_a", "read_b", "read_c"], vec!["read_d"]]);
 
         Ok(())
     }
@@ -7074,9 +7088,8 @@ mod tests {
         let output_records = read_bam_records(&paths.output)?;
         assert_eq!(output_records.len(), 4, "Should have all 4 records");
 
-        // Both mapped and unmapped may be in different position groups
-        let unique_groups = count_unique_mi_tags(&output_records);
-        assert!((1..=2).contains(&unique_groups), "Should have 1-2 MI groups");
+        // Unmapped reads are grouped apart from mapped ones, whatever the UMI.
+        assert_eq!(count_unique_mi_tags(&output_records), 2);
 
         Ok(())
     }
@@ -7137,8 +7150,8 @@ mod tests {
     /// deliberately, which is a different thing from mistaking it for a
     /// template-coordinate sort.
     ///
-    /// The `--allow-unmapped` contract is different (query grouping suffices)
-    /// and is covered by `test_group_accepts_query_grouped_unaligned_input`.
+    /// The `--allow-unmapped` contract is different (query grouping can
+    /// suffice) and is covered by `test_group_accepts_query_grouped_unaligned_input`.
     #[rstest]
     #[case::queryname("queryname", None, None)]
     #[case::extract_style_no_ss("unsorted", Some("query"), None)]
