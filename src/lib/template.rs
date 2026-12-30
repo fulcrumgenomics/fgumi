@@ -1291,6 +1291,11 @@ fn compute_insert_size_raw(rec1: &[u8], rec2: &[u8]) -> i32 {
     compute_insert_size_from_ends(insert_size_end(rec1), insert_size_end(rec2))
 }
 
+/// The end of an error about a pair that `mem -p` splits between two batches: where the cause is
+/// described, and what to do about it.
+pub(crate) const SPLIT_PAIR_REMEDY: &str = "(https://github.com/lh3/bwa/issues/403): align the \
+     pairs and the unpaired reads separately.";
+
 /// The error for a read name with more than one primary record of the same `end`. When those
 /// records are `unpaired`, it also says how that comes about: the input repeats a read name, an
 /// unaligned BAM lacks the paired flags, the aligner did not pair at all, or `bwa mem -p` cut a
@@ -1307,8 +1312,7 @@ fn multiple_primaries_error(end: &str, name: &[u8], unpaired: bool) -> anyhow::E
          repeated or the reads of a pair lack the paired flags. In an aligned BAM, check that the \
          aligner ran in paired mode (`bwa mem` needs `-p` for interleaved input). If its input \
          mixed pairs with unpaired reads, `mem -p` of bwa, bwa-mem2 and bwa-mem3 through v0.19.0 \
-         can also split a pair (https://github.com/lh3/bwa/issues/403): align the pairs and the \
-         unpaired reads separately."
+         can also split a pair {SPLIT_PAIR_REMEDY}"
     )
 }
 

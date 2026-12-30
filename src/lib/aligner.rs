@@ -1871,14 +1871,6 @@ pub(crate) enum ResolvedBackend {
     /// the shell command to spawn via [`AlignerProcess::spawn`].
     Subprocess {
         command: String,
-        /// Whether the aligner's output may carry bwa's mid-pair split (a
-        /// pair aligned as two unpaired reads because a `-K` chunk cut fell
-        /// between them). `true` only for the subprocess presets, which run
-        /// `mem -p -K` and so produce exactly that shape; a free-form
-        /// `--aligner::command` gets the loud "multiple primaries" error
-        /// instead, because the same shape from an aligner that never pairs
-        /// would otherwise split every pair silently.
-        accept_mid_pair_split: bool,
         /// Format of the reads written to the aligner's stdin
         /// (`--aligner::input-format`). FASTQ for the bwa presets, SAM for
         /// `star`.
@@ -2240,13 +2232,8 @@ impl AlignerOptions {
                     self.methylation_mode,
                 );
                 Ok(ResolvedAligner {
-                    // Both subprocess presets run `mem -p -K`, whose smart
-                    // pairing splits a pair across a chunk cut (bwa and
-                    // bwa-mem3 share `bseq_read`'s even-count cut and
-                    // `bseq_classify`).
                     backend: ResolvedBackend::Subprocess {
                         command,
-                        accept_mid_pair_split: true,
                         input_format: UnalignedReadFormat::Fastq,
                         max_read_ahead: self.max_read_ahead,
                         runtime: SubprocessRuntime::default(),
@@ -2262,7 +2249,6 @@ impl AlignerOptions {
                 Ok(ResolvedAligner {
                     backend: ResolvedBackend::Subprocess {
                         command,
-                        accept_mid_pair_split: false,
                         input_format: self.input_format.unwrap_or_default(),
                         max_read_ahead: self.max_read_ahead,
                         runtime: SubprocessRuntime::default(),
@@ -4470,12 +4456,12 @@ mod tests {
         assert!(msg.contains("bwa-mem3 index"), "expected fix-it hint, got: {msg}");
     }
 
-    /// A preset that passes validation resolves to the subprocess backend with
-    /// bwa's mid-pair split accepted: both presets run `mem -p -K`.
+    /// A preset that passes validation resolves to the subprocess backend, reading
+    /// FASTQ.
     #[rstest]
     #[case::bwa_mem3(AlignerPreset::BwaMem3)]
     #[case::bwa(AlignerPreset::Bwa)]
-    fn resolve_preset_accepts_mid_pair_split(
+    fn resolve_preset_to_the_subprocess_backend(
         #[case] preset: AlignerPreset,
         #[values(None, Some(8 << 30))] max_read_ahead: Option<u64>,
     ) {
@@ -4490,16 +4476,11 @@ mod tests {
             AlignerOptions { preset: Some(preset), max_read_ahead, ..AlignerOptions::default() };
         let resolved = opts.resolve(&ref_path, 4, Some(&bin)).unwrap();
         let ResolvedBackend::Subprocess {
-            command,
-            accept_mid_pair_split,
-            input_format,
-            max_read_ahead: resolved_max,
-            ..
+            command, input_format, max_read_ahead: resolved_max, ..
         } = resolved.backend
         else {
             panic!("a subprocess preset must resolve to ResolvedBackend::Subprocess");
         };
-        assert!(accept_mid_pair_split, "preset mode must accept bwa's mid-pair split");
         assert_eq!(input_format, UnalignedReadFormat::Fastq, "presets read FASTQ");
         assert_eq!(resolved_max, max_read_ahead, "--aligner::max-read-ahead reaches the preset");
         assert!(command.starts_with(&bin.display().to_string()), "got: {command}");
@@ -4539,7 +4520,6 @@ mod tests {
         let resolved = ResolvedAligner {
             backend: ResolvedBackend::Subprocess {
                 command: command.to_string(),
-                accept_mid_pair_split: true,
                 input_format: UnalignedReadFormat::Fastq,
                 max_read_ahead: None,
                 runtime: SubprocessRuntime::default(),

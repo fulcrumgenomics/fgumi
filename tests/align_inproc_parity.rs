@@ -56,8 +56,8 @@ use std::process::Command;
 use align_common::{
     Bam, Input, NormBam, TagOrder, Template, assert_fixture_coverage, assert_reads_preserved,
     assert_same_bam, assert_tags_transferred, bwa_mem3_bin_from_env, mid_pair_chunk, normalize,
-    normalized_pg_version, read_bam, simulate_templates, split_names, tools_required,
-    without_git_suffix, write_fixture_reference, write_unmapped_bam,
+    normalized_pg_version, read_bam, simulate_templates, tools_required, without_git_suffix,
+    write_fixture_reference, write_unmapped_bam,
 };
 use rstest::rstest;
 use tempfile::TempDir;
@@ -157,8 +157,8 @@ enum Chunk {
     /// Many cohorts.
     Many,
     /// A value computed from the input ([`mid_pair_chunk`]) so the first `-K`
-    /// cut lands between a pair's two reads, forcing bwa-mem3's mid-pair split.
-    /// Only meaningful for [`Input::Mixed`]: paired-only input never splits.
+    /// cut lands between a pair's two reads, which is an error. Only for
+    /// [`Input::MixedSplittable`].
     MidPair,
 }
 impl Chunk {
@@ -314,10 +314,10 @@ fn normalized_pg_version_strips_the_dev_suffix_before_meth(
 /// parity-critical path: threads 1 vs 16; the smallest sub-batches (1, 7), which
 /// give many sub-batches per cohort and exercise both id formulas (sub-batching
 /// never splits a pair); a sub-batch larger than the cohort (1024);
-/// one/several/many cohorts; a forced mid-pair `-K` cut (`Chunk::MidPair`, on
-/// mixed input); all three schedulers (including the default `auto`, which runs
-/// `RefillDrainScheduler`); RC reads; and `Layout::Mixed`. It still covers every
-/// value of each individual dimension across the cases.
+/// one/several/many cohorts; all three schedulers (including the default `auto`,
+/// which runs `RefillDrainScheduler`); RC reads; and `Layout::Mixed`, with pairs
+/// after an even and (`Input::MixedSplittable`) an odd number of reads. It still
+/// covers every value of each individual dimension across the cases.
 #[rstest]
 // Base cell, then one-factor-at-a-time variation off it (PE unless noted).
 #[case::pe_base(Input::Paired, 1, 256, Chunk::One, Scheduler::DrainFirst)]
@@ -347,9 +347,9 @@ fn normalized_pg_version_strips_the_dev_suffix_before_meth(
     Chunk::Several,
     Scheduler::DrainFirst
 )]
-// Forced mid-pair -K cut: the split pair's halves must match and keep their tags.
-#[case::mixed_midpair(Input::Mixed, 1, 256, Chunk::MidPair, Scheduler::DrainFirst)]
-#[case::mixed_midpair_threads16_auto(Input::Mixed, 16, 7, Chunk::MidPair, Scheduler::Auto)]
+// Pairs after an odd number of reads, which no cut splits at this chunk size.
+#[case::splittable_uncut(Input::MixedSplittable, 1, 256, Chunk::One, Scheduler::DrainFirst)]
+#[case::splittable_uncut_threads16_sb7(Input::MixedSplittable, 16, 7, Chunk::One, Scheduler::Auto)]
 fn inproc_matches_subprocess(
     #[case] input: Input,
     #[case] threads: usize,
@@ -382,15 +382,6 @@ fn inproc_matches_subprocess(
     );
 
     assert_fixture_coverage(&subprocess, &label);
-    if matches!(chunk, Chunk::MidPair) {
-        let cut = mid_pair_chunk(&case.templates).expect("Chunk::MidPair has a cut point");
-        assert!(
-            split_names(&subprocess).contains(cut.template.as_bytes()),
-            "{label}: the forced mid-pair -K cut did not split its target pair '{}' — the \
-             case no longer exercises the mid-pair split",
-            cut.template
-        );
-    }
     // Checked on both legs: parity alone cannot catch a defect both share.
     assert_tags_transferred(&subprocess, &case.templates, &format!("{label} subprocess"));
     assert_tags_transferred(&inproc, &case.templates, &format!("{label} in-process"));
@@ -400,6 +391,29 @@ fn inproc_matches_subprocess(
         &for_parity(&subprocess),
         &for_parity(&inproc),
         &format!("{label}: in-process diverged from the subprocess bwa-mem3 preset"),
+    );
+}
+
+/// The in-process backend rejects a pair that a `-K` cut splits, naming it.
+#[rstest]
+#[case::t1(1)]
+#[case::t16(16)]
+fn inproc_rejects_a_mid_pair_split(#[case] threads: usize) {
+    let label = format!("inproc_rejects_a_mid_pair_split[t{threads}]");
+    let reference_bin = bin_or_skip!(label);
+    let case = Case::new(&reference_bin, Input::MixedSplittable);
+    let cut = mid_pair_chunk(&case.templates).expect("the input has a mid-pair cut point");
+    let leg = Leg::InProcess { sub_batch_templates: 7, dedup: None };
+    let output =
+        leg_command(&case, &case.out("out.bam"), leg, threads, Chunk::MidPair, Scheduler::Auto)
+            .output()
+            .expect("run `fgumi runall`");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{label}: the split pair was accepted:\n{stderr}");
+    assert!(
+        stderr.contains(&format!("the two reads of pair '{}'", cut.template)),
+        "{label}: the error does not name '{}':\n{stderr}",
+        cut.template
     );
 }
 
@@ -574,8 +588,8 @@ impl Case {
     /// Each read is converted in its own orientation, as a directional library
     /// is: R1 (and a single-end read) C→T, R2 G→A, at every cytosine outside a
     /// `CpG` (EM-seq leaves methylated `CpG` cytosines unconverted).
-    fn with_emseq(bin: &str) -> Self {
-        Self::with_conversions(bin, "em-seq", emseq_convert)
+    fn with_emseq(bin: &str, input: Input) -> Self {
+        Self::with_conversions(bin, input, "em-seq", emseq_convert)
     }
 
     /// [`Case::new`] over directional TAPS reads, with the
@@ -584,8 +598,8 @@ impl Case {
     /// Each read is converted in its own orientation, as for
     /// [`Case::with_emseq`], but only at the methylated cytosines (every `CpG`
     /// here): TAPS converts methylated C and leaves unmethylated C as C.
-    fn with_taps(bin: &str) -> Self {
-        Self::with_conversions(bin, "taps", taps_convert)
+    fn with_taps(bin: &str, input: Input) -> Self {
+        Self::with_conversions(bin, input, "taps", taps_convert)
     }
 
     /// [`Case::new`] over reads converted by `convert` (given each read and
@@ -593,6 +607,7 @@ impl Case {
     /// the `bwa-mem3 index --meth` dual index built.
     fn with_conversions(
         bin: &str,
+        input: Input,
         methylation: &'static str,
         convert: fn(&[u8], bool) -> Vec<u8>,
     ) -> Self {
@@ -607,7 +622,7 @@ impl Case {
             .expect("run `bwa-mem3 index --meth`");
         assert!(status.success(), "`bwa-mem3 index --meth` failed with status {status}");
 
-        let mut templates = simulate_templates(&fixture.seq, Input::Mixed, N_TEMPLATES);
+        let mut templates = simulate_templates(&fixture.seq, input, N_TEMPLATES);
         for t in &mut templates {
             for (i, read) in t.reads.iter_mut().enumerate() {
                 // R2 reads the complementary strand, so its conversions are G→A.
@@ -663,21 +678,23 @@ fn meth_tagged(bam: &Bam) -> usize {
 /// does, record for record. TAPS is covered by
 /// [`inproc_matches_subprocess_under_taps`].
 #[rstest]
-#[case::base(1, 256, Chunk::One, Scheduler::DrainFirst)]
-#[case::threads4_sb7_many(4, 7, Chunk::Many, Scheduler::Auto)]
-#[case::threads4_sb64_several(4, 64, Chunk::Several, Scheduler::ChainOrder)]
+#[case::base(Input::Mixed, 1, 256, Chunk::One, Scheduler::DrainFirst)]
+#[case::splittable_uncut(Input::MixedSplittable, 1, 256, Chunk::One, Scheduler::DrainFirst)]
+#[case::threads4_sb7_many(Input::Mixed, 4, 7, Chunk::Many, Scheduler::Auto)]
+#[case::threads4_sb64_several(Input::Mixed, 4, 64, Chunk::Several, Scheduler::ChainOrder)]
 fn inproc_matches_subprocess_under_emseq(
+    #[case] input: Input,
     #[case] threads: usize,
     #[case] sub_batch_templates: usize,
     #[case] chunk: Chunk,
     #[case] scheduler: Scheduler,
 ) {
     let label = format!(
-        "inproc_matches_subprocess_under_emseq[t{threads} sb{sub_batch_templates} {chunk:?} {}]",
+        "inproc_matches_subprocess_under_emseq[{input:?} t{threads} sb{sub_batch_templates} {chunk:?} {}]",
         scheduler.label()
     );
     let reference_bin = bin_or_skip!(label);
-    let case = Case::with_emseq(&reference_bin);
+    let case = Case::with_emseq(&reference_bin, input);
 
     let subprocess = run_leg(
         &case,
@@ -716,21 +733,23 @@ fn inproc_matches_subprocess_under_emseq(
 /// conversion-aware exactly as the subprocess preset's `bwa-mem3 mem
 /// --meth=taps` does, record for record.
 #[rstest]
-#[case::base(1, 256, Chunk::One, Scheduler::DrainFirst)]
-#[case::threads4_sb7_many(4, 7, Chunk::Many, Scheduler::Auto)]
-#[case::threads4_sb64_several(4, 64, Chunk::Several, Scheduler::ChainOrder)]
+#[case::base(Input::Mixed, 1, 256, Chunk::One, Scheduler::DrainFirst)]
+#[case::splittable_uncut(Input::MixedSplittable, 1, 256, Chunk::One, Scheduler::DrainFirst)]
+#[case::threads4_sb7_many(Input::Mixed, 4, 7, Chunk::Many, Scheduler::Auto)]
+#[case::threads4_sb64_several(Input::Mixed, 4, 64, Chunk::Several, Scheduler::ChainOrder)]
 fn inproc_matches_subprocess_under_taps(
+    #[case] input: Input,
     #[case] threads: usize,
     #[case] sub_batch_templates: usize,
     #[case] chunk: Chunk,
     #[case] scheduler: Scheduler,
 ) {
     let label = format!(
-        "inproc_matches_subprocess_under_taps[t{threads} sb{sub_batch_templates} {chunk:?} {}]",
+        "inproc_matches_subprocess_under_taps[{input:?} t{threads} sb{sub_batch_templates} {chunk:?} {}]",
         scheduler.label()
     );
     let reference_bin = bin_or_skip!(label);
-    let case = Case::with_taps(&reference_bin);
+    let case = Case::with_taps(&reference_bin, input);
 
     let subprocess = run_leg(
         &case,

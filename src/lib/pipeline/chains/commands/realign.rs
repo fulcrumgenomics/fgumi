@@ -13,7 +13,8 @@
 //!   anywhere in a shorter input) before any of it reaches the aligner; see
 //!   [`WindowProbe`]. Ends without `rw` in a window-grouped input are expected
 //!   and pass. It also gives every lone mate a placeholder mate
-//!   ([`add_lone_mate_placeholder`]), so the aligner is fed whole pairs.
+//!   ([`add_lone_mate_placeholder`]), so a lone mate does not shift bwa's `-K`
+//!   cuts into a later pair. An unpaired consensus read still can.
 //! - [`build_select_primary_step`] runs
 //!   [`select_primary`] on every merged
 //!   template and folds its outcomes into per-thread [`RealignCounts`].
@@ -243,9 +244,11 @@ impl Step for WindowProbeStep {
 }
 
 /// `batch` with a placeholder mate added to every lone mate
-/// ([`add_lone_mate_placeholder`]), so the aligner is fed only whole pairs and
-/// bwa's even-parity `-K` cut cannot fall between the two ends of a real pair.
-/// A batch without lone mates is returned as is.
+/// ([`add_lone_mate_placeholder`]), so that a lone mate, being an odd read, does
+/// not shift bwa's even-parity `-K` cut to between the two ends of a later pair.
+/// Unpaired consensus reads are sent as they are and can still do that, in which
+/// case the align step stops with an error. A batch without lone mates is returned
+/// as is.
 fn pair_lone_mates(batch: BamTemplateBatch) -> io::Result<BamTemplateBatch> {
     if !batch.templates().iter().any(|t| t.lone_mate_segment().is_some()) {
         return Ok(batch);

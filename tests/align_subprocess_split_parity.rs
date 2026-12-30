@@ -21,9 +21,8 @@
 //!   whose `ByItemOrdinal` output restores input order, so a lost ordinal,
 //!   mis-paired half or dropped batch shows up as a divergence;
 //! - with mixed single/paired input and a `-K` chosen to cut between a pair's
-//!   reads, the targeted pair is the one that splits, both halves keep their `RX`
-//!   and QC-fail state and their own reads, and the output is byte-identical
-//!   across `--threads` at that `-K`.
+//!   reads, a bwa-mem3 that splits the pair (v0.19.0 and earlier) fails the run
+//!   with an error naming it, and one that does not gives a whole pair.
 //!
 //! ## Environment gating (skip-as-pass, unless tools are required)
 //!
@@ -36,13 +35,13 @@
 mod align_common;
 
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
 
 use align_common::{
-    Bam, Input, TagOrder, Template, assert_fixture_coverage, assert_reads_preserved,
-    assert_same_bam, assert_tags_transferred, bwa_mem3_bin_from_env, mid_pair_chunk, normalize,
-    read_bam, simulate_templates, split_names, tools_required, write_fixture_reference,
-    write_unmapped_bam,
+    Bam, Input, TagOrder, Template, assert_fixture_coverage, assert_primaries_paired,
+    assert_reads_preserved, assert_same_bam, assert_tags_transferred, bwa_mem3_bin_from_env,
+    mid_pair_chunk, normalize, read_bam, simulate_templates, tools_required,
+    write_fixture_reference, write_unmapped_bam,
 };
 use rstest::rstest;
 use tempfile::TempDir;
@@ -95,8 +94,8 @@ impl TestEnv {
 
     /// Runs `runall --start-from align --stop-after zipper --aligner::preset
     /// bwa-mem3` at `threads` (and `--aligner::chunk-size` when given) and returns
-    /// the decoded output.
-    fn run(&self, threads: usize, chunk_size: Option<u64>) -> Bam {
+    /// the process output and the path of the output BAM.
+    fn run_raw(&self, threads: usize, chunk_size: Option<u64>) -> (Output, PathBuf) {
         let out = self.dir.path().join(format!("aligned.t{threads}.bam"));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_fgumi"));
         cmd.arg("runall")
@@ -115,8 +114,19 @@ impl TestEnv {
         if let Some(k) = chunk_size {
             cmd.args(["--aligner::chunk-size", &k.to_string()]);
         }
-        let status = cmd.status().expect("run `fgumi runall`");
-        assert!(status.success(), "`fgumi runall` (threads={threads}) failed with status {status}");
+        (cmd.output().expect("run `fgumi runall`"), out)
+    }
+
+    /// [`Self::run_raw`] at the default chunk size, requiring success and returning
+    /// the decoded output.
+    fn run(&self, threads: usize) -> Bam {
+        let (output, out) = self.run_raw(threads, None);
+        assert!(
+            output.status.success(),
+            "`fgumi runall` (threads={threads}) failed with status {}:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         read_bam(&out)
     }
 }
@@ -132,48 +142,47 @@ fn subprocess_align_output_is_thread_invariant(#[case] threads: usize) {
     let label = format!("subprocess_align_output_is_thread_invariant[threads={threads}]");
     let bin = bin_or_skip!(label);
     let env = TestEnv::setup(bin, Input::Paired);
-    let out = env.run(threads, None);
+    let out = env.run(threads);
 
     assert_fixture_coverage(&out, &label);
     assert_tags_transferred(&out, &env.templates, &label);
     assert_reads_preserved(&out, &env.templates, &label);
     let out = normalize(&out, TagOrder::Keep);
     assert_same_bam(
-        &normalize(&env.run(1, None), TagOrder::Keep),
+        &normalize(&env.run(1), TagOrder::Keep),
         &out,
         &format!("{label}: diverged from threads=1"),
     );
     assert_same_bam(
-        &normalize(&env.run(threads, None), TagOrder::Keep),
+        &normalize(&env.run(threads), TagOrder::Keep),
         &out,
         &format!("{label}: not stable across a re-run"),
     );
 }
 
-/// With mixed single/paired input and a `-K` that cuts between a pair's two
-/// reads, bwa-mem3 aligns that pair as two unpaired reads. The pair the cut
-/// targets must be the one that splits, both halves must keep the pair's `RX`
-/// and QC-fail state and their own reads after the merge, and the output must be
-/// byte-identical across `--threads` at the same `-K`, since the split path is
-/// where the merge's reordering changes.
+/// With mixed single/paired input and a `-K` that cuts between a pair's two reads,
+/// a split pair is never written: bwa-mem3 either splits it and the run fails with
+/// an error naming it, or keeps it whole (fg-labs/bwa-mem3#971) and it comes out
+/// paired. The version cannot tell the two apart, since git builds with the fix
+/// report the last release.
 #[test]
-fn subprocess_mid_pair_split_keeps_unmapped_tags() {
-    let label = "subprocess_mid_pair_split_keeps_unmapped_tags";
+fn subprocess_never_writes_a_mid_pair_split() {
+    let label = "subprocess_never_writes_a_mid_pair_split";
     let bin = bin_or_skip!(label);
-    let env = TestEnv::setup(bin, Input::Mixed);
-    let cut = mid_pair_chunk(&env.templates).expect("mixed input has a mid-pair cut point");
-    let out = env.run(1, Some(cut.chunk_size));
-
-    assert!(
-        split_names(&out).contains(cut.template.as_bytes()),
-        "{label}: the forced mid-pair -K cut did not split its target pair '{}'",
-        cut.template
-    );
-    assert_tags_transferred(&out, &env.templates, label);
-    assert_reads_preserved(&out, &env.templates, label);
-    assert_same_bam(
-        &normalize(&out, TagOrder::Keep),
-        &normalize(&env.run(8, Some(cut.chunk_size)), TagOrder::Keep),
-        &format!("{label}: threads=8 diverged from threads=1"),
-    );
+    let env = TestEnv::setup(bin, Input::MixedSplittable);
+    let cut = mid_pair_chunk(&env.templates).expect("the input has a mid-pair cut point");
+    let (output, out) = env.run_raw(8, Some(cut.chunk_size));
+    if output.status.success() {
+        let out = read_bam(&out);
+        assert_primaries_paired(&out, &cut.template, label);
+        assert_tags_transferred(&out, &env.templates, label);
+        assert_reads_preserved(&out, &env.templates, label);
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("R1 records for read '{}'", cut.template)),
+            "{label}: the error does not name '{}':\n{stderr}",
+            cut.template
+        );
+    }
 }

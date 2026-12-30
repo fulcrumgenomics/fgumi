@@ -290,20 +290,15 @@ pub(crate) trait AlignBackend: Send + 'static {
 /// `aligner` module does not depend on the pipeline's align stage.
 pub(crate) fn backend_for(resolved: ResolvedAligner) -> Box<dyn AlignBackend> {
     match resolved.backend {
-        ResolvedBackend::Subprocess {
-            command,
-            accept_mid_pair_split,
-            input_format,
-            max_read_ahead,
-            runtime,
-        } => Box::new(subprocess::SubprocessBackend {
-            command,
-            chunk_size: resolved.chunk_size,
-            accept_mid_pair_split,
-            input_format,
-            max_read_ahead,
-            runtime,
-        }),
+        ResolvedBackend::Subprocess { command, input_format, max_read_ahead, runtime } => {
+            Box::new(subprocess::SubprocessBackend {
+                command,
+                chunk_size: resolved.chunk_size,
+                input_format,
+                max_read_ahead,
+                runtime,
+            })
+        }
         #[cfg(feature = "aligner-bwa-mem3")]
         ResolvedBackend::InProcessBwaMem3 {
             reference,
@@ -385,56 +380,6 @@ pub(crate) fn validate_sq_consistency(partial: &Header, aligner: &Header) -> io:
     }
 
     Ok(())
-}
-
-/// The pairing bits [`split_pair_into_singles`] clears on each half's unmapped
-/// record: everything that marks it as one segment of a pair. `QC_FAIL`,
-/// `REVERSE` and the rest are kept.
-const SPLIT_HALF_CLEARED_FLAGS: u16 = fgumi_raw_bam::flags::PAIRED
-    | fgumi_raw_bam::flags::PROPER_PAIR
-    | fgumi_raw_bam::flags::MATE_UNMAPPED
-    | fgumi_raw_bam::flags::MATE_REVERSE
-    | fgumi_raw_bam::flags::FIRST_SEGMENT
-    | fgumi_raw_bam::flags::LAST_SEGMENT;
-
-/// Split a two-primary-read template into two single-record templates, in record
-/// order: bwa's mid-pair split. With mixed SE/PE input a `-K`
-/// chunk boundary can fall between a pair's two reads, and bwa then aligns them as
-/// two unpaired reads. Both backends split the pair's unmapped template the same
-/// way so each half zips with its own read's alignment. Errors if the template
-/// carries records beyond its two primaries (secondaries make the split ambiguous —
-/// out of contract for the valid unmapped input the parity claim covers).
-///
-/// Each half's record has its pairing bits ([`SPLIT_HALF_CLEARED_FLAGS`]) cleared,
-/// so it is an unpaired read like the aligner's record for it. The zipper merge
-/// picks the mapped segment to copy tags and the QC-fail flag onto from the
-/// *unmapped* record's `PAIRED`/`FIRST_SEGMENT` bits; left set, the second half
-/// (still `PAIRED | LAST_SEGMENT`) would look for a mapped R2, find none (the
-/// aligner emitted it unpaired, which files as R1), and silently copy nothing.
-/// The merged record's own flags come from the aligner, so clearing these bits
-/// on the unmapped side changes nothing else in the output.
-pub(crate) fn split_pair_into_singles(template: Template) -> io::Result<(Template, Template)> {
-    // Reject anything but exactly two primaries before consuming the template,
-    // so the error path reads `template.name()` by reference and the success
-    // path never allocates a name copy.
-    if template.records().len() != 2 {
-        return Err(io::Error::other(format!(
-            "align-and-merge: cannot split template '{name}' across a mid-pair -K chunk \
-             boundary: it carries {n} records, not exactly two primaries (secondary/supplementary \
-             records are out of contract for mixed single/paired input).",
-            name = String::from_utf8_lossy(template.name()),
-            n = template.records().len(),
-        )));
-    }
-    let mut records = template.into_records();
-    let second = records.pop().expect("len checked == 2");
-    let first = records.pop().expect("len checked == 2");
-    let to_template = |mut record: fgumi_raw_bam::RawRecord| {
-        record.set_flags(record.flags() & !SPLIT_HALF_CLEARED_FLAGS);
-        Template::from_records(vec![record])
-            .map_err(|e| io::Error::other(format!("align-and-merge: split-half template: {e:#}")))
-    };
-    Ok((to_template(first)?, to_template(second)?))
 }
 
 /// Merge aligner-emitted header lines into the partial output header.
@@ -633,7 +578,6 @@ mod tests {
     fn subprocess(command: &str) -> ResolvedBackend {
         ResolvedBackend::Subprocess {
             command: command.to_string(),
-            accept_mid_pair_split: true,
             input_format: crate::commands::fastq::UnalignedReadFormat::Fastq,
             max_read_ahead: None,
             runtime: crate::aligner::SubprocessRuntime::default(),
@@ -789,41 +733,6 @@ mod tests {
         let (_, shared) = cache.get_or_load(path, false, || Ok("ref".to_string())).unwrap();
         assert!(!shared);
         assert_eq!(cache.loads(), 1);
-    }
-
-    /// Only a template of exactly two records is split: any other count is out
-    /// of contract and errors, naming the template and its record count.
-    #[rstest::rstest]
-    #[case::one_record(&[fgumi_raw_bam::flags::UNMAPPED], 1)]
-    #[case::pair_with_supplementary(
-        &[
-            fgumi_raw_bam::flags::PAIRED | fgumi_raw_bam::flags::FIRST_SEGMENT,
-            fgumi_raw_bam::flags::PAIRED | fgumi_raw_bam::flags::LAST_SEGMENT,
-            fgumi_raw_bam::flags::PAIRED
-                | fgumi_raw_bam::flags::FIRST_SEGMENT
-                | fgumi_raw_bam::flags::SUPPLEMENTARY,
-        ],
-        3
-    )]
-    fn split_pair_into_singles_rejects_other_than_two_records(
-        #[case] flags: &[u16],
-        #[case] n: usize,
-    ) {
-        let records = flags
-            .iter()
-            .map(|&f| {
-                let mut b = fgumi_raw_bam::SamBuilder::new();
-                b.read_name(b"q1").flags(f).sequence(b"ACGT").qualities(b"IIII");
-                b.build()
-            })
-            .collect();
-        let template = Template::from_records(records).expect("template");
-        let err = split_pair_into_singles(template).expect_err("must not split").to_string();
-        assert!(
-            err.contains("cannot split template 'q1'")
-                && err.contains(&format!("carries {n} records")),
-            "got: {err}"
-        );
     }
 
     /// A `ZipperBatch` sits in a byte-bounded queue, so its `heap_size` must

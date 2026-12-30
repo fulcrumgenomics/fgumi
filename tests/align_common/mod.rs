@@ -17,7 +17,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -123,9 +123,12 @@ pub enum Input {
     Paired,
     /// All single-end, alternating forward / reverse-complement.
     Single,
+    /// One PE template, then two SE ones, repeating: every even running read
+    /// count falls between templates, so no `-K` cut can split a pair.
+    Mixed,
     /// Alternating PE and SE templates (PE at even indices), so the `-K` cut can
     /// land between a pair's two reads (see [`mid_pair_chunk`]).
-    Mixed,
+    MixedSplittable,
 }
 
 /// What a simulated read (or pair) is designed to exercise in the aligner.
@@ -230,7 +233,8 @@ pub fn simulate_templates(ref_seq: &[u8], input: Input, n: usize) -> Vec<Templat
         let paired = match input {
             Input::Paired => true,
             Input::Single => false,
-            Input::Mixed => i.is_multiple_of(2),
+            Input::Mixed => i.is_multiple_of(3),
+            Input::MixedSplittable => i.is_multiple_of(2),
         };
         let kind = if paired {
             KINDS[pairs_seen % KINDS.len()]
@@ -378,11 +382,11 @@ pub struct MidPairCut {
 /// reads: the cumulative bases through the first R1 that sits at an even running
 /// read count. bwa cuts a chunk at the first read where the bases reach `-K`
 /// **and** the read count is even (`bseq_read`), so with this value the first
-/// chunk ends on that R1 and its R2 opens the next chunk — bwa-mem3 then aligns
-/// the two reads as unpaired singles. Bases only grow along the input, so that R1
+/// chunk ends on that R1 and its R2 opens the next chunk — bwa-mem3 v0.19.0 and
+/// earlier then align the two reads as unpaired singles. Bases only grow along the input, so that R1
 /// is the first read to reach the cut and the split pair is exactly
-/// [`MidPairCut::template`]. `None` when no such R1 exists (paired-only input
-/// keeps every pair inside one chunk).
+/// [`MidPairCut::template`]. `None` when no such R1 exists (any input but
+/// [`Input::MixedSplittable`]).
 pub fn mid_pair_chunk(templates: &[Template]) -> Option<MidPairCut> {
     let (mut n_reads, mut bases) = (0u64, 0u64);
     for template in templates {
@@ -652,7 +656,7 @@ pub fn assert_fixture_coverage(bam: &Bam, label: &str) {
 /// Assert the independent contract of the zipper merge against the input: every
 /// template yields exactly one primary record per input read, and every primary
 /// record carries its template's `RX` and, iff the template was QC-fail, the
-/// QC-fail flag. This holds for both halves of a mid-pair split too.
+/// QC-fail flag.
 pub fn assert_tags_transferred(bam: &Bam, templates: &[Template], label: &str) {
     let by_name: BTreeMap<&[u8], &Template> =
         templates.iter().map(|t| (t.name.as_bytes(), t)).collect();
@@ -685,6 +689,16 @@ pub fn assert_tags_transferred(bam: &Bam, templates: &[Template], label: &str) {
     }
 }
 
+/// Assert the primary records of the template `template` are flagged as paired.
+pub fn assert_primaries_paired(bam: &Bam, template: &str, label: &str) {
+    let mut primaries =
+        bam.records.iter().filter(|b| is_primary(b) && name(b) == template.as_bytes());
+    assert!(
+        primaries.all(|b| flags(b) & PAIRED != 0),
+        "{label}: the reads of pair '{template}' were written as unpaired"
+    );
+}
+
 /// Assert every input read survives the merge as exactly one primary record of
 /// its own template: the multiset of each template's primary `SEQ`s (reverse
 /// complemented back for reverse-strand records) equals its input reads. A merge
@@ -710,20 +724,4 @@ pub fn assert_reads_preserved(bam: &Bam, templates: &[Template], label: &str) {
             template.name
         );
     }
-}
-
-/// Names of paired templates that bwa aligned as a mid-pair split: two or more
-/// primary records under one name, none flagged paired.
-pub fn split_names(bam: &Bam) -> BTreeSet<Vec<u8>> {
-    let mut by_name: BTreeMap<&[u8], (usize, bool)> = BTreeMap::new();
-    for body in bam.records.iter().filter(|b| is_primary(b)) {
-        let entry = by_name.entry(name(body)).or_default();
-        entry.0 += 1;
-        entry.1 |= flags(body) & PAIRED != 0;
-    }
-    by_name
-        .into_iter()
-        .filter(|(_, (n, any_paired))| *n >= 2 && !any_paired)
-        .map(|(n, _)| n.to_vec())
-        .collect()
 }

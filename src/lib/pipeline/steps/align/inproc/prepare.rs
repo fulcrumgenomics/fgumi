@@ -31,11 +31,11 @@
 //!    it into `sub_batch_templates`-bounded sub-batches that never span a cohort.
 //!
 //! **Mid-pair cut.** With mixed SE/PE input a `-K` cohort boundary can fall
-//! *between* a pair's two reads (an odd running read count shifts parity). bwa
-//! then classifies the two reads as two separate singles in adjacent cohorts.
-//! The cutter reports this via its per-read
-//! [`CohortCutter::push_read`], and this step splits such a pair into two
-//! single-record templates, one placed in each cohort.
+//! *between* a pair's two reads (an odd running read count shifts parity). The
+//! bwa-mem3 this backend must match then aligns the two reads as unpaired
+//! (lh3/bwa#403). The cutter reports this via its per-read
+//! [`CohortCutter::push_read`], and this step stops with an error that names the
+//! pair, as the subprocess reader does when it meets the two unpaired reads.
 //!
 //! **Cohort admission.** When a cohort opens the step reserves its whole byte
 //! budget with a single non-blocking [`CohortGate::try_acquire_cohort`]; on
@@ -58,32 +58,22 @@ use crate::pipeline::core::outputs::Single;
 use crate::pipeline::core::queues::QueueSpec;
 use crate::pipeline::core::reorder::BranchOrdering;
 use crate::pipeline::core::step::{Step, StepCtx, StepKind, StepOutcome, StepProfile};
-use crate::pipeline::steps::align::{
-    is_primary_for_alignment, no_primary_records_message, split_pair_into_singles,
-};
+use crate::pipeline::steps::align::{is_primary_for_alignment, no_primary_records_message};
 use crate::pipeline::steps::types::BamTemplateBatch;
-use crate::template::Template;
+use crate::template::{SPLIT_PAIR_REMEDY, Template};
 
 use super::FlushOutcome;
 use super::cohort::{AlignWork, CohortCloser, CohortCutter, CohortPos, Layout, SubBatchId};
 use super::gate::{CohortGate, CohortLease, cohort_bound_for_chunk_size, in_process_gate_budget};
 
-/// One template (or one half of a mid-pair-split template) staged for placement
-/// into a cohort's sub-batches. Computed by `template_to_placements`, which has
-/// already driven the [`CohortCutter`] over the read(s); the `opens`/`closes`
-/// flags record where cohort boundaries fall so placement needs no further
-/// cutter interaction.
+/// One template staged for placement into a cohort's sub-batches. Computed by
+/// `template_to_placement`, which has already driven the [`CohortCutter`] over the
+/// read(s), so placement needs no further cutter interaction.
 struct Placement {
-    /// The template to move into a sub-batch. For a mid-pair split this is a
-    /// single-record template holding one of the pair's reads.
+    /// The template to move into a sub-batch.
     template: Template,
-    /// Primary-read count for SE/PE classification: `2` = pair, else single. A
-    /// split half is always `1`.
+    /// Primary-read count for SE/PE classification: `2` = pair, else single.
     count: u8,
-    /// A fresh cohort must be opened (lease acquired) before placing this — true
-    /// for the first read overall and for the read that opens a cohort after a
-    /// cut.
-    opens: bool,
     /// This placement closes its cohort (its last read triggered the `-K` cut).
     closes: bool,
 }
@@ -125,9 +115,9 @@ pub(crate) struct AlignPrepareStep {
 
     /// Templates popped from input batches, not yet converted to placements.
     pending_input: VecDeque<Template>,
-    /// Converted placements awaiting placement (front is next); a mid-pair split
-    /// or a gate stall can leave items here across `try_run` calls.
-    pending_placements: VecDeque<Placement>,
+    /// The converted template awaiting placement; a gate stall leaves it here
+    /// across `try_run` calls.
+    pending_placement: Option<Placement>,
 
     /// Built `AlignWork` items awaiting push to the output.
     ready: VecDeque<AlignWork>,
@@ -136,9 +126,6 @@ pub(crate) struct AlignPrepareStep {
 
     /// The `-K` even-parity cut state machine.
     cutter: CohortCutter,
-    /// `true` when the next read opens a fresh cohort: initially, and after any
-    /// cut.
-    at_cohort_boundary: bool,
 
     /// Next dense serial to assign (dense from 0 across the whole run).
     next_serial: u64,
@@ -199,11 +186,10 @@ impl AlignPrepareStep {
             gate,
             cohort_bound,
             pending_input: VecDeque::new(),
-            pending_placements: VecDeque::new(),
+            pending_placement: None,
             ready: VecDeque::new(),
             held: HeldSlot::new(),
             cutter: CohortCutter::new(chunk_size),
-            at_cohort_boundary: true,
             next_serial: 0,
             cohort: 0,
             cohort_read_base: 0,
@@ -216,15 +202,14 @@ impl AlignPrepareStep {
         }
     }
 
-    /// Convert one input template into 1–2 [`Placement`]s (pushed onto
-    /// `pending_placements`), driving the [`CohortCutter`] over its primary reads
-    /// in record order. Splits a pair whose two reads straddle a cohort boundary
-    /// into two singles.
+    /// Convert one input template into a [`Placement`], driving the
+    /// [`CohortCutter`] over its primary reads in record order.
     ///
     /// # Errors
     /// Whitespace read name, a name ending in `/<digit>`, no primary records, or
-    /// (out of contract) more than two primary reads.
-    fn template_to_placements(&mut self, template: Template) -> io::Result<()> {
+    /// (out of contract) more than two primary reads. Also a pair with a cohort
+    /// boundary between its two reads.
+    fn template_to_placement(&mut self, template: Template) -> io::Result<Placement> {
         let name = template.name();
         // kseq's KS_SEP_SPACE splits on C `isspace`, which (unlike
         // `u8::is_ascii_whitespace`) also includes vertical tab (0x0B).
@@ -268,48 +253,22 @@ impl AlignPrepareStep {
                 no_primary_records_message(name)
             ))),
             1 => {
-                let opens = self.at_cohort_boundary;
                 let closes = self.cutter.push_read(primary_lens[0]);
-                self.at_cohort_boundary = closes;
-                self.pending_placements.push_back(Placement { template, count: 1, opens, closes });
-                Ok(())
+                Ok(Placement { template, count: 1, closes })
             }
             2 => {
-                let opens0 = self.at_cohort_boundary;
-                let cut0 = self.cutter.push_read(primary_lens[0]);
-                if cut0 {
-                    // Mid-pair cut: read 0 closes this cohort as a single; read 1
-                    // opens the next cohort as a single. Split into two
-                    // single-record templates.
-                    let cut1 = self.cutter.push_read(primary_lens[1]);
-                    // Read 1 is alone in the fresh cohort — an odd read count —
-                    // so the even-parity cut rule cannot fire on it.
-                    debug_assert!(!cut1, "a lone read cannot close a cohort");
-                    self.at_cohort_boundary = false;
-                    let (first, second) = split_pair_into_singles(template)?;
-                    self.pending_placements.push_back(Placement {
-                        template: first,
-                        count: 1,
-                        opens: opens0,
-                        closes: true,
-                    });
-                    self.pending_placements.push_back(Placement {
-                        template: second,
-                        count: 1,
-                        opens: true,
-                        closes: false,
-                    });
-                } else {
-                    let closes = self.cutter.push_read(primary_lens[1]);
-                    self.at_cohort_boundary = closes;
-                    self.pending_placements.push_back(Placement {
-                        template,
-                        count: 2,
-                        opens: opens0,
-                        closes,
-                    });
+                if self.cutter.push_read(primary_lens[0]) {
+                    // Mid-pair cut: the pair's reads would be aligned unpaired.
+                    return Err(io::Error::other(format!(
+                        "align-and-merge (in-process): the two reads of pair '{name}' fall in \
+                         different batches (`--aligner::chunk-size`), so they would be aligned as \
+                         unpaired reads. This can happen only when the input mixes pairs with \
+                         unpaired reads {SPLIT_PAIR_REMEDY}",
+                        name = String::from_utf8_lossy(name),
+                    )));
                 }
-                Ok(())
+                let closes = self.cutter.push_read(primary_lens[1]);
+                Ok(Placement { template, count: 2, closes })
             }
             n => Err(io::Error::other(format!(
                 "align-and-merge (in-process): template '{name}' has {n} primary records; the \
@@ -321,30 +280,28 @@ impl AlignPrepareStep {
 
     /// Process staged input into `ready` until it is exhausted or the gate
     /// refuses a cohort open. Returns `true` iff it stalled on the gate (the
-    /// offending placement stays at the front of `pending_placements`).
+    /// offending placement stays in `pending_placement`).
     ///
     /// # Errors
-    /// Propagates a `template_to_placements` error.
+    /// Propagates a `template_to_placement` error.
     fn advance(&mut self) -> io::Result<bool> {
         loop {
-            if self.pending_placements.is_empty() {
-                let Some(template) = self.pending_input.pop_front() else {
-                    return Ok(false); // nothing staged
+            let placement = if let Some(placement) = self.pending_placement.take() {
+                placement
+            } else if let Some(template) = self.pending_input.pop_front() {
+                self.template_to_placement(template)?
+            } else {
+                return Ok(false); // nothing staged
+            };
+
+            // Between cohorts, the next template opens one: admit it first.
+            if self.lease.is_none() {
+                let Some(lease) = self.gate.try_acquire_cohort(self.cohort_bound) else {
+                    self.pending_placement = Some(placement);
+                    return Ok(true); // stalled
                 };
-                self.template_to_placements(template)?;
-                continue;
+                self.begin_cohort(lease);
             }
-
-            // Peek the front placement: if it opens a cohort, admit it first.
-            let opens = self.pending_placements.front().expect("non-empty checked above").opens;
-            if opens && self.lease.is_none() {
-                match self.gate.try_acquire_cohort(self.cohort_bound) {
-                    Some(lease) => self.begin_cohort(lease),
-                    None => return Ok(true), // stalled: leave the placement queued
-                }
-            }
-
-            let placement = self.pending_placements.pop_front().expect("non-empty checked above");
             self.place(placement);
         }
     }
@@ -520,7 +477,7 @@ impl Step for AlignPrepareStep {
             }
 
             // 2. Convert staged input into `AlignWork`.
-            if !self.pending_placements.is_empty() || !self.pending_input.is_empty() {
+            if self.pending_placement.is_some() || !self.pending_input.is_empty() {
                 let stalled = self.advance()?;
                 if !self.ready.is_empty() {
                     continue; // flush what we produced
@@ -618,7 +575,7 @@ mod tests {
                 let stalled = step.advance().expect("advance");
                 out.extend(step.ready.drain(..));
                 assert!(!stalled, "drive() uses an unbounded gate; it must never stall");
-                if step.pending_input.is_empty() && step.pending_placements.is_empty() {
+                if step.pending_input.is_empty() && step.pending_placement.is_none() {
                     break;
                 }
             }
@@ -764,52 +721,36 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────
-    // Mid-pair split (reviewer-requested)
+    // Mid-pair cut
     // ─────────────────────────────────────────────────────────────────────
 
-    #[test]
-    fn mid_pair_cut_splits_a_pair_into_two_singles_across_cohorts() {
-        // chunk 10, reads of 10 bases. Sequence: one single, then a pair.
-        //   single S: read → size 10, n=1 (odd) → no cut.
-        //   pair P read0: size 20, n=2 (even) ≥ 10 → CUT between P's two reads.
-        // So P's read0 closes cohort 0 (as a single, with S); read1 opens
-        // cohort 1 (as a single).
-        let mut step = step_unbounded(10, 8);
-        let work =
-            drive(&mut step, vec![vec![single_template(b"solo", 10), pair_template(b"duo", 10)]]);
-
-        assert_eq!(work.len(), 2, "two cohorts: {{solo, duo/1}} then {{duo/2}}");
-
-        let c0 = &work[0];
-        assert_eq!(c0.id.cohort, 0);
-        let c0_names: Vec<&[u8]> = c0.unmapped.iter().map(Template::name).collect();
-        assert_eq!(
-            c0_names,
-            vec![b"solo".as_slice(), b"duo".as_slice()],
-            "cohort 0 holds solo + duo's first read"
-        );
-        // Both are singles: layout is Mixed, and the closer counts two singles.
-        assert!(matches!(c0.layout, Layout::Mixed(_)), "cohort 0 is not all-pairs");
-        let c0_closer = c0.closer.expect("cohort 0 closes at the mid-pair cut");
-        assert_eq!((c0_closer.cohort_n_se, c0_closer.cohort_n_pe), (2, 0));
-
-        let c1 = &work[1];
-        assert_eq!(c1.id.cohort, 1);
-        assert_eq!(
-            c1.unmapped.iter().map(Template::name).collect::<Vec<_>>(),
-            vec![b"duo".as_slice()]
-        );
-        assert_eq!(c1.unmapped.len(), 1, "duo's second read is a lone single in cohort 1");
-        let c1_closer = c1.closer.expect("cohort 1 closed at finalize");
-        assert_eq!((c1_closer.cohort_n_se, c1_closer.cohort_n_pe), (1, 0));
-
-        // The split preserved both of the pair's records (one per half).
-        assert_eq!(records_named(c0, b"duo") + records_named(c1, b"duo"), 2);
-    }
-
-    /// Count records across a sub-batch's templates whose queryname is `name`.
-    fn records_named(work: &AlignWork, name: &[u8]) -> usize {
-        work.unmapped.iter().filter(|t| t.name() == name).map(|t| t.records().len()).sum()
+    /// A pair is an error only when a cut falls between its reads. All reads have 10
+    /// bases, so chunk 10 cuts after every second read, and an odd number of singles
+    /// before the pair puts a cut inside it. Chunk 1000 is never reached.
+    #[rstest]
+    #[case::no_singles(10, 0, true)]
+    #[case::one_single(10, 1, false)]
+    #[case::two_singles(10, 2, true)]
+    #[case::three_singles(10, 3, false)]
+    #[case::one_single_no_cut(1000, 1, true)]
+    fn a_cut_between_the_reads_of_a_pair_is_an_error(
+        #[case] chunk_size: u64,
+        #[case] singles: usize,
+        #[case] accepted: bool,
+    ) {
+        let mut step = step_unbounded(chunk_size, 8);
+        step.pending_input
+            .extend((0..singles).map(|i| single_template(format!("s{i}").as_bytes(), 10)));
+        step.pending_input.push_back(pair_template(b"duo", 10));
+        match step.advance() {
+            Ok(stalled) => assert!(accepted && !stalled, "the cut fell between the reads"),
+            Err(error) => {
+                let error = error.to_string();
+                assert!(!accepted, "{error}");
+                assert!(error.contains("the two reads of pair 'duo'"), "{error}");
+                assert!(error.contains("https://github.com/lh3/bwa/issues/403"), "{error}");
+            }
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -842,38 +783,6 @@ mod tests {
         let third: Vec<AlignWork> = step.ready.drain(..).collect();
         assert_eq!(third.len(), 1);
         assert_eq!(third[0].id.cohort, 2, "serial cohort numbering continues");
-    }
-
-    /// A gate stall landing *between* the two halves of a mid-pair split keeps
-    /// the second half queued as a cohort opener and admits it once the gate
-    /// frees. chunk 10 / 10-base reads: `solo` + `duo`'s first read close cohort
-    /// 0; `duo`'s second read must open cohort 1, which a one-cohort gate refuses
-    /// while cohort 0's work is still alive.
-    #[test]
-    fn gate_stall_between_mid_pair_halves_keeps_second_half_queued() {
-        let bound = 100;
-        let gate = Arc::new(CohortGate::new(bound));
-        let mut step = AlignPrepareStep::with_gate(10, 8, 1 << 20, Arc::clone(&gate), bound);
-        step.pending_input.extend([single_template(b"solo", 10), pair_template(b"duo", 10)]);
-
-        let stalled = step.advance().expect("advance");
-        assert!(stalled, "the second half's cohort must stall the one-cohort gate");
-        let cohort0: Vec<AlignWork> = step.ready.drain(..).collect();
-        assert_eq!(cohort0.len(), 1, "cohort 0 (solo + duo's first read) was emitted");
-        assert_eq!(records_named(&cohort0[0], b"duo"), 1, "cohort 0 holds one duo read");
-        assert_eq!(step.pending_placements.len(), 1, "the second half stays queued");
-        let queued = step.pending_placements.front().expect("queued second half");
-        assert!(queued.opens, "the queued second half still opens a cohort");
-        assert_eq!(queued.count, 1, "the queued second half is a single");
-
-        drop(cohort0);
-        let stalled = step.advance().expect("advance");
-        assert!(!stalled, "the second half admits once cohort 0 released the gate");
-        step.finalize();
-        let cohort1: Vec<AlignWork> = step.ready.drain(..).collect();
-        assert_eq!(cohort1.len(), 1);
-        assert_eq!(cohort1[0].id.cohort, 1, "the second half opens cohort 1");
-        assert_eq!(records_named(&cohort1[0], b"duo"), 1, "cohort 1 holds duo's second read");
     }
 
     // ─────────────────────────────────────────────────────────────────────

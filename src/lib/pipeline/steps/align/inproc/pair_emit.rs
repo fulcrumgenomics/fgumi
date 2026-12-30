@@ -15,10 +15,8 @@
 //! 2. groups those record bodies back into `Vec<Template>` in **input order** by
 //!    mapping each origin through the sub-batch's [`Layout`] to its template
 //!    index (for [`Layout::AllPairs`], `Pair(i)` is template `i`; for
-//!    [`Layout::Mixed`], each origin resolves through the stored slots — this is
-//!    where a pair Prepare split across a cohort boundary reappears as its two
-//!    mid-pair-split `Single` templates), building each with
-//!    [`Template::from_records`] exactly as the subprocess reader does; and
+//!    [`Layout::Mixed`], each origin resolves through the stored slots), building
+//!    each with [`Template::from_records`] exactly as the subprocess reader does; and
 //! 3. pairs those `mapped` templates with the original `unmapped` half in a
 //!    [`ZipperBatch`], then drops the sub-batch's clone of the cohort
 //!    [`CohortLease`](super::gate::CohortLease) — moved through every stage
@@ -508,12 +506,11 @@ mod tests {
     // ----- (a) grouping by origin into templates in input order ------------
 
     /// The two input shapes exercised for grouping: the production `AllPairs`
-    /// case and a `Mixed` case whose `Single` templates model a pair Prepare
-    /// split across a cohort boundary into two mid-pair-split singles.
+    /// case and a `Mixed` case.
     #[derive(Clone, Copy)]
     enum Shape {
         AllPairs,
-        MixedWithSplitSingles,
+        Mixed,
     }
 
     /// Build (layout, unmapped templates, regs, expected mapped names in input
@@ -532,7 +529,7 @@ mod tests {
                 }
                 (Layout::AllPairs, unmapped, regs, names)
             }
-            Shape::MixedWithSplitSingles => {
+            Shape::Mixed => {
                 // Input order: single, pair, single. Emission order (pairs then
                 // singles): Pair(0) R1/R2, then Single(0), Single(1).
                 let layout = Layout::Mixed(vec![
@@ -561,7 +558,7 @@ mod tests {
 
     #[rstest]
     #[case::all_pairs(Shape::AllPairs)]
-    #[case::mixed_with_split_singles(Shape::MixedWithSplitSingles)]
+    #[case::mixed(Shape::Mixed)]
     fn records_grouped_by_origin_into_templates_in_input_order(#[case] shape: Shape) {
         let (layout, unmapped, regs, expected_names) = inputs_for(shape);
         let n_templates = unmapped.len();
