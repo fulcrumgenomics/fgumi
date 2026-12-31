@@ -318,7 +318,7 @@ pub(crate) fn select_primary(
             merged.set_lone_mate_info();
         } else {
             merged.fix_mate_info()?;
-            merged.fix_secondary_mate_info();
+            merged.fix_secondary_mate_info()?;
             set_proper_pair(merged, before);
         }
         merged.add_template_coordinate_tags();
