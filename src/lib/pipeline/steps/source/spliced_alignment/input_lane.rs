@@ -53,6 +53,7 @@ use fgumi_pipeline_core::{
 };
 use fgumi_pipeline_io::BgzfBlock;
 use fgumi_pipeline_io::decode_budget::{DecodeBudget, DecodeLease};
+use fgumi_pipeline_io::sort::RAISE_SORT_MEMORY;
 use fgumi_pipeline_io::types::walk_framed_records;
 use log::warn;
 use noodles::sam::Header;
@@ -707,7 +708,7 @@ impl RecordCutter {
             "is shorter than a BAM record: malformed BAM".to_owned()
         } else if length > self.max_record {
             format!(
-                "is longer than the {} bytes this sort can hold: raise --max-memory, unless the \
+                "is longer than the {} bytes this sort can hold: {RAISE_SORT_MEMORY}, unless the \
                  input is corrupt",
                 self.max_record
             )

@@ -268,13 +268,31 @@ fn a_header_larger_than_a_run_says_so() {
     assert_eq!(
         err.to_string(),
         "FindTemplateBoundaries: the BAM header does not fit in one run's memory budget (1008 \
-         bytes read without reaching its end) — raise --max-memory"
+         bytes read without reaching its end) — raise --max-memory (--sort::max-memory in runall)"
     );
     let mut last = FindTemplateBoundaries::new(seed(), 1 << 20);
     let err = last.ingest_block(&block(&a, 0, at, header.len(), 0, RunSeal::Residual)).unwrap_err();
     assert_eq!(
         err.to_string(),
         "FindTemplateBoundaries: input too short to contain a valid BAM header"
+    );
+}
+
+/// A record too long to carry into the next run says how to raise the limit, and
+/// that a corrupt length looks the same.
+#[test]
+fn a_record_too_long_to_carry_says_so() {
+    let length = 20_000_000_u32.to_le_bytes().to_vec();
+    let data = [bam_header(), length, vec![0; FRONT_REGION]].concat();
+    let (a, at) = arena_with(0, &data);
+    let mut step = FindTemplateBoundaries::new(seed(), 1 << 20);
+    let err = step.ingest_block(&block(&a, 0, at, data.len(), 0, RunSeal::Spill)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        err.to_string(),
+        "FindTemplateBoundaries: carry (8388612 bytes) exceeds FRONT_REGION (8388608); record \
+         exceeds max straddler size — raise --max-memory (--sort::max-memory in runall), unless \
+         the input is corrupt"
     );
 }
 

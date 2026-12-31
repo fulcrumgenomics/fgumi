@@ -64,6 +64,10 @@ use super::run_ledger::{RUN0_MEAN_RECORD_BYTES, RunLedger, run_cap_for};
 use crate::boundaries::bam_header_len;
 use crate::sort::protocol::{MemoryChunkErased, SortChunkEvent};
 
+/// How to give a sort more memory, for its errors: the option's name depends on
+/// the command.
+pub const RAISE_SORT_MEMORY: &str = "raise --max-memory (--sort::max-memory in runall)";
+
 /// Records per key batch: the unit `FindRecordBoundaries` cuts and one
 /// `ExtractKeys` call extracts.
 pub const KEY_BATCH_RECORDS: usize = 4 * 1024;
@@ -457,7 +461,7 @@ impl<X: ArenaKeyExtractor> FindRecordBoundaries<X> {
                 if l > FRONT_REGION {
                     return Err(self.record_error(format!(
                         "{}: carry ({l} bytes) exceeds FRONT_REGION ({FRONT_REGION}); record \
-                         exceeds max straddler size — raise --max-memory",
+                         exceeds max straddler size — {RAISE_SORT_MEMORY}, unless the input is corrupt",
                         X::STEP_NAMES[0]
                     )));
                 }
@@ -583,7 +587,7 @@ impl<X: ArenaKeyExtractor> FindRecordBoundaries<X> {
             let msg = if seal == RunSeal::Spill {
                 format!(
                     "{}: the BAM header does not fit in one run's memory budget ({} bytes \
-                     read without reaching its end) — raise --max-memory",
+                     read without reaching its end) — {RAISE_SORT_MEMORY}",
                     X::STEP_NAMES[0],
                     self.run_end - self.scan_start
                 )
@@ -600,7 +604,7 @@ impl<X: ArenaKeyExtractor> FindRecordBoundaries<X> {
                 if tail_len > FRONT_REGION {
                     return Err(self.record_error(format!(
                         "{}: carry ({tail_len} bytes) exceeds FRONT_REGION ({FRONT_REGION}); \
-                         record exceeds max straddler size — raise --max-memory",
+                         record exceeds max straddler size — {RAISE_SORT_MEMORY}, unless the input is corrupt",
                         X::STEP_NAMES[0]
                     )));
                 }

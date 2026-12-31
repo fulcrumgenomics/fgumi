@@ -82,8 +82,8 @@ pub use arena_split::{
     ArenaKeyExtractor, CoordinateCtx, CoordinateKeys, ExtractCoordinateKeys, ExtractKeys,
     ExtractQuerynameKeys, ExtractTemplateKeys, FindCoordinateBoundaries, FindQuerynameBoundaries,
     FindRecordBoundaries, FindTemplateBoundaries, KEY_BATCH_RECORDS, KeyBatch, KeyOverlapCensus,
-    QnChunkOrder, QuerynameKeys, RefBatch, RunEnd, SortCoordinateRun, SortQuerynameRun, SortRun,
-    SortTemplateRun, TemplateKeyBatch, TemplateKeys, TemplateRefBatch,
+    QnChunkOrder, QuerynameKeys, RAISE_SORT_MEMORY, RefBatch, RunEnd, SortCoordinateRun,
+    SortQuerynameRun, SortRun, SortTemplateRun, TemplateKeyBatch, TemplateKeys, TemplateRefBatch,
 };
 pub use consolidate_runs::{ConsolidateRuns, NoConsolidation};
 pub use consolidation::ConsolidationRegistry;

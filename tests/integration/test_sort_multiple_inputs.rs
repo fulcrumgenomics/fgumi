@@ -1479,7 +1479,8 @@ fn renaming_refuses_a_record_the_sort_cannot_hold() {
     let named =
         format!("input 2 ({}): a record of 2000000000 bytes is longer than", paths[1].display());
     assert!(
-        run.stderr.contains(&named) && run.stderr.contains("raise --max-memory"),
+        run.stderr.contains(&named)
+            && run.stderr.contains("raise --max-memory (--sort::max-memory in runall)"),
         "{}",
         run.stderr
     );

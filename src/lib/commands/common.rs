@@ -2005,9 +2005,9 @@ impl PhaseThreads {
         // The sort phase also sizes a per-thread memory budget, so a 0 there
         // shrinks it.
         let sort_zero_note = if budget_scales_per_thread {
-            " (so the record buffer is 1x the per-thread --max-memory)"
+            format!(" (so the record buffer is 1x the per-thread --{flag_prefix}max-memory)")
         } else {
-            ""
+            String::new()
         };
         for (flag, phase, requested, zero, effective, zero_note) in [
             (
@@ -2016,7 +2016,7 @@ impl PhaseThreads {
                 self.clamped_sort,
                 self.zero_sort,
                 self.phase1,
-                sort_zero_note,
+                sort_zero_note.as_str(),
             ),
             ("merge-threads", "merge", self.clamped_merge, self.zero_merge, self.phase2, ""),
         ] {
@@ -2169,8 +2169,9 @@ fn resolve_memory_budget_with_total(
         log::warn!(
             "Memory budget {} is {}% of total host memory {}; in a pipeline this may leave too \
              little headroom for co-resident processes (e.g. an aligner holding a genome index) \
-             and risk OOM. Consider a smaller --max-memory, or --max-memory auto (which subtracts \
-             --memory-reserve to self-throttle).",
+             and risk OOM. Consider lowering the option that set it: --max-memory, or \
+             --sort::max-memory for the sort in runall. Set to auto, either leaves \
+             a reserve free, but a sort that runall combines with other stages needs a fixed value.",
             ByteSize(budget as u64),
             pct,
             ByteSize(total as u64),
@@ -4578,6 +4579,38 @@ mod tests {
         assert!(err.to_string().contains("--threads must be at least 1"), "got: {err}");
     }
 
+    /// The warning about a budget near the host's memory names the option for
+    /// both a command's own limit and the sort's in runall.
+    #[test]
+    fn a_budget_that_crowds_the_host_names_both_memory_options() {
+        let _session = test_log_capture::capture_logs();
+        let limit = MemoryLimit::Fixed(95 << 30);
+        resolve_memory_budget_with_total(limit, MemoryReserve::Auto, 1, false, 100 << 30).unwrap();
+        // The capture buffer is shared by the whole process, so under plain
+        // `cargo test` it can also hold another test's warnings. Pick this one out
+        // by its sizes.
+        let about_this_budget = format!(
+            "Memory budget {} is 95% of total host memory {};",
+            ByteSize(95 << 30),
+            ByteSize(100 << 30)
+        );
+        let captured = test_log_capture::captured_with_level();
+        let warning = captured
+            .iter()
+            .find(|(level, message)| {
+                *level == log::Level::Warn && message.starts_with(&about_this_budget)
+            })
+            .map(|(_, message)| message)
+            .unwrap_or_else(|| panic!("no warning about this budget in {captured:?}"));
+        assert!(
+            warning.contains(
+                "Consider lowering the option that set it: --max-memory, or --sort::max-memory \
+                 for the sort in runall."
+            ),
+            "{warning}"
+        );
+    }
+
     /// The warning lines `warn_if_clamped` emits for one resolution.
     fn clamp_warnings(phases: PhaseThreads, flag_prefix: &str) -> Vec<String> {
         clamp_warnings_with(phases, flag_prefix, true)
@@ -4653,6 +4686,7 @@ mod tests {
     /// `--threads`.
     #[rstest]
     #[case::runall_prefix(4, 4, Some(8), &["--sort::sort-threads 8 exceeds --threads 4; the sort phase cannot use more workers than the pool has, using 4 (raise --threads to widen the pool)"])]
+    #[case::zero_sort(4, 4, Some(0), &["--sort::sort-threads 0 is treated as 1: the sort phase needs at least one worker (so the record buffer is 1x the per-thread --sort::max-memory)"])]
     #[case::floored_pool(2, 4, Some(8), &["--sort::sort-threads 8 exceeds the 4-worker pool (--threads 2, raised to 4 for this chain); the sort phase cannot use more workers than the pool has, using 4 (raise --threads to widen the pool)"])]
     #[case::floored_pool_within(2, 4, Some(4), &[])]
     fn phase_threads_runall_warnings_name_prefixed_flags_and_the_real_pool(
