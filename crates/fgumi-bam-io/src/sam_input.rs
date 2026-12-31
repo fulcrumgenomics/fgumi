@@ -27,6 +27,9 @@
 //! reject, and whatever comes out is re-framed. What it costs is block-parallel
 //! decode: gzip is one deflate stream, so `--threads` stops helping on the read
 //! side, which is warned about per input rather than left as a silent cliff.
+//!
+//! A multi-input sort converts its inputs on its own worker pool instead, so it
+//! stops at [`classify_stream`] and [`read_sam_header`].
 
 use anyhow::{Context, Result, bail};
 use noodles::sam;
@@ -491,6 +494,52 @@ pub fn frame_unframed_bam<R: Read + Send + 'static>(reader: R) -> Box<dyn Read +
     Box::new(BgzfFramer::new(reader))
 }
 
+/// An alignment input by what it holds, any plain gzip layer around it removed.
+/// Every reader starts at the input's first byte.
+pub enum AlignmentStream {
+    /// BGZF blocks, taken to be a BAM's.
+    Bgzf(Box<dyn Read + Send>),
+    /// BAM bytes without BGZF framing (see [`is_unframed_bam`]).
+    UnframedBam(Box<dyn Read + Send>),
+    /// Text, taken to be SAM until [`read_sam_header`] says otherwise.
+    Text(Box<dyn Read + Send>),
+    /// CRAM.
+    Cram(Box<dyn Read + Send>),
+}
+
+/// Read and check the header of SAM text. Returns the header and the text after it.
+///
+/// `path` is used only to describe the input in errors.
+///
+/// # Errors
+///
+/// Returns an error if the header cannot be parsed or is absent: a SAM header
+/// parse consumes only lines beginning with `@`, so arbitrary text would
+/// otherwise pass for a SAM without reference sequences.
+pub fn read_sam_header(
+    text: Box<dyn Read + Send>,
+    path: &Path,
+) -> Result<(sam::Header, Box<dyn Read + Send>)> {
+    let mut reader = sam::io::Reader::new(BufReader::with_capacity(SAM_READ_BUFFER_SIZE, text));
+    let header = reader
+        .read_header()
+        .context("Failed to parse SAM header")
+        .with_context(|| format!("Failed to read SAM input: {}", path.display()))?;
+    require_sam_header(&header, path)?;
+    Ok((header, Box::new(reader.into_inner())))
+}
+
+fn require_sam_header(header: &sam::Header, path: &Path) -> Result<()> {
+    if header.is_empty() {
+        bail!(
+            "Input is neither BAM nor SAM: {} (no SAM header found; SAM input must begin \
+             with an `@` header line)",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// Normalize `reader` to a BGZF byte stream, whatever it arrived as.
 ///
 /// BGZF passes through; SAM text is transcoded; plain gzip is decompressed once
@@ -510,23 +559,41 @@ pub fn frame_unframed_bam<R: Read + Send + 'static>(reader: R) -> Box<dyn Read +
 /// (see `empty_input_error`): a regular file reports "empty input", while a
 /// pipe-like source points at a likely upstream failure instead.
 pub fn normalize_to_bgzf(
-    mut reader: Box<dyn Read + Send>,
+    reader: Box<dyn Read + Send>,
     path: &Path,
 ) -> Result<Box<dyn Read + Send>> {
+    let text = match classify_stream(reader, path)? {
+        AlignmentStream::Bgzf(reader) => return Ok(reader),
+        AlignmentStream::UnframedBam(reader) => return Ok(frame_unframed_bam(reader)),
+        AlignmentStream::Cram(reader) => return open_cram(reader, path),
+        AlignmentStream::Text(reader) => reader,
+    };
+    let sam = SamToBamStream::new(text)
+        .with_context(|| format!("Failed to read SAM input: {}", path.display()))?;
+    // Left alone, a truncated or wrong-format file would transcode into a
+    // valid-looking BAM with no reference sequences at all.
+    require_sam_header(&sam.header, path)?;
+    Ok(Box::new(sam))
+}
+
+/// Find out what `reader` holds, decompressing it if it is plain gzip.
+///
+/// `path` and the replay of consumed bytes are as for [`normalize_to_bgzf`].
+///
+/// # Errors
+///
+/// Returns an error if the input is empty, decompresses to an empty gzip
+/// member, is gzip-compressed more than once, or is a gzip-compressed CRAM.
+pub fn classify_stream(mut reader: Box<dyn Read + Send>, path: &Path) -> Result<AlignmentStream> {
     let magic = read_format_prefix(&mut reader)
         .with_context(|| format!("Failed to read from: {}", path.display()))?;
 
-    // What reaches the SAM transcode below: the leading bytes already consumed,
-    // and the stream they came off. For a gzip member that is the *decompressed*
-    // stream, which is why this is a pair rather than the original reader.
-    let (prefix, stream): (Vec<u8>, Box<dyn Read + Send>) = match classify_input(&magic) {
-        InputFormat::Empty => {
-            return Err(empty_input_error(path, "Input is empty"));
-        }
-        InputFormat::Bgzf => return Ok(Box::new(ChainedReader::new(magic, reader))),
-        InputFormat::Cram => return open_cram(Box::new(ChainedReader::new(magic, reader)), path),
+    match classify_input(&magic) {
+        InputFormat::Empty => Err(empty_input_error(path, "Input is empty")),
+        InputFormat::Bgzf => Ok(AlignmentStream::Bgzf(Box::new(ChainedReader::new(magic, reader)))),
+        InputFormat::Cram => Ok(AlignmentStream::Cram(Box::new(ChainedReader::new(magic, reader)))),
         // Plain gzip: decompress at the boundary and classify what comes out, so
-        // the rest of the pipeline still sees only BGZF. `MultiGzDecoder` handles
+        // no caller has to handle gzip. `MultiGzDecoder` handles
         // concatenated members and, unlike fgumi's own block reader, the whole of
         // RFC 1952 -- extra subfields, FNAME and all -- which is what makes this
         // arm the right home for a gzip member fgumi's BGZF decoder cannot frame.
@@ -551,10 +618,10 @@ pub fn normalize_to_bgzf(
                 // the outer member decompresses to the BAM's own BGZF blocks. Those
                 // are already framed, so they go straight down the normal path.
                 InputFormat::Bgzf => {
-                    return Ok(Box::new(ChainedReader::new(inner, decoded)));
+                    Ok(AlignmentStream::Bgzf(Box::new(ChainedReader::new(inner, decoded))))
                 }
                 // A BAM that lost its framing on the way through a gzip
-                // decompressor: the bytes are BAM, so re-frame rather than try to
+                // decompressor: the bytes are BAM, so say so rather than try to
                 // parse them as SAM text, which would fail with a message about a
                 // missing `@` header line for a file that is not text at all.
                 //
@@ -562,12 +629,12 @@ pub fn normalize_to_bgzf(
                 // ends up — `MultiGzDecoder` reads the whole of RFC 1952, so what
                 // comes out of it is the naked BAM byte stream, not BGZF.
                 InputFormat::Text if is_unframed_bam(&inner) => {
-                    return Ok(frame_unframed_bam(ChainedReader::new(inner, decoded)));
+                    Ok(AlignmentStream::UnframedBam(Box::new(ChainedReader::new(inner, decoded))))
                 }
-                InputFormat::Text => (inner, decoded),
-                InputFormat::Empty => {
-                    return Err(empty_input_error(path, "Input is an empty gzip member"));
+                InputFormat::Text => {
+                    Ok(AlignmentStream::Text(Box::new(ChainedReader::new(inner, decoded))))
                 }
+                InputFormat::Empty => Err(empty_input_error(path, "Input is an empty gzip member")),
                 // Two gzip layers. Unwrapping repeatedly would let a crafted input
                 // cost unbounded work for one open, so say what it is instead.
                 InputFormat::Gzip => bail!(
@@ -583,26 +650,8 @@ pub fn normalize_to_bgzf(
                 ),
             }
         }
-        InputFormat::Text => (magic, reader),
-    };
-
-    let sam = SamToBamStream::new(ChainedReader::new(prefix, stream))
-        .with_context(|| format!("Failed to read SAM input: {}", path.display()))?;
-
-    // A SAM header parse consumes only lines beginning with `@`, so arbitrary
-    // text yields an empty header instead of an error. Left alone that would
-    // transcode a truncated or wrong-format file into a valid-looking BAM with
-    // no reference sequences at all. Before SAM was accepted this input was
-    // rejected outright for not being BGZF, and it stays rejected.
-    if sam.header.is_empty() {
-        bail!(
-            "Input is neither BAM nor SAM: {} (no SAM header found; SAM input must begin \
-             with an `@` header line)",
-            path.display()
-        );
+        InputFormat::Text => Ok(AlignmentStream::Text(Box::new(ChainedReader::new(magic, reader)))),
     }
-
-    Ok(Box::new(sam))
 }
 
 /// CRAM input: decoded through htslib (feature `cram`), BGZF-framed like an
@@ -632,6 +681,15 @@ pub fn cram_input_unsupported(path: &Path) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Text without a header must not pass for a SAM without references.
+    #[test]
+    fn read_sam_header_rejects_text_without_a_header() {
+        let text = Box::new(&b"plain text\nand more\n"[..]);
+        let error = read_sam_header(text, Path::new("notes.txt")).err().expect("no header");
+        let message = error.to_string();
+        assert!(message.contains("neither BAM nor SAM: notes.txt"), "{message}");
+    }
     use rstest::rstest;
     use std::fmt::Write as _;
 

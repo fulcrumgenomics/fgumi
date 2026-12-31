@@ -48,8 +48,8 @@ use crate::pipeline::core::builder::PipelineBuilder;
 use crate::pipeline::core::item::HeapSize;
 use crate::pipeline::core::topology::{BranchIdx, StepIdx};
 use crate::pipeline::refill::RefillHint;
-use crate::pipeline::steps::source::spliced_alignment::rename_lane::{
-    self, RenameLane, RenameLaneSteps,
+use crate::pipeline::steps::source::spliced_alignment::input_lane::{
+    self, InputLane, InputLaneSteps,
 };
 use crate::pipeline::steps::tuning::BamPipelineTuning;
 
@@ -963,9 +963,9 @@ pub struct ChainBuilder<'a> {
     sort_plan: Option<SortPlan>,
     /// The sort's resolved `--max-memory` (see [`Self::sort_memory`]).
     sort_memory: Option<usize>,
-    /// What a multi-input sort that renames records spends of its budget on
-    /// doing so while it reads; `0` for every other chain.
-    rename_lane_memory: usize,
+    /// What a multi-input sort that converts inputs or renames their IDs spends of
+    /// its budget on doing so while it reads; `0` for every other chain.
+    input_lane_memory: usize,
 
     /// Spill-run accounting of the standalone sort (runs written, consolidations,
     /// merge fan-in), shared by `add_sort`'s `SpillWrite` with the sort summary
@@ -1202,7 +1202,7 @@ impl<'a> ChainBuilder<'a> {
             chain_tail_kind: ChainTailKind::DecodedRecordBatch { closed_under_queryname: false },
             sort_plan: None,
             sort_memory: None,
-            rename_lane_memory: 0,
+            input_lane_memory: 0,
             sort_spill_stats: None,
             created_outputs: CreatedOutputs::default(),
             fastq_encoding,
@@ -1788,7 +1788,7 @@ impl<'a> ChainBuilder<'a> {
                                     self.tuning.per_step_byte_limit,
                                 ),
                             ),
-                            SplicedInput::Renamed(lane) => self.append_rename_lane(*lane)?,
+                            SplicedInput::Lane(lane) => self.append_input_lane(*lane)?,
                         };
                         self.current_tail = Some(tail);
                         self.chain_tail_kind = ChainTailKind::BgzfBlockArena;
@@ -2972,17 +2972,17 @@ impl<'a> ChainBuilder<'a> {
         self.current_tail = Some(t);
     }
 
-    /// Append the steps that rename a multi-input sort's records on the pool, up
-    /// to the tagged blocks its arena front reads. They are sort ingest, so the
+    /// Append the steps that convert a multi-input sort's records and rename their
+    /// IDs on the pool, up to the tagged blocks its arena front reads. They are sort ingest, so the
     /// parallel ones share the phase-1 cap, and their memory comes out of the
-    /// sort's budget ([`Self::rename_lane_memory`]).
-    fn append_rename_lane(&mut self, lane: RenameLane) -> Result<(StepIdx, BranchIdx)> {
+    /// sort's budget ([`Self::input_lane_memory`]).
+    fn append_input_lane(&mut self, lane: InputLane) -> Result<(StepIdx, BranchIdx)> {
         let budget = sort_budget_net_of_read_buffer(self.sort_memory()?, self.read_buffer)?;
-        let memory = rename_lane::lane_memory(budget);
-        self.rename_lane_memory = memory;
+        let memory = input_lane::lane_memory(budget);
+        self.input_lane_memory = memory;
         let cap = self.sort_plan().and_then(|plan| plan.caps.phase1);
         log::info!(
-            "Renaming read groups or programs takes {} of the sort's memory while reading, \
+            "Converting inputs or renaming their IDs takes {} of the sort's memory while reading, \
              leaving {} for the sort buffer",
             bytesize::ByteSize(memory as u64),
             bytesize::ByteSize((budget - memory) as u64)
@@ -2990,12 +2990,12 @@ impl<'a> ChainBuilder<'a> {
         // An upper bound, so that a corrupt length is refused before its bytes
         // are gathered. The arena front makes the final decision.
         let max_record = fgumi_pipeline_io::sort::arena_segment_size(budget - memory);
-        let RenameLaneSteps { read, inflate, cut, rename, emit } =
+        let InputLaneSteps { read, decode, cut, frame, emit } =
             lane.into_steps(memory, max_record, self.tuning.per_step_byte_limit, cap.as_ref());
         let tail = self.pipeline.append_source(read);
-        let tail = self.pipeline.append_step(inflate, tail);
+        let tail = self.pipeline.append_step(decode, tail);
         let tail = self.pipeline.append_step(cut, tail);
-        let tail = self.pipeline.append_step(rename, tail);
+        let tail = self.pipeline.append_step(frame, tail);
         Ok(self.pipeline.append_step(emit, tail))
     }
 
@@ -5261,7 +5261,7 @@ impl<'a> ChainBuilder<'a> {
     /// whether this is the standalone sort (a sole-`[Sort]` chain, whose
     /// terminal writers run on the sort's I/O driver); the chain's
     /// [`SortPlan`]; the memory budget, net of the source's read buffer and the
-    /// rename lane's allowance; the order, cell tag and `--max-temp-files`; the
+    /// input lane's allowance; the order, cell tag and `--max-temp-files`; the
     /// spill reads' read-stream policy. Folds in: the refill hint (under `"sort"`, or `"realign-sort"`
     /// after `Realign`), the drain-first flag, the standalone sort's stats slot,
     /// spill accounting and summary hook, the test probes, the new tail, and
@@ -5362,8 +5362,8 @@ impl<'a> ChainBuilder<'a> {
         let memory = self.sort_memory()?;
         let mut budget = self.sort_budget(memory)?;
         if !after_realign {
-            // The rename lane's allowance is in use while the inputs are read.
-            budget.total -= self.rename_lane_memory;
+            // The input lane's allowance is in use while the inputs are read.
+            budget.total -= self.input_lane_memory;
         }
         // With a coordinate-sorted side output sharing the chain, the sort
         // before group is the memory gate's main and the sort after realign
@@ -6105,7 +6105,7 @@ impl<'a> ChainBuilder<'a> {
                     .map_err(|_| anyhow!("reference sequence count overflows u32"))?;
                 // `total_memory` is the full in-memory budget (--max-memory ×
                 // the effective sort-phase thread count, less the source's read
-                // buffer and the rename lane's allowance). ReadBlocks sizes its
+                // buffer and the input lane's allowance). ReadBlocks sizes its
                 // arena segment to hold one full-budget run, so data that fits
                 // the budget sorts entirely in memory with zero spills —
                 // matching legacy.
@@ -10308,7 +10308,7 @@ mod tests {
             chain_tail_kind: ChainTailKind::DecodedRecordBatch { closed_under_queryname: false },
             sort_plan: None,
             sort_memory: None,
-            rename_lane_memory: 0,
+            input_lane_memory: 0,
             sort_spill_stats: None,
             created_outputs: CreatedOutputs::default(),
             fastq_encoding: None,
@@ -12762,9 +12762,10 @@ mod tests {
         (eligible, chain.build().unwrap(), tmp)
     }
 
-    /// A sort chain over two header-only BAMs declaring `@RG rg` with the given
+    /// A sort chain over two header-only inputs declaring `@RG rg` with the given
     /// samples (so different samples make the second input's ID renamed), its
-    /// DAG, step caps and the budget its arena front was given.
+    /// DAG, step caps and the budget its arena front was given. Each is a BAM, or
+    /// a SAM if its sample is given as `x.sam`.
     fn build_multi_input_sort(
         samples: [&str; 2],
         sort_threads: Option<usize>,
@@ -12774,8 +12775,17 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, sample)| {
-                let path = tmp.path().join(format!("in{i}.bam"));
+                let (sample, sam) = match sample.strip_suffix(".sam") {
+                    Some(sample) => (sample, true),
+                    None => (*sample, false),
+                };
                 let header = format!("@SQ\tSN:chr1\tLN:1000\n@RG\tID:rg\tSM:{sample}\n");
+                if sam {
+                    let path = tmp.path().join(format!("in{i}.sam"));
+                    std::fs::write(&path, header).unwrap();
+                    return path;
+                }
+                let path = tmp.path().join(format!("in{i}.bam"));
                 fgumi_bam_io::create_raw_bam_writer(&path, &header.parse().unwrap(), 1, 1)
                     .unwrap()
                     .finish()
@@ -12802,26 +12812,26 @@ mod tests {
         (built, budget)
     }
 
-    /// A multi-input sort inflates and renames on the pool when, and only when,
-    /// an input's IDs clash, and pays for it out of the sort's budget.
+    /// A multi-input sort converts and renames on the pool when, and only when, an
+    /// input is not BGZF or has IDs that clash, and pays for it out of the sort's
+    /// budget. `x.sam` is an input of sample `x` in SAM.
     #[rstest::rstest]
-    #[case::no_clash(["a", "a"], &["ReadBgzfBlocks Serial"], 0)]
-    #[case::clash(
-        ["a", "b"],
-        &[
-            "ReadInputChunks Serial",
-            "InflateInputs Parallel",
-            "CutInputRecords Serial",
-            "RenameRecords Parallel",
-            "EmitSplicedBlocks Serial",
-        ],
-        32 * 1024 * 1024
-    )]
-    fn multi_input_sort_renames_on_the_pool(
-        #[case] samples: [&str; 2],
-        #[case] source_steps: &[&str],
-        #[case] lane_memory: usize,
-    ) {
+    #[case::no_clash(["a", "a"], false)]
+    #[case::clash(["a", "b"], true)]
+    #[case::sam(["a", "a.sam"], true)]
+    fn multi_input_sort_converts_on_the_pool(#[case] samples: [&str; 2], #[case] lane: bool) {
+        let (source_steps, lane_memory): (&[&str], _) = if lane {
+            let steps = &[
+                "ReadInputChunks Serial",
+                "DecodeInputs Parallel",
+                "CutInputRecords Serial",
+                "FrameRecords Parallel",
+                "EmitSplicedBlocks Serial",
+            ];
+            (steps, 32 * 1024 * 1024)
+        } else {
+            (&["ReadBgzfBlocks Serial"], 0)
+        };
         let (built, budget) = build_multi_input_sort(samples, None);
         let dag = built.pipeline.dag_at(4);
         let steps: Vec<String> = dag
@@ -12835,14 +12845,14 @@ mod tests {
         assert_eq!(budget, 4 * 64 * 1024 * 1024 - lane_memory);
     }
 
-    /// The rename steps are sort ingest: `--sort-threads` caps them together
+    /// The convert and rename steps are sort ingest: `--sort-threads` caps them together
     /// with the rest of phase 1.
     #[test]
-    fn rename_lane_shares_the_phase1_cap() {
+    fn input_lane_shares_the_phase1_cap() {
         let (built, _) = build_multi_input_sort(["a", "b"], Some(2));
         let caps = built.pipeline.phase_caps();
         let cap = |step: &str| caps.iter().find(|(n, _)| *n == step).expect(step).1;
-        for step in ["InflateInputs", "RenameRecords"] {
+        for step in ["DecodeInputs", "FrameRecords"] {
             assert!(std::ptr::eq(cap(step), cap("InflateToArena")), "{step}: one phase-1 cap");
         }
     }

@@ -517,7 +517,13 @@ fn failure_preserves_existing_destination_index_and_cleans_staging(#[case] late_
     args.extend(["--write-index".into(), "--tmp-dir".into(), dir.path().as_os_str().to_owned()]);
     let run = run_cli(&args, Stdio::null());
     assert!(!run.success, "invalid input must fail");
-    assert!(run.stderr.contains("bad.sam"), "{}", run.stderr);
+    // The log names every input, so look for the error's own words.
+    let named = if late_decode {
+        format!("input 2 ({}): Failed to parse SAM record", second.display())
+    } else {
+        "bad.sam".to_owned()
+    };
+    assert!(run.stderr.contains(&named), "{named}\n{}", run.stderr);
     assert_eq!(fs::read(output).unwrap(), b"existing BAM destination must survive");
     assert_eq!(fs::read(index).unwrap(), b"existing BAI destination must survive");
     assert_eq!(directory_entries(dir.path()), before, "no abandoned staged output or spill files");
@@ -1437,4 +1443,125 @@ fn renaming_refuses_a_record_the_sort_cannot_hold() {
         "{}",
         run.stderr
     );
+}
+
+/// Rewrite the BAM at `bam` in `format`, beside it.
+fn write_as(bam: &Path, format: &str) -> PathBuf {
+    use std::io::{Read as _, Write as _};
+    let path = bam.with_extension(format);
+    let mut bytes = Vec::new();
+    if format.starts_with("sam") {
+        crate::helpers::transcode_bam_to_sam(bam, &path);
+        bytes = fs::read(&path).unwrap();
+    } else {
+        // BAM bytes without BGZF framing, as `gzip -dc` leaves them.
+        flate2::read::MultiGzDecoder::new(fs::File::open(bam).unwrap())
+            .read_to_end(&mut bytes)
+            .unwrap();
+    }
+    if format.ends_with("gz") {
+        let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        writer.write_all(&bytes).unwrap();
+        bytes = writer.finish().unwrap();
+    }
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// Inputs that are not BGZF give, record for record, the output of the same
+/// records in BGZF BAMs, renamed or not, at any thread count, spilling or not,
+/// and whether they are files or a stream.
+#[rstest]
+fn converting_on_the_pool_equals_sorting_bams(
+    #[values("sam", "sam.gz", "unframed.gz")] format: &str,
+    #[values(false, true)] clash: bool,
+    #[values("1M", "64M")] memory: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let bams = [0, 1].map(|i| {
+        let path = dir.path().join(format!("in{i}.bam"));
+        write_cut_bam(&path, &clash_header(i, clash), &framed(&clash_records(i, "rg")), &[]);
+        path
+    });
+    let converted = [0, 1].map(|i| write_as(&bams[i], format));
+    let sorted = |inputs: [&Path; 2], threads: &str, stdin: Stdio| {
+        let output = dir.path().join("out.bam");
+        let mut args = sort_args(&inputs, &output, "template-coordinate");
+        for (flag, value) in [("--threads", threads), ("--max-memory", memory)] {
+            let at = args.iter().position(|arg| arg == flag).unwrap() + 1;
+            args[at] = value.into();
+        }
+        args.extend(["--memory-per-thread".into(), "false".into()]);
+        let run = run_cli(&args, stdin);
+        assert!(run.success, "{}", run.stderr);
+        assert_eq!(run.stderr.contains("renamed to rg.1"), clash, "{}", run.stderr);
+        let spilled = crate::helpers::chain_spec::logged_count(&run.stderr, "Spill runs:");
+        assert_eq!(spilled.is_some_and(|runs| runs > 0), memory == "1M", "{}", run.stderr);
+        read_bam_output(&output).1
+    };
+    let expected = sorted([&bams[0], &bams[1]], "4", Stdio::null());
+    assert_eq!(expected.len(), 16_000);
+    for (inputs, threads) in [
+        ([&converted[0], &converted[1]], "1"),
+        ([&converted[0], &converted[1]], "8"),
+        ([&bams[0], &converted[1]], "4"),
+        ([&converted[0], &bams[1]], "4"),
+    ] {
+        let records = sorted(inputs.map(PathBuf::as_path), threads, Stdio::null());
+        assert!(records == expected, "records of {inputs:?} differ at {threads} threads");
+    }
+    let cat = Command::new("cat").arg(&converted[1]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut cat = Producer(cat);
+    let pipe = cat.0.stdout.take().unwrap().into();
+    let records = sorted([&converted[0], Path::new("-")], "4", pipe);
+    assert!(cat.0.wait().unwrap().success());
+    assert!(records == expected, "records of a piped input differ");
+}
+
+/// An unframed BAM that ends inside a record fails, naming it.
+#[test]
+fn rejects_an_unframed_input_ending_mid_record() {
+    let dir = TempDir::new().unwrap();
+    let paths = [dir.path().join("a.bam"), dir.path().join("b.bam")];
+    let next = framed(&[raw_mapped("next", 30)]);
+    write_cut_bam(&paths[0], &clash_header(0, false), &next, &[]);
+    let (body, _) = cut_body(&["b1", "b2"], Cut::Core, &next);
+    write_cut_bam(&paths[1], &clash_header(1, false), &body, &[]);
+    let bad = write_as(&paths[1], "unframed.gz");
+    let output = dir.path().join("out.bam");
+    let run = run_cli(&sort_args(&[&paths[0], &bad], &output, "coordinate"), Stdio::null());
+    assert!(!run.success, "{}", run.stderr);
+    let named = format!("input 2 ({}): truncated BAM", bad.display());
+    assert!(run.stderr.contains(&named), "{named}\n{}", run.stderr);
+    assert!(!output.exists());
+}
+
+/// A gzip input cut short, or whose checksum is wrong, fails and is named: it
+/// must not pass for one that ended there. The input is small, so its records
+/// arrive together with the error.
+#[rstest]
+fn rejects_a_damaged_gzip_input(
+    #[values("sam.gz", "unframed.gz")] format: &str,
+    #[values(false, true)] truncate: bool,
+) {
+    let dir = TempDir::new().unwrap();
+    let paths = [dir.path().join("a.bam"), dir.path().join("b.bam")];
+    for (path, name) in paths.iter().zip(["a", "b"]) {
+        write_alignment(path, HEADER, &[mapped(name, 1, "")], false);
+    }
+    let bad = write_as(&paths[1], format);
+    let mut bytes = fs::read(&bad).unwrap();
+    let trailer = bytes.len() - 8;
+    if truncate {
+        bytes.truncate(trailer);
+    } else {
+        bytes[trailer] ^= 1;
+    }
+    fs::write(&bad, bytes).unwrap();
+    let output = dir.path().join("out.bam");
+    let run = run_cli(&sort_args(&[&paths[0], &bad], &output, "coordinate"), Stdio::null());
+    assert!(!run.success, "{}", run.stderr);
+    let named = format!("input 2 ({}): ", bad.display());
+    assert!(run.stderr.contains(&named), "{named}\n{}", run.stderr);
+    assert!(!output.exists());
 }

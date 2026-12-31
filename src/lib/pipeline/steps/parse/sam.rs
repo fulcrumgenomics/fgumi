@@ -28,31 +28,18 @@ use crate::pipeline::core::{PhaseCap, admit_input};
 use crate::pipeline::steps::types::{DecodedRecordBatch, SamChunk};
 use fgumi_bam_io::{DecodedRecord, GroupKeyConfig, key_and_umi_for_mode};
 
-/// Parse every line in `chunk` and produce a `DecodedRecordBatch` carrying
-/// the chunk's batch serial. SAM lines are encoded into BAM record body
-/// bytes via `bam::io::Writer` (which writes `u32 LE block_size` +
-/// record body to its inner buffer); the 4-byte length prefix is
-/// stripped so the resulting `DecodedRecord` matches the shape produced
-/// by the BAM-side `DecodeRecords`.
+/// Parse each non-empty line of a [`SamChunk`]'s `bytes`, passing the records to
+/// `f` in order.
 ///
 /// # Errors
 ///
-/// Returns I/O errors from SAM line parsing or BAM encoding.
-pub fn parse_sam_chunk_into_decoded(
-    chunk: SamChunk,
-    header: &sam::Header,
-    key_config: &GroupKeyConfig,
-) -> io::Result<DecodedRecordBatch> {
-    let SamChunk { batch_serial, bytes, line_offsets } = chunk;
-    let n_records = line_offsets.len().saturating_sub(1);
-    let mut decoded: Vec<DecodedRecord> = Vec::with_capacity(n_records);
-
-    let library_index = &key_config.library_index;
-    let cell_tag = key_config.cell_tag;
-    let key_mode = key_config.key_mode;
-
+/// A line does not parse, `line_offsets` lie outside `bytes`, or `f` fails.
+fn for_each_sam_record(
+    bytes: &[u8],
+    line_offsets: &[u32],
+    mut f: impl FnMut(&sam::Record) -> io::Result<()>,
+) -> io::Result<()> {
     let mut sam_record = sam::Record::default();
-    let mut encoder = bam::io::Writer::from(Vec::<u8>::with_capacity(4096));
 
     // Walk lines explicitly so we can skip empty ones (e.g. a trailing
     // `\n\n` in the input shows up as a length-1 empty offset slot;
@@ -60,11 +47,11 @@ pub fn parse_sam_chunk_into_decoded(
     // "unexpected EOL"). Each non-empty line is read with a fresh
     // single-line reader so we don't have to coordinate state across
     // skipped lines.
-    for i in 0..n_records {
+    for i in 0..line_offsets.len().saturating_sub(1) {
         let start = line_offsets[i] as usize;
         let end = line_offsets[i + 1] as usize;
         // Validate the range BEFORE any length arithmetic. `line_offsets` is
-        // caller-supplied (this function is `pub`), so a reversed or
+        // caller-supplied (`parse_sam_chunk_into_decoded` is `pub`), so a reversed or
         // out-of-bounds pair must surface as `InvalidData` rather than panic on
         // the slice below and unwind a pipeline worker. A `saturating_sub`
         // length check does not cover this: `start = 100, end = 105` over a
@@ -74,7 +61,7 @@ pub fn parse_sam_chunk_into_decoded(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "parse_sam_chunk_into_decoded: line {i} has an invalid offset range \
+                    "SAM chunk: line {i} has an invalid offset range \
                      ({start}..{end}) for a {}-byte chunk",
                     bytes.len(),
                 ),
@@ -98,8 +85,59 @@ pub fn parse_sam_chunk_into_decoded(
         if n == 0 {
             continue;
         }
+        f(&sam_record)?;
+    }
+    Ok(())
+}
+
+/// The records of `chunk` as BAM: length-prefixed bodies, back to back.
+///
+/// # Errors
+///
+/// Returns I/O errors from SAM line parsing or BAM encoding, and rejects an empty
+/// (or one-byte) line, as `samtools` does: it is more likely damage than intended.
+pub(crate) fn encode_sam_chunk(chunk: &SamChunk, header: &sam::Header) -> io::Result<Vec<u8>> {
+    if chunk.line_offsets.windows(2).any(|line| line[1].saturating_sub(line[0]) <= 1) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Failed to parse SAM record: line without fields",
+        ));
+    }
+    // Text is nearly always longer than the BAM it encodes to.
+    let mut encoder = bam::io::Writer::from(Vec::with_capacity(chunk.bytes.len()));
+    for_each_sam_record(&chunk.bytes, &chunk.line_offsets, |record| {
+        encoder.write_alignment_record(header, record)
+    })?;
+    Ok(encoder.into_inner())
+}
+
+/// Parse every line in `chunk` and produce a `DecodedRecordBatch` carrying
+/// the chunk's batch serial. SAM lines are encoded into BAM record body
+/// bytes via `bam::io::Writer` (which writes `u32 LE block_size` +
+/// record body to its inner buffer); the 4-byte length prefix is
+/// stripped so the resulting `DecodedRecord` matches the shape produced
+/// by the BAM-side `DecodeRecords`.
+///
+/// # Errors
+///
+/// Returns I/O errors from SAM line parsing or BAM encoding.
+pub fn parse_sam_chunk_into_decoded(
+    chunk: SamChunk,
+    header: &sam::Header,
+    key_config: &GroupKeyConfig,
+) -> io::Result<DecodedRecordBatch> {
+    let mut decoded: Vec<DecodedRecord> = Vec::with_capacity(chunk.record_count());
+    let SamChunk { batch_serial, bytes, line_offsets } = chunk;
+
+    let library_index = &key_config.library_index;
+    let cell_tag = key_config.cell_tag;
+    let key_mode = key_config.key_mode;
+
+    let mut encoder = bam::io::Writer::from(Vec::<u8>::with_capacity(4096));
+
+    for_each_sam_record(&bytes, &line_offsets, |sam_record| {
         encoder.get_mut().clear();
-        encoder.write_alignment_record(header, &sam_record)?;
+        encoder.write_alignment_record(header, sam_record)?;
         // Copy the encoded body into a *right-sized* buffer, stripping the
         // 4-byte little-endian `block_size` prefix `bam::io::Writer` prepends.
         // The encoder's scratch buffer is retained and reused (it is cleared at
@@ -132,7 +170,8 @@ pub fn parse_sam_chunk_into_decoded(
         let mut record = DecodedRecord::from_raw_bytes(body_bytes, key);
         super::decode::apply_cached_umi(&mut record, umi_pos, key_config.umi_tag);
         decoded.push(record);
-    }
+        Ok(())
+    })?;
 
     Ok(DecodedRecordBatch::new(batch_serial, decoded))
 }
