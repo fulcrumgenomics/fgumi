@@ -349,7 +349,8 @@ In `fgumi runall`, a chain that merges (zipper or a fused align) stamps in the m
 `fgumi zipper` does by default; a chain that does not (for example `--start-from sort`,
 `--zipper::no-half-mapped-join` or `--zipper::skip-tc-tags`) does not add stamps. Its unstamped
 half-mapped templates do not join, with the same warning. Stamped input still joins.
-With `--group::no-half-mapped-join` the chain neither joins nor stamps.
+With `--group::no-half-mapped-join` or `--dedup::no-half-mapped-join` the chain neither joins nor
+stamps.
 
 **Mixed input is warned about.** A stream that mixes stamped and unstamped half-mapped templates,
 or stamped and unstamped cross-contig pairs, is processed: each record is joined or not by its own
@@ -431,15 +432,45 @@ zeros for them. An unstamped template counted in `half_mapped_late` stays unstam
 the "first" `tc` is written with the one-primary form, so it is not. With `--no-half-mapped-join`
 the file has fgbio's five columns only.
 
+### Marking duplicates
+
+By default `fgumi dedup` marks a half-mapped template as a duplicate, whatever its score, when it is
+a copy of a full pair. It decides that by the same [matching rule](#matching-rule) as `group`, under
+its own `--strategy` and `--edits`, at either end of a pair whose reads map to two contigs. A
+half-mapped template never makes a full pair a duplicate, nor changes which pair is kept. Like
+`group`, it needs [stamped input](#stamped-input), and deduplicates unstamped half-mapped templates
+as with `--no-half-mapped-join`, with the same warnings. Three things are `dedup`'s own:
+
+- A template is marked only if its strand of the molecule has a full pair, since `dedup` keeps the
+  two strands of a molecule as separate duplicate sets.
+- A template as close to two molecules as to any is marked if either has a full pair on its strand:
+  it is a copy of one of them, whichever that is. `group` leaves it out of both.
+- With `--no-umi`, any full pair at its end makes it a copy.
+
+A lone mate (a mapped read whose unmapped mate's record is missing) is never marked as a copy of a
+pair. One that `group` joined to a pair before its mate was removed stays beside that pair, and is
+deduplicated only with the other such lone mates at its end.
+
+Stamped half-mapped templates that are no copies are deduplicated with each other, end by end, and
+not with the unpaired fragments there. `dedup` writes all of them at the end of their contig, and
+pairs across contigs where they are. A copy keeps an `MI` of its own, all its records are marked, and
+it counts in `duplicate_orphans`. The log gives the numbers of half-mapped templates seen, marked
+and late.
+
 ### Deduplicating joined output
 
-`fgumi dedup` on `group`'s joined output keys a joined template by its joined `tc`, so
-it lands in its molecule's position group. Dedup's own rules then decide its molecule: when its
-orientation (the mapped read's strand, an unmapped read counted as forward) is that of the
-molecule's pairs, as for a template joined at the upper end of a forward-reverse pair, it is
-marked a duplicate of the molecule; otherwise, as for one joined at the lower end, it is kept as
-a molecule of its own. Leftovers (one-primary `tc`) are keyed at their mapped end, as without the
-join.
+`fgumi dedup` on `group`'s joined output, with the same options, marks the templates that
+`fgumi dedup` on `group`'s input marks, with one exception. A template that `group` left out because
+two molecules were as close is not marked, since the output does not say that it was tied. To mark
+ties too, run `dedup` on the output of `fgumi sort` rather than on `group`'s.
+
+What `group` did not join is not compared with the full pairs again, so a `dedup` with looser
+options than `group`'s (more `--edits`, or `--no-umi`) does not mark more of them. Running `dedup`
+again on its own output marks the same templates.
+
+Merge files before deduplicating them, not after. `dedup` writes the half-mapped templates it keeps
+as resolved, so those kept in two files deduplicated apart are not compared with each other, or with
+the other file's pairs, when the merged file is deduplicated.
 
 ### Memory
 
@@ -465,6 +496,12 @@ sort spreads its own. A `runall` with no sort stage (for example `--start-from g
 back is deleted, so the files hold about what is still on disk, not everything spilled. The output
 never depends on `--max-memory` or `--threads`: a smaller budget changes only how much is written
 to disk.
+
+`dedup`'s join has the same quarter and the same temporary directories, and spills the same way. It
+holds each contig's half-mapped templates until the pairs at their ends have gone by, then until
+the contig ends, where it writes them. For pairs across contigs it keeps only the far end's position
+and UMI until the input reaches the far contig, since it writes the pairs where they are. The keys
+of the held templates stay in memory, as in `group`.
 
 These figures are estimates, not measurements. They assume the largest contig holds about 8% of
 the data, 1% of pairs are half-mapped, and an uncompressed pair is about 800 bytes:

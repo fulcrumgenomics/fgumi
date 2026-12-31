@@ -308,11 +308,13 @@ end (other half-mapped pairs, and unpaired fragments), never with full pairs. By
 `fgumi group` instead gives the pair the `MI` of the full-pair molecule it copies; with
 `--no-half-mapped-join` it does as fgbio does, and its output matches earlier fgumi. The join
 needs input stamped by `fgumi zipper` (its default) and sorted with `fgumi sort`; input aligned
-and merged by other tools is not stamped, so `group` does not join it and warns. A pair that
+and merged by other tools is not stamped, so `group` and `dedup` do not join it and warn. A pair that
 matches no molecule, or two equally well, stays on its own, as in fgbio. A molecule whose reads
 map to two contigs is joined at both ends, and written on its far contig if a half-mapped pair may
 join it. The grouping metrics
-gain half-mapped columns, such as `half_mapped_joined_cross`. `samtools sort` and fgbio ignore the
+gain half-mapped columns, such as `half_mapped_joined_cross`. By default `fgumi dedup` marks a
+half-mapped pair as a duplicate of the full pair it copies; `--no-half-mapped-join` turns this off.
+`samtools sort` and fgbio ignore the
 `tc` tag that the join writes: they move joined pairs back to the contig end and molecules across
 contigs back to their lower contig, where `fgumi sort`, `fgumi merge` and `--verify` keep them in
 place. See [Half-Mapped Templates](umi-grouping.md#half-mapped-templates).
