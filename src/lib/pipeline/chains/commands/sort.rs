@@ -235,8 +235,11 @@ impl SortPhase {
         match name {
             // The chain-native input reads (`PlanInputReads → PreadInputSlices →
             // FrameBgzfBlocks`) are the read half of this phase.
-            "PlanInputReads" | "PreadInputSlices" | "FrameBgzfBlocks" | "ReadBlocks"
-            | "InflateToArena" => Some(SortPhase::ReadDecompress),
+            // A multi-input sort that renames IDs reads through `ReadInputChunks →
+            // … → EmitSplicedBlocks` instead.
+            "PlanInputReads" | "PreadInputSlices" | "FrameBgzfBlocks" | "ReadInputChunks"
+            | "InflateInputs" | "CutInputRecords" | "RenameRecords" | "EmitSplicedBlocks"
+            | "ReadBlocks" | "InflateToArena" => Some(SortPhase::ReadDecompress),
             "SortBuffer"
             | "FindCoordinateBoundaries"
             | "ExtractCoordinateKeys"
@@ -624,6 +627,11 @@ mod tests {
     #[case::plan_input_reads("PlanInputReads", SortPhase::ReadDecompress)]
     #[case::pread_input_slices("PreadInputSlices", SortPhase::ReadDecompress)]
     #[case::frame_bgzf_blocks("FrameBgzfBlocks", SortPhase::ReadDecompress)]
+    #[case::read_input_chunks("ReadInputChunks", SortPhase::ReadDecompress)]
+    #[case::inflate_inputs("InflateInputs", SortPhase::ReadDecompress)]
+    #[case::cut_input_records("CutInputRecords", SortPhase::ReadDecompress)]
+    #[case::rename_records("RenameRecords", SortPhase::ReadDecompress)]
+    #[case::emit_spliced_blocks("EmitSplicedBlocks", SortPhase::ReadDecompress)]
     #[case::read_blocks("ReadBlocks", SortPhase::ReadDecompress)]
     #[case::inflate("InflateToArena", SortPhase::ReadDecompress)]
     #[case::sort_buffer("SortBuffer", SortPhase::InMemorySort)]

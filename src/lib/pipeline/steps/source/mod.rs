@@ -155,11 +155,7 @@ pub enum InputSource {
     /// its input (see the `spliced_alignment` module), led by the reconciled header's
     /// blocks. Only a chain that starts by sorting reads it: the boundary scan requires every
     /// input to end on a record boundary. `has_cram`: at least one input is CRAM.
-    SplicedBam {
-        blocks: Box<dyn fgumi_pipeline_io::BgzfBlockSource>,
-        header: sam::Header,
-        has_cram: bool,
-    },
+    SplicedBam { blocks: spliced_alignment::SplicedInput, header: sam::Header, has_cram: bool },
 }
 
 impl InputSource {

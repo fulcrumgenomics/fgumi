@@ -76,7 +76,7 @@ pub mod write_consolidated_run;
 pub use announce_merge_inputs::{AnnounceMergeInputs, MergeInput};
 pub use arena_ingest::{
     ArenaBlock, ArenaSortStrategy, CoordinateStrategy, InflateToArena, InflatedBlock,
-    QuerynameStrategy, ReadBlocks, RunSeal, TemplateStrategy,
+    QuerynameStrategy, ReadBlocks, RunSeal, TemplateStrategy, arena_segment_size,
 };
 pub use arena_split::{
     ArenaKeyExtractor, CoordinateCtx, CoordinateKeys, ExtractCoordinateKeys, ExtractKeys,

@@ -13,7 +13,6 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use fgumi_htslib::{CramReader, SliceJob};
 use fgumi_pipeline_core::{
@@ -22,41 +21,10 @@ use fgumi_pipeline_core::{
     step::{Affinity, Step, StepCtx, StepKind, StepOutcome, StepProfile},
 };
 
+use crate::decode_budget::{DecodeBudget, DecodeLease};
 use crate::types::DecompressedBlock;
 
 pub use fgumi_bam_io::cram_input::CramErrorContext;
-
-/// Estimated decoded-memory allowance shared by all slices from one source.
-/// Only the serial source acquires; workers release without blocking.
-struct DecodeBudget {
-    limit: u64,
-    used: AtomicU64,
-}
-
-impl DecodeBudget {
-    fn try_acquire(self: &Arc<Self>, bytes: u64) -> Option<DecodeLease> {
-        let used = self.used.load(Ordering::Acquire);
-        // Admit an oversized slice only while idle: otherwise a single long
-        // read could never run. Admission in file order avoids reorder deadlock.
-        if used != 0 && bytes > self.limit.saturating_sub(used) {
-            return None;
-        }
-        self.used.fetch_add(bytes, Ordering::AcqRel);
-        Some(DecodeLease { budget: Arc::clone(self), bytes })
-    }
-}
-
-/// Holds estimated capacity through decode and any refused output push.
-struct DecodeLease {
-    budget: Arc<DecodeBudget>,
-    bytes: u64,
-}
-
-impl Drop for DecodeLease {
-    fn drop(&mut self) {
-        self.budget.used.fetch_sub(self.bytes, Ordering::Release);
-    }
-}
 
 /// One CRAM slice awaiting decode.
 pub struct CramSlice {
@@ -108,10 +76,7 @@ impl ReadCramSlices {
             reader: Some(reader),
             pending: None,
             held: HeldSlot::new(),
-            decode_budget: Arc::new(DecodeBudget {
-                limit: output_byte_limit,
-                used: AtomicU64::new(0),
-            }),
+            decode_budget: DecodeBudget::new(output_byte_limit),
             output_byte_limit,
             context,
         }
@@ -369,10 +334,10 @@ mod tests {
         let decode_probe = StepProbe::new(&decoder);
         assert_eq!(source_probe.try_run(&mut source).unwrap(), StepOutcome::Progress);
         decode_probe.push_input(slices.pop().unwrap());
-        assert!(source.decode_budget.used.load(Ordering::Acquire) > 0);
+        assert!(source.decode_budget.used() > 0);
         let error = decode_probe.try_run(&mut decoder).unwrap_err();
         assert!(error.to_string().contains("decode"), "{error}");
-        assert_eq!(source.decode_budget.used.load(Ordering::Acquire), 0);
+        assert_eq!(source.decode_budget.used(), 0);
     }
 
     /// Use direct byte backpressure to isolate the worker's refused-output

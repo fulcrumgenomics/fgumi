@@ -5,6 +5,8 @@
 //! Provides the source, sink, and sort typed-step building blocks plus the
 //! record-batch and BGZF-block buffer types shared across the fgumi pipeline:
 //!
+//!   * [`decode_budget`] — the memory allowance a source shares with the steps
+//!     that decode its items.
 //!   * [`source`] — BAM ingest steps ([`ReadBgzfBlocks`] and the
 //!     `read_bam*` helpers) that turn a reader into decompressed blocks.
 //!   * [`sink`] — BAM output steps ([`WriteBgzfFile`]).
@@ -16,6 +18,7 @@
 //!     between steps.
 
 pub mod boundaries;
+pub mod decode_budget;
 pub mod output_compress;
 pub mod pread;
 pub mod sink;

@@ -1,7 +1,9 @@
 use super::*;
 use fgumi_raw_bam::{RawRecord, SamBuilder};
+use rename_lane::validate_record;
 use rstest::rstest;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Cursor, Seek, SeekFrom, Write};
+use std::sync::Arc;
 
 fn header() -> Header {
     "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr1\tLN:100000\n".parse().unwrap()
@@ -38,8 +40,12 @@ fn write_bam(path: &Path, header: &Header, records: &[RawRecord], cuts: &[usize]
 
 /// Every tagged block of a spliced source, in order.
 fn blocks(source: InputSource) -> io::Result<Vec<SourcedBlock>> {
-    let InputSource::SplicedBam { mut blocks, .. } = source else {
+    let InputSource::SplicedBam { blocks, .. } = source else {
         panic!("a spliced source must be tagged BGZF blocks")
+    };
+    let mut blocks = match blocks {
+        SplicedInput::Blocks(blocks) => blocks,
+        SplicedInput::Renamed(lane) => return rename_lane::tests::drain(*lane),
     };
     let mut out = Vec::new();
     while let Some(block) = blocks.next_block()? {
@@ -281,7 +287,9 @@ fn spliced_alignment_error_poisons_reader() {
     write_bam(&b, &header(), &[record(b"second")], &[]);
     let prepared = PreparedInputs::new(&[a, b.clone()], true, 0).unwrap();
     std::fs::write(&b, b"changed").unwrap();
-    let InputSource::SplicedBam { mut blocks, .. } = prepared.into_source().unwrap() else {
+    let InputSource::SplicedBam { blocks: SplicedInput::Blocks(mut blocks), .. } =
+        prepared.into_source().unwrap()
+    else {
         unreachable!()
     };
     let first = loop {
