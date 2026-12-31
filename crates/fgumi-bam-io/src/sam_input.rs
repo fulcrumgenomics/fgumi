@@ -742,6 +742,7 @@ mod tests {
             panic!("expected an error for an empty FIFO at {}", fifo.display());
         };
         let msg = format!("{err}");
+        assert!(msg.starts_with("No records read from "), "wrong error category: {msg}");
         assert!(msg.contains("upstream"), "expected upstream hint for FIFO, got: {msg}");
         assert!(
             !msg.contains("Input is empty"),
@@ -802,6 +803,7 @@ mod tests {
             panic!("expected an error for an empty gzip member on stdin");
         };
         let pipe_msg = format!("{pipe_err}");
+        assert!(pipe_msg.starts_with("No records read from "), "wrong error category: {pipe_msg}");
         assert!(pipe_msg.contains("upstream"), "pipe hint lost for gzip member: {pipe_msg}");
         assert!(
             !pipe_msg.contains("empty gzip member"),

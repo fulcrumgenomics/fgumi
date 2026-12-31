@@ -19,13 +19,15 @@ pub fn transcode_bam_to_sam(bam_path: &std::path::Path, sam_path: &std::path::Pa
     ));
     let header = reader.read_header().expect("read BAM header");
 
-    let mut writer =
-        noodles::sam::io::Writer::new(std::fs::File::create(sam_path).expect("create SAM"));
+    let mut writer = noodles::sam::io::Writer::new(std::io::BufWriter::new(
+        std::fs::File::create(sam_path).expect("create SAM"),
+    ));
     writer.write_header(&header).expect("write SAM header");
     for result in reader.record_bufs(&header) {
         let record = result.expect("read BAM record");
         writer.write_alignment_record(&header, &record).expect("write SAM record");
     }
+    std::io::Write::flush(writer.get_mut()).expect("flush SAM fixture");
 }
 
 /// Creates a UMI family that is already grouped: every read carries both `RX`
