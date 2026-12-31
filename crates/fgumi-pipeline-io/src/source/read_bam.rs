@@ -11,7 +11,7 @@ use std::io;
 use std::path::Path;
 
 use fgumi_bam_io::PipelineReaderOpts;
-use fgumi_bgzf::reader::read_raw_blocks;
+use fgumi_bgzf::reader::{read_raw_blocks, uncompressed_size};
 use noodles::sam::Header;
 
 use crate::types::BgzfBlock;
@@ -218,18 +218,17 @@ impl Step for ReadBgzfBlocks {
         for (raw, source) in raw_blocks {
             let serial = self.next_serial;
             self.next_serial += 1;
+            // Checked: rejects a footer claiming more than one BGZF block's
+            // worth (64 KiB), so the cast below cannot truncate and no corrupt
+            // ISIZE reaches the sort's arena reservation downstream (#1261).
+            // This is the same `uncompressed_size` check `FrameBgzfBlocks` uses
+            // on the chain-native file route, so both routes agree.
+            let uncompressed_size = u32::try_from(uncompressed_size(&raw.data)?)
+                .expect("a checked BGZF ISIZE is at most 64 KiB");
             self.pending.push_back(BgzfBlock {
                 source,
                 batch_serial: serial,
-                uncompressed_size: u32::try_from(raw.uncompressed_size()).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "ReadBgzfBlocks: BGZF uncompressed_size out of range: {}",
-                            raw.uncompressed_size()
-                        ),
-                    )
-                })?,
+                uncompressed_size,
                 bytes: raw.data.into(),
                 index: None,
             });
@@ -717,5 +716,39 @@ mod tests {
             Ok(_) => panic!("a missing file must not open"),
             Err(e) => assert!(!e.to_string().is_empty()),
         }
+    }
+
+    #[test]
+    fn try_run_rejects_a_corrupt_isize_before_arena_reservation() {
+        // A corrupt BGZF footer ISIZE of 4294967280 fits in the u32 field of
+        // `BgzfBlock`, so the sequential/stdin route (`ReadBgzfBlocks`) used to
+        // forward it unchecked to the sort's arena reservation and panic. The
+        // chain-native file route (`FrameBgzfBlocks`) already validates ISIZE
+        // against `MAX_UNCOMPRESSED_BLOCK_SIZE`; both routes must reject it with
+        // the same error before any downstream step sees the block.
+        const BAD_ISIZE: u32 = 4_294_967_280;
+        let (path, _) = temp_bam(1);
+        let blocks = drive(&path, DEFAULT_BLOCKS_PER_BATCH, 1);
+        let mut bad = blocks[0].bytes.to_vec();
+        let len = bad.len();
+        bad[len - 4..].copy_from_slice(&BAD_ISIZE.to_le_bytes());
+
+        let reader: Box<dyn io::Read + Send> = Box::new(io::Cursor::new(bad));
+        let (source, _hdr) =
+            read_bam_from_reader(reader, noodles::sam::Header::default(), 4, 1024 * 1024);
+        let received = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sink = BlockSink { received: std::sync::Arc::clone(&received) };
+        let builder = fgumi_pipeline_core::builder::Pipeline::builder();
+        builder.chain(source).chain(sink).into_sink_marker();
+        let pipeline = builder.build().unwrap();
+
+        let err = pipeline
+            .run(fgumi_pipeline_core::builder::PipelineConfig { threads: 1, ..Default::default() })
+            .expect_err("a corrupt ISIZE must be rejected, not forwarded");
+        assert!(
+            err.to_string().contains("above the 65536-byte maximum for a single block"),
+            "unexpected error: {err}"
+        );
+        assert!(received.lock().is_empty(), "no block may be emitted past the corrupt ISIZE");
     }
 }
