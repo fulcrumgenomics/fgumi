@@ -691,6 +691,9 @@ impl RecordPositionGrouper {
     /// byte-level `find_mc_tag_in_record` scan rejected it. Duplicate aux tags
     /// violate SAM §1.5; see `test_mc_presence_matches_key_shape` for the pinned
     /// case.
+    ///
+    /// The unmapped read of a half-mapped pair has a single-ended key with or without
+    /// `MC`; [`build_templates_from_records`] checks it, with its mate at hand.
     fn validate_mc_tag(decoded: &DecodedRecord) -> io::Result<()> {
         use fgumi_raw_bam::RawRecordView;
 
@@ -808,9 +811,8 @@ impl RecordPositionGrouper {
         if let Some(group) = self.open.get_mut(self.current) {
             let current_pos_key = group.group_key.position_key();
             // Records of one template can key differently: a secondary/supplementary without
-            // `tc` has a name-only key, an unmapped mate without `MC` is keyed at its mate's
-            // alignment start rather than its 5' position, and the RG or CB may differ. Keep
-            // them in one group so the template stays whole.
+            // `tc` has a name-only key, and the RG or CB may differ. Keep them in one group so
+            // the template stays whole.
             let same_template = || {
                 group.records.last().is_some_and(|last| {
                     // Hash match is a fast pre-check; confirm QNAME bytes to guard
@@ -932,9 +934,44 @@ fn group_by_name_and_build<T>(
 ///
 /// # Errors
 ///
-/// Returns an error if template construction from records fails.
+/// Returns an error if template construction from records fails, or if a template's unmapped
+/// read lacks the `MC` that places it (`check_unmapped_mc`).
 pub fn build_templates_from_records(records: Vec<DecodedRecord>) -> io::Result<Vec<Template>> {
-    group_by_name_and_build(records, Ok, Template::from_decoded_records)
+    let templates = group_by_name_and_build(records, Ok, Template::from_decoded_records)?;
+    templates.iter().try_for_each(check_unmapped_mc)?;
+    Ok(templates)
+}
+
+/// Checks that the unmapped read of a half-mapped pair has the `MC` tag that places it at its
+/// mate's 5' end.
+///
+/// Without `MC` the read is keyed, and sorted, at its mate's alignment start, so other templates
+/// can come between the two reads and split the template. It may be missing only when the mate
+/// has no 5' end to give: its record here has no CIGAR, so `fgumi zipper` writes no `MC`, or it
+/// has no coordinates.
+fn check_unmapped_mc(template: &Template) -> io::Result<()> {
+    let (r1, r2) = (template.r1(), template.r2());
+    for (read, mate) in [(r1, r2), (r2, r1)] {
+        let Some(read) = read else { continue };
+        if fgumi_raw_bam::flags::half_mapped_read(read.flags()) != Some(true)
+            || read.mate_ref_id() < 0
+            || read.mate_pos() < 0
+            || mate.is_some_and(|mate| mate.n_cigar_op() == 0)
+            || fgumi_raw_bam::find_mc_tag_in_record(read.as_ref()).is_some()
+        {
+            continue;
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "read '{}' is unmapped, its mate is mapped, and it has no MC tag, so the input \
+                 may not have the two reads together. Run `fgumi zipper` to add MC tags, then \
+                 `fgumi sort --order template-coordinate`.",
+                String::from_utf8_lossy(template.name())
+            ),
+        ));
+    }
+    Ok(())
 }
 
 use crate::fastq_parse::{FastqRecord, canonical_read_name, parse_fastq_records};
@@ -1984,7 +2021,7 @@ mod tests {
     #[test]
     fn test_record_position_grouper_coalesces_unmapped_mate_by_name_hash() {
         // In template-coordinate sort, a mapped R1 and its unmapped R2 are adjacent,
-        // but their position keys can differ (e.g. without MC, or with CB on one mate).
+        // but their position keys can differ (e.g. with CB on one mate).
         // The two hand-built keys stand in for that: the records should stay in the
         // same group because they share a read name.
         let mut grouper = RecordPositionGrouper::new();
@@ -2005,14 +2042,15 @@ mod tests {
             DecodedRecord::from_raw_bytes(b.build(), r1_key)
         };
 
-        // R2: unmapped, mate mapped — different position key
+        // R2: unmapped, mate mapped, with its mate's CIGAR in MC — different position key
         let r2_key = GroupKey::single(-1, 0, 0, 0, 0, name_hash);
         let r2 = {
             let mut b = RawSamBuilder::new();
             b.read_name(b"read1")
                 .sequence(b"TGCA")
                 .qualities(&[30; 4])
-                .flags(raw_flags::PAIRED | raw_flags::LAST_SEGMENT | raw_flags::UNMAPPED);
+                .flags(raw_flags::PAIRED | raw_flags::LAST_SEGMENT | raw_flags::UNMAPPED)
+                .add_string_tag(SamTag::MC, b"4M");
             DecodedRecord::from_raw_bytes(b.build(), r2_key)
         };
 
@@ -2148,7 +2186,7 @@ mod tests {
     #[case::paired_without_mc(PRIMARY_PAIRED, None, false)]
     // Mate unmapped: no CIGAR exists to report, so MC absence is expected.
     #[case::mate_unmapped(PRIMARY_PAIRED | raw_flags::MATE_UNMAPPED, None, true)]
-    // Read itself unmapped — excluded from the requirement.
+    // Read itself unmapped: checked with its mate, once the template is built.
     #[case::self_unmapped(PRIMARY_PAIRED | raw_flags::UNMAPPED, None, true)]
     // Unpaired reads have no mate to describe.
     #[case::unpaired(0, None, true)]
@@ -2607,6 +2645,52 @@ mod tests {
     // ========================================================================
     // build_templates_from_records tests
     // ========================================================================
+
+    /// The unmapped read of a half-mapped pair needs `MC`, unless its mate has no 5' end to give.
+    #[rstest]
+    #[case::with_mc(Some("4M"), Some(true), 0, 99, true)]
+    #[case::without_mc(None, Some(true), 0, 99, false)]
+    #[case::mate_without_cigar(None, Some(false), 0, 99, true)]
+    #[case::mate_record_missing(None, None, 0, 99, false)]
+    #[case::mate_at_the_first_base(None, None, 0, 0, false)]
+    #[case::mate_without_contig(None, None, -1, 99, true)]
+    #[case::mate_without_position(None, None, 0, -1, true)]
+    fn build_templates_requires_mc_on_a_half_mapped_pairs_unmapped_read(
+        #[case] mc: Option<&str>,
+        #[case] mate_has_cigar: Option<bool>,
+        #[case] ref_id: i32,
+        #[case] pos: i32,
+        #[case] ok: bool,
+        #[values(false, true)] unmapped_first: bool,
+    ) {
+        use fgumi_raw_bam::testutil::encode_op;
+
+        let read = |flags: u16, cigar: bool, mc: Option<&str>| {
+            let mut b = RawSamBuilder::new();
+            b.read_name(b"half").sequence(b"ACGT").qualities(&[30; 4]).ref_id(ref_id).pos(pos);
+            b.flags(raw_flags::PAIRED | flags).mate_ref_id(ref_id).mate_pos(pos);
+            if cigar {
+                b.cigar_ops(&[encode_op(0, 4)]);
+            }
+            if let Some(mc) = mc {
+                b.add_string_tag(SamTag::MC, mc.as_bytes());
+            }
+            DecodedRecord::from_raw_bytes(b.build(), GroupKey::single(0, 100, 0, 0, 0, 1))
+        };
+        let mut records = vec![read(raw_flags::LAST_SEGMENT | raw_flags::UNMAPPED, false, mc)];
+        records.extend(
+            mate_has_cigar.map(|cigar| {
+                read(raw_flags::FIRST_SEGMENT | raw_flags::MATE_UNMAPPED, cigar, None)
+            }),
+        );
+        if !unmapped_first {
+            records.reverse();
+        }
+
+        let error = build_templates_from_records(records).err().map(|e| e.to_string());
+        assert_eq!(error.is_none(), ok, "{error:?}");
+        assert!(error.is_none_or(|e| e.contains("read 'half' is unmapped") && e.contains("MC")));
+    }
 
     #[test]
     fn test_build_templates_empty() {

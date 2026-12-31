@@ -1864,8 +1864,8 @@ pub(crate) fn write_library_named_unknown_bam(path: &std::path::Path) -> Vec<Raw
     records
 }
 
-/// A reverse-strand read and its unmapped mate, which has no `MC` and so sorts
-/// at the read's alignment start, before its unclipped 5' end.
+/// A reverse-strand R1 and its unmapped R2, written R2 first. `MC` keys both at R1's
+/// unclipped 5' end, so `group` writes R1 first.
 fn write_unmapped_mate_bam(path: &std::path::Path) -> Vec<RawRecord> {
     let mapped = flags::FIRST_SEGMENT | flags::REVERSE | flags::MATE_UNMAPPED;
     let unmapped = flags::LAST_SEGMENT | flags::MATE_REVERSE | flags::UNMAPPED;
@@ -1883,6 +1883,9 @@ fn write_unmapped_mate_bam(path: &std::path::Path) -> Vec<RawRecord> {
             .mate_ref_id(0)
             .mate_pos(99)
             .add_string_tag(SamTag::RX, b"AAAA");
+        if flag == unmapped {
+            builder.add_string_tag(SamTag::MC, b"20M");
+        }
         builder.build()
     });
     write_bam(path, &create_minimal_header("chr1", 10_000), &records);
@@ -1940,7 +1943,7 @@ fn with_molecule_ids(
     write_library_named_unknown_bam,
     &[(0, "1"), (1, "1"), (3, "0"), (2, "0")]
 )]
-#[case::unmapped_mate_without_mc(write_unmapped_mate_bam, &[(0, "0"), (1, "0")])]
+#[case::unmapped_mate(write_unmapped_mate_bam, &[(1, "0"), (0, "0")])]
 fn test_group_output_is_template_coordinate_sorted(
     #[case] write_input: fn(&std::path::Path) -> Vec<RawRecord>,
     #[case] expected: &[(usize, &str)],

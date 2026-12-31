@@ -296,6 +296,13 @@ and strand as a half-mapped template stays at the contig end, so in a library th
 and pairs, `fgumi group` no longer sees the two next to each other and gives them separate
 molecules, where without stamping they could share one.
 
+`fgumi group` and `fgumi dedup` key a half-mapped template by its mapped end, whichever of its two
+primary reads comes first. The unmapped read takes that end from its `MC` tag, so both commands stop
+with an error on an unmapped read whose mate is mapped but which has no `MC` (unless the mate has no
+CIGAR, so there is none to give). Without the tag a
+template-coordinate sort places the read at its mate's leftmost position instead of its 5' end, where
+other templates can come between the two reads. `fgumi zipper` adds `MC`; run it and sort again.
+
 Reads grouped by `fgumi group` with the same MI will share the same outer start/stop coordinates.
 Because 5' coordinates are strand-aware, reads from opposite strands with the same UMI and
 position will not be grouped together (they belong to different strands of the same duplex
