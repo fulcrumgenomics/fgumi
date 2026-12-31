@@ -1,7 +1,8 @@
 //! Shared raw alignment output, selected by the user-visible destination name.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
+use std::sync::{Arc, Weak};
 
 use anyhow::{Context, Result};
 use noodles::sam::Header;
@@ -12,14 +13,58 @@ use crate::writer::RawBamWriter;
 ///
 /// BAM uses the requested BGZF worker count. CRAM deliberately packs, encodes,
 /// and writes containers inline, without creating an htslib thread pool. This
-/// serial fallback does not build an index. Always call [`Self::finish`] to
-/// check finalization errors; dropping CRAM output safely abandons the stream.
+/// serial fallback does not build an index.
+///
+/// Always call [`Self::finish`]: it is what completes the output and checks the
+/// errors of doing so. A writer dropped without it, as when the command fails
+/// part-way, abandons the output instead: a BAM gets no BGZF end-of-file marker
+/// and a CRAM no EOF container, so what was written cannot be taken for the
+/// whole output.
 pub struct RawAlignmentWriter {
     inner: AlignmentWriterBackend,
 }
 
+/// The sink under a BAM [`RawAlignmentWriter`]. Once the writer has been
+/// dropped without [`RawAlignmentWriter::finish`] it takes writes without
+/// passing them on.
+///
+/// A BGZF writer that is dropped finishes its stream, end-of-file marker
+/// included, which would leave the output of a failed command looking
+/// complete. The single-threaded writer can be taken apart first
+/// (`into_inner`) to avoid that; the multithreaded one cannot. Discarding
+/// the writes of the drop serves both: the output ends after its last whole
+/// block, with no marker.
+struct AbandonableSink {
+    inner: Box<dyn crate::output::OutputSink>,
+    /// Dead once the writer's owner token has been dropped.
+    owner: Weak<()>,
+}
+
+impl Write for AbandonableSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.owner.strong_count() == 0 {
+            return Ok(buf.len());
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl crate::output::OutputSink for AbandonableSink {
+    fn close(self: Box<Self>) -> io::Result<()> {
+        self.inner.close()
+    }
+}
+
 enum AlignmentWriterBackend {
-    Bam(RawBamWriter),
+    /// The owner token of the writer's [`AbandonableSink`], then the writer.
+    /// The order matters: fields are dropped in the order they are declared,
+    /// so when the backend is dropped the token goes first and the writes the
+    /// BGZF writer makes as it is dropped after it are discarded.
+    Bam(Arc<()>, RawBamWriter),
     #[cfg(feature = "cram")]
     Cram(fgumi_htslib::CramWriter),
 }
@@ -32,7 +77,7 @@ impl RawAlignmentWriter {
     /// to encode a completed container.
     pub fn write_raw_record(&mut self, record: &[u8]) -> io::Result<()> {
         match &mut self.inner {
-            AlignmentWriterBackend::Bam(writer) => writer.write_raw_record(record),
+            AlignmentWriterBackend::Bam(_, writer) => writer.write_raw_record(record),
             #[cfg(feature = "cram")]
             AlignmentWriterBackend::Cram(writer) => {
                 writer.write_raw(record)?;
@@ -84,7 +129,9 @@ impl RawAlignmentWriter {
     /// Returns an error if final encoding, writing, or closing fails.
     pub fn finish(self) -> io::Result<()> {
         match self.inner {
-            AlignmentWriterBackend::Bam(writer) => writer.finish(),
+            // The owner token outlives the call, so that what `finish` writes
+            // reaches the output.
+            AlignmentWriterBackend::Bam(_owner, writer) => writer.finish(),
             #[cfg(feature = "cram")]
             AlignmentWriterBackend::Cram(writer) => {
                 let (jobs, finisher) = writer.seal()?;
@@ -129,12 +176,32 @@ pub fn create_raw_alignment_writer(
     }
     let output = crate::output::open_output_sink(path)
         .with_context(|| format!("Failed to create output BAM: {}", named.display()))?;
-    let mut writer =
-        RawBamWriter::new(crate::writer::make_bgzf_writer(output, threads, compression_level));
-    writer
-        .write_header(header)
-        .with_context(|| format!("Failed to write header to: {}", named.display()))?;
-    Ok(RawAlignmentWriter { inner: AlignmentWriterBackend::Bam(writer) })
+    bam_writer(output, header, threads, compression_level)
+        .with_context(|| format!("Failed to write header to: {}", named.display()))
+}
+
+/// A BAM writer on `output`, with `header` written.
+///
+/// # Errors
+/// Returns the error of writing the header. The output is then abandoned, as
+/// it is by any writer dropped unfinished.
+fn bam_writer(
+    output: Box<dyn crate::output::OutputSink>,
+    header: &Header,
+    threads: usize,
+    compression_level: u32,
+) -> io::Result<RawAlignmentWriter> {
+    let owner = Arc::new(());
+    let output = Box::new(AbandonableSink { inner: output, owner: Arc::downgrade(&owner) });
+    // A tuple drops its fields in order, as the backend does: if the header
+    // cannot be written, the owner token is dropped ahead of the BGZF writer,
+    // and the output is abandoned like that of any later failure.
+    let mut parts = (
+        owner,
+        RawBamWriter::new(crate::writer::make_bgzf_writer(output, threads, compression_level)),
+    );
+    parts.1.write_header(header)?;
+    Ok(RawAlignmentWriter { inner: AlignmentWriterBackend::Bam(parts.0, parts.1) })
 }
 
 /// Validate an alignment destination without opening or changing it.
@@ -491,6 +558,98 @@ mod tests {
             assert!(error.to_string().starts_with("Failed to create output BAM:"));
         }
         Ok(())
+    }
+
+    /// A BAM writer dropped without `finish`, as when a command fails part-way,
+    /// leaves no BGZF end-of-file marker, however much was written: the output
+    /// of a failed run must not read as a complete BAM. A finished one has it.
+    #[rstest]
+    #[case::finished(true, true)]
+    #[case::dropped(false, false)]
+    fn only_a_finished_bam_ends_with_the_eof_marker(
+        #[case] finish: bool,
+        #[case] expected_marker: bool,
+        #[values(1, 2)] threads: usize,
+        #[values(1, 20_000)] records: usize,
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("out.bam");
+        let mut writer = create_raw_alignment_writer(&path, &path, &header(), threads, 1)?;
+        for index in 0..records {
+            writer.write_raw_record(&indexed_record(false, index))?;
+        }
+        if finish {
+            writer.finish()?;
+        } else {
+            drop(writer);
+        }
+        let bytes = std::fs::read(&path)?;
+        assert_eq!(bytes.ends_with(&fgumi_bgzf::BGZF_EOF), expected_marker);
+        if finish {
+            assert_eq!(read_records(&path, false)?.1.len(), records);
+        }
+        Ok(())
+    }
+
+    /// A sink that records what is written to it and fails its first write.
+    struct FailsFirstWrite {
+        written: Arc<std::sync::Mutex<Vec<u8>>>,
+        failed: bool,
+    }
+
+    impl Write for FailsFirstWrite {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !std::mem::replace(&mut self.failed, true) {
+                return Err(io::Error::other("no space left on device"));
+            }
+            self.written.lock().expect("written lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl crate::output::OutputSink for FailsFirstWrite {
+        fn close(self: Box<Self>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A header too large for one BGZF block, so that writing it writes to the
+    /// output instead of only filling the writer's buffer.
+    fn large_header() -> Header {
+        let mut builder = Header::builder();
+        for index in 0..4_000 {
+            builder = builder.add_reference_sequence(
+                format!("contig_with_a_long_name_{index:06}"),
+                Map::<ReferenceSequence>::new(NonZeroUsize::new(1_000).unwrap()),
+            );
+        }
+        builder.build()
+    }
+
+    /// A writer whose header cannot be written is dropped before it is
+    /// returned. That drop must abandon the output like any other: the BGZF
+    /// writer's own drop goes on to write what it still holds and the
+    /// end-of-file marker, and the output must get neither.
+    #[rstest]
+    fn a_failed_header_write_abandons_the_output(#[values(1, 2)] threads: usize) {
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Box::new(FailsFirstWrite { written: Arc::clone(&written), failed: false });
+
+        let result = bam_writer(sink, &large_header(), threads, 1);
+
+        // The multithreaded writer reports a failed write on a later call, so
+        // there the writer comes back and is dropped here, unfinished.
+        if threads == 1 {
+            let error = result.as_ref().err().expect("the write fails");
+            assert!(error.to_string().contains("no space left on device"), "{error}");
+        }
+        drop(result);
+        let written = written.lock().expect("written lock");
+        assert_eq!(*written, Vec::<u8>::new(), "nothing is written after the failure");
     }
 
     #[cfg(feature = "cram")]

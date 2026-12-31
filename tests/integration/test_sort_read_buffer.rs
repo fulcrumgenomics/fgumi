@@ -313,7 +313,7 @@ fn a_truncated_pipe_fails_the_sort() {
         .collect();
     assert_eq!(errors[0], errors[1], "the buffer changed the error");
     assert!(
-        errors[0].iter().any(|line| line.contains("truncated BGZF block")),
+        errors[0].iter().any(|line| line.contains(crate::helpers::MISSING_EOF_MARKER)),
         "the error does not name the truncation: {errors:?}"
     );
 }

@@ -187,6 +187,12 @@ impl BgzfWriterEnum {
 }
 
 /// Type alias for a BAM writer that supports both single and multi-threaded BGZF.
+///
+/// Dropping this writer finishes the stream, BGZF end-of-file marker included,
+/// so an output abandoned part-way still reads as a complete BAM. A caller that
+/// can fail part-way and must not leave one should use
+/// [`RawAlignmentWriter`](crate::RawAlignmentWriter), which writes the marker
+/// only when it is finished.
 pub type BamWriter = noodles::bam::io::Writer<BgzfWriterEnum>;
 
 /// Create a [`BgzfWriterEnum`] from a writer, selecting single- or multi-threaded based on
@@ -276,6 +282,12 @@ pub fn write_bam_header(writer: &mut impl Write, header: &Header) -> io::Result<
 /// when you already have raw BAM bytes. Writes records as:
 /// - 4-byte `block_size` (little-endian)
 /// - raw BAM record bytes
+///
+/// Dropping this writer finishes the stream, BGZF end-of-file marker included,
+/// so an output abandoned part-way still reads as a complete BAM. A caller that
+/// can fail part-way and must not leave one should use
+/// [`RawAlignmentWriter`](crate::RawAlignmentWriter), which writes the marker
+/// only when it is finished.
 pub struct RawBamWriter {
     inner: BgzfWriterEnum,
 }
@@ -898,6 +910,12 @@ fn reg2bin(start: Position, end: Position) -> usize {
 /// This writer generates a BAI (BAM index) file alongside the BAM output by tracking
 /// virtual file positions and alignment information for each record. The index is
 /// built incrementally as records are written, avoiding a second pass through the file.
+///
+/// Dropping this writer finishes the stream, BGZF end-of-file marker included,
+/// so an output abandoned part-way still reads as a complete BAM. A caller that
+/// can fail part-way and must not leave one should use
+/// [`RawAlignmentWriter`](crate::RawAlignmentWriter), which writes the marker
+/// only when it is finished (and builds no index).
 ///
 /// Uses multi-threaded BGZF compression with htslib-style block caching for accurate
 /// position tracking. Index entries are cached until their corresponding blocks are

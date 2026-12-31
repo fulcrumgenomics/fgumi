@@ -35,7 +35,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use noodles::sam::Header;
 
 use crate::pipeline::chains::{
@@ -1111,7 +1111,7 @@ impl<'a> ChainBuilder<'a> {
         // relies on). The former sort-terminal skip (where `SortBamFile` opened
         // the input itself) is gone: standalone sort now streams through the
         // normal source path, so `@PG` injection applies to it too.
-        let native_input = Self::native_input_path(spec);
+        let native_input = Self::native_input_path(spec)?;
         // One decision whether the source is read through the read buffer: the
         // bytes `add_sort` takes out of its budget are the bytes the source uses.
         let read_buffer = Self::source_read_buffer(spec);
@@ -1238,12 +1238,18 @@ impl<'a> ChainBuilder<'a> {
     /// Everything else — multiple inputs, stdin, FIFOs, SAM, plain gzip — keeps the sequential
     /// reader, and this is the one place that says so: an explicit
     /// `Fixed(n>1)` it cannot honour warns here (`Auto` falls back silently).
-    /// A missing or unreadable file is left to [`Self::open_source`] to report.
-    fn native_input_path(spec: &ChainSpec) -> Option<NativeInput> {
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be opened or read, or it is BGZF and has no end-of-file
+    /// marker. The marker is checked here, before anything is read or any
+    /// output is created: read positionally, a file cut between two records
+    /// would otherwise look complete.
+    fn native_input_path(spec: &ChainSpec) -> Result<Option<NativeInput>> {
         if spec.read_streams == fgumi_bam_io::ReadStreams::Fixed(1)
             || !matches!(spec.stages.as_slice(), [Stage::Sort, ..])
         {
-            return None;
+            return Ok(None);
         }
         if matches!(spec.source, SourceSpec::AlignmentFiles { .. }) {
             if let fgumi_bam_io::ReadStreams::Fixed(n) = spec.read_streams
@@ -1254,10 +1260,10 @@ impl<'a> ChainBuilder<'a> {
                      reading the inputs sequentially (the setting still applies to spill reads)"
                 );
             }
-            return None;
+            return Ok(None);
         }
         let (SourceSpec::Bam(path) | SourceSpec::Sam(path)) = &spec.source else {
-            return None;
+            return Ok(None);
         };
         let unavailable = |subject: &str, reason: &str| {
             if let fgumi_bam_io::ReadStreams::Fixed(n) = spec.read_streams
@@ -1269,7 +1275,9 @@ impl<'a> ChainBuilder<'a> {
                 );
             }
         };
-        match fgumi_bam_io::pread::open_seekable_bgzf(path).ok()? {
+        let opened = fgumi_bam_io::pread::open_seekable_bgzf(path)
+            .with_context(|| format!("failed to open input {}", path.display()))?;
+        Ok(match opened {
             fgumi_bam_io::pread::SeekableInput::Bgzf { file, len } => {
                 Some(NativeInput { file: Arc::new(file), len })
             }
@@ -1278,7 +1286,7 @@ impl<'a> ChainBuilder<'a> {
                 unavailable(&subject, reason);
                 None
             }
-        }
+        })
     }
 
     /// The read buffer the alignment source is read through: the spec's
@@ -13004,7 +13012,9 @@ mod tests {
         let input = header_only_input(tmp.path(), false);
         let mut spec = sort_chain_spec(tmp.path(), input.clone(), vec![Stage::Sort]);
         spec.read_streams = fgumi_bam_io::ReadStreams::Auto;
-        let native = ChainBuilder::native_input_path(&spec).expect("a regular BGZF file");
+        let native = ChainBuilder::native_input_path(&spec)
+            .expect("the file has its end-of-file marker")
+            .expect("a regular BGZF file");
         let other = tmp.path().join("other.bam");
         let header = noodles::sam::Header::builder()
             .add_reference_sequence(

@@ -32,10 +32,11 @@
 //! demands the output change: it is the assertion that keeps the other three
 //! honest.
 //!
-//! The fifth axis, `missing_eof_marker`, is about what a command says rather
-//! than what it writes: a BAM without the BGZF end-of-file marker must be
-//! warned about, whichever reader the command uses. See
-//! [`declared_missing_eof_marker_warning_holds`].
+//! The fifth axis, `missing_eof_marker`, is about an input that is not all
+//! there: a BAM without the BGZF end-of-file marker must fail the command,
+//! naming the input, whichever reader the command uses, and must leave no
+//! output that reads as finished. See
+//! [`declared_missing_eof_marker_failure_holds`].
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -81,15 +82,15 @@ struct IoContract {
     /// reader behaved. Declaring `Required` here puts that failure mode under
     /// test — see [`every_command_output_depends_on_its_input`].
     output_depends_on_input: Support,
-    /// Whether a BAM input that lacks the BGZF end-of-file marker must be warned
-    /// about, once, naming the input.
+    /// Whether a BAM input that lacks the BGZF end-of-file marker must fail the
+    /// command, with an error that names the input.
     ///
     /// A BAM cut at a block boundary that is also a record boundary reads as a
-    /// shorter, valid BAM, so the command exits zero over part of its input and
-    /// only this warning says so. The check lives where an input is opened, not
+    /// shorter, valid BAM, so without the check the command would exit zero
+    /// over part of its input. The check lives where an input is opened, not
     /// in the commands, and this axis is what notices a command that opens its
     /// first input some other way — see
-    /// [`declared_missing_eof_marker_warning_holds`]. A command's second input
+    /// [`declared_missing_eof_marker_failure_holds`]. A command's second input
     /// (`zipper -u`, `compare`'s second file) is covered in
     /// `test_missing_eof_marker`.
     missing_eof_marker: Support,
@@ -353,7 +354,7 @@ fn advertised_commands() -> Vec<String> {
 /// This is the test that makes the rest of the file exhaustive: a new command
 /// fails here until someone states its position on every axis [`IoContract`]
 /// carries — SAM, stdin, stdout, whether its output depends on its input, and
-/// whether it warns about an input with no end-of-file marker.
+/// whether it fails on an input with no end-of-file marker.
 #[test]
 fn every_command_declares_an_io_contract() {
     let advertised: Vec<String> = advertised_commands()
@@ -799,20 +800,34 @@ fn for_each_command_requiring(
     );
 }
 
-/// Every command declaring `missing_eof_marker: Required` must warn exactly
-/// once, naming the input, when its BAM input has no BGZF end-of-file marker —
-/// from a named file and, where the command reads stdin, from stdin — and must
-/// not warn about the complete fixture.
+/// Every command declaring `missing_eof_marker: Required` must fail when its
+/// BAM input has no BGZF end-of-file marker, with an error that names the input
+/// — from a named file and, where the command reads stdin, from stdin — and
+/// must succeed, saying nothing of the marker, on the complete fixture.
+///
+/// A failed run must also leave nothing that reads as a finished output: no
+/// file under its output path that ends with the marker, no text output, and,
+/// where the command writes stdout, no stream that ends with the marker.
+///
+/// `fastq` is the exception, by name. It writes FASTQ text as it reads, and
+/// text has no marker to withhold, so a run that fails at the end of a large
+/// input leaves the records written so far (issue #1270 is to publish its
+/// output only on success). On this fixture it happens to fail before it has
+/// written anything, which proves nothing, so its output is not checked here:
+/// only its exit status and its error are.
 ///
 /// The marker is all that tells a BAM cut between two blocks and two records
-/// from a complete one: the command reads the records that are there and exits
-/// zero. The fixture here has only its marker removed, so it loses no record.
-/// The check is made by the functions that open an input (`normalize_to_bgzf`,
+/// from a complete one. The fixture here has only its marker removed, so it
+/// loses no record: the command would otherwise read it and exit zero. The
+/// check is made by the functions that open an input (`normalize_to_bgzf`,
 /// `open_seekable_bgzf`, `open_stream_by_content`), so a command that opens its
-/// input some other way would say nothing, and would fail here.
+/// input some other way would succeed, and would fail here.
 #[test]
-fn declared_missing_eof_marker_warning_holds() {
-    use crate::helpers::{check_missing_eof_marker_warning, write_without_bgzf_eof};
+fn declared_missing_eof_marker_failure_holds() {
+    use crate::helpers::{
+        check_bytes_are_no_finished_output, check_missing_eof_marker_error,
+        check_no_finished_output, write_without_bgzf_eof,
+    };
 
     for_each_command_requiring(
         |c| c.missing_eof_marker,
@@ -827,32 +842,42 @@ fn declared_missing_eof_marker_warning_holds() {
             } else {
                 cut.clone()
             };
-            let complete_input = fixture.input_for(command, false).to_path_buf();
-            let reads_stdin = CONTRACTS.iter().any(|c| c.command == command && c.stdin == Required);
+            let complete_input = fixture.input_for(command, false).display().to_string();
+            let contract =
+                CONTRACTS.iter().find(|c| c.command == command).expect("a declared command");
+            let (cut_name, cut_arg) = (cut.display().to_string(), cut_input.display().to_string());
+            let named_path = OutputSpec::NamedPath;
 
-            // (run tag, input argument, bytes piped to stdin, input the warning names)
+            // (run tag, input argument, bytes piped to stdin, output, input the error names)
             let mut runs = vec![
-                ("eof-complete", complete_input.display().to_string(), None, None),
-                (
-                    "eof-file",
-                    cut_input.display().to_string(),
-                    None,
-                    Some(cut.display().to_string()),
-                ),
+                ("eof-complete", complete_input, None, named_path, None),
+                ("eof-file", cut_arg.clone(), None, named_path, Some(cut_name.clone())),
             ];
-            if reads_stdin {
-                runs.push(("eof-stdin", "-".to_string(), Some(&cut), Some("stdin".to_string())));
+            if contract.stdin == Required {
+                let stdin = Some("stdin".to_string());
+                runs.push(("eof-stdin", "-".to_string(), Some(cut.as_path()), named_path, stdin));
+            }
+            if contract.stdout == Required {
+                let stdout = OutputSpec::Stdout("-");
+                runs.push(("eof-stdout", cut_arg, None, stdout, Some(cut_name)));
             }
 
-            for (run_tag, input, pipe, named) in runs {
-                let run =
-                    run_command(command, &input, dir, fixture, pipe.map(PathBuf::as_path), run_tag);
+            for (run_tag, input, pipe, output, named) in runs {
+                let run = run_command_writing(command, &input, dir, fixture, pipe, run_tag, output);
                 let stderr = String::from_utf8_lossy(&run.stderr);
-                if !run.status.success() {
-                    return Err(format!("{command} ({run_tag}): failed:\n{stderr}"));
+                let failed = |why: String| format!("{command} ({run_tag}): {why}:\n{stderr}");
+                if run.status.success() != named.is_none() {
+                    return Err(failed(format!("exited with {}", run.status)));
                 }
-                check_missing_eof_marker_warning(&stderr, named.as_deref())
-                    .map_err(|failure| format!("{command} ({run_tag}): {failure}:\n{stderr}"))?;
+                check_missing_eof_marker_error(&stderr, named.as_deref().as_slice())
+                    .map_err(&failed)?;
+                if named.is_some() && command != "fastq" {
+                    check_no_finished_output(&dir.join(run_tag)).map_err(&failed)?;
+                    if output != named_path {
+                        check_bytes_are_no_finished_output(&run.stdout)
+                            .map_err(|why| failed(format!("stdout {why}")))?;
+                    }
+                }
             }
             Ok(())
         },

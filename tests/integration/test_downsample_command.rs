@@ -282,6 +282,50 @@ fn test_downsample_basic() {
     assert!(output_families < 10, "Should have fewer than 10 families");
 }
 
+/// `downsample` writes its output and its rejects as it reads, so an input that
+/// turns out at its end to have no BGZF end-of-file marker fails a run that has
+/// already written most of both. Neither may be left reading as a finished BAM:
+/// a writer dropped by the failing command once wrote the marker on its way out.
+#[test]
+fn test_downsample_of_an_input_without_the_eof_marker_leaves_no_finished_output() {
+    use crate::helpers::{MISSING_EOF_MARKER, check_no_finished_output, write_without_bgzf_eof};
+
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let complete_bam = temp_dir.path().join("complete.bam");
+    let input_bam = temp_dir.path().join("input.bam");
+    let output_bam = temp_dir.path().join("output.bam");
+    let rejects_bam = temp_dir.path().join("rejects.bam");
+    // Enough reads that the outputs are well under way before the input ends.
+    let families: Vec<(&str, usize)> =
+        (0..20_000).map(|i| (Box::leak(format!("{i}").into_boxed_str()) as &str, 2)).collect();
+    create_grouped_bam(&complete_bam, families);
+    write_without_bgzf_eof(&complete_bam, &input_bam);
+
+    let cmd = Downsample::try_parse_from([
+        "downsample",
+        "-i",
+        input_bam.to_str().unwrap(),
+        "-o",
+        output_bam.to_str().unwrap(),
+        "--rejects",
+        rejects_bam.to_str().unwrap(),
+        "-f",
+        "0.5",
+        "--seed",
+        "42",
+    ])
+    .expect("failed to parse downsample args");
+    let error = cmd.execute("fgumi downsample").expect_err("an input without its marker fails");
+
+    let expected = format!("{}: {MISSING_EOF_MARKER}", input_bam.display());
+    assert_eq!(format!("{error:#}"), expected);
+    for written in [&output_bam, &rejects_bam] {
+        let bytes = fs::metadata(written).expect("the output was created").len();
+        assert!(bytes > 0, "{} was not under way when the run failed", written.display());
+        check_no_finished_output(written).expect("no finished output");
+    }
+}
+
 /// Test downsampling with rejects output.
 #[test]
 fn test_downsample_with_rejects() {

@@ -486,12 +486,12 @@ fn take_stored_blocks(compressor: &mut fgumi_bgzf::InlineBgzfCompressor) -> Vec<
     compressor.take_blocks().into_iter().map(|block| RawBgzfBlock { data: block.data }).collect()
 }
 
-/// Validates each input's block framing, block sizes and final EOF independently,
-/// before its bytes can be followed by another source. Empty markers inside an
-/// input are legal.
+/// Validates each input's block framing and block sizes independently, before
+/// its bytes can be followed by another source. Empty markers are dropped,
+/// wherever they are; that the input ends with one is checked by its reader
+/// (`require_eof_marker`, in `SplicedBlocks::activate`).
 struct FramedInput {
     reader: Box<dyn Read + Send>,
-    last_eof: bool,
     compressed_bytes: u64,
 }
 
@@ -500,17 +500,10 @@ impl FramedInput {
         loop {
             let block = fgumi_bgzf::reader::read_raw_block(&mut self.reader)?;
             let Some(block) = block else {
-                if !self.last_eof {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "missing BGZF EOF marker",
-                    ));
-                }
                 return Ok(None);
             };
             self.compressed_bytes += block.len() as u64;
-            self.last_eof = block.is_eof();
-            if !self.last_eof {
+            if !block.is_eof() {
                 // Later steps size memory from this claim without checking it.
                 fgumi_bgzf::uncompressed_size(&block.data)?;
                 return Ok(Some(block));
@@ -704,16 +697,25 @@ impl SplicedBlocks {
         }
         let read = |reader| body_reader(reader, stream, self.read_buffer, self.async_reader);
         let body = match body {
-            InputBody::Bgzf(reader) => ActiveBody::Blocks(BlockInput {
-                frames: FramedInput {
-                    reader: Box::new(BufReader::with_capacity(INPUT_BUFFER, read(reader)?)),
-                    last_eof: false,
-                    compressed_bytes: 0,
-                },
-                rename: input.rewrite,
-                header_remaining: if input.rewrite { 0 } else { input.header_length },
-                decompressor: Decompressor::new(),
-            }),
+            InputBody::Bgzf(reader) => {
+                // `classify_stream` leaves the end-of-file marker to its caller.
+                // The body is read from its first byte (a stream's header is
+                // replayed), so this reader sees how the input ends.
+                let checked: Box<dyn Read + Send> =
+                    Box::new(fgumi_bam_io::eof_marker::require_eof_marker(
+                        reader,
+                        input_label(index, &input.path),
+                    ));
+                ActiveBody::Blocks(BlockInput {
+                    frames: FramedInput {
+                        reader: Box::new(BufReader::with_capacity(INPUT_BUFFER, read(checked)?)),
+                        compressed_bytes: 0,
+                    },
+                    rename: input.rewrite,
+                    header_remaining: if input.rewrite { 0 } else { input.header_length },
+                    decompressor: Decompressor::new(),
+                })
+            }
             InputBody::Bam(reader) => ActiveBody::Bam(read(reader)?),
             InputBody::Sam(reader) => ActiveBody::Sam(sam_lines(read(reader)?)),
         };
@@ -761,9 +763,15 @@ impl SplicedBlocks {
     }
 }
 
-/// `error`, led by the input it is about.
+/// `error`, led by the input it is about, unless it already is: the reader
+/// that checks how an input ends names the input itself.
 fn name_input(label: &str, error: &io::Error) -> io::Error {
-    io::Error::new(error.kind(), format!("{label}: {error}"))
+    let message = error.to_string();
+    if message.starts_with(label) {
+        io::Error::new(error.kind(), message)
+    } else {
+        io::Error::new(error.kind(), format!("{label}: {message}"))
+    }
 }
 
 /// A splice of BGZF inputs, none renamed, as the sort front's block source.

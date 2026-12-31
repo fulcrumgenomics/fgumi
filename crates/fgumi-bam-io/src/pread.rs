@@ -568,13 +568,14 @@ pub enum SeekableInput {
 /// [`read_prefix`](crate::read_prefix) and [`classify_input`](crate::classify_input).
 ///
 /// A regular BGZF file that does not end with the BGZF end-of-file marker is
-/// warned about here (see [`crate::eof_marker`]): a positional reader takes the
+/// refused here (see [`crate::eof_marker`]): a positional reader takes the
 /// file's length as its end, so nothing later would notice a file cut between
 /// two records.
 ///
 /// # Errors
 ///
-/// Opening or reading a regular file failed.
+/// Opening or reading a regular file failed, or the file is BGZF and has no
+/// end-of-file marker.
 pub fn open_seekable_bgzf(path: &std::path::Path) -> io::Result<SeekableInput> {
     use std::io::Seek as _;
     const NOT_SEEKABLE: &str = "is not a seekable regular file";
@@ -589,9 +590,7 @@ pub fn open_seekable_bgzf(path: &std::path::Path) -> io::Result<SeekableInput> {
     }
     file.rewind()?;
     let len = file.metadata()?.len();
-    if !crate::eof_marker::file_ends_with_eof_marker(&file, len)? {
-        crate::eof_marker::warn_missing_eof_marker(path);
-    }
+    crate::eof_marker::check_file_eof_marker(&file, len, &crate::input_label(path))?;
     Ok(SeekableInput::Bgzf { file, len })
 }
 
@@ -1982,18 +1981,13 @@ mod tests {
     }
 
     /// A positional reader takes a file's length as its end, so a regular BGZF
-    /// file is checked for the end-of-file marker when it is opened; the
-    /// warning names the file. Catches: `sort` and `merge` reading a file cut
-    /// at a block boundary without a word.
+    /// file is checked for the end-of-file marker when it is opened; the error
+    /// names the file. Catches: `sort` and `merge` reading a file cut at a
+    /// block boundary as if it were complete.
     #[rstest]
-    #[case::ends_with_marker(true, 0)]
-    #[case::no_marker(false, 1)]
-    fn open_seekable_bgzf_warns_about_a_file_without_the_eof_marker(
-        #[case] marker: bool,
-        #[case] expected_warnings: usize,
-    ) {
-        use crate::eof_marker::test_support::{capture_warnings, missing_marker_warnings};
-        capture_warnings();
+    #[case::ends_with_marker(true)]
+    #[case::no_marker(false)]
+    fn open_seekable_bgzf_refuses_a_file_without_the_eof_marker(#[case] marker: bool) {
         let mut bytes = fgumi_bgzf::compress_to_vec(b"payload", 6).expect("compress a block");
         if marker {
             bytes.extend_from_slice(&fgumi_bgzf::BGZF_EOF);
@@ -2002,10 +1996,15 @@ mod tests {
         file.write_all(&bytes).expect("write");
         file.flush().expect("flush");
 
-        let opened = open_seekable_bgzf(file.path()).expect("open");
+        let opened = open_seekable_bgzf(file.path());
 
-        assert!(matches!(opened, SeekableInput::Bgzf { len, .. } if len == bytes.len() as u64));
-        let label = file.path().display().to_string();
-        assert_eq!(missing_marker_warnings(&label).len(), expected_warnings);
+        if marker {
+            let opened = opened.expect("open");
+            assert!(matches!(opened, SeekableInput::Bgzf { len, .. } if len == bytes.len() as u64));
+        } else {
+            let error = opened.err().expect("a file without the marker is refused");
+            let expected = format!("{}: no BGZF end-of-file marker", file.path().display());
+            assert!(error.to_string().starts_with(&expected), "{error}");
+        }
     }
 }

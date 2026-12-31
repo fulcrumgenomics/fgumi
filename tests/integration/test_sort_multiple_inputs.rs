@@ -1589,31 +1589,38 @@ fn complete_inputs_are_not_reported_as_missing_an_eof_marker(
     let run = run_cli(&sort_args(&[&a, &b], &output, "coordinate"), Stdio::null());
 
     assert!(run.success, "{}", run.stderr);
-    crate::helpers::assert_missing_eof_marker_warning(&run.stderr, None, "complete inputs");
+    crate::helpers::assert_missing_eof_marker_error(&run.stderr, &[], "complete inputs");
     assert_eq!(names(&output), ["a2", "b1", "a1"]);
 }
 
-/// An input without its end-of-file marker fails the sort, named by position
-/// and path. That error is the report: no warning is printed ahead of it, and
-/// no output is published.
+/// An input that ends without its end-of-file marker fails the sort, named by
+/// position and path, in the words every other command uses, and no output is
+/// published. That holds wherever the input stops: after its last block, inside
+/// the marker, or inside a block of records. (The inputs span several blocks,
+/// so a cut near the end is past the header, which is read before the body.)
 #[rstest]
 #[case::first_input(0)]
 #[case::second_input(1)]
-fn an_input_without_an_eof_marker_fails_naming_it(#[case] cut: usize) {
+fn an_input_without_an_eof_marker_fails_naming_it(
+    #[case] cut: usize,
+    #[values(28, 5, 500)] bytes_cut: usize,
+) {
     let dir = TempDir::new().unwrap();
     let paths = [dir.path().join("a.bam"), dir.path().join("b.bam")];
-    write_alignment(&paths[0], HEADER, &[mapped("a1", 30, "")], false);
-    write_alignment(&paths[1], HEADER, &[mapped("b1", 20, "")], false);
-    let whole = dir.path().join("whole.bam");
-    fs::rename(&paths[cut], &whole).unwrap();
-    crate::helpers::write_without_bgzf_eof(&whole, &paths[cut]);
+    for (path, prefix) in paths.iter().zip(["a", "b"]) {
+        let records: Vec<_> = (0..5_000).map(|i| mapped(&format!("{prefix}{i}"), 30, "")).collect();
+        write_alignment(path, HEADER, &records, false);
+    }
+    let whole = fs::read(&paths[cut]).unwrap();
+    assert!(whole.len() > 4 * 500, "the fixture is too small to cut inside its records");
+    assert!(whole.ends_with(&fgumi_bgzf::BGZF_EOF), "the fixture ends with the marker");
+    fs::write(&paths[cut], &whole[..whole.len() - bytes_cut]).unwrap();
     let output = dir.path().join("out.bam");
 
     let run = run_cli(&sort_args(&[&paths[0], &paths[1]], &output, "coordinate"), Stdio::null());
 
     assert!(!run.success, "an input without its marker must fail the sort:\n{}", run.stderr);
-    let expected = format!("input {} ({}): missing BGZF EOF marker", cut + 1, paths[cut].display());
-    assert!(run.stderr.contains(&expected), "expected `{expected}` in:\n{}", run.stderr);
-    crate::helpers::assert_missing_eof_marker_warning(&run.stderr, None, "the error stands alone");
+    let named = format!("input {} ({})", cut + 1, paths[cut].display());
+    crate::helpers::assert_missing_eof_marker_error(&run.stderr, &[named.as_str()], "sort");
     assert!(!output.exists(), "no output is published");
 }

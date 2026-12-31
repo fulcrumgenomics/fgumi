@@ -614,18 +614,18 @@ fn test_filter_template_errors_on_missing_base_qualities_after_failed_read(
 }
 
 /// On stdin `filter` finds out what its input is from the bytes. A BAM that was compressed again
-/// with gzip keeps its BGZF blocks inside the gzip member, so one without the BGZF EOF marker is
-/// warned about, as `stdin`. SAM, and BAM bytes that gzip holds without BGZF framing, have no
-/// marker to miss. Plain BAM, from a file and on stdin, is the `missing_eof_marker` axis of
+/// with gzip keeps its BGZF blocks inside the gzip member, so one without the BGZF EOF marker
+/// fails, named `stdin`. SAM, and BAM bytes that gzip holds without BGZF framing, have no marker
+/// to miss. Plain BAM, from a file and on stdin, is the `missing_eof_marker` axis of
 /// `test_input_source_matrix`.
 #[rstest]
 #[case::sam("input.sam", false)]
 #[case::gzipped_unframed_bam("gzip_unframed.bam", false)]
 #[case::gzipped_bam("gzip_bgzf.bam", false)]
 #[case::gzipped_bam_without_marker("gzip_bgzf_no_marker.bam", true)]
-fn test_filter_warns_when_the_bgzf_eof_marker_is_missing(
+fn test_filter_fails_when_the_bgzf_eof_marker_is_missing(
     #[case] input_name: &str,
-    #[case] warns: bool,
+    #[case] fails: bool,
 ) {
     use noodles::sam::alignment::RecordBuf;
     use noodles::sam::alignment::record::data::field::Tag;
@@ -660,12 +660,16 @@ fn test_filter_warns_when_the_bgzf_eof_marker_is_missing(
     let output = command.output().expect("failed to spawn fgumi");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{stderr}");
-    crate::helpers::assert_missing_eof_marker_warning(
+    assert_eq!(output.status.success(), !fails, "{stderr}");
+    crate::helpers::assert_missing_eof_marker_error(
         &stderr,
-        warns.then_some("stdin"),
+        fails.then_some("stdin").as_slice(),
         input_name,
     );
+    if fails {
+        crate::helpers::check_no_finished_output(&output_bam).expect("no finished output");
+        return;
+    }
     // Nothing is masked here, so each record comes out as it went in, in order, apart from the
     // alignment tags `filter` regenerates from `--ref`. Compared as SAM text because SAM input
     // does not keep the BAM integer width of a tag.
