@@ -2631,7 +2631,7 @@ pub(crate) fn classify_input_ordering(header: &Header, allow_unmapped: bool) -> 
 
 /// Validate that `header` advertises a record ordering the group stage accepts,
 /// emitting the accompanying info/warn logging and bailing with the
-/// order-specific remediation hint on rejection.
+/// order-specific remediation hint on rejection. Returns the ordering accepted.
 ///
 /// This is the single implementation shared by `Group::execute` and the chain
 /// builder's `add_group`, so the two orchestrations of the same stage cannot
@@ -2643,11 +2643,12 @@ pub(crate) fn classify_input_ordering(header: &Header, allow_unmapped: bool) -> 
 pub(crate) fn require_group_input_ordering(
     header: &Header,
     allow_unmapped: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<InputOrdering> {
     use anyhow::bail;
     use log::{info, warn};
 
-    match classify_input_ordering(header, allow_unmapped) {
+    let ordering = classify_input_ordering(header, allow_unmapped);
+    match ordering {
         InputOrdering::TemplateCoordinate => {
             info!("Input is template-coordinate sorted");
         }
@@ -2680,7 +2681,7 @@ pub(crate) fn require_group_input_ordering(
             );
         }
     }
-    Ok(())
+    Ok(ordering)
 }
 
 /// Shared, process-global capturing logger for tests across the crate.

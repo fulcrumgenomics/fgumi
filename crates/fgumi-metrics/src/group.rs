@@ -211,6 +211,11 @@ pub struct UmiGroupingHalfMappedMetrics {
     /// molecule (a pair whose reads map to two contigs, written with the reads of its far contig).
     /// A subset, so `half_mapped_seen` is still the sum of the five columns before this one.
     pub half_mapped_joined_cross: u64,
+
+    /// Of `half_mapped_joined_lower` + `half_mapped_joined_upper`, those whose UMI was reached
+    /// through another half-mapped template's (a further error on an error) rather than from a UMI
+    /// of the molecule's pairs. A subset, like `half_mapped_joined_cross`.
+    pub half_mapped_joined_chained: u64,
 }
 
 impl UmiGroupingHalfMappedMetrics {
@@ -575,6 +580,7 @@ mod roundtrip_tests {
             half_mapped_no_match: 1,
             half_mapped_late: 1,
             half_mapped_joined_cross: 1,
+            half_mapped_joined_chained: 1,
             ..UmiGroupingHalfMappedMetrics::from_grouping(&base)
         };
         assert_eq!(metrics.discarded_umi_too_short, 4);

@@ -174,7 +174,8 @@
     "half_mapped_ambiguous",
     "half_mapped_no_match",
     "half_mapped_late",
-    "half_mapped_joined_cross"
+    "half_mapped_joined_cross",
+    "half_mapped_joined_chained"
   ],
   "group.position_group_sizes": [
     "position_group_size",

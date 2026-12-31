@@ -28,12 +28,14 @@
 //!   therefore comparable to the `umi_assigner_threshold` sweep's `pooled_auto/t<N>`
 //!   arm (reset + assign on an assigner built once), not to its `sequential` arm
 //!   (construct + assign).
-//! - `process_ns` covers one position group's work in the group step
-//!   (`build_group_process_step`): building templates, filtering, `assigner.reset()`, UMI
-//!   extraction, assignment, the MI sort, the `--realign-window` windows when requested,
-//!   and family counting, minus the census's own distinct-UMI counting. One assigner is
-//!   built per batch, before the per-group loop, and that construction is not covered.
-//!   Serialization and compression run in later pipeline steps and are not covered.
+//! - `process_ns` covers one assignment pass through a filtered position group:
+//!   `assigner.reset()`, UMI extraction, assignment and matching previously placed
+//!   half-mapped templates, minus the census's own distinct-UMI counting. Template
+//!   construction, filtering, the serial join, MI sorting, realign windows, family counting,
+//!   serialization and compression are not covered. A batch reuses one assigner; a join's
+//!   reassignment builds another on the same shared pool and records a separate pass.
+//!   These timings therefore do not have the same scope as versions that performed all
+//!   group processing in one step.
 //! - The run's shared assigner pool (`edit`, `adjacency` and `paired` at `--edits 1` or more) is
 //!   built lazily, inside the first `assign` call routed to it, so that call's
 //!   `assign_ns` and its group's `process_ns` also carry the pool's one-time thread spawn.

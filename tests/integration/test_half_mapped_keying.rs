@@ -147,6 +147,15 @@ fn full_mi_by_template(path: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// The molecule (`MI` without its `/A` or `/B` suffix) of each template in `path`, whose records
+/// agree on the whole `MI`.
+pub(crate) fn mi_by_template(path: &Path) -> BTreeMap<String, String> {
+    full_mi_by_template(path)
+        .into_iter()
+        .map(|(name, mi)| (name, mi.split('/').next().unwrap().to_string()))
+        .collect()
+}
+
 /// Checks that templates `a` and `b` of `path` are the two strands of one duplex molecule: one
 /// base `MI`, one with the suffix `/A` and the other `/B` (whichever has which).
 pub(crate) fn assert_two_strands_of_one_molecule(path: &Path, a: &str, b: &str) {
