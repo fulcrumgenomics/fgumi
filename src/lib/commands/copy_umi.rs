@@ -225,6 +225,7 @@ pub(crate) fn copy_umi_into_record(
         "record '{}' already has an RX tag (drop --fail-if-tag-present to overwrite)",
         String::from_utf8_lossy(record.read_name())
     );
+    fgumi_raw_bam::check_tags(record)?;
     update_string_tag(record.as_mut_vec(), SamTag::RX, &umi);
 
     // Trim the UMI (and its leading delimiter) off the read name, matching fgbio's

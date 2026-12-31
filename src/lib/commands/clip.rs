@@ -331,6 +331,10 @@ impl ClipParams {
         clipper: &RawRecordClipper,
         metrics: Option<&mut ClippingMetricsCollection>,
     ) -> Result<(bool, bool)> {
+        for record in records.iter() {
+            fgumi_raw_bam::check_tags(record)?;
+        }
+
         // Upgrade existing clipping on *every* read of the template first — including
         // secondary/supplementary alignments — matching fgbio ClipBam (ClipBam.scala:123) before
         // clipping the primary pair. The per-read `clip_pair`/`clip_fragment` helpers do not run

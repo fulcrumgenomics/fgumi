@@ -1386,6 +1386,73 @@ pub(crate) fn append_phred33_string_tag(record: &mut Vec<u8>, tag: impl AsTagByt
     record.push(0); // null terminator
 }
 
+/// A tag entry whose value is cut off by the end of the record, or whose type is not one
+/// BAM defines, so that where the entry ends is unknown ([`check_tags`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokenTagError {
+    read_name: Vec<u8>,
+    /// The entry's tag, or `None` if the record ends inside the entry's 3-byte header.
+    tag: Option<[u8; 2]>,
+    /// Whether the entry is cut off, as opposed to having an unknown type.
+    cut_off: bool,
+}
+
+impl std::fmt::Display for BrokenTagError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Read '{}': ", self.read_name.escape_ascii())?;
+        match self.tag {
+            Some(tag) => write!(f, "the {} tag ", tag.escape_ascii())?,
+            None => write!(f, "the last tag ")?,
+        }
+        let problem = if self.cut_off {
+            "is cut off at the end of the record"
+        } else {
+            "has an unknown type"
+        };
+        write!(f, "{problem}. The input BAM is corrupt.")
+    }
+}
+
+impl std::error::Error for BrokenTagError {}
+
+impl From<BrokenTagError> for std::io::Error {
+    fn from(err: BrokenTagError) -> Self {
+        Self::new(std::io::ErrorKind::InvalidData, err)
+    }
+}
+
+/// Checks that every tag entry of `record` is whole.
+///
+/// Call this on a record from the input before changing its tags. The functions that update,
+/// remove and append tags assume whole entries: on a broken one they panic, or write the new
+/// tag after it, where it is read as part of the broken one.
+///
+/// # Errors
+///
+/// Returns an error naming the read and the first broken tag.
+pub fn check_tags(record: &[u8]) -> Result<(), BrokenTagError> {
+    let mut rest = aux_data_slice(record);
+    while !rest.is_empty() {
+        let (tag, cut_off) = match rest {
+            [t0, t1, val_type, value @ ..] => {
+                let size = tag_value_size(*val_type, value);
+                if let Some(next) = size.and_then(|size| value.get(size..)) {
+                    rest = next;
+                    continue;
+                }
+                let cut_off = size.is_some()
+                    || matches!(val_type, b'Z' | b'H')
+                    || (*val_type == b'B' && value.len() < 5);
+                (Some([*t0, *t1]), cut_off)
+            }
+            _ => (None, true),
+        };
+        let read_name = crate::fields::read_name(record).to_vec();
+        return Err(BrokenTagError { read_name, tag, cut_off });
+    }
+    Ok(())
+}
+
 /// Remove a tag from a BAM record. No-op if the tag is not found.
 #[inline]
 pub fn remove_tag(record: &mut Vec<u8>, tag: impl AsTagBytes) {
@@ -1411,6 +1478,8 @@ pub fn remove_tag(record: &mut Vec<u8>, tag: impl AsTagBytes) {
 /// **Note:** `find_tag_bounds` is type-agnostic, so if the tag exists with a
 /// non-Z type (e.g., integer), this will replace it with a Z-type string tag.
 /// This is intentional for MI/OX tags which should always be strings.
+///
+/// The record's tags must be whole: see [`check_tags`].
 #[inline]
 pub fn update_string_tag(record: &mut Vec<u8>, tag: impl AsTagBytes, new_value: &[u8]) {
     let tag = tag.as_tag_bytes();
@@ -1448,6 +1517,8 @@ pub fn update_string_tag(record: &mut Vec<u8>, tag: impl AsTagBytes, new_value: 
 /// If the existing tag is a 4-byte `i`/`I` type, the value is overwritten in-place.
 /// Otherwise the tag is removed and re-appended using `append_int_tag`
 /// (smallest type that fits).
+///
+/// The record's tags must be whole: see [`check_tags`].
 #[inline]
 pub fn update_int_tag(record: &mut Vec<u8>, tag: impl AsTagBytes, value: i32) {
     let tag = tag.as_tag_bytes();
@@ -4173,6 +4244,36 @@ mod tests {
             .expect("record should have valid header for aux offset");
         let expected = [&before[..], mi, b"Z", new_value, b"\x00", &after[..]].concat();
         assert_eq!(&rec[aux_start..], expected);
+    }
+
+    #[rstest]
+    #[case::i32(b"MIi\x01\x02\x03", "the MI tag is cut off at the end of the record")]
+    #[case::i16(b"MIs\x01", "the MI tag is cut off at the end of the record")]
+    #[case::u8(b"MIC", "the MI tag is cut off at the end of the record")]
+    #[case::string(b"MIZab", "the MI tag is cut off at the end of the record")]
+    #[case::hex(b"MIH1A", "the MI tag is cut off at the end of the record")]
+    #[case::array_header(b"MIBC\x04\0", "the MI tag is cut off at the end of the record")]
+    #[case::array_values(b"MIBC\x04\0\0\0\x01", "the MI tag is cut off at the end of the record")]
+    #[case::array_type(b"MIB?\x01\0\0\0\x01", "the MI tag has an unknown type")]
+    #[case::unknown_type(b"MI?\x01", "the MI tag has an unknown type")]
+    #[case::tag_header(b"XX", "the last tag is cut off at the end of the record")]
+    fn test_check_tags_rejects_a_broken_tag(#[case] broken: &[u8], #[case] problem: &str) {
+        let aux = [&[b'A', b'A', b'C', 1][..], broken].concat();
+        let rec = make_bam_bytes(0, 0, 0, b"rea", &[], 0, -1, -1, &aux);
+
+        let err = check_tags(&rec).expect_err("the last tag is broken");
+
+        assert_eq!(err.to_string(), format!("Read 'rea': {problem}. The input BAM is corrupt."));
+    }
+
+    #[rstest]
+    #[case::no_tags(b"")]
+    #[case::integer(b"MIi\xa0\x86\x01\0")]
+    #[case::string_then_hex(b"MIZ\0XXH1A\0")]
+    #[case::array_then_float(b"MIBs\x01\0\0\0\x01\0XXf\0\0\0\0")]
+    fn test_check_tags_accepts_whole_tags(#[case] aux: &[u8]) {
+        let rec = make_bam_bytes(0, 0, 0, b"rea", &[], 0, -1, -1, aux);
+        assert_eq!(check_tags(&rec), Ok(()));
     }
 
     #[test]

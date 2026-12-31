@@ -542,6 +542,7 @@ pub(crate) fn build_serialize_step(
                         }
                         let known = primary_key.filter(|_| is_primary(raw));
                         if has_mi {
+                            fgumi_raw_bam::check_tags(raw)?;
                             // `apply_mi_tag` clears scratch, writes raw,
                             // and applies the MI tag — encapsulates the
                             // split-borrow needed for scratch + mi_buf.

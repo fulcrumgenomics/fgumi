@@ -263,6 +263,7 @@ pub(crate) fn emit_templates_raw_with_mi(
         }
         for raw in [template.r1(), template.r2()].into_iter().flatten() {
             if has_mi {
+                fgumi_raw_bam::check_tags(raw)?;
                 scratch.clear();
                 scratch.extend_from_slice(raw);
                 fgumi_raw_bam::update_string_tag(scratch, assign_tag_bytes, mi_buf.as_bytes());

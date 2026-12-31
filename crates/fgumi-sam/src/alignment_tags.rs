@@ -338,8 +338,8 @@ fn hidden_conversion(scoring: ConversionScoring, flags: u16) -> Option<(u8, u8)>
 /// # Errors
 ///
 /// Returns an error if the record is too short, the reference sequence ID is not found
-/// in the header, the alignment start is invalid, or the CIGAR operations reference
-/// beyond the available sequence or reference data.
+/// in the header, the alignment start is invalid, a tag is cut off, or the CIGAR operations
+/// reference beyond the available sequence or reference data.
 pub fn regenerate_alignment_tags_raw(
     record: &mut Vec<u8>,
     header: &Header,
@@ -378,6 +378,7 @@ pub fn regenerate_alignment_tags_raw_with_scoring(
             fgumi_raw_bam::MIN_BAM_RECORD_LEN
         );
     }
+    fgumi_raw_bam::check_tags(record)?;
     // For unmapped reads, remove alignment tags
     if RawRecordView::new(record).is_unmapped() {
         // Strip all three alignment tags in a single aux pass.
