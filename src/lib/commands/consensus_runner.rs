@@ -96,7 +96,10 @@ impl ConsensusStatsOps for CodecConsensusStats {
 ///
 /// For the `PL` (platform) tag, values are uppercased per the SAM spec before
 /// deduplication.
-fn collapse_read_group_tag(input_header: &Header, tag: Other<rg_tag::Standard>) -> Option<String> {
+pub(crate) fn collapse_read_group_tag(
+    input_header: &Header,
+    tag: Other<rg_tag::Standard>,
+) -> Option<String> {
     let is_platform = tag == rg_tag::PLATFORM;
     let mut seen = Vec::new();
     let mut seen_set = std::collections::HashSet::new();
