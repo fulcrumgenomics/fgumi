@@ -243,11 +243,18 @@ Four edge cases differ:
 
 fgbio passes the unmapped read of a half-mapped pair (one read mapped, its mate not) to its
 consensus callers. `simplex`, `duplex` and `codec` drop it, unless `--allow-unmapped` is given and
-the molecule has no fully mapped pair. Two results can differ from fgbio's:
+the molecule has no fully mapped pair. Results can differ from fgbio's as follows:
 
 - The consensus `RX` is built only from fully mapped pairs, where the consensus read has any.
 - With a third `--min-reads` value of 0, `duplex` calls a molecule in which a strand has reads
   left at one end only if the molecule also has a fully mapped pair, and rejects it otherwise.
+- `simplex` and `duplex` clip the mapped read of a half-mapped pair where the fully mapped FR pairs
+  at its end of the molecule show that the fragment ends. fgbio does not clip it, so there it can
+  extend the consensus into adapter.
+- Where alignments that differ in their indels have equally many reads at one end, `simplex` and
+  `duplex` use the one with fewer half-mapped reads. fgbio goes straight to strand support and the
+  CIGAR. `duplex` may then not call a molecule in which a half-mapped read would have decided the tie
+  for an alignment with reads of both strands.
 
 See [Caveats](consensus-calling.md#caveats).
 

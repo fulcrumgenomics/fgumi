@@ -2222,8 +2222,10 @@ impl DuplexConsensusCaller {
         let mut x_zero_length: Vec<(usize, &RawRecord)> = Vec::new();
 
         let mut x_sources: Vec<SourceRead> = Vec::with_capacity(x_raws.len());
+        let x_ends = mate_clipper.fragment_ends(x_raws.iter().map(AsRef::as_ref));
         for (i, r) in x_raws.iter().enumerate() {
-            let mate_clip = mate_clipper.clip(r).ok_or_else(|| missing_mate_error(r))?;
+            let mate_clip =
+                mate_clipper.clip_at_end(r, &x_ends).ok_or_else(|| missing_mate_error(r))?;
             match ss_caller.create_source_read(r, i, mate_clip)? {
                 Some(source) => x_sources.push(source),
                 None => x_zero_length.push((i, *r)),
@@ -2233,8 +2235,10 @@ impl DuplexConsensusCaller {
         let y_raws: Vec<&RawRecord> = ab_r2s.iter().chain(ba_r1s.iter()).copied().collect();
         let mut y_zero_length: Vec<(usize, &RawRecord)> = Vec::new();
         let mut y_sources: Vec<SourceRead> = Vec::with_capacity(y_raws.len());
+        let y_ends = mate_clipper.fragment_ends(y_raws.iter().map(AsRef::as_ref));
         for (i, r) in y_raws.iter().enumerate() {
-            let mate_clip = mate_clipper.clip(r).ok_or_else(|| missing_mate_error(r))?;
+            let mate_clip =
+                mate_clipper.clip_at_end(r, &y_ends).ok_or_else(|| missing_mate_error(r))?;
             match ss_caller.create_source_read(r, i, mate_clip)? {
                 Some(source) => y_sources.push(source),
                 None => y_zero_length.push((i, *r)),
@@ -4592,8 +4596,10 @@ mod tests {
         reads
     }
 
-    /// Pins the duplex alignment-group ordering: the larger group wins; on a size tie the group
-    /// with more reads on its weaker strand wins; on a further tie the smaller CIGAR wins.
+    /// Pins the duplex alignment-group ordering for full pairs: the larger group wins; on a size tie
+    /// the group with more reads on its weaker strand wins; on a further tie the smaller CIGAR wins.
+    /// (A size tie goes first to the group with fewer half-mapped reads, of which there are none
+    /// here.)
     ///
     /// Each case gives the AB and BA read lengths, then the `(ref, ins)` read counts on AB and on BA.
     ///
