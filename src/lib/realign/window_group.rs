@@ -1,7 +1,8 @@
 //! Per-molecule realign windows for `fgumi group --realign-window`.
 //!
 //! A *segment* is one read position of one molecule: the raw primary mapped
-//! records that share `(molecule id, tid, unclipped 5' position, strand)`. Under
+//! records that share `(molecule id, tid, unclipped 5' position, strand)`, where
+//! "unclipped" counts soft clips and ignores hard clips, as grouping does. Under
 //! template-coordinate grouping this pairs a duplex molecule's `A` R1 with its
 //! `B` R2 (they start at the same 5' position on the same strand), so no `/A`
 //! `/B` special-casing is needed: the molecule id excludes the strand suffix.
@@ -17,7 +18,7 @@ use ahash::AHashMap;
 use anyhow::{Result, anyhow};
 use fgumi_raw_bam::RawRecordView;
 use fgumi_raw_bam::flags;
-use fgumi_sam::record_utils::{unclipped_end_raw, unclipped_start_raw};
+use fgumi_sam::record_utils::{unsoftclipped_end_raw, unsoftclipped_start_raw};
 use fgumi_umi::MoleculeId;
 use noodles::sam::Header;
 
@@ -81,7 +82,7 @@ fn segment_key_with(
 /// The segment key of a raw primary mapped record (one CIGAR walk).
 fn segment_key(id: Option<u64>, raw: &[u8]) -> Option<SegmentKey> {
     segment_key_with(id, raw, |raw, reverse| {
-        if reverse { unclipped_end_raw(raw) } else { unclipped_start_raw(raw) }
+        if reverse { unsoftclipped_end_raw(raw) } else { unsoftclipped_start_raw(raw) }
     })
 }
 
@@ -100,7 +101,8 @@ pub(crate) fn compute_segment_windows(
         for raw in [template.r1(), template.r2()].into_iter().flatten() {
             let raw: &[u8] = raw;
             // One CIGAR walk per end: the key's 5' position is one of the two.
-            let (Some(start), Some(end)) = (unclipped_start_raw(raw), unclipped_end_raw(raw))
+            let (Some(start), Some(end)) =
+                (unsoftclipped_start_raw(raw), unsoftclipped_end_raw(raw))
             else {
                 continue;
             };
@@ -270,6 +272,27 @@ mod tests {
             (S0, Some((0, 103, "3S5M4S", false)), Some((1, 200, "10M", true))),
         ],
         &[(0, 1, Some("chr1:101-112:+")), (1, 1, Some("chr1:101-112:+")), (1, 2, Some("chr2:201-210:-"))],
+    )]
+    // Grouping ignores hard clips, so a hard-clipped member must share its family's window.
+    #[case::hard_clipped_member(
+        &[
+            (S0, Some((0, 100, "10M", false)), Some((0, 200, "10M", true))),
+            (S0, Some((0, 100, "5H12M", false)), Some((0, 198, "12M5H", true))),
+        ],
+        &[
+            (0, 1, Some("chr1:101-112:+")), (1, 1, Some("chr1:101-112:+")),
+            (0, 2, Some("chr1:199-210:-")), (1, 2, Some("chr1:199-210:-")),
+        ],
+    )]
+    #[case::hard_and_soft_clipped_member(
+        &[
+            (S0, Some((0, 100, "10M", false)), Some((0, 200, "10M", true))),
+            (S0, Some((0, 103, "5H3S9M", false)), Some((0, 198, "9M3S5H", true))),
+        ],
+        &[
+            (0, 1, Some("chr1:101-112:+")), (1, 1, Some("chr1:101-112:+")),
+            (0, 2, Some("chr1:199-210:-")), (1, 2, Some("chr1:199-210:-")),
+        ],
     )]
     #[case::clipped_off_contig_start(
         &[(S0, Some((0, 0, "5S10M", false)), Some((0, 200, "10M", true)))],

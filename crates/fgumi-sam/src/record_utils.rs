@@ -333,7 +333,7 @@ fn cigar_to_ops(record: &RecordBuf) -> Vec<(Kind, usize)> {
 /// both soft clips and hard clips.
 ///
 /// Returns `None` for unmapped reads.
-// RecordBuf kept: checks record.flags() and alignment_start() via noodles typed API; raw equivalent is unclipped_5prime_from_raw_bam in fgumi-raw-bam.
+// RecordBuf kept: checks record.flags() and alignment_start() via noodles typed API; raw equivalent is unclipped_start_raw.
 #[must_use]
 pub fn unclipped_start(record: &RecordBuf) -> Option<usize> {
     if record.flags().is_unmapped() {
@@ -412,10 +412,11 @@ pub fn unsoftclipped_end(record: &RecordBuf) -> Option<usize> {
 /// For forward strand reads, returns the unclipped start position.
 /// For reverse strand reads, returns the unclipped end position (the 5' end).
 ///
-/// This matches fgbio's `positionOf` behavior in `GroupReadsByUmi`.
+/// Counts both soft and hard clips. This is not the position fgumi sorts and groups by,
+/// which ignores hard clips: see `fgumi_raw_bam::unclipped_5prime_from_raw_bam`.
 ///
 /// Returns `None` for unmapped reads.
-// RecordBuf kept: delegates to unclipped_start/unclipped_end which use noodles typed API; raw equivalent is unclipped_5prime_from_raw_bam in fgumi-raw-bam.
+// RecordBuf kept: delegates to unclipped_start/unclipped_end which use noodles typed API.
 #[must_use]
 pub fn unclipped_five_prime_position(record: &RecordBuf) -> Option<usize> {
     if record.flags().is_unmapped() {

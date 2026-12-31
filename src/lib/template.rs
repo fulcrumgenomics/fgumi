@@ -1637,7 +1637,7 @@ mod tests {
     #[case::reverse_primary((0, 99, true), (0, 299, false), Some(b"5S10M".as_slice()), [0, 109, 1, 0, 295, 0], [0, 295, 0, i32::MAX, i32::MAX, 0])]
     #[case::mate_in_lower_lane((0, 299, false), (0, 99, true), Some(b"10M".as_slice()), [0, 109, 1, 0, 300, 0], [0, 109, 1, i32::MAX, i32::MAX, 0])]
     #[case::cross_contig_soft_and_hard_mc((1, 99, false), (0, 299, true), Some(b"5H10M5S".as_slice()), [0, 314, 1, 1, 100, 0], [0, 314, 1, i32::MAX, i32::MAX, 0])]
-    #[case::forward_soft_and_hard_mc((0, 99, false), (0, 299, false), Some(b"5H5S10M".as_slice()), [0, 100, 0, 0, 290, 0], [0, 290, 0, i32::MAX, i32::MAX, 0])]
+    #[case::forward_soft_and_hard_mc((0, 99, false), (0, 299, false), Some(b"5H5S10M".as_slice()), [0, 100, 0, 0, 295, 0], [0, 295, 0, i32::MAX, i32::MAX, 0])]
     #[case::reverse_missing_mc((0, 99, false), (0, 299, true), None, [0, 100, 0, 0, 300, 1], [0, 300, 1, i32::MAX, i32::MAX, 0])]
     #[case::forward_missing_mc((0, 99, false), (0, 299, false), None, [0, 100, 0, 0, 300, 0], [0, 300, 0, i32::MAX, i32::MAX, 0])]
     #[case::unclipped_before_contig_start((0, 99, false), (0, 1, false), Some(b"5S10M".as_slice()), [0, -3, 0, 0, 100, 0], [0, -3, 0, i32::MAX, i32::MAX, 0])]

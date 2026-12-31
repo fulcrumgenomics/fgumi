@@ -357,14 +357,13 @@ impl Ord for ReadInfo {
 
 /// Gets the unclipped 5' position of a read.
 ///
-/// For reads with clipped bases (soft or hard), this function calculates the position that would
-/// correspond to the 5' end of the read if it were fully aligned (including clipped bases).
+/// For soft-clipped reads, this function calculates the position that would correspond to the
+/// 5' end of the read if its soft-clipped bases were aligned. Hard clips are ignored.
 ///
-/// - **Forward strand**: Returns alignment start minus leading clips (soft + hard)
-/// - **Reverse strand**: Returns alignment end plus trailing clips (soft + hard)
+/// - **Forward strand**: Returns alignment start minus leading soft clips
+/// - **Reverse strand**: Returns alignment end plus trailing soft clips
 ///
-/// This matches htsjdk's `getUnclippedStart` and `getUnclippedEnd` which consider BOTH
-/// soft clips and hard clips.
+/// This matches fgbio's `unSoftClippedStart` and `unSoftClippedEnd`.
 ///
 /// # Arguments
 ///
@@ -700,21 +699,21 @@ mod tests {
         #[test]
         fn test_forward_strand_hard_clip_only() {
             // Forward strand with 10H at start: alignment_start=100, CIGAR=10H50M
-            // unclipped_start = 100 - 10 = 90
+            // Hard clips are ignored: 100
             let record = build_record(100, "10H50M", false);
             let pos = get_unclipped_position_raw(&record)
                 .expect("get_unclipped_position_raw should succeed");
-            assert_eq!(pos, 90);
+            assert_eq!(pos, 100);
         }
 
         #[test]
         fn test_forward_strand_hard_and_soft_clip() {
             // Forward strand with 10H5S at start: alignment_start=100, CIGAR=10H5S50M
-            // unclipped_start = 100 - 10 - 5 = 85
+            // Soft clips count, hard clips do not: 100 - 5 = 95
             let record = build_record(100, "10H5S50M", false);
             let pos = get_unclipped_position_raw(&record)
                 .expect("get_unclipped_position_raw should succeed");
-            assert_eq!(pos, 85);
+            assert_eq!(pos, 95);
         }
 
         #[test]
@@ -732,22 +731,22 @@ mod tests {
         fn test_reverse_strand_hard_clip_only() {
             // Reverse strand with 10H at end: alignment_start=100, CIGAR=50M10H
             // alignment_end = 100 + 50 - 1 = 149
-            // unclipped_end = 149 + 10 = 159
+            // Hard clips are ignored: 149
             let record = build_record(100, "50M10H", true);
             let pos = get_unclipped_position_raw(&record)
                 .expect("get_unclipped_position_raw should succeed");
-            assert_eq!(pos, 159);
+            assert_eq!(pos, 149);
         }
 
         #[test]
         fn test_reverse_strand_hard_and_soft_clip() {
             // Reverse strand with 5S10H at end: alignment_start=100, CIGAR=50M5S10H
             // alignment_end = 100 + 50 - 1 = 149
-            // unclipped_end = 149 + 5 + 10 = 164
+            // Soft clips count, hard clips do not: 149 + 5 = 154
             let record = build_record(100, "50M5S10H", true);
             let pos = get_unclipped_position_raw(&record)
                 .expect("get_unclipped_position_raw should succeed");
-            assert_eq!(pos, 164);
+            assert_eq!(pos, 154);
         }
 
         #[test]
@@ -786,25 +785,25 @@ mod tests {
         fn test_complex_cigar_with_insertions_deletions() {
             // Complex CIGAR: 5H3S10M2I5M3D10M4S6H
             // Forward strand: alignment_start=100
-            // Leading clips = 5H + 3S = 8
-            // unclipped_start = 100 - 8 = 92
+            // Leading soft clips = 3 (5H is ignored)
+            // unclipped_start = 100 - 3 = 97
             let forward_record = build_record(100, "5H3S10M2I5M3D10M4S6H", false);
             assert_eq!(
                 get_unclipped_position_raw(&forward_record)
                     .expect("get_unclipped_position_raw should succeed"),
-                92
+                97
             );
 
             // Reverse strand: same CIGAR
             // alignment_span = 10 + 5 + 3 + 10 = 28 (M + D consume reference)
             // alignment_end = 100 + 28 - 1 = 127
-            // Trailing clips = 4S + 6H = 10
-            // unclipped_end = 127 + 10 = 137
+            // Trailing soft clips = 4 (6H is ignored)
+            // unclipped_end = 127 + 4 = 131
             let reverse_record = build_record(100, "5H3S10M2I5M3D10M4S6H", true);
             assert_eq!(
                 get_unclipped_position_raw(&reverse_record)
                     .expect("get_unclipped_position_raw should succeed"),
-                137
+                131
             );
         }
     }
