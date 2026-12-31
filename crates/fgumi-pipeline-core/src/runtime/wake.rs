@@ -4347,9 +4347,11 @@ pub(crate) mod tests_support {
     }
 }
 
-/// End-to-end liveness of the directed wakes. Each test gives **only the thread
-/// whose wake it checks** a 10 s timer (`PipelineConfig::test_backoff`), so that
-/// wake — and nothing else — can finish the run under the watchdog.
+/// End-to-end liveness of the directed wakes. Most tests put the thread the
+/// checked wake must reach (sometimes every worker and driver) on a timer longer
+/// than the watchdog (`PipelineConfig::test_backoff`: 10 s, or one minute under a
+/// 30 s watchdog), so a lost wake cannot be rescued before the watchdog fires.
+/// The rest assert on counters or stats instead; see each test's doc.
 #[cfg(test)]
 mod e2e {
     use std::io;
@@ -4372,12 +4374,19 @@ mod e2e {
     use crate::step::{Affinity, DetachedGroup, Step, StepCtx, StepKind, StepOutcome, StepProfile};
 
     const TEN_S: u64 = 10_000_000;
+    const ONE_MIN: u64 = 60_000_000;
     const EDGE: QueueSpec = QueueSpec::ByteBounded { limit_bytes: 1 << 20 };
     const ONE_BLOB: QueueSpec = QueueSpec::ByteBounded { limit_bytes: 64 };
     const ONE_COUNT: QueueSpec = QueueSpec::CountBounded { capacity: 1 };
 
     fn slow(target: T) -> Vec<TestBackoff> {
         vec![TestBackoff { target, us: TEN_S }]
+    }
+
+    /// `target` on a one-minute timer, for tests under a 30 s watchdog: a lost
+    /// wake is a hang, and a healthy run on a busy host has time to finish.
+    fn stalled(target: T) -> Vec<TestBackoff> {
+        vec![TestBackoff { target, us: ONE_MIN }]
     }
 
     /// 64-byte items so a 64-byte-limit edge holds exactly one.
@@ -4389,12 +4398,11 @@ mod e2e {
         }
     }
 
-    /// The slow consumer's delay in the two `*_held_item_resolves_by_reverse_wake`
-    /// tests and `held_clone_on_the_reader_worker_is_unparked_by_the_pop`, and
-    /// the poll interval of a source waiting to finish (`finish_after_sink`).
-    /// These sleep hundreds of times or more, and at utility `QoS` macOS can
-    /// stretch each sleep many times over, so about a thousand 1 ms sleeps can
-    /// pass the 5 s watchdog with no wake lost.
+    /// A slow consumer's delay in tests that hold or turn away hundreds of items,
+    /// the gap between a paced source's items (`with_pace`), and the poll
+    /// interval of a source waiting to finish (`finish_after_sink`). At utility
+    /// `QoS` macOS can stretch each sleep many times over, so about a thousand
+    /// 1 ms sleeps can pass a 5 s watchdog with no wake lost.
     const SHORT_DELAY: Duration = Duration::from_micros(100);
 
     /// Run `f` on its own thread; fail if it has not returned in `secs`.
@@ -4425,6 +4433,8 @@ mod e2e {
         n: u32,
         next: u32,
         delay: Duration,
+        /// Slept before each item, so the consumer can park between items.
+        pace: Duration,
         started: Option<Instant>,
         kind: StepKind,
         group: DetachedGroup,
@@ -4444,6 +4454,7 @@ mod e2e {
                 n,
                 next: 0,
                 delay: Duration::from_millis(delay_ms),
+                pace: Duration::ZERO,
                 started: None,
                 kind: StepKind::Exclusive,
                 group: DetachedGroup::PerStep,
@@ -4456,6 +4467,9 @@ mod e2e {
         }
         fn with_edge(self, edge: QueueSpec) -> Self {
             Self { edge, ..self }
+        }
+        fn with_pace(self, pace: Duration) -> Self {
+            Self { pace, ..self }
         }
         fn with_counts(self, counts: &RefusalCounts) -> Self {
             Self { counts: Some(counts.clone()), ..self }
@@ -4523,6 +4537,9 @@ mod e2e {
                     return Ok(StepOutcome::NoProgress);
                 }
                 return Ok(StepOutcome::Finished);
+            }
+            if !self.pace.is_zero() {
+                std::thread::sleep(self.pace);
             }
             let b = Blob(self.next);
             self.next += 1;
@@ -4799,28 +4816,50 @@ mod e2e {
         assert_eq!(seen.load(AO::Relaxed), 1_000);
     }
 
-    /// Parallel → `Serial` (`Affinity::Worker(1)`) → a Serial sink, no Detached
-    /// step; only worker 1 has the 10 s timer. Worker 0 is the Source's owner,
-    /// so both workers are pinned: Par's work reaches them through the
-    /// direct-park fallback and Ser's through `Worker(1)` unparks. The source
-    /// finishes only after the sink has seen every item, so no `Finished`
-    /// broadcast can deliver them instead.
-    #[test]
-    fn pinned_worker_wake_is_not_the_timer() {
+    /// The forward wake that reaches a parked pinned worker.
+    #[derive(Clone, Copy, Debug)]
+    enum PinnedWake {
+        /// The consumer is a Serial step pinned to the worker.
+        WorkerTarget,
+        /// The consumer is Parallel, and only the pinned worker's clone works:
+        /// a `Pool` wake with no event-count waiter to take it.
+        PoolFallback,
+    }
+
+    /// `Source(Exclusive w0) → consumer(w1) → Sink(Serial, w1)` at t2, with no
+    /// Detached step and only worker 1 on the long timer. Both workers are
+    /// pinned, so neither waits on the event-count. The source pauses before
+    /// each item, so worker 1 parks between items, and the wake named by the
+    /// case is the only one that ends its park: every other push is made on
+    /// worker 1 itself, and the source finishes only after the sink has seen
+    /// every item, so no `Finished` broadcast can deliver them instead.
+    #[rstest]
+    #[case::worker_target(PinnedWake::WorkerTarget)]
+    #[case::pool_fallback(PinnedWake::PoolFallback)]
+    fn pinned_worker_wake_is_not_the_timer(#[case] wake: PinnedWake) {
+        const N: u32 = 300;
         let seen = Arc::new(AtomicU64::new(0));
         let s2 = Arc::clone(&seen);
-        run_under_watchdog("pinned unpark", 5, move || {
-            let mut ser = Pass::new("Ser", StepKind::Serial);
-            ser.affinity = Affinity::Worker(1);
-            let _ = run(2, slow(T::Worker(1)), |b| {
-                b.chain(Source::exclusive_finishing_last(1_000, 100, &s2))
-                    .chain(Pass::new("Par", StepKind::Parallel))
-                    .chain(ser)
-                    .chain(Sink::new(StepKind::Serial, &s2))
-                    .into_sink_marker();
+        run_under_watchdog("pinned unpark", 30, move || {
+            let mut sink = Sink::new(StepKind::Serial, &s2);
+            sink.affinity = Affinity::Worker(1);
+            let _ = run(2, stalled(T::Worker(1)), |b| {
+                let source =
+                    b.chain(Source::exclusive_finishing_last(N, 100, &s2).with_pace(SHORT_DELAY));
+                match wake {
+                    PinnedWake::WorkerTarget => {
+                        let mut ser = Pass::new("Ser", StepKind::Serial);
+                        ser.affinity = Affinity::Worker(1);
+                        source.chain(ser).chain(sink).into_sink_marker();
+                    }
+                    PinnedWake::PoolFallback => {
+                        let par = OnlyOnWorker { name: "ParW1", w: 1, edge: EDGE, held: None };
+                        source.chain(par).chain(sink).into_sink_marker();
+                    }
+                }
             });
         });
-        assert_eq!(seen.load(AO::Relaxed), 1_000);
+        assert_eq!(seen.load(AO::Relaxed), u64::from(N));
     }
 
     /// End-to-end liveness of the push gate (the gate itself is pinned by the
@@ -5132,7 +5171,7 @@ mod e2e {
     }
 
     /// A cap release wakes the refused worker, and that worker spends the permit
-    /// on the step that refused it. Two pool workers, both on 10 s timers, a
+    /// on the step that refused it. Two pool workers, both on long timers, a
     /// cap of 1, two items. The worker that admits the first item waits until
     /// the other has been refused and parked, then makes the uncapped step —
     /// which the chain-order walk visits first — report work forever, and
@@ -5141,14 +5180,17 @@ mod e2e {
     /// worker spins on the busy step, the busy step ends only when the second
     /// item is done, and the woken worker's walk restarts at the busy step on
     /// every `Progress`. Without the release wake the refused worker sleeps
-    /// its 10 s timer; without the resume hint it never reaches the step.
+    /// its long timer; without the resume hint it never reaches the step. The
+    /// sink is Detached because a `Pool` wake for a pool sink could reach the
+    /// refused worker in place of the release, and the source finishes last so
+    /// that its `Finished` broadcast cannot either.
     #[test]
     fn cap_release_wakes_the_refused_worker_into_the_capped_step() {
         let cap = crate::PhaseCap::new("test-cap", 1);
         let done = Arc::new(AtomicU64::new(0));
         let seen = Arc::new(AtomicU64::new(0));
         let (cap2, done2, seen2) = (Arc::clone(&cap), Arc::clone(&done), Arc::clone(&seen));
-        run_under_watchdog("cap-release resume", 5, move || {
+        run_under_watchdog("cap-release resume", 30, move || {
             let busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let always_busy =
                 AlwaysBusy { busy: Arc::clone(&busy), done: Arc::clone(&done2), total: 2 };
@@ -5161,11 +5203,13 @@ mod e2e {
                 done: done2,
                 total: 2,
             };
-            let _ = run(2, slow(T::AllWorkers), |b| {
-                b.chain(Source::detached(2, 0, "src"))
+            let mut source = Source::detached(2, 0, "src");
+            source.finish_after_sink = Some(Arc::clone(&seen2));
+            let _ = run(2, stalled(T::AllWorkers), |b| {
+                b.chain(source)
                     .chain(always_busy)
                     .chain(capped)
-                    .chain(Sink::new(StepKind::Serial, &seen2))
+                    .chain(Sink::new(StepKind::Detached, &seen2))
                     .into_sink_marker();
             });
         });
@@ -5302,11 +5346,11 @@ mod e2e {
 
     /// A refused worker idles where the cap release reaches it — a timer park
     /// that `unpark` ends — and not on the event-count, which a release does
-    /// not notify. Same two-worker, 10 s, cap-of-1 scenario as above, but with
-    /// no pool notify left that could stand in for the release: the capped
-    /// step feeds a Detached step that pushes nothing (push-gated, so no pool
-    /// wake), and the busy step comes after it under a downstream-first walk,
-    /// so its `Progress` goes to a driver. A refused worker parked on the
+    /// not notify. Two pool workers on 10 s timers, a cap of 1, and no pool
+    /// notify that could stand in for the release: the capped step feeds a
+    /// Detached step that pushes nothing (push-gated, so no pool wake), and the
+    /// busy step comes after it under a downstream-first walk, so its
+    /// `Progress` goes to a driver. A refused worker parked on the
     /// event-count would sleep its 10 s timer.
     #[test]
     fn a_refused_worker_parks_where_the_release_reaches_it() {
@@ -6265,15 +6309,21 @@ mod e2e {
 
     /// Ordered Parallel pass-through: `OrderedBytesSingle<Blob>` with
     /// `ByItemOrdinal`. A refused item is held as `Unpushed` and re-sent with
-    /// `retry`.
+    /// `retry`. Only the clones on `workers` work; the others behave as
+    /// [`OnlyOnWorker`]'s idle clones do. The admission-gate tests idle the
+    /// clone on the consumer's worker, which would otherwise find the gate open
+    /// after its own pops and finish the run with no wake. Each also works only
+    /// pinned or only unpinned workers: the two idle differently, and either
+    /// kind could finish the run while every wake to the other was lost.
     struct OrderedPass {
         name: &'static str,
         edge: QueueSpec,
+        workers: &'static [usize],
         held: Option<crate::handles::Unpushed<Blob>>,
     }
     impl OrderedPass {
-        fn new(name: &'static str, edge: QueueSpec) -> Self {
-            Self { name, edge, held: None }
+        fn new(name: &'static str, edge: QueueSpec, workers: &'static [usize]) -> Self {
+            Self { name, edge, workers, held: None }
         }
     }
     impl Step for OrderedPass {
@@ -6289,6 +6339,13 @@ mod e2e {
             }
         }
         fn try_run(&mut self, ctx: &mut StepCtx<'_, Self>) -> io::Result<StepOutcome> {
+            if !wake_slot::current_slot().is_some_and(|w| self.workers.contains(&w)) {
+                return Ok(if ctx.input.is_drained() {
+                    StepOutcome::Finished
+                } else {
+                    StepOutcome::NoProgress
+                });
+            }
             if let Some(u) = self.held.take() {
                 return match ctx.outputs.retry(u) {
                     Ok(()) => Ok(StepOutcome::Progress),
@@ -6311,16 +6368,19 @@ mod e2e {
             }
         }
         fn new_worker_copy(&self) -> Self {
-            Self::new(self.name, self.edge)
+            Self::new(self.name, self.edge, self.workers)
         }
     }
 
-    /// `OrderedPass` behind a one-item transport and a 1-byte admission ceiling
-    /// into a slow Serial consumer, Detached tail; every thread on a 10 s timer.
-    /// With any item queued the gate is closed, so the producer is turned away
-    /// at nearly every pop; the in-order pop that empties the edge wakes it.
-    /// `holds >= 100` proves the fixture reached the gate (precondition). The
-    /// oracle is the in-order values inside the watchdog, and no missed wake.
+    /// `OrderedPass` (unpinned worker 1 only) behind a one-item transport and a
+    /// 1-byte admission ceiling into a slow Serial consumer on worker 2, Detached
+    /// tail; every thread on the long timer. With any item queued the gate is
+    /// closed, so the producer is turned away at nearly every pop, and the
+    /// in-order pop that empties the edge wakes it. Once the source on worker 0
+    /// has pushed everything and finished, nothing else can: the producer's own
+    /// pushes wake worker 2, and the consumer's wake the driver. `holds >= 100`
+    /// proves the gate was exercised (precondition). The oracle is the in-order
+    /// values inside the watchdog, and no missed wake.
     #[test]
     fn admission_gate_holder_is_woken_in_a_directed_chain() {
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -6329,12 +6389,14 @@ mod e2e {
         let sn2 = Arc::clone(&snap);
         let counted = Arc::new(AtomicU64::new(0));
         let c2 = Arc::clone(&counted);
-        run_under_watchdog("admission-gate holder", 5, move || {
+        run_under_watchdog("admission-gate holder", 30, move || {
+            let mut slow_step = SlowRecordingPass::serial(&s2, SHORT_DELAY);
+            slow_step.affinity = Affinity::Worker(2);
             let builder = Pipeline::builder();
             builder
-                .chain(Source::exclusive(500, 0))
-                .chain(OrderedPass::new("OrderedPass", ONE_BLOB))
-                .chain(SlowRecordingPass::serial(&s2, Duration::from_micros(200)))
+                .chain(Source::exclusive(200, 0))
+                .chain(OrderedPass::new("OrderedPass", ONE_BLOB, &[1]))
+                .chain(slow_step)
                 .chain(Sink::new(StepKind::Detached, &c2))
                 .into_sink_marker();
             let pipeline = builder.build().expect("build");
@@ -6344,8 +6406,8 @@ mod e2e {
                     PipelineConfig {
                         threads: 3,
                         test_backoff: vec![
-                            TestBackoff { target: T::AllWorkers, us: TEN_S },
-                            TestBackoff { target: T::AllDrivers, us: TEN_S },
+                            TestBackoff { target: T::AllWorkers, us: ONE_MIN },
+                            TestBackoff { target: T::AllDrivers, us: ONE_MIN },
                         ],
                         test_reorder_overflow_bytes: Some(1),
                         ..Default::default()
@@ -6355,9 +6417,9 @@ mod e2e {
                 .expect("run");
             *sn2.lock() = Some(stats.snapshot());
         });
-        assert_eq!(*seen.lock(), (0..500).collect::<Vec<u32>>());
+        assert_eq!(*seen.lock(), (0..200).collect::<Vec<u32>>());
         let a = snap.lock().take().unwrap().admission;
-        assert!(a.holds >= 100, "fixture never reached the gate: {a:?}");
+        assert!(a.holds >= 100, "the gate must turn the producer away 100 times: {a:?}");
         assert_eq!(a.missed_wakes, 0, "{a:?}");
     }
 
@@ -6479,32 +6541,29 @@ mod e2e {
     }
 
     /// `Reader → Par(ordered) → Writer` at t2 with no Detached step: both
-    /// workers are pinned, so no event-count waiter exists. Forward `Pool`
-    /// wakes must reach an armed direct-parked worker, and a Par clone holding
-    /// on the full one-item writer edge must be unparked by the writer's pop.
-    /// The edge is ordered by item (`OrderedPass`, `ByItemOrdinal`), so value
-    /// order is delivery order and the order assertion is exact. A 1-byte
-    /// admission ceiling closes the ordered edge's gate whenever an item is
-    /// queued, so the Par clones are turned away at their input pop and only
-    /// the writer's in-order pop can wake them; the run's admission `holds`
-    /// and `wakes` confirm it did, with no wake missed. Every worker is on a
-    /// 10 s timer.
+    /// workers are pinned, so no event-count waiter exists. Only the reader
+    /// worker's Par clone works, and a 1-byte admission ceiling closes the
+    /// ordered edge's gate whenever an item is queued, so that clone is turned
+    /// away at its input pop and, once the source has finished, only the
+    /// writer's in-order pop can wake it; the run's admission `holds` and
+    /// `wakes` confirm it did, with no wake missed. The edge is ordered by item
+    /// (`OrderedPass`, `ByItemOrdinal`), so value order is delivery order and
+    /// the order assertion is exact. The writer's delay lets the reader's worker
+    /// be turned away again after each pop. Both workers are on the long timer.
+    /// The forward `Pool` wake at t2 is `pinned_worker_wake_is_not_the_timer`'s
+    /// `pool_fallback` case.
     #[test]
     fn parallel_middle_at_t2_runs_on_unparks_not_timers() {
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let s2 = Arc::clone(&seen);
         let snap = Arc::new(parking_lot::Mutex::new(None));
         let sn2 = Arc::clone(&snap);
-        run_under_watchdog("reader → par → writer at t2", 5, move || {
+        run_under_watchdog("reader → par → writer at t2", 30, move || {
             let builder = Pipeline::builder();
             builder
-                .chain(Source::serial_with_affinity(500, 0, Affinity::Reader))
-                .chain(OrderedPass::new("Par", ONE_BLOB))
-                .chain(RecordingSink {
-                    seen: s2,
-                    affinity: Affinity::Writer,
-                    delay: Duration::ZERO,
-                })
+                .chain(Source::serial_with_affinity(200, 0, Affinity::Reader))
+                .chain(OrderedPass::new("Par", ONE_BLOB, &[0]))
+                .chain(RecordingSink { seen: s2, affinity: Affinity::Writer, delay: SHORT_DELAY })
                 .into_sink_marker();
             let pipeline = builder.build().expect("build");
             let stats = pipeline.stats();
@@ -6512,7 +6571,7 @@ mod e2e {
                 .run(
                     PipelineConfig {
                         threads: 2,
-                        test_backoff: slow(T::AllWorkers),
+                        test_backoff: stalled(T::AllWorkers),
                         test_reorder_overflow_bytes: Some(1),
                         ..Default::default()
                     }
@@ -6521,12 +6580,12 @@ mod e2e {
                 .expect("run");
             *sn2.lock() = Some(stats.snapshot());
         });
-        assert_eq!(*seen.lock(), (0..500).collect::<Vec<u32>>(), "values in order, none lost");
+        assert_eq!(*seen.lock(), (0..200).collect::<Vec<u32>>(), "values in order, none lost");
         let snap = snap.lock().take().expect("snapshot");
         // The mechanism the test is named for ran.
         let a = snap.admission;
-        assert!(a.holds >= 100, "the gate must turn the Par clones away: {a:?}");
-        assert!(a.wakes >= 100, "the writer's pops must wake them: {a:?}");
+        assert!(a.holds >= 100, "the gate must turn the Par clone away: {a:?}");
+        assert!(a.wakes >= 100, "the writer's pops must wake it: {a:?}");
         assert_eq!(a.missed_wakes, 0, "no wake missed: {a:?}");
     }
 
@@ -6914,25 +6973,29 @@ mod e2e {
     }
 
     /// A regression guard for the admission gate's wake under the event-count
-    /// idle policy. An ordered Parallel pass behind a 1-byte admission ceiling
-    /// (`test_reorder_overflow_bytes`), into a slow recording sink; every worker
-    /// on a 10 s timer, so only the gate's release can finish. `holds > 0` is
-    /// the precondition; the oracle is the in-order values inside the watchdog.
+    /// idle policy. An ordered Parallel pass (workers 1 and 2, both unpinned)
+    /// behind a 1-byte admission ceiling (`test_reorder_overflow_bytes`), into a
+    /// slow recording sink on worker 3; every worker on the long timer. A
+    /// producer the gate turned away must leave the event-count for its timer
+    /// park, where the release's `unpark` reaches it. Once the source on worker
+    /// 0 has finished, the pass's own pushes wake only worker 3, so nothing else
+    /// can wake a worker the gate turned away. `holds >= 100` is the
+    /// precondition; the oracle is the in-order values inside the watchdog.
     #[test]
     fn admission_gate_hold_is_woken_by_its_release() {
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let s2 = Arc::clone(&seen);
         let snap = Arc::new(parking_lot::Mutex::new(None));
         let sn2 = Arc::clone(&snap);
-        run_under_watchdog("admission-gate hold", 5, move || {
+        run_under_watchdog("admission-gate hold", 30, move || {
             let builder = Pipeline::builder();
             builder
-                .chain(Source::exclusive(400, 0))
-                .chain(OrderedPass::new("OrderedPar", ONE_BLOB))
+                .chain(Source::exclusive(200, 0))
+                .chain(OrderedPass::new("OrderedPar", ONE_BLOB, &[1, 2]))
                 .chain(RecordingSink {
                     seen: s2,
-                    affinity: Affinity::None,
-                    delay: Duration::from_micros(300),
+                    affinity: Affinity::Worker(3),
+                    delay: SHORT_DELAY,
                 })
                 .into_sink_marker();
             let pipeline = builder.build().expect("build");
@@ -6941,7 +7004,7 @@ mod e2e {
                 .run(
                     PipelineConfig {
                         threads: 4,
-                        test_backoff: vec![TestBackoff { target: T::AllWorkers, us: TEN_S }],
+                        test_backoff: stalled(T::AllWorkers),
                         test_reorder_overflow_bytes: Some(1),
                         ..Default::default()
                     }
@@ -6950,24 +7013,30 @@ mod e2e {
                 .expect("run");
             *sn2.lock() = Some(stats.snapshot());
         });
-        assert_eq!(*seen.lock(), (0..400).collect::<Vec<u32>>());
+        assert_eq!(*seen.lock(), (0..200).collect::<Vec<u32>>());
         let s = snap.lock().take().unwrap();
-        assert!(s.admission.holds > 0, "fixture never reached the gate: {:?}", s.admission);
+        assert!(
+            s.admission.holds >= 100,
+            "the gate must turn the producers away 100 times: {:?}",
+            s.admission
+        );
         assert_eq!(s.admission.missed_wakes, 0, "{:?}", s.admission);
     }
 
-    /// The same chain with NO timer override (the 200µs floor in force) and an
-    /// immediate sink: producers the admission gate turned away are released by
-    /// the directed holder wake. The gate records the thread (and marks it for
-    /// this test) and the in-order pop that clears the bound unparks it.
-    /// Oracle: the run's hooks count the timer parks of exactly those
-    /// turned-away threads that an `unpark` ended before their deadline. Without
-    /// the release no such park ends early, so the count is 0; with it, it is
-    /// positive. Nothing else feeds it — not the pinned source's unparks, nor a
-    /// transport-full hold — so the oracle does not depend on how far
-    /// scheduling delays a wake. `holds > 0` is the precondition; 1 000 items
-    /// keep the run short under a loaded host (the 10 s watchdog is the hang
-    /// guard, not a latency bound).
+    /// The same chain with only pinned worker 0's clone working: a producer the
+    /// admission gate turned away is released by the directed holder wake. The
+    /// gate records the thread (and marks it for this test) and the in-order pop
+    /// that clears the bound unparks it. Oracle: the run's hooks count the timer
+    /// parks of exactly that turned-away thread that an `unpark` ended before
+    /// their deadline. Without the release the count is at most 1: the source
+    /// runs on worker 0 too, so its pushes never unpark that worker, but its one
+    /// `Finished` broadcast can; the clone's own pushes wake only the sink's
+    /// worker 3. With the release most items add one. Worker 0 is on a fixed
+    /// 20 ms timer, because its default ramp starts at 20 µs: an unpark could
+    /// then land after the deadline, uncounted, when the host's timers run late
+    /// (Linux allows 50 µs by default). 20 ms is still short enough for a run
+    /// that lost its wakes to end and report the count. `holds > 0` is the
+    /// precondition; the 60 s watchdog is the hang guard, not a latency bound.
     #[test]
     fn admission_gate_holds_are_released_by_the_directed_wake() {
         let snap = Arc::new(parking_lot::Mutex::new(None));
@@ -6976,12 +7045,16 @@ mod e2e {
         let s2 = Arc::clone(&seen);
         let hooks = Arc::new(test_hooks::TestHooks::default());
         let h2 = Arc::clone(&hooks);
-        run_under_watchdog("admission-gate holds at the floor", 10, move || {
+        run_under_watchdog("admission-gate holds", 60, move || {
             let builder = Pipeline::builder();
             builder
-                .chain(Source::exclusive(1_000, 0))
-                .chain(OrderedPass::new("OrderedPar", ONE_BLOB))
-                .chain(RecordingSink { seen: s2, affinity: Affinity::None, delay: Duration::ZERO })
+                .chain(Source::exclusive(100, 0))
+                .chain(OrderedPass::new("OrderedPar", ONE_BLOB, &[0]))
+                .chain(RecordingSink {
+                    seen: s2,
+                    affinity: Affinity::Worker(3),
+                    delay: SHORT_DELAY,
+                })
                 .into_sink_marker();
             let pipeline = builder.build().expect("build");
             let stats = pipeline.stats();
@@ -6989,6 +7062,7 @@ mod e2e {
                 .run(
                     PipelineConfig {
                         threads: 4,
+                        test_backoff: vec![TestBackoff { target: T::Worker(0), us: 20_000 }],
                         test_reorder_overflow_bytes: Some(1),
                         test_hooks: Some(h2),
                         ..Default::default()
@@ -6998,7 +7072,7 @@ mod e2e {
                 .expect("run");
             *sn2.lock() = Some(stats.snapshot());
         });
-        assert_eq!(*seen.lock(), (0..1_000).collect::<Vec<u32>>());
+        assert_eq!(*seen.lock(), (0..100).collect::<Vec<u32>>());
         let s = snap.lock().take().unwrap();
         let a = s.admission;
         assert!(a.holds > 0, "fixture never reached the gate: {a:?}");
@@ -7007,8 +7081,9 @@ mod e2e {
         let unparked = hooks.gate_holder_unparks.load(AO::Relaxed);
         eprintln!("admission {a:?}; gate holder parks={parks} unparked={unparked}");
         assert!(
-            unparked > 0,
-            "no turned-away producer was unparked by the in-order pop: {parks} parks for {a:?}"
+            unparked >= 10,
+            "the in-order pops must unpark the turned-away producer: {unparked} of {parks} parks \
+             for {a:?}"
         );
     }
 
