@@ -96,6 +96,7 @@ pub fn natural_compare(a: &[u8], b: &[u8]) -> Ordering {
     while pa < alen && pb < blen {
         // SAFETY: pa < alen, pb < blen (loop invariant).
         let ca = unsafe { at(a, pa) };
+        // SAFETY: pb < blen (loop condition).
         let cb = unsafe { at(b, pb) };
 
         if !ca.is_ascii_digit() || !cb.is_ascii_digit() {
@@ -113,6 +114,7 @@ pub fn natural_compare(a: &[u8], b: &[u8]) -> Ordering {
             while pa < alen && unsafe { at(a, pa) } == b'0' {
                 pa += 1;
             }
+            // SAFETY: as above, for pb < blen.
             while pb < blen && unsafe { at(b, pb) } == b'0' {
                 pb += 1;
             }
@@ -120,7 +122,9 @@ pub fn natural_compare(a: &[u8], b: &[u8]) -> Ordering {
             // SAFETY: pa < alen && pb < blen checked before each access.
             while pa < alen
                 && pb < blen
+                // SAFETY: pa < alen and pb < blen are checked just above.
                 && unsafe { at(a, pa) } == unsafe { at(b, pb) }
+                // SAFETY: pa < alen is checked just above.
                 && unsafe { at(a, pa) }.is_ascii_digit()
             {
                 pa += 1;
@@ -128,7 +132,9 @@ pub fn natural_compare(a: &[u8], b: &[u8]) -> Ordering {
             }
             // Save first differing digit, then count remaining digits in both
             // runs simultaneously (interleaved, matching samtools).
+            // SAFETY: `&&` short-circuits, so `at` runs only when pa < alen.
             let a_is_digit = pa < alen && unsafe { at(a, pa) }.is_ascii_digit();
+            // SAFETY: `&&` short-circuits, so `at` runs only when pb < blen.
             let b_is_digit = pb < blen && unsafe { at(b, pb) }.is_ascii_digit();
             let diff = if a_is_digit && b_is_digit {
                 // SAFETY: just confirmed pa < alen and pb < blen.
@@ -138,7 +144,9 @@ pub fn natural_compare(a: &[u8], b: &[u8]) -> Ordering {
                 // Count remaining digits in both simultaneously
                 while pa < alen
                     && pb < blen
+                    // SAFETY: pa < alen is checked just above.
                     && unsafe { at(a, pa) }.is_ascii_digit()
+                    // SAFETY: pb < blen is checked just above.
                     && unsafe { at(b, pb) }.is_ascii_digit()
                 {
                     pa += 1;
@@ -149,7 +157,9 @@ pub fn natural_compare(a: &[u8], b: &[u8]) -> Ordering {
                 0
             };
             // Check which run is longer
+            // SAFETY: `&&` short-circuits, so `at` runs only when pa < alen.
             let a_more = pa < alen && unsafe { at(a, pa) }.is_ascii_digit();
+            // SAFETY: `&&` short-circuits, so `at` runs only when pb < blen.
             let b_more = pb < blen && unsafe { at(b, pb) }.is_ascii_digit();
             if a_more {
                 return Ordering::Greater;
@@ -304,6 +314,7 @@ mod tests {
         a_nul.push(0);
         let mut b_nul = b.to_vec();
         b_nul.push(0);
+        // SAFETY: both buffers end with the NUL pushed just above.
         unsafe { natural_compare_nul(a_nul.as_ptr(), b_nul.as_ptr()) }
     }
 

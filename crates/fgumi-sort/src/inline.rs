@@ -1997,6 +1997,7 @@ fn merge_sorted_chunks(refs: &mut [RecordRef], chunk_ranges: &[std::ops::Range<u
     use crate::radix::{heap_make, heap_sift_down};
 
     // Heap entry: (sort_key, chunk_idx, position_in_chunk)
+    #[derive(Clone, Copy)]
     struct HeapEntry {
         key: u64,
         chunk_idx: usize,
@@ -2421,6 +2422,7 @@ fn merge_sorted_template_runs<K: TemplateLaneKey>(
 ) {
     use crate::radix::{heap_make, heap_sift_down};
 
+    #[derive(Clone, Copy)]
     struct HeapEntry<K> {
         key: K,
         chunk_idx: usize,
@@ -2980,6 +2982,26 @@ mod tests {
             // Within same key group, offsets should be in order
             if refs[i - 1].sort_key == refs[i].sort_key {
                 assert!(refs[i - 1].offset < refs[i].offset, "Stability violated at index {i}");
+            }
+        }
+    }
+
+    /// Equal keys spread across every chunk, so the k-way merge must break ties
+    /// by chunk index to keep the sort stable. A fixed 4-thread pool makes the
+    /// chunked path run whatever the host's core count.
+    #[test]
+    fn test_parallel_radix_sort_stable_across_chunks() {
+        let mut refs: Vec<RecordRef> = (0..20_000u64)
+            .map(|i| RecordRef { sort_key: i % 3, offset: i, len: 10, padding: 0 })
+            .collect();
+
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        pool.install(|| parallel_radix_sort_record_refs(&mut refs));
+
+        for i in 1..refs.len() {
+            assert!(refs[i - 1].sort_key <= refs[i].sort_key, "not sorted at index {i}");
+            if refs[i - 1].sort_key == refs[i].sort_key {
+                assert!(refs[i - 1].offset < refs[i].offset, "stability violated at index {i}");
             }
         }
     }

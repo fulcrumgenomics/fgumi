@@ -467,6 +467,8 @@ fn sort_natural_digit_safe_prefix(indices: &mut [usize], raw: &[Vec<u8>], safe_p
 /// Caller must ensure `a` and `b` are null-terminated.
 #[inline]
 unsafe fn strnum_cmp_samtools(a: *const u8, b: *const u8) -> i32 {
+    // SAFETY: the caller guarantees `a` and `b` are NUL-terminated; every
+    // pointer advance below stops at the first NUL.
     unsafe {
         let mut pa = a;
         let mut pb = b;
@@ -515,7 +517,7 @@ unsafe fn strnum_cmp_samtools(a: *const u8, b: *const u8) -> i32 {
 /// Wrapper using pre-allocated null-terminated names (avoids alloc in the hot path).
 #[inline]
 fn compare_strnum_samtools_prealloc(a: &[u8], b: &[u8]) -> Ordering {
-    // Assumes a and b are already null-terminated.
+    // SAFETY: callers pass names with a trailing NUL pushed when they were built.
     let r = unsafe { strnum_cmp_samtools(a.as_ptr(), b.as_ptr()) };
     r.cmp(&0)
 }
@@ -523,7 +525,7 @@ fn compare_strnum_samtools_prealloc(a: &[u8], b: &[u8]) -> Ordering {
 /// Wrapper for production `natural_compare_nul` using pre-allocated null-terminated names.
 #[inline]
 fn compare_natural_nul_prealloc(a: &[u8], b: &[u8]) -> Ordering {
-    // Assumes a and b are already null-terminated.
+    // SAFETY: callers pass names with a trailing NUL pushed when they were built.
     unsafe { fgumi_sort::natural_compare_nul(a.as_ptr(), b.as_ptr()) }
 }
 
@@ -1016,6 +1018,7 @@ fn sort_natural_no_prefix(indices: &mut [usize], raw: &[Vec<u8>]) {
 
 /// (j) Natural sort with null-terminated pointer-walking comparator.
 fn sort_natural_nul(indices: &mut [usize], raw_nul: &[Vec<u8>]) {
+    // SAFETY: every entry of `raw_nul` ends with a NUL pushed when it was built.
     indices.sort_by(|&a, &b| unsafe {
         fgumi_sort::natural_compare_nul(raw_nul[a].as_ptr(), raw_nul[b].as_ptr())
     });
@@ -1023,6 +1026,9 @@ fn sort_natural_nul(indices: &mut [usize], raw_nul: &[Vec<u8>]) {
 
 /// (k) Natural sort with null-terminated comparator + digit-safe prefix stripping.
 fn sort_natural_nul_digit_safe(indices: &mut [usize], raw_nul: &[Vec<u8>], safe_prefix: usize) {
+    // SAFETY: every entry of `raw_nul` ends with a NUL, and `safe_prefix` is at
+    // most the shortest name's length, so each offset pointer is in bounds and
+    // still NUL-terminated.
     indices.sort_by(|&a, &b| unsafe {
         fgumi_sort::natural_compare_nul(
             raw_nul[a].as_ptr().add(safe_prefix),
