@@ -3994,6 +3994,7 @@ fn blocks_from_stream(stream: &[u8], payload_bytes: usize) -> Vec<crate::types::
             let mut blocks = compressor.take_blocks();
             assert_eq!(blocks.len(), 1, "payload must fit one BGZF block");
             crate::types::BgzfBlock {
+                source: 0,
                 batch_serial: i as u64,
                 bytes: blocks.remove(0).data.into(),
                 uncompressed_size: u32::try_from(payload.len()).expect("payload fits u32"),
@@ -5806,6 +5807,7 @@ fn whole_record_blocks(
             let mut out = compressor.take_blocks();
             assert_eq!(out.len(), 1, "a group of records fits one BGZF block");
             crate::types::BgzfBlock {
+                source: 0,
                 batch_serial: i as u64,
                 bytes: out.remove(0).data.into(),
                 uncompressed_size: u32::try_from(payload.len()).unwrap(),

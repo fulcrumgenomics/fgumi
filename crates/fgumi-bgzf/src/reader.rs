@@ -155,7 +155,7 @@ impl RawBgzfBlock {
 ///
 /// Returns an error if the block header is invalid, the block is truncated, or
 /// reading fails.
-fn read_raw_block<R: Read + ?Sized>(reader: &mut R) -> io::Result<Option<RawBgzfBlock>> {
+pub fn read_raw_block<R: Read + ?Sized>(reader: &mut R) -> io::Result<Option<RawBgzfBlock>> {
     // Read the 18-byte header. Only a stream that ends *before* the first header
     // byte is a clean EOF; a header that starts and then runs out is truncated
     // input and must surface as `UnexpectedEof`, the same contract the block-body
@@ -197,8 +197,9 @@ fn read_raw_block<R: Read + ?Sized>(reader: &mut R) -> io::Result<Option<RawBgzf
     // a header plus a footer — see `block_size_checked`, which is the one
     // definition of that floor.
     let Some(block_size) = crate::header::block_size_checked(&header) else {
-        let stored = crate::header::block_size(&header)
-            .expect("a validated header is long enough to carry BSIZE");
+        let stored = crate::header::block_size(&header).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "BGZF header has no BSIZE field")
+        })?;
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("BGZF block too small: {stored} bytes"),

@@ -95,6 +95,23 @@ impl StagedSortOutput {
         Ok(())
     }
 
+    /// Protect every multi-sort input from the resolved destination and final
+    /// sidecar. Re-check after staging in case resolving a symlink changed the
+    /// destination seen by the command's preflight guard. Single-input sorts
+    /// keep [`Self::validate_input`] so in-place sorting remains supported.
+    pub(crate) fn validate_inputs(&self, paths: &[PathBuf]) -> Result<()> {
+        let inputs: Vec<_> = paths.iter().map(|path| (path.as_path(), "--input")).collect();
+        let mut outputs = Vec::new();
+        if let fgumi_sort::MergeOutputTarget::Temp { dest, .. } = &self.target {
+            outputs.push((dest.as_path(), "--output (resolved destination)"));
+        }
+        let index = destination_index(&self.output);
+        if self.staged_index.0.is_some() {
+            outputs.push((index.as_path(), "--write-index sidecar"));
+        }
+        crate::commands::common::reject_writes_aliasing_inputs(&inputs, &outputs)
+    }
+
     /// The sink the chain writes: the staged output, with its index when
     /// indexing, in the format the destination's name selects.
     pub(crate) fn sink(&self) -> SinkSpec {

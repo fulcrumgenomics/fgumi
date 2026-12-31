@@ -32,6 +32,37 @@ const BLOCKS: usize = 0;
 /// Counter slot index for compressed bytes read from the fd this call.
 const BYTES_READ: usize = 1;
 
+/// One raw BGZF block of a multi-input stream and the index of the input it
+/// came from.
+#[derive(Debug)]
+pub struct SourcedBlock {
+    /// The block, never an empty EOF marker.
+    pub block: fgumi_bgzf::reader::RawBgzfBlock,
+    /// Index of the input the block belongs to.
+    pub source: u32,
+}
+
+/// Several inputs read as one BGZF block stream, each block tagged with its
+/// input so the sort's boundary scan can require every input to end on a
+/// record boundary. Unlike a byte stream, the tags make a record that one input
+/// leaves incomplete impossible to complete silently with the next input's bytes.
+pub trait BgzfBlockSource: Send {
+    /// The next block, or `None` at the end of the last input. Source indices
+    /// never decrease, and no block holds bytes of two inputs.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O or format error of the underlying inputs.
+    fn next_block(&mut self) -> io::Result<Option<SourcedBlock>>;
+}
+
+/// What [`ReadBgzfBlocks`] reads: one BGZF byte stream (every block tagged `0`)
+/// or a tagged multi-input block source.
+enum Feed {
+    Stream(Box<dyn io::Read + Send>),
+    Tagged(Box<dyn BgzfBlockSource>),
+}
+
 /// `Serial + sticky` source step that reads raw BGZF blocks from a file.
 ///
 /// The reader and the finished flag are plain owned fields, not `Arc`/atomics:
@@ -39,7 +70,7 @@ const BYTES_READ: usize = 1;
 /// never calls `new_worker_copy` on it (only `Parallel` steps are cloned per
 /// worker). There is no second owner to share them with.
 pub struct ReadBgzfBlocks {
-    reader: Option<Box<dyn io::Read + Send>>,
+    reader: Option<Feed>,
     blocks_per_batch: usize,
     next_serial: u64,
     pending: VecDeque<BgzfBlock>,
@@ -55,8 +86,23 @@ impl ReadBgzfBlocks {
         blocks_per_batch: usize,
         output_byte_limit: u64,
     ) -> Self {
+        Self::with_feed(Feed::Stream(reader), blocks_per_batch, output_byte_limit)
+    }
+
+    /// Read a tagged multi-input block stream; each emitted block carries its
+    /// input index in [`BgzfBlock::source`].
+    #[must_use]
+    pub fn from_block_source(
+        blocks: Box<dyn BgzfBlockSource>,
+        blocks_per_batch: usize,
+        output_byte_limit: u64,
+    ) -> Self {
+        Self::with_feed(Feed::Tagged(blocks), blocks_per_batch, output_byte_limit)
+    }
+
+    fn with_feed(feed: Feed, blocks_per_batch: usize, output_byte_limit: u64) -> Self {
         Self {
-            reader: Some(reader),
+            reader: Some(feed),
             blocks_per_batch: blocks_per_batch.max(1),
             next_serial: 0,
             pending: VecDeque::new(),
@@ -128,7 +174,26 @@ impl Step for ReadBgzfBlocks {
                 .expect("ReadBgzfBlocks: try_run called after the source reported Finished");
             // A read from a pipe whose writer is slow (an aligner still
             // loading its index) blocks on the outside world (#1068).
-            external_wait(|| read_raw_blocks(reader.as_mut(), self.blocks_per_batch))?
+            external_wait(|| -> io::Result<Vec<(fgumi_bgzf::reader::RawBgzfBlock, u32)>> {
+                match reader {
+                    Feed::Stream(reader) => {
+                        Ok(read_raw_blocks(reader.as_mut(), self.blocks_per_batch)?
+                            .into_iter()
+                            .map(|raw| (raw, 0))
+                            .collect())
+                    }
+                    Feed::Tagged(blocks) => {
+                        let mut out = Vec::with_capacity(self.blocks_per_batch);
+                        while out.len() < self.blocks_per_batch {
+                            let Some(SourcedBlock { block, source }) = blocks.next_block()? else {
+                                break;
+                            };
+                            out.push((block, source));
+                        }
+                        Ok(out)
+                    }
+                }
+            })?
         };
 
         if raw_blocks.is_empty() {
@@ -145,15 +210,16 @@ impl Step for ReadBgzfBlocks {
         // fold over the batch is not, and the crate's zero-cost-off invariant
         // requires no extra work when counters are absent.
         if !ctx.counters.is_empty() {
-            let batch_bytes: u64 = raw_blocks.iter().map(|raw| raw.data.len() as u64).sum();
+            let batch_bytes: u64 = raw_blocks.iter().map(|(raw, _)| raw.data.len() as u64).sum();
             ctx.counters.add(BLOCKS, raw_blocks.len() as u64);
             ctx.counters.add(BYTES_READ, batch_bytes);
         }
 
-        for raw in raw_blocks {
+        for (raw, source) in raw_blocks {
             let serial = self.next_serial;
             self.next_serial += 1;
             self.pending.push_back(BgzfBlock {
+                source,
                 batch_serial: serial,
                 uncompressed_size: u32::try_from(raw.uncompressed_size()).map_err(|_| {
                     io::Error::new(

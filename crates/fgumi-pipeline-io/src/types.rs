@@ -79,6 +79,11 @@ pub struct BgzfBlock {
     pub bytes: RawFrame,
     /// Decompressed size, parsed from the BGZF block header.
     pub uncompressed_size: u32,
+    /// Index of the input this block was read from when several inputs are
+    /// read as one stream (non-decreasing in read order); `0` for a single
+    /// input and for every output-side block. The sort's boundary scan requires
+    /// a record to end where the index changes.
+    pub source: u32,
     /// Sidecar index metadata for this block's records, populated only on the
     /// inline-BAI-indexed compress path (`None` for every other producer,
     /// including sentinel/EOF blocks).
@@ -348,6 +353,7 @@ mod tests {
     #[test]
     fn bgzf_block_heap_size_matches_bytes_capacity() {
         let b = BgzfBlock {
+            source: 0,
             batch_serial: 0,
             bytes: vec![0u8; 1024].into(),
             uncompressed_size: 4096,
@@ -360,6 +366,7 @@ mod tests {
     #[test]
     fn bgzf_block_index_defaults_none_and_heap_counts_manifest() {
         let plain = BgzfBlock {
+            source: 0,
             batch_serial: 0,
             bytes: vec![0u8; 100].into(),
             uncompressed_size: 0,
@@ -373,6 +380,7 @@ mod tests {
             records: vec![RecordIndexEntry { uoffset: 0, len: 50, ctx: None }],
         });
         let indexed = BgzfBlock {
+            source: 0,
             batch_serial: 1,
             bytes: vec![0u8; 30].into(),
             uncompressed_size: 0,
@@ -393,6 +401,7 @@ mod tests {
         let pool = fgumi_bam_io::pread::SliceBufferPool::new(1);
         let lease = pool.lease(vec![0u8; 1 << 20]);
         let b = BgzfBlock {
+            source: 0,
             batch_serial: 0,
             bytes: RawFrame::Borrowed { lease, range: 0..1000 },
             uncompressed_size: 0,
@@ -418,8 +427,13 @@ mod tests {
         assert!(bytes.capacity() >= 8192 && bytes.len() == 100);
         let cap = bytes.capacity();
 
-        let block =
-            BgzfBlock { batch_serial: 0, bytes: bytes.into(), uncompressed_size: 0, index: None };
+        let block = BgzfBlock {
+            source: 0,
+            batch_serial: 0,
+            bytes: bytes.into(),
+            uncompressed_size: 0,
+            index: None,
+        };
         assert_eq!(block.heap_size(), cap);
 
         let mut backing = Vec::with_capacity(4096);

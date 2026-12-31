@@ -234,6 +234,7 @@ mod tests {
         let plain = DecompressedBlock { batch_serial: 0, bytes: b"ACGT".to_vec() };
         assert_eq!(RawBytesBlock::bytes(&plain), b"ACGT");
         let bgzf = BgzfBlock {
+            source: 0,
             batch_serial: 0,
             bytes: b"\x1f\x8b".to_vec().into(),
             uncompressed_size: 4,

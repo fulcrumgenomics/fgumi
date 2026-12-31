@@ -14,6 +14,11 @@ pub enum SourceSpec {
     /// runall when `--start-from` lands at any of those stages.
     Bam(PathBuf),
 
+    /// Two or more alignment inputs, read in command-line order under a
+    /// reconciled header. For a chain that starts by sorting; construct with
+    /// [`SourceSpec::alignment_files`]. Inputs need not already be sorted.
+    AlignmentFiles { paths: Vec<PathBuf> },
+
     /// Paired BAMs joined by `ZipperMergeStep`. Used by standalone
     /// zipper and by `runall --start-from zipper`.
     PairedBams { unmapped: PathBuf, mapped: PathBuf, reference: PathBuf },
@@ -41,8 +46,8 @@ pub enum SourceSpec {
     /// re-checks it.
     InterleavedFastq { path: PathBuf, read_structures: Vec<ReadStructure> },
 
-    /// SAM text file (or `-` for stdin). Standalone-only — runall does
-    /// not accept SAM input (it always reads from a BAM intermediate).
+    /// SAM text file (or `-` for stdin). Standalone-only: runall never builds
+    /// it (SAM reaches runall as `Bam` or `AlignmentFiles`, by content).
     Sam(PathBuf),
 
     /// Raw records from an in-process generator (`fgumi simulate`), read off a
@@ -76,9 +81,23 @@ impl SourceSpec {
             Self::PairedBams { unmapped, mapped, reference } => {
                 vec![unmapped.as_path(), mapped.as_path(), reference.as_path()]
             }
-            Self::Fastqs { paths, .. } => paths.iter().map(PathBuf::as_path).collect(),
+            Self::AlignmentFiles { paths } | Self::Fastqs { paths, .. } => {
+                paths.iter().map(PathBuf::as_path).collect()
+            }
             Self::RecordStream { .. } => Vec::new(),
         }
+    }
+
+    /// Constructs an ordered multi-input alignment source for a chain that starts by sorting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless at least two paths are supplied. A single input
+    /// must use [`SourceSpec::Bam`] or [`SourceSpec::Sam`] instead.
+    pub fn alignment_files(paths: Vec<PathBuf>) -> Result<Self> {
+        let spec = Self::AlignmentFiles { paths };
+        spec.validate()?;
+        Ok(spec)
     }
 
     /// Constructs a [`SourceSpec::Fastqs`] source, enforcing that `paths`
@@ -116,19 +135,23 @@ impl SourceSpec {
     }
 
     /// Re-checks structural invariants that the variant types cannot
-    /// encode: a [`SourceSpec::Fastqs`] source has one read structure per
-    /// path, and a [`SourceSpec::InterleavedFastq`] source has exactly two.
+    /// encode: an [`SourceSpec::AlignmentFiles`] source has at least two paths,
+    /// a [`SourceSpec::Fastqs`] source has one read structure per path, and a
+    /// [`SourceSpec::InterleavedFastq`] source has exactly two.
     /// Call this when accepting a `SourceSpec` that may have been built via a
-    /// struct literal rather than [`SourceSpec::fastqs`] /
-    /// [`SourceSpec::interleaved_fastq`].
+    /// struct literal rather than [`SourceSpec::alignment_files`],
+    /// [`SourceSpec::fastqs`] or [`SourceSpec::interleaved_fastq`].
     ///
     /// # Errors
     ///
-    /// Returns an error if a `Fastqs` source has diverging `paths` and
-    /// `read_structures` lengths, or an `InterleavedFastq` source does not
-    /// carry exactly two read structures.
+    /// Returns an error if an `AlignmentFiles` source has fewer than two paths,
+    /// a `Fastqs` source has diverging `paths` and `read_structures` lengths, or
+    /// an `InterleavedFastq` source does not carry exactly two read structures.
     pub fn validate(&self) -> Result<()> {
         match self {
+            Self::AlignmentFiles { paths } => {
+                ensure!(paths.len() >= 2, "alignment-files source needs at least two input paths");
+            }
             Self::Fastqs { paths, read_structures } => {
                 ensure!(
                     paths.len() == read_structures.len(),
@@ -152,12 +175,12 @@ impl SourceSpec {
     }
 
     /// Returns `true` if this source is permissible inside runall.
-    /// SAM input is standalone-only; runall always reads from one of
-    /// `Bam`, `PairedBams`, or `Fastqs`.
+    /// `Sam` and `RecordStream` are standalone-only.
     #[must_use]
     pub fn is_runall_compatible(&self) -> bool {
         match self {
             Self::Bam(_)
+            | Self::AlignmentFiles { .. }
             | Self::PairedBams { .. }
             | Self::Fastqs { .. }
             | Self::InterleavedFastq { .. } => true,
@@ -169,6 +192,19 @@ impl SourceSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::empty(0, false)]
+    #[case::single(1, false)]
+    #[case::multiple(2, true)]
+    fn alignment_files_validates_count(#[case] count: usize, #[case] expected: bool) {
+        let paths = (0..count).map(|i| PathBuf::from(format!("{i}.bam"))).collect();
+        let result = SourceSpec::alignment_files(paths);
+        assert_eq!(result.is_ok(), expected);
+        if let Ok(source) = result {
+            assert!(source.is_runall_compatible());
+        }
+    }
 
     #[test]
     fn runall_compatibility() {

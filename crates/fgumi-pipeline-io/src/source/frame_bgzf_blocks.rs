@@ -125,6 +125,7 @@ impl FrameBgzfBlocks {
             let uncompressed_size = u32::try_from(uncompressed_size(&bytes)?)
                 .expect("a checked BGZF ISIZE is at most 64 KiB");
             self.pending.push_back(BgzfBlock {
+                source: 0,
                 batch_serial: self.next_serial,
                 uncompressed_size,
                 bytes,
