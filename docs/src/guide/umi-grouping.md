@@ -51,6 +51,11 @@ fgumi group \
 (`SO:queryname` or `GO:query`); it does not choose the UMI assigner. Query-grouped input may
 contain mapped templates, but query grouping alone can split their families; use
 template-coordinate order to group them by position.
+
+In template-coordinate input, the fully unmapped templates of a library (and cell) form one position
+group, so with `--allow-unmapped` memory grows with their number. Without it they are discarded as
+they are read.
+
 Earlier releases also used it, like the since-removed `--parallel-group-min-templates`, at
 `--threads` greater than 1 to select a parallel UMI assigner. Every strategy now gives identical
 output at every `--threads` value, so the MI numbering of a multi-threaded run that used either

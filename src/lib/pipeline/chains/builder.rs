@@ -6906,6 +6906,9 @@ impl<'a> ChainBuilder<'a> {
         // With --verify, the position grouper strictly checks template-coordinate
         // order as records stream through the serial step.
         let mut group_by_position = GroupByPosition::new(self.tuning.per_step_byte_limit);
+        if !group.allow_unmapped {
+            group_by_position = group_by_position.splitting_unmapped();
+        }
         if group.verify {
             group_by_position = match &self.pending_header_handle {
                 Some(header) => group_by_position.verifying_runtime(header.clone()),
@@ -9242,6 +9245,9 @@ impl<'a> ChainBuilder<'a> {
         let mut group_by_position =
             GroupByPosition::with_secondary_supplementary(self.tuning.per_step_byte_limit)
                 .tracking_next_group_start();
+        if !dedup.include_unmapped {
+            group_by_position = group_by_position.splitting_unmapped();
+        }
         if dedup.verify {
             group_by_position = match &self.pending_header_handle {
                 Some(header) => group_by_position.verifying_runtime(header.clone()),

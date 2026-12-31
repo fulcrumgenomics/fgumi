@@ -1694,6 +1694,8 @@ parallelism, not input size. The contributors are:
   - Output ordering: records that share a coordinate across position groups are held until they can
     be written in order. This is normally nothing; past 64 MiB of records, the rest goes to a
     temporary file in the first FGUMI_TMP_DIRS directory, else the system one (TMPDIR).
+  - With --include-unmapped, the fully unmapped templates of a library (and cell) form one group,
+    so memory also grows with their number.
 
 A practical rule of thumb for WGS-scale input is to budget ~2 GiB per thread of total RSS. On a
 fixed-RAM host, prefer one of:

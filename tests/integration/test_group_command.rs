@@ -1999,3 +1999,128 @@ fn test_group_keeps_query_grouped_order(#[values("1", "4")] threads: &str) {
 
     assert_eq!(output, with_molecule_ids(&records, &[(0, "0"), (1, "0")]));
 }
+
+/// However many fully unmapped pairs follow the mapped ones, each unmapped read is counted as
+/// discarded and the mapped reads are written as if it were absent. With `--allow-unmapped`
+/// every read is written and each UMI makes one molecule of the unmapped pairs.
+#[rstest]
+#[case::discarded(&[], 10_000)]
+#[case::allowed(&["--allow-unmapped"], 0)]
+fn test_group_many_fully_unmapped_pairs(
+    #[case] args: &[&str],
+    #[case] expected_discarded: u64,
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let mapped: Vec<RawRecord> = [("m1", 100), ("m2", 100), ("m3", 300)]
+        .iter()
+        .flat_map(|&(name, pos)| {
+            create_umi_family_at_pos("ACGTACGT", 1, name, "ACGTACGTACGTACGTACGT", 30, pos)
+        })
+        .collect();
+    let umis = ["ACGTACGT", "TTTTCCCC"];
+    let unmapped = (0..5000)
+        .flat_map(|i| [(i, flags::FIRST_SEGMENT), (i, flags::LAST_SEGMENT)])
+        .map(|(i, segment)| {
+            let mut builder = SamBuilder::new();
+            builder
+                .read_name(format!("u{i:04}").as_bytes())
+                .sequence(&[b'A'; 20])
+                .qualities(&[30; 20])
+                .flags(flags::PAIRED | flags::UNMAPPED | flags::MATE_UNMAPPED | segment)
+                .add_string_tag(SamTag::RX, umis[i % 2].as_bytes());
+            builder.build()
+        });
+    let all: Vec<RawRecord> = mapped.iter().cloned().chain(unmapped).collect();
+    let metrics = dir.path().join("metrics.txt");
+    let run = |tag: &str, records: &[RawRecord]| {
+        let input = dir.path().join(format!("{tag}.input.bam"));
+        let sorted = dir.path().join(format!("{tag}.sorted.bam"));
+        write_bam(&input, &create_minimal_header("chr1", 10_000), records);
+        run_and_capture_logs("sort", &input, &sorted, &["--order", "template-coordinate"]);
+        let mut run_args =
+            vec!["--threads", threads, "--grouping-metrics", metrics.to_str().unwrap()];
+        run_args.extend(args);
+        run_group_records(dir.path(), tag, &sorted, &run_args)
+    };
+    let mapped_output = run("mapped", &mapped);
+    let output = run("all", &all);
+
+    let rows: Vec<UmiGroupingMetrics> = DelimFile::default().read_tsv(&metrics).unwrap();
+    assert_eq!(rows[0].discarded_poor_alignment, expected_discarded);
+    assert_eq!(mapped_output.len(), mapped.len());
+    let (written_mapped, written_unmapped) = output.split_at(mapped.len());
+    assert_eq!(written_mapped, mapped_output);
+
+    let tag = |record: &noodles::sam::alignment::RecordBuf, tag: SamTag| {
+        format!("{:?}", record.data().get(&tag.to_noodles_tag()).unwrap())
+    };
+    let mut reads: Vec<_> = (written_unmapped.iter())
+        .map(|record| (record.name().unwrap().to_string(), record.flags().is_first_segment()))
+        .collect();
+    reads.sort();
+    let kept_pairs = if expected_discarded == 0 { 5000 } else { 0 };
+    let expected_reads: Vec<_> = (0..kept_pairs)
+        .flat_map(|i| [false, true].map(|is_first| (format!("u{i:04}"), is_first)))
+        .collect();
+    assert_eq!(reads, expected_reads);
+
+    // One molecule for each UMI, shared with neither the other UMI nor a mapped read.
+    let molecules: std::collections::BTreeSet<_> = (written_unmapped.iter())
+        .map(|record| (tag(record, SamTag::RX), tag(record, SamTag::MI)))
+        .collect();
+    let mapped_ids = written_mapped.iter().map(|record| tag(record, SamTag::MI));
+    let mapped_ids: std::collections::BTreeSet<_> = mapped_ids.collect();
+    let umis_seen: std::collections::BTreeSet<_> = molecules.iter().map(|(rx, _)| rx).collect();
+    let ids: std::collections::BTreeSet<_> = molecules.iter().map(|(_, mi)| mi.clone()).collect();
+    let expected_molecules = if kept_pairs == 0 { 0 } else { umis.len() };
+    assert_eq!(
+        (molecules.len(), umis_seen.len(), ids.len()),
+        (expected_molecules, expected_molecules, expected_molecules)
+    );
+    assert!(ids.is_disjoint(&mapped_ids), "{ids:?} reuses one of {mapped_ids:?}");
+}
+
+/// Fully unmapped reads that will be rejected go down the pipeline in several batches as they
+/// are read, so they are never all in memory. Those that are kept form one position group.
+#[rstest]
+#[case::group_rejects("group", "GroupProcess", &[], true)]
+#[case::group_keeps("group", "GroupProcess", &["--allow-unmapped"], false)]
+#[case::dedup_rejects("dedup", "DedupProcess", &[], true)]
+#[case::dedup_keeps("dedup", "DedupProcess", &["--include-unmapped"], false)]
+fn test_rejected_unmapped_reads_are_not_gathered(
+    #[case] command: &str,
+    #[case] step: &str,
+    #[case] args: &[&str],
+    #[case] expected_several_batches: bool,
+) {
+    let dir = TempDir::new().unwrap();
+    let (input, sorted) = (dir.path().join("input.bam"), dir.path().join("sorted.bam"));
+    let records: Vec<RawRecord> = (0..20_000)
+        .map(|i| {
+            let mut builder = SamBuilder::new();
+            builder
+                .read_name(format!("u{i:05}").as_bytes())
+                .sequence(b"ACGT")
+                .qualities(&[30; 4])
+                .flags(flags::UNMAPPED)
+                .add_string_tag(SamTag::RX, b"ACGTACGT");
+            builder.build()
+        })
+        .collect();
+    write_bam(&input, &create_minimal_header("chr1", 10_000), &records);
+    run_and_capture_logs("sort", &input, &sorted, &["--order", "template-coordinate"]);
+
+    let mut run_args = vec!["--strategy", "identity", "--pipeline-stats"];
+    run_args.extend(args);
+    let logs = run_and_capture_logs(command, &sorted, &dir.path().join("out.bam"), &run_args);
+
+    // The step makes progress once per batch; its row reads: step, tries, progress, ...
+    let batches: u64 = logs
+        .lines()
+        .find_map(|line| line.split_once(step))
+        .and_then(|(_, counts)| counts.split_whitespace().nth(1)?.parse().ok())
+        .unwrap_or_else(|| panic!("no {step} row in:\n{logs}"));
+    assert!(batches >= 1);
+    assert_eq!(batches > 1, expected_several_batches, "{batches} batches");
+}

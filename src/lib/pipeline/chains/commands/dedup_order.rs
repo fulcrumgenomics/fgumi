@@ -15,7 +15,8 @@
 //!   and `MI`, so a record's coordinate prefix (every key lane before `MI`) is
 //!   the same in the output as in the input. That first record's prefix is
 //!   therefore a lower bound — `g`'s [`ReleaseBound`] — on every output record
-//!   still to come.
+//!   still to come. (Fully unmapped reads that will be rejected come in parts
+//!   that are not contiguous, but nothing of them is written.)
 //! - The serialize step gives a molecule's records one prefix (see below) and
 //!   orders each group's records by (prefix, molecule), a duplex molecule's
 //!   strands by their own smallest prefix.

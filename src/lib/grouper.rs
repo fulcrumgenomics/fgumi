@@ -10,6 +10,7 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::io;
 
+use ahash::AHashMap;
 use noodles::sam::alignment::RecordBuf;
 
 use crate::batch_weight::BatchWeight;
@@ -516,12 +517,26 @@ pub struct RecordPositionGrouper {
     /// matches the full `fgumi sort --order template-coordinate` output. `None`
     /// (default) disables verification.
     verifier: Option<OrderVerifier>,
+    /// Whether to emit the fully unmapped reads in parts; see [`Self::split_unmapped`].
+    split_unmapped: bool,
+    /// Records the current group must hold before part of it may be emitted.
+    unmapped_part_target: usize,
 }
+
+/// Records of fully unmapped templates held before a part of them is emitted. Small, because
+/// `GroupByPosition` gathers many groups into each batch.
+const UNMAPPED_PART_RECORDS: usize = 128;
 
 /// Whether `key` holds only a read name. A fully unmapped primary also has no
 /// reference, but its strand lane is known.
 fn is_name_only(key: &GroupKey) -> bool {
     key.ref_id1 == GroupKey::UNKNOWN_REF && key.strand1 == GroupKey::UNKNOWN_STRAND
+}
+
+/// Whether a read's flags say that neither it nor any mate is mapped.
+fn is_plainly_unmapped(flags: u16) -> bool {
+    use fgumi_raw_bam::flags::{MATE_UNMAPPED, PAIRED, UNMAPPED};
+    flags & UNMAPPED != 0 && (flags & PAIRED == 0 || flags & MATE_UNMAPPED != 0)
 }
 
 /// The error for a primary read that is flagged mapped but has no position key.
@@ -548,6 +563,8 @@ impl RecordPositionGrouper {
             current: 0,
             include_secondary_supplementary: false,
             verifier: None,
+            split_unmapped: false,
+            unmapped_part_target: UNMAPPED_PART_RECORDS,
         }
     }
 
@@ -582,6 +599,74 @@ impl RecordPositionGrouper {
     /// the non-chain paths call it directly on a `let mut` grouper.
     pub fn enable_verify(&mut self, header: &noodles::sam::Header) {
         self.verifier = Some(OrderVerifier::from_header(header));
+    }
+
+    /// Emit the fully unmapped reads as many small groups of whole templates, not as one.
+    ///
+    /// These reads all share one position key, so as one group they are all held in memory
+    /// until the input ends. Only for a caller that rejects them: the parts are not a
+    /// position group whose reads can be compared with each other.
+    ///
+    /// A pair's reads need not be adjacent, so a paired read is held until its mate arrives,
+    /// and one whose mate is not in the input is held until the group ends. The parts are
+    /// therefore not contiguous runs of the input, but all their reads sort to one position.
+    pub(crate) fn split_unmapped(&mut self) {
+        self.split_unmapped = true;
+    }
+
+    /// The whole templates among the held fully unmapped reads, once enough reads are held;
+    /// see [`Self::split_unmapped`]. `next` is the record about to be added.
+    fn take_unmapped_part(&mut self, next: &DecodedRecord) -> Option<RawPositionGroup> {
+        use fgumi_raw_bam::flags::{FIRST_SEGMENT, LAST_SEGMENT, PAIRED, SECONDARY, SUPPLEMENTARY};
+        const ENDS: u16 = FIRST_SEGMENT | LAST_SEGMENT;
+
+        // One group open: a colliding cell could still add reads to any of several.
+        if !self.split_unmapped || self.open.len() != 1 {
+            return None;
+        }
+        let group = self.open.front_mut()?;
+        if group.records.len() < self.unmapped_part_target
+            // The whole group is about to be emitted.
+            || group.group_key.position_key() != next.key.position_key()
+            // More records of the last template can follow it.
+            || group.records.last()?.key.name_hash == next.key.name_hash
+        {
+            return None;
+        }
+
+        let mut ends: AHashMap<&[u8], u16> = AHashMap::new();
+        for record in &group.records {
+            let flags = record.record().flags();
+            // The group can also hold reads that are kept, or that sort elsewhere. A part
+            // must not overtake those, so then the group stays whole.
+            if !is_plainly_unmapped(flags) {
+                self.unmapped_part_target = 2 * group.records.len();
+                return None;
+            }
+            // Only primary reads make a template whole: a primary read can still follow the
+            // secondary or supplementary reads of its end.
+            let seen = if flags & (SECONDARY | SUPPLEMENTARY) != 0 {
+                0
+            } else if flags & PAIRED != 0 {
+                flags & ENDS
+            } else {
+                ENDS
+            };
+            *ends.entry(fgumi_raw_bam::read_name(record.raw_bytes())).or_default() |= seen;
+        }
+        let whole: Vec<bool> = (group.records.iter())
+            .map(|record| ends[fgumi_raw_bam::read_name(record.raw_bytes())] == ENDS)
+            .collect();
+
+        let mut part = Vec::with_capacity(group.records.len());
+        let mut held = Vec::new();
+        for (record, whole) in std::mem::take(&mut group.records).into_iter().zip(whole) {
+            if whole { part.push(record) } else { held.push(record) }
+        }
+        group.records = held;
+        // Doubling keeps the total work linear when few templates are whole.
+        self.unmapped_part_target = UNMAPPED_PART_RECORDS.max(2 * group.records.len());
+        (!part.is_empty()).then_some(RawPositionGroup { group_key: group.group_key, records: part })
     }
 
     /// Validate that a paired primary record has a resolved mate position.
@@ -642,7 +727,8 @@ impl RecordPositionGrouper {
     ///
     /// Groups are completed in order of their first record, so this is the first record of
     /// the group that follows every group emitted so far, and no record of a later group
-    /// comes before it in the input.
+    /// comes before it in the input. The exception is [`Self::split_unmapped`]: a held read
+    /// can come before reads already emitted, but it sorts to the same position.
     #[must_use]
     pub(crate) fn pending_first_record(&self) -> Option<&[u8]> {
         self.open.front()?.records.first().map(DecodedRecord::raw_bytes)
@@ -713,6 +799,7 @@ impl RecordPositionGrouper {
         Self::validate_mc_tag(&decoded)?;
 
         let record_pos_key = decoded.key.position_key();
+        completed.extend(self.take_unmapped_part(&decoded));
 
         if let Some(group) = self.open.get_mut(self.current) {
             let current_pos_key = group.group_key.position_key();
@@ -735,6 +822,7 @@ impl RecordPositionGrouper {
             }
             if !Self::may_interleave(current_pos_key, record_pos_key) {
                 completed.extend(self.open.drain(..));
+                self.unmapped_part_target = UNMAPPED_PART_RECORDS;
             }
         }
 
@@ -2149,6 +2237,224 @@ mod tests {
             "finish must emit exactly the buffered records, in order"
         );
         assert!(!grouper.has_pending(), "a flushed grouper must report nothing pending");
+    }
+
+    /// A read of a fully unmapped template, as decoded.
+    fn unmapped_read(name: &str, flags: u16) -> DecodedRecord {
+        let name_hash = fgumi_bam_io::LibraryIndex::hash_name(Some(name.as_bytes()));
+        let key =
+            GroupKey::single(GroupKey::UNKNOWN_REF, GroupKey::UNKNOWN_POS, 0, 0, 0, name_hash);
+        make_sec_supp_decoded(flags, name.as_bytes(), key)
+    }
+
+    const UNMAPPED_R1: u16 = raw_flags::PAIRED
+        | raw_flags::UNMAPPED
+        | raw_flags::MATE_UNMAPPED
+        | raw_flags::FIRST_SEGMENT;
+    const UNMAPPED_R2: u16 = raw_flags::PAIRED
+        | raw_flags::UNMAPPED
+        | raw_flags::MATE_UNMAPPED
+        | raw_flags::LAST_SEGMENT;
+
+    fn held(grouper: &RecordPositionGrouper) -> usize {
+        grouper.open.iter().map(|group| group.records.len()).sum()
+    }
+
+    /// Split, the fully unmapped reads leave as they arrive, and every template leaves whole,
+    /// also when its reads are not adjacent or one of them never comes. Otherwise they are one
+    /// group.
+    #[rstest]
+    #[case::pairs(|i| vec![(format!("p{i}"), UNMAPPED_R1), (format!("p{i}"), UNMAPPED_R2)], 2)]
+    #[case::unpaired(|i| vec![(format!("u{i}"), raw_flags::UNMAPPED)], 1)]
+    #[case::adjacent_reads_of_one_name(|i| vec![(format!("d{i}"), raw_flags::UNMAPPED); 2], 2)]
+    #[case::two_pairs_interleaved(
+        |i| {
+            let (a, b) = (format!("a{i}"), format!("b{i}"));
+            vec![
+                (a.clone(), UNMAPPED_R1),
+                (b.clone(), UNMAPPED_R1),
+                (a, UNMAPPED_R2),
+                (b, UNMAPPED_R2),
+            ]
+        },
+        4
+    )]
+    fn splits_fully_unmapped_reads_into_whole_templates(
+        #[case] unit: fn(usize) -> Vec<(String, u16)>,
+        #[case] unit_len: usize,
+        #[values(false, true)] split: bool,
+        #[values(false, true)] include_secondary_supplementary: bool,
+    ) {
+        let mut grouper =
+            RecordPositionGrouper { include_secondary_supplementary, ..Default::default() };
+        if split {
+            grouper.split_unmapped();
+        }
+        // Reads whose mates never come, before all the others.
+        let orphans = (0..3).map(|i| (format!("orphan{i}"), UNMAPPED_R1));
+        let input: Vec<_> = orphans.chain((0..1000).flat_map(unit)).collect();
+
+        let mut groups = Vec::new();
+        let mut most_held = 0;
+        for (name, flags) in &input {
+            groups.extend(grouper.add_record(unmapped_read(name, *flags)).unwrap());
+            most_held = most_held.max(held(&grouper));
+            assert!(grouper.pending_first_record().is_some(), "the last record is always held");
+        }
+        groups.extend(grouper.finish().unwrap());
+
+        if split {
+            assert!(most_held <= UNMAPPED_PART_RECORDS + unit_len, "held {most_held} records");
+        } else {
+            assert_eq!(groups.len(), 1);
+        }
+        let mut group_of = AHashMap::new();
+        let mut emitted = Vec::new();
+        for (index, group) in groups.iter().enumerate() {
+            assert!(!group.records.is_empty());
+            for record in &group.records {
+                let raw = record.raw_bytes();
+                let name = String::from_utf8(fgumi_raw_bam::read_name(raw).to_vec()).unwrap();
+                assert_eq!(*group_of.entry(name.clone()).or_insert(index), index, "{name} split");
+                emitted.push((name, record.record().flags()));
+            }
+        }
+        let mut expected = input;
+        expected.sort();
+        emitted.sort();
+        assert_eq!(emitted, expected);
+    }
+
+    /// When few templates are complete, looking for them must not repeat at every record; once
+    /// the mates arrive, everything held leaves and little is held again.
+    #[test]
+    fn splitting_unmapped_reads_backs_off_while_mates_are_missing() {
+        let count = UNMAPPED_PART_RECORDS * 5;
+        let mut grouper = RecordPositionGrouper::new();
+        grouper.split_unmapped();
+        let mut groups = Vec::new();
+        for i in 0..count {
+            groups
+                .extend(grouper.add_record(unmapped_read(&format!("r{i}"), UNMAPPED_R1)).unwrap());
+        }
+        assert_eq!((groups.len(), held(&grouper)), (0, count));
+        assert_eq!(grouper.unmapped_part_target, UNMAPPED_PART_RECORDS * 8);
+
+        for i in 0..count {
+            groups
+                .extend(grouper.add_record(unmapped_read(&format!("r{i}"), UNMAPPED_R2)).unwrap());
+        }
+        for i in 0..count {
+            let name = format!("p{i}");
+            for flags in [UNMAPPED_R1, UNMAPPED_R2] {
+                groups.extend(grouper.add_record(unmapped_read(&name, flags)).unwrap());
+            }
+        }
+        assert_eq!(grouper.unmapped_part_target, UNMAPPED_PART_RECORDS);
+        assert!(held(&grouper) <= UNMAPPED_PART_RECORDS);
+        groups.extend(grouper.finish().unwrap());
+        assert_eq!(groups.iter().map(|group| group.records.len()).sum::<usize>(), count * 4);
+    }
+
+    /// Only plainly unmapped reads are split. Mapped reads at one position stay one group, and
+    /// so do unmapped reads held with one that a caller may keep or that sorts elsewhere: with
+    /// a mate flagged mapped but not placed, or itself mapped.
+    #[rstest]
+    #[case::mapped(None)]
+    #[case::with_a_mate_flagged_mapped(Some(
+        raw_flags::PAIRED | raw_flags::UNMAPPED | raw_flags::FIRST_SEGMENT
+    ))]
+    #[case::with_a_mapped_read(Some(raw_flags::PAIRED | raw_flags::MATE_UNMAPPED))]
+    fn splitting_unmapped_reads_leaves_other_groups_whole(#[case] odd_read: Option<u16>) {
+        let count = UNMAPPED_PART_RECORDS * 3;
+        let input: Vec<DecodedRecord> = match odd_read {
+            None => (0..count).map(|idx| make_mapped_forward(0, 100, idx)).collect(),
+            Some(flags) => std::iter::once(unmapped_read("odd", flags))
+                .chain((1..count).map(|i| unmapped_read(&format!("u{i}"), raw_flags::UNMAPPED)))
+                .collect(),
+        };
+        let mut grouper = RecordPositionGrouper::with_secondary_supplementary();
+        grouper.split_unmapped();
+        assert!(grouper.add_records(input).unwrap().is_empty());
+        assert_eq!(grouper.finish().unwrap().unwrap().records.len(), count);
+    }
+
+    /// A cell whose unmapped reads end just as a part is due leaves no empty group behind.
+    #[rstest]
+    fn splitting_unmapped_reads_never_emits_an_empty_group(
+        #[values(UNMAPPED_PART_RECORDS - 1, UNMAPPED_PART_RECORDS, UNMAPPED_PART_RECORDS + 1)]
+        reads_per_cell: usize,
+    ) {
+        let mut grouper = RecordPositionGrouper::with_secondary_supplementary();
+        grouper.split_unmapped();
+        let mut groups = Vec::new();
+        for cell in 1..=3_u64 {
+            for i in 0..reads_per_cell {
+                let mut read = unmapped_read(&format!("c{cell}r{i}"), raw_flags::UNMAPPED);
+                read.key.cell_hash = cell << 40;
+                groups.extend(grouper.add_record(read).unwrap());
+            }
+        }
+        groups.extend(grouper.finish().unwrap());
+        let mut reads_of = std::collections::BTreeMap::new();
+        for group in &groups {
+            assert!(!group.records.is_empty());
+            assert!(group.records.iter().all(|r| r.key.cell_hash == group.group_key.cell_hash));
+            *reads_of.entry(group.group_key.cell_hash).or_insert(0) += group.records.len();
+        }
+        assert_eq!(reads_of.into_values().collect::<Vec<_>>(), [reads_per_cell; 3]);
+    }
+
+    /// A secondary or supplementary read does not stand in for a primary one: its template is
+    /// held until the primary read arrives.
+    #[rstest]
+    #[case::supplementary_mate(&[UNMAPPED_R1, UNMAPPED_R2 | raw_flags::SUPPLEMENTARY], UNMAPPED_R2)]
+    #[case::secondary_mate(&[UNMAPPED_R1, UNMAPPED_R2 | raw_flags::SECONDARY], UNMAPPED_R2)]
+    #[case::unpaired(
+        &[raw_flags::UNMAPPED | raw_flags::SUPPLEMENTARY],
+        raw_flags::UNMAPPED
+    )]
+    fn splitting_unmapped_reads_waits_for_primary_reads(
+        #[case] early: &[u16],
+        #[case] late_primary: u16,
+    ) {
+        let mut grouper = RecordPositionGrouper::with_secondary_supplementary();
+        grouper.split_unmapped();
+        let others = (0..UNMAPPED_PART_RECORDS * 3).map(|i| (format!("u{i}"), raw_flags::UNMAPPED));
+        let input = (early.iter().map(|&flags| ("late".to_string(), flags)))
+            .chain(others)
+            .chain([("late".to_string(), late_primary)]);
+
+        let mut groups = Vec::new();
+        for (name, flags) in input {
+            groups.extend(grouper.add_record(unmapped_read(&name, flags)).unwrap());
+        }
+        assert!(!groups.is_empty(), "the other reads must have been split");
+        groups.extend(grouper.finish().unwrap());
+
+        let late_reads: Vec<usize> = (groups.iter())
+            .map(|group| {
+                let names = group.records.iter().map(|r| fgumi_raw_bam::read_name(r.raw_bytes()));
+                names.filter(|&name| name == b"late").count()
+            })
+            .filter(|&count| count > 0)
+            .collect();
+        assert_eq!(late_reads, [early.len() + 1]);
+    }
+
+    /// Reads waiting for their mates in one group do not raise the limit for the next.
+    #[test]
+    fn splitting_unmapped_reads_starts_afresh_in_each_group() {
+        let mut grouper = RecordPositionGrouper::new();
+        grouper.split_unmapped();
+        for i in 0..UNMAPPED_PART_RECORDS * 3 {
+            grouper.add_record(unmapped_read(&format!("r{i}"), UNMAPPED_R1)).unwrap();
+        }
+        assert!(grouper.unmapped_part_target > UNMAPPED_PART_RECORDS);
+        let mut next_cell = unmapped_read("next", raw_flags::UNMAPPED);
+        next_cell.key.cell_hash = 1 << 40;
+        assert_eq!(grouper.add_record(next_cell).unwrap().len(), 1);
+        assert_eq!(grouper.unmapped_part_target, UNMAPPED_PART_RECORDS);
     }
 
     /// A forward, unpaired primary named `name` at chr1:`pos` of library `library`, in the
