@@ -1,7 +1,7 @@
 //! Writing half-mapped templates back into template-coordinate order: reading and rewriting their
 //! `tc` tag, and ordering the groups keyed by one end that sort at the end of a contig.
 //!
-//! Used by `fgumi group`'s half-mapped join.
+//! Shared by the half-mapped joins of `fgumi group` and `fgumi dedup`.
 
 use std::io;
 
@@ -145,6 +145,15 @@ pub(crate) fn cross_contig_tc(template: &Template) -> Option<TemplateCoordinateT
         .filter(|tc| tc.is_cross_first() || tc.is_carried())
 }
 
+/// Whether `templates`, a group keyed `key`, is a group of pairs across contigs that an earlier
+/// `group` join carried to their far contig (their `tc` in the "carried" form): on input, block 4
+/// of that contig.
+pub(crate) fn is_carried_group(key: &GroupKey, templates: &[Template]) -> bool {
+    key.has_mate_position()
+        && key.ref_id2 != key.ref_id1
+        && templates.iter().any(|t| cross_contig_tc(t).is_some_and(|tc| tc.is_carried()))
+}
+
 /// Sets `tc` on every record of `template`, a pair across contigs, to the "cross-first" form of
 /// its two ends, from `key`, the key of its group, as `fgumi zipper` stamps it.
 #[cfg(test)]
@@ -159,8 +168,17 @@ pub(crate) fn set_cross_first_tc(template: &mut Template, key: &GroupKey) -> io:
 }
 
 /// Whether `template` is a half-mapped template already resolved by an earlier join: its mapped
-/// read carries the one-primary (`i32::MAX`) form of `tc`, which only `group`'s half-mapped join
-/// writes on a primary. It is passed through where it is, not counted late.
+/// read carries the one-primary (`i32::MAX`) form of `tc`, which only the half-mapped joins write
+/// on a primary: `group`'s on the templates it held that joined nothing (leftovers), `dedup`'s on
+/// the templates it held (so a second `dedup` run does not match them again), and both on every
+/// lone mate that kept the "first" `tc`, wherever it sits
+/// ([`HeldBlock::settle_lone_mate`](super::block::HeldBlock::settle_lone_mate)). A late template
+/// is written without it ([`set_unstamped_tc`]). It is passed through where it is, not counted
+/// late.
+///
+/// It is true of such a lone mate too, which no join matched: a caller that must tell a copy an
+/// earlier join resolved from the templates deduplicated again with the fragments at their end
+/// excludes lone mates (as `dedup`'s `is_resolved_copy` does).
 pub(crate) fn is_resolved_by_earlier_join(template: &Template) -> bool {
     is_half_mapped(template)
         && mapped_tc(template).is_some_and(|tc| tc.has_one_primary() && !tc.is_first())

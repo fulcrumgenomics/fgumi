@@ -1494,7 +1494,10 @@ impl RecordSpill {
     }
 
     /// Takes a parked value back.
-    #[cfg(test)]
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a spill file cannot be read.
     pub(crate) fn take<T: DecodedSize>(&mut self, parked: Parked<T>) -> io::Result<T> {
         let mut values = self.take_all(vec![parked])?;
         Ok(values.pop().expect("one value taken"))

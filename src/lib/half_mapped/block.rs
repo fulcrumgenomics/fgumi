@@ -50,6 +50,9 @@ pub(crate) struct Resolved {
     /// The ordinal of the offered group the template joins and the molecule (with the strand
     /// suffix the template takes) it joins there, or `None` if it joins nothing.
     pub(crate) joined: Option<(u64, MoleculeId)>,
+    /// Whether it is a copy of a pair: a molecule as close as any, whether it joins it or is as
+    /// close to another, has a pair on its strand. `dedup` marks those.
+    pub(crate) copies_pair: bool,
 }
 
 /// What became of the half-mapped templates, summed over every contig.
@@ -322,15 +325,20 @@ impl HeldBlock {
         self.key_bytes -= bytes;
         let counts = &mut self.counts;
         let resolved = copies.decide().zip(templates).map(|(outcome, template)| {
+            let copies_pair = match outcome {
+                Outcome::Joined { strand_has_pair, .. }
+                | Outcome::Ambiguous { strand_has_pair } => strand_has_pair,
+                Outcome::NoMatch => false,
+            };
             let joined = match outcome {
-                Outcome::Joined { ordinal, via_upper_end, molecule, chained } => {
+                Outcome::Joined { ordinal, via_upper_end, molecule, chained, .. } => {
                     counts.joined_lower += u64::from(!via_upper_end);
                     counts.joined_upper += u64::from(via_upper_end);
                     counts.joined_cross += u64::from(is_set_aside_id(ordinal));
                     counts.joined_chained += u64::from(chained);
                     Some((ordinal, molecule))
                 }
-                Outcome::Ambiguous => {
+                Outcome::Ambiguous { .. } => {
                     counts.ambiguous += 1;
                     None
                 }
@@ -339,7 +347,7 @@ impl HeldBlock {
                     None
                 }
             };
-            Resolved { template, key, joined }
+            Resolved { template, key, joined, copies_pair }
         });
         resolved.collect()
     }

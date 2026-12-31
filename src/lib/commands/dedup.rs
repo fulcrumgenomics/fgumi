@@ -23,6 +23,12 @@ use std::path::{Path, PathBuf};
 use crate::assigner::{PairedUmiAssigner, Strategy, UmiAssigner};
 use crate::batch_weight::BatchWeight;
 use crate::grouper::{RawPositionGroup, build_templates_from_records};
+use crate::half_mapped::HalfMappedMode;
+use crate::half_mapped::copies::Outcome;
+use crate::half_mapped::output::{is_first_form, is_resolved_by_earlier_join};
+use crate::half_mapped::{
+    EndReader, at_second_end, is_lone_mate, outcomes_of_placed, split_off_placed,
+};
 use crate::metrics::group::FamilySizeMetrics;
 use crate::metrics::writer::write_metrics;
 use crate::metrics::{DeduplicationCounts, DeduplicationMetrics, DuplicationLadderMetrics};
@@ -40,7 +46,7 @@ use ahash::AHashMap;
 use anyhow::{Result, bail};
 use clap::Parser;
 use fgumi_bam_io::{DecodedRecord, GroupKey, MemoryEstimate};
-use fgumi_umi::IndexThreshold;
+use fgumi_umi::{IndexThreshold, MoleculeId};
 
 use log::info;
 use noodles::sam::Header;
@@ -124,6 +130,124 @@ pub struct DedupCounts {
 }
 
 impl DedupCounts {
+    /// The number of words [`DedupCounts::to_words`] gives: the 21 counters, then the filter
+    /// counts.
+    pub(crate) const WORDS: usize = 21 + fgumi_metrics::TemplateFilterCounts::WORDS;
+
+    /// The counts as words, in a fixed order: the counters in field order, then the filter
+    /// counts.
+    pub(crate) fn to_words(&self) -> [u64; Self::WORDS] {
+        let Self {
+            total_templates,
+            duplicate_templates,
+            unique_templates,
+            total_reads,
+            duplicate_reads,
+            unique_reads,
+            secondary_reads,
+            supplementary_reads,
+            missing_tc_tag,
+            filter_counts,
+            passthrough_unmapped,
+            passthrough_missing_umi,
+            passthrough_ns_in_umi,
+            passthrough_umi_too_short,
+            mapped_pair_reads,
+            duplicate_pair_reads,
+            mapped_orphans,
+            duplicate_orphans,
+            unmapped_pairs,
+            unmapped_orphans,
+            unmated_templates,
+            too_long_to_correct,
+        } = self;
+        let counters = [
+            *total_templates,
+            *duplicate_templates,
+            *unique_templates,
+            *total_reads,
+            *duplicate_reads,
+            *unique_reads,
+            *secondary_reads,
+            *supplementary_reads,
+            *missing_tc_tag,
+            *passthrough_unmapped,
+            *passthrough_missing_umi,
+            *passthrough_ns_in_umi,
+            *passthrough_umi_too_short,
+            *mapped_pair_reads,
+            *duplicate_pair_reads,
+            *mapped_orphans,
+            *duplicate_orphans,
+            *unmapped_pairs,
+            *unmapped_orphans,
+            *unmated_templates,
+            *too_long_to_correct,
+        ];
+        let mut words = [0; Self::WORDS];
+        let (own, filter) = words.split_at_mut(counters.len());
+        own.copy_from_slice(&counters);
+        filter.copy_from_slice(&filter_counts.to_words());
+        words
+    }
+
+    /// The counts that [`DedupCounts::to_words`] wrote as `words`.
+    pub(crate) fn from_words(words: &[u64; Self::WORDS]) -> Self {
+        let (counters, filter) =
+            words.split_at(Self::WORDS - fgumi_metrics::TemplateFilterCounts::WORDS);
+        let filter = filter.try_into().expect("the filter counts' words");
+        let &[
+            total_templates,
+            duplicate_templates,
+            unique_templates,
+            total_reads,
+            duplicate_reads,
+            unique_reads,
+            secondary_reads,
+            supplementary_reads,
+            missing_tc_tag,
+            passthrough_unmapped,
+            passthrough_missing_umi,
+            passthrough_ns_in_umi,
+            passthrough_umi_too_short,
+            mapped_pair_reads,
+            duplicate_pair_reads,
+            mapped_orphans,
+            duplicate_orphans,
+            unmapped_pairs,
+            unmapped_orphans,
+            unmated_templates,
+            too_long_to_correct,
+        ] = counters
+        else {
+            unreachable!("the counters are 21 words")
+        };
+        Self {
+            total_templates,
+            duplicate_templates,
+            unique_templates,
+            total_reads,
+            duplicate_reads,
+            unique_reads,
+            secondary_reads,
+            supplementary_reads,
+            missing_tc_tag,
+            filter_counts: fgumi_metrics::TemplateFilterCounts::from_words(filter),
+            passthrough_unmapped,
+            passthrough_missing_umi,
+            passthrough_ns_in_umi,
+            passthrough_umi_too_short,
+            mapped_pair_reads,
+            duplicate_pair_reads,
+            mapped_orphans,
+            duplicate_orphans,
+            unmapped_pairs,
+            unmapped_orphans,
+            unmated_templates,
+            too_long_to_correct,
+        }
+    }
+
     /// Merge another `DedupCounts` into this one.
     pub fn merge(&mut self, other: &DedupCounts) {
         self.total_templates += other.total_templates;
@@ -305,6 +429,21 @@ pub(crate) struct CollectedDedupCounts {
     pub(crate) family_sizes: AHashMap<usize, u64>,
 }
 
+impl CollectedDedupCounts {
+    /// Adds one position group's counts.
+    pub(crate) fn record(&mut self, processed: &ProcessedDedupGroup) {
+        // A position group is always single-library, so its counts
+        // belong entirely to `processed.library_idx`.
+        self.dedup_counts_by_library
+            .entry(processed.library_idx)
+            .or_default()
+            .merge(&processed.dedup_counts);
+        for (size, count) in &processed.family_sizes {
+            *self.family_sizes.entry(*size).or_insert(0) += count;
+        }
+    }
+}
+
 //////////////////////////////////////////////////////////////////////////////
 // Duplication ladder (--duplication-ladder)
 //////////////////////////////////////////////////////////////////////////////
@@ -462,6 +601,12 @@ pub struct ProcessedDedupGroup {
     /// The group's output-order facts, set by the chain's process step.
     /// Serializing a group without them is an error.
     pub(crate) order: Option<GroupOrder>,
+    /// The key of the position group.
+    pub(crate) group_key: GroupKey,
+    /// Whether the group's counts are added to the metrics only once the half-mapped join has
+    /// checked its half-mapped templates against the full pairs, rather than when the group is
+    /// processed.
+    pub(crate) counts_deferred: bool,
 }
 
 impl BatchWeight for ProcessedDedupGroup {
@@ -991,6 +1136,52 @@ fn mark_duplicates_in_family(templates: &mut [&mut Template], dedup_counts: &mut
     }
 }
 
+/// Marks `template`, a half-mapped template counted in `counts` as unmarked, as a duplicate or, if
+/// `marked` is false, one counted as marked as unmarked, and moves its counts. Does nothing if it
+/// is already so.
+fn set_half_mapped_mark(template: &mut Template, marked: bool, counts: &mut DedupCounts) {
+    if is_marked(template) == marked {
+        return;
+    }
+    let DedupCounts {
+        unique_reads,
+        duplicate_reads,
+        unique_templates,
+        duplicate_templates,
+        duplicate_orphans,
+        ..
+    } = counts;
+    let records = template.records().len() as u64;
+    let moved =
+        [(unique_reads, duplicate_reads, records), (unique_templates, duplicate_templates, 1)];
+    for (unique, duplicate, n) in moved {
+        let (from, to) = if marked { (unique, duplicate) } else { (duplicate, unique) };
+        *from -= n;
+        *to += n;
+    }
+    if marked {
+        *duplicate_orphans += 1;
+    } else {
+        *duplicate_orphans -= 1;
+    }
+    for raw in template.records_mut() {
+        let flags = RawRecordView::new(raw.as_ref()).flags();
+        let flags = if marked { flags | DUPLICATE_FLAG } else { flags & !DUPLICATE_FLAG };
+        fgumi_raw_bam::set_flags(raw, flags);
+    }
+}
+
+/// Marks all but the best of `family`, half-mapped templates counted in `counts` with the marks
+/// they have, and unmarks that one. The best is the one [`mark_duplicates_in_family`] keeps: the
+/// first of those with the highest score.
+fn keep_best_half_mapped(family: &mut [Template], counts: &mut DedupCounts) {
+    let scores = family.iter().map(score_template).enumerate();
+    let best = scores.min_by_key(|&(_, score)| std::cmp::Reverse(score)).map(|(i, _)| i);
+    for (i, template) in family.iter_mut().enumerate() {
+        set_half_mapped_mark(template, Some(i) != best, counts);
+    }
+}
+
 /// Marks all reads in a template as duplicates.
 fn mark_template_as_duplicate(template: &mut Template, dedup_counts: &mut DedupCounts) {
     for raw in template.records_mut().iter_mut() {
@@ -1077,22 +1268,354 @@ fn colocate_names(records: Vec<DecodedRecord>) -> Vec<DecodedRecord> {
     ranked.into_iter().map(|(_, record)| record).collect()
 }
 
-/// Process a position group for deduplication.
+/// Whether `template`, in a group keyed by one end, is a half-mapped template that `fgumi zipper`
+/// stamped to sort at the head of its contig: one with the "first" form of `tc`. A lone mate (its
+/// other primary read missing), which zipper cannot stamp, is not, even if a stamp survived the
+/// removal of its unmapped mate; it comes after the pairs.
+fn is_head_half_mapped(template: &Template) -> bool {
+    !is_lone_mate(template) && is_first_form(template)
+}
+
+/// Whether `template` is a half-mapped template an earlier join resolved (the one-primary form of
+/// `tc`) and not a lone mate: a lone mate with that form was written so by a join (which writes
+/// every lone mate that kept the "first" `tc` so), and is deduplicated again with the fragments at
+/// its end, so it is taken as one of them. Such a template is deduplicated apart from them
+/// ([`part_of`]), and keeps the duplicate flag the earlier join gave it.
+fn is_resolved_copy(template: &Template) -> bool {
+    is_resolved_by_earlier_join(template) && !is_lone_mate(template)
+}
+
+/// Which part of a group keyed by one end, deduplicated apart from the others with the
+/// half-mapped join, a template is in: the half-mapped templates stamped to sort at the head of
+/// their contig ([`is_head_half_mapped`]), then the half-mapped templates that an earlier join
+/// resolved (the one-primary form of `tc`), then the rest (unpaired fragments, lone mates, and
+/// unstamped half-mapped templates, which are deduplicated as with `--no-half-mapped-join`).
+fn part_of(template: &Template) -> usize {
+    if is_head_half_mapped(template) {
+        0
+    } else if is_resolved_copy(template) {
+        1
+    } else {
+        2
+    }
+}
+
+/// Whether a template is in the last part of its group keyed by one end (see [`part_of`]): an
+/// unpaired fragment, a lone mate or an unstamped half-mapped template, deduplicated together
+/// wherever each sorts.
+pub(crate) fn is_rest_template(template: &Template) -> bool {
+    part_of(template) == 2
+}
+
+/// The settings that deduplicate a position group: every group's process step reads them, with or
+/// without the half-mapped join, and the join keeps them to read the ends of templates
+/// ([`Self::end_reader`]) and to deduplicate again together two processed parts of one position
+/// group that stamped input puts apart ([`Self::merge`]): the lone mates at the head of their
+/// contig, and the fragments of the tail at the same end.
+#[derive(Clone)]
+pub(crate) struct DedupSettings {
+    pub(crate) filter_config: TemplateFilterConfig,
+    pub(crate) strategy: Strategy,
+    pub(crate) edits: u32,
+    pub(crate) index_threshold: IndexThreshold,
+    /// The run's shared pool, also used when the join deduplicates a merged group again.
+    pub(crate) assigner_pool: fgumi_umi::AssignerPool,
+    pub(crate) raw_tag: SamTag,
+    pub(crate) min_umi_length: Option<usize>,
+    pub(crate) no_umi: bool,
+    pub(crate) passthrough: DedupPassthrough,
+}
+
+impl DedupSettings {
+    /// How the half-mapped join reads and compares the ends of templates: as `group`'s does under
+    /// the same strategy ([`EndReader::for_strategy`]), except that `--no-umi` does not keep R1 and
+    /// R2 ends apart, as it does not keep the two strands of a molecule apart
+    /// ([`splits_by_strand_of_origin`]).
+    pub(crate) fn end_reader(&self) -> EndReader {
+        let reader = EndReader::for_strategy(
+            *self.raw_tag,
+            self.no_umi,
+            self.strategy,
+            self.edits,
+            self.min_umi_length,
+        );
+        EndReader { by_segment: reader.by_segment && !self.no_umi, ..reader }
+    }
+
+    /// A new UMI assigner for these settings: one per position group, or per worker reset for
+    /// each group.
+    pub(crate) fn new_assigner(&self) -> Box<dyn UmiAssigner> {
+        self.strategy.new_assigner_with_pool(
+            self.edits,
+            self.index_threshold,
+            self.assigner_pool.clone(),
+        )
+    }
+
+    /// Deduplicates the templates of `first` and `second`, two processed parts of one position
+    /// group on stamped input, as the one group it would be without the stamp: the
+    /// molecules, the duplicates and every count that depends on them are those of the whole.
+    /// What the template filter rejected is counted as each part counted it, since the filter
+    /// does not depend on the other templates.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a UMI cannot be read.
+    pub(crate) fn merge(
+        &self,
+        first: ProcessedDedupGroup,
+        second: ProcessedDedupGroup,
+    ) -> io::Result<ProcessedDedupGroup> {
+        let group_key = first.group_key;
+        let input_record_count = first.input_record_count + second.input_record_count;
+        let mut filter_counts = first.dedup_counts.filter_counts;
+        filter_counts.merge(&second.dedup_counts.filter_counts);
+        let mut templates = first.templates;
+        templates.extend(second.templates);
+        // The order the sort gives them in a position group, as the molecules are numbered in the
+        // order the templates come: by the sort's name lane, `(name_hash << 1) | is_upper`, of the
+        // template's first record. Fragments and the mapped read of a half-mapped template, the
+        // usual first records here, are keyed `is_upper = false`, so the lane is the hash shifted
+        // left, its top bit dropped as there. An untagged lone mate can be keyed `true`, which
+        // matters only on an exact tie of name hashes, and the stable sort here and the later
+        // `(MI, name)` sort absorb it.
+        templates.sort_by_cached_key(|template| {
+            template
+                .records()
+                .first()
+                .map_or(0, |record| fgumi_bam_io::name_hash_key(record.as_ref()).name_hash << 1)
+        });
+        let assigner = self.new_assigner();
+        let mut merged = process_templates(
+            group_key,
+            input_record_count,
+            templates,
+            self,
+            assigner.as_ref(),
+            HalfMappedMode::Join,
+        )?;
+        merged.dedup_counts.filter_counts = filter_counts;
+        Ok(merged)
+    }
+
+    /// Finishes `group`, a group of half-mapped templates at the head of their contig, with `held`,
+    /// its templates that have a molecule, each with what the pairs at its end say of it.
+    /// `group.templates` has the others (pass-throughs).
+    ///
+    /// The templates were deduplicated with each other when the group was processed. If none is a
+    /// copy of a pair, that stands. Otherwise every copy is marked, and the others are
+    /// deduplicated again without the copies, as `group` groups what joins nothing: a copy never
+    /// stands for a template that is none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a UMI cannot be read.
+    pub(crate) fn finish_held(
+        &self,
+        group: &mut ProcessedDedupGroup,
+        held: Vec<(Template, HeldOutcome)>,
+    ) -> io::Result<()> {
+        let is_copy = |outcome: &HeldOutcome| *outcome != HeldOutcome::NoCopy;
+        let any_copy = held.iter().any(|(_, outcome)| is_copy(outcome));
+        let (copies, others): (Vec<_>, Vec<_>) =
+            held.into_iter().partition(|(_, outcome)| is_copy(outcome));
+        let mut templates: Vec<Template> = others.into_iter().map(|(t, _)| t).collect();
+        if any_copy {
+            let assigner = self.new_assigner();
+            assign_umi_groups(
+                &mut templates,
+                assigner.as_ref(),
+                self.raw_tag,
+                self.min_umi_length,
+                self.no_umi,
+            )
+            .map_err(|e| crate::umi::assign_umi_groups_error(&e))?;
+            sort_by_molecule(&mut templates, |template| template);
+            for family in templates.chunk_by_mut(|a, b| a.mi == b.mi) {
+                keep_best_half_mapped(family, &mut group.dedup_counts);
+            }
+            // The copies' molecules are numbered after the others': one for the copies of each
+            // molecule, and one for those of a family that are as close to two.
+            let mut renumber = MoleculeNumbers::after(&templates);
+            for (mut template, outcome) in copies {
+                template.mi = match outcome {
+                    HeldOutcome::CopyOf(group, molecule) => {
+                        renumber.number(template.mi, |_| (Some(group), molecule.id()))
+                    }
+                    HeldOutcome::CopyOfSeveral | HeldOutcome::NoCopy => {
+                        renumber.number(template.mi, |id| (None, Some(id)))
+                    }
+                };
+                set_half_mapped_mark(&mut template, true, &mut group.dedup_counts);
+                templates.push(template);
+            }
+            sort_by_molecule(&mut templates, |template| template);
+            group.family_sizes.clear();
+            for family in templates.chunk_by_mut(|a, b| a.mi == b.mi) {
+                *group.family_sizes.entry(family.len()).or_insert(0) += 1;
+            }
+        }
+        group.distinct_mi_count = distinct_molecules(&templates);
+        templates.append(&mut group.templates);
+        group.templates = templates;
+        Ok(())
+    }
+}
+
+/// What the pairs at the end of a held half-mapped template say of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeldOutcome {
+    /// It is a copy of a pair of this molecule of the group with this ordinal.
+    CopyOf(u64, MoleculeId),
+    /// It is a copy, as close to two molecules as to any, one of them with a pair on its strand.
+    CopyOfSeveral,
+    /// It copies no pair, or only molecules without a pair on its strand.
+    NoCopy,
+}
+
+/// Numbers molecules in the order they are first seen, those of the two strands of one alike.
+struct MoleculeNumbers<K> {
+    numbers: AHashMap<K, u64>,
+    next: u64,
+}
+
+impl<K: std::hash::Hash + Eq> MoleculeNumbers<K> {
+    /// Numbers from the first that no molecule of `templates` has.
+    fn after(templates: &[Template]) -> Self {
+        Self { numbers: AHashMap::new(), next: distinct_molecules(templates) }
+    }
+
+    /// The number of the molecule whose id and whatever else tells it apart are `key`, with the
+    /// strand of `mi`.
+    fn number(&mut self, mi: MoleculeId, key: impl FnOnce(u64) -> K) -> MoleculeId {
+        let Some(id) = mi.id() else { return mi };
+        let next = &mut self.next;
+        let number = *self.numbers.entry(key(id)).or_insert_with(|| {
+            *next += 1;
+            *next - 1
+        });
+        match mi {
+            MoleculeId::PairedA(_) => MoleculeId::PairedA(number),
+            MoleculeId::PairedB(_) => MoleculeId::PairedB(number),
+            _ => MoleculeId::Single(number),
+        }
+    }
+}
+
+/// The number of molecule ids assigned to `templates`: the assigners give 0, 1, 2 and on, so one
+/// more than the largest.
+fn distinct_molecules(templates: &[Template]) -> u64 {
+    templates.iter().filter_map(|t| t.mi.id()).max().map_or(0, |max| max + 1)
+}
+
+/// Sorts `items` by the molecule, then the name, of the template `template` gives of each.
+fn sort_by_molecule<T>(items: &mut [T], template: impl Fn(&T) -> &Template) {
+    items.sort_by(|a, b| {
+        let (a, b) = (template(a), template(b));
+        a.mi.to_vec_index().cmp(&b.mi.to_vec_index()).then_with(|| a.name().cmp(b.name()))
+    });
+}
+
+/// A template to deduplicate.
+struct Candidate {
+    template: Template,
+    /// It is a duplicate whatever its family: never kept, and not counted against another.
+    copy: bool,
+    /// Which of the sets its molecule's templates are deduplicated in. All in one, except the
+    /// half-mapped templates of a strand that has no pair, apart by the end they share.
+    set: u8,
+}
+
+/// Gives `resolved`, half-mapped templates an earlier join resolved, with the molecules the
+/// assigner gave them, the families they had after that join: templates with different `MI` tags
+/// stay apart.
+///
+/// That join's families are those of the templates that were no copies, and the copies may now
+/// link two of them, or the templates of two runs' families may link each other. Merging them
+/// would mark a template on a second run that the first left unmarked.
+fn keep_earlier_families(resolved: &mut [Template]) {
+    let mut numbers = MoleculeNumbers::after(&[]);
+    for template in resolved {
+        let earlier: Option<Vec<u8>> = template.records().first().and_then(|record| {
+            let mi =
+                fgumi_raw_bam::find_string_tag(fgumi_raw_bam::aux_data_slice(record), SamTag::MI)?;
+            // Without the strand, which the assigner gives again.
+            Some(mi.split(|&b| b == b'/').next().unwrap_or(mi).to_vec())
+        });
+        template.mi = numbers.number(template.mi, |id| (id, earlier));
+    }
+}
+
+/// Deduplicates `placed`, the half-mapped templates that an earlier `group` join wrote with the
+/// pairs `templates` of the group keyed `key`, whose molecules are assigned: the copies of a pair
+/// are marked and change nothing else, those of a strand without a pair are deduplicated with each
+/// other, and those that copy nothing here are given molecules of their own, end by end. A lone
+/// mate (its unmapped read was removed after that join) copies nothing and links no other template
+/// to a pair: it is deduplicated only with the other lone mates at its end.
+fn add_placed(
+    templates: Vec<Template>,
+    placed: Vec<Template>,
+    key: &GroupKey,
+    settings: &DedupSettings,
+    assigner: &dyn UmiAssigner,
+) -> Result<Vec<Candidate>> {
+    let reader = settings.end_reader();
+    let (lone, mut placed): (Vec<Template>, Vec<Template>) =
+        placed.into_iter().partition(is_lone_mate);
+    let mut outcomes = outcomes_of_placed(&templates, &placed, key, reader);
+    outcomes.extend(lone.iter().map(|_| Outcome::NoMatch));
+    placed.extend(lone);
+    // Molecules of their own for all, in case.
+    let taken = distinct_molecules(&templates);
+    assigner.reset();
+    assign_umi_groups(
+        &mut placed,
+        assigner,
+        settings.raw_tag,
+        settings.min_umi_length,
+        settings.no_umi,
+    )?;
+    let mut numbers = MoleculeNumbers { numbers: AHashMap::new(), next: taken };
+    let mut candidates: Vec<Candidate> =
+        templates.into_iter().map(|template| Candidate { template, copy: false, set: 0 }).collect();
+    for (mut template, outcome) in placed.into_iter().zip(outcomes) {
+        let (copy, set) = match outcome {
+            Outcome::Joined { molecule, strand_has_pair, via_upper_end, .. } => {
+                template.mi = molecule;
+                (strand_has_pair, if strand_has_pair { 0 } else { 1 + u8::from(via_upper_end) })
+            }
+            Outcome::Ambiguous { .. } | Outcome::NoMatch => {
+                // The assigner takes no account of the end a template is mapped at.
+                let end = at_second_end(&template, key, reader);
+                let lone = is_lone_mate(&template);
+                template.mi = numbers.number(template.mi, |id| (id, end, lone));
+                (matches!(outcome, Outcome::Ambiguous { strand_has_pair: true }), 0)
+            }
+        };
+        candidates.push(Candidate { template, copy, set });
+    }
+    Ok(candidates)
+}
+
+/// Processes a position group for deduplication, giving one processed group, or up to three with
+/// the half-mapped join (the default).
+///
+/// With the half-mapped join, a group keyed by one end is deduplicated as separate groups with its
+/// key: first its half-mapped templates that `fgumi zipper` stamped to sort at the head of their
+/// contig ([`is_head_half_mapped`]), then the half-mapped templates that an earlier join resolved,
+/// then the rest (unpaired fragments, lone mates and unstamped half-mapped templates). On stamped
+/// input those are at the head and the tail of the contig, in groups of their own, except where
+/// they meet on a contig without full pairs; deduplicating them apart keeps a family of
+/// half-mapped templates (which may be marked whole as copies of a pair) free of fragments. A group
+/// with no stamped or resolved template is one part, deduplicated as without the join.
 pub(crate) fn process_position_group(
     group: RawPositionGroup,
-    filter_config: &TemplateFilterConfig,
+    settings: &DedupSettings,
     assigner: &dyn UmiAssigner,
-    raw_tag: SamTag,
-    min_umi_length: Option<usize>,
-    no_umi: bool,
-    passthrough: DedupPassthrough,
-) -> io::Result<ProcessedDedupGroup> {
-    let mut dedup_counts = DedupCounts::default();
+    mode: HalfMappedMode,
+) -> io::Result<Vec<ProcessedDedupGroup>> {
     let input_record_count = group.records.len() as u64;
-    // Resolved positions are single-library. Preserve the existing default
-    // metrics bucket for name-only keys; output ordering resolves library
-    // separately from the header without changing these counts.
-    let library_idx = group.group_key.library_idx;
+    let group_key = group.group_key;
 
     // Unresolved/terminal groups can contain interleaved QNAMEs: input
     // verification intentionally ignores name/segment tie-breaks.
@@ -1102,6 +1625,56 @@ pub(crate) fn process_position_group(
         group.records
     };
     let all_templates = build_templates_from_records(records)?;
+
+    let mut parts: [Vec<Template>; 3] = Default::default();
+    let first_part = all_templates.first().map(part_of);
+    let split = mode == HalfMappedMode::Join
+        && !group_key.has_mate_position()
+        && all_templates.iter().any(|t| Some(part_of(t)) != first_part);
+    if !split {
+        let processed = process_templates(
+            group_key,
+            input_record_count,
+            all_templates,
+            settings,
+            assigner,
+            mode,
+        )?;
+        return Ok(vec![processed]);
+    }
+    for template in all_templates {
+        parts[part_of(&template)].push(template);
+    }
+    let mut processed_parts = Vec::with_capacity(3);
+    for templates in parts.into_iter().filter(|templates| !templates.is_empty()) {
+        let records = templates.iter().map(|t| t.records().len() as u64).sum();
+        // Each part numbers its molecules from zero, as a group of its own does.
+        assigner.reset();
+        processed_parts
+            .push(process_templates(group_key, records, templates, settings, assigner, mode)?);
+    }
+    Ok(processed_parts)
+}
+
+/// Deduplicates the templates of one position group keyed `group_key`, which came from
+/// `input_record_count` records.
+fn process_templates(
+    group_key: GroupKey,
+    input_record_count: u64,
+    all_templates: Vec<Template>,
+    settings: &DedupSettings,
+    assigner: &dyn UmiAssigner,
+    mode: HalfMappedMode,
+) -> io::Result<ProcessedDedupGroup> {
+    let DedupSettings { filter_config, raw_tag, min_umi_length, no_umi, passthrough, .. } =
+        settings;
+    let (raw_tag, min_umi_length, no_umi, passthrough) =
+        (*raw_tag, *min_umi_length, *no_umi, *passthrough);
+    let mut dedup_counts = DedupCounts::default();
+    // Resolved positions are single-library. Preserve the existing default
+    // metrics bucket for name-only keys; output ordering resolves library
+    // separately from the header without changing these counts.
+    let library_idx = group_key.library_idx;
 
     // When --include-unmapped is set, split off templates with no mapped read so they
     // bypass filtering and deduplication entirely and are emitted untouched. They carry
@@ -1152,6 +1725,8 @@ pub(crate) fn process_position_group(
             input_record_count,
             distinct_mi_count: 0,
             order: None,
+            group_key,
+            counts_deferred: false,
         });
     }
 
@@ -1162,11 +1737,31 @@ pub(crate) fn process_position_group(
     // and R1/R2 orientation for `get_pair_orientation`) and writes
     // `Template::mi`; it never calls `records_mut()` or touches the BAM bytes.
     let mut templates: Vec<Template> = filtered_templates;
+    let join = mode == HalfMappedMode::Join;
+    // The half-mapped templates an earlier `group` join wrote with the pairs they copy never
+    // change the pairs' molecules or which pair is kept.
+    let placed = if join { split_off_placed(&mut templates, &group_key) } else { Vec::new() };
     match assign_umi_groups(&mut templates, assigner, raw_tag, min_umi_length, no_umi) {
         Ok(count) => dedup_counts.too_long_to_correct = count,
         // Same wording as `group`'s chain step, with the full cause chain.
         Err(e) => return Err(crate::umi::assign_umi_groups_error(&e)),
     }
+    let resolved = join && !templates.is_empty() && templates.iter().all(is_resolved_copy);
+    if resolved {
+        keep_earlier_families(&mut templates);
+    }
+    let mut templates = if placed.is_empty() {
+        templates
+            .into_iter()
+            .map(|template| {
+                let copy = resolved && is_marked(&template);
+                Candidate { template, copy, set: 0 }
+            })
+            .collect()
+    } else {
+        add_placed(templates, placed, &group_key, settings, assigner)
+            .map_err(|e| crate::umi::assign_umi_groups_error(&e))?
+    };
 
     // Clear existing duplicate flags before re-marking. This runs *after* UMI
     // assignment above: nothing reads `cached_umi()` again below, so
@@ -1177,56 +1772,47 @@ pub(crate) fn process_position_group(
     // two steps touch disjoint state (the duplicate flag bit vs. `Template::mi`
     // plus read-only record access) and therefore commute, so this reorder is
     // byte-identical to the previous ordering.
-    for t in &mut templates {
-        for raw in t.records_mut().iter_mut() {
+    //
+    // With the join, a half-mapped template an earlier join resolved (the one-primary form of
+    // `tc`) and marked is not matched again (the pairs are not beside it), so it stays marked
+    // (`Candidate::copy`, read above): running `dedup` again on its own output changes nothing. A
+    // lone mate is never one: one with that form is deduplicated again with the fragments at its
+    // end (see [`DedupSettings::merge`]), so its flag is not kept.
+    for Candidate { template, .. } in &mut templates {
+        for raw in template.records_mut().iter_mut() {
             let flg = RawRecordView::new(raw.as_ref()).flags();
             fgumi_raw_bam::set_flags(raw, flg & !DUPLICATE_FLAG);
         }
     }
 
     // Sort by molecule ID for grouping
-    templates.sort_by(|a, b| {
-        let a_idx = a.mi.to_vec_index();
-        let b_idx = b.mi.to_vec_index();
-        a_idx.cmp(&b_idx).then_with(|| a.name().cmp(b.name()))
-    });
+    sort_by_molecule(&mut templates, |candidate| &candidate.template);
 
     // Group by MI and mark duplicates
     let mut family_sizes: AHashMap<usize, u64> =
         AHashMap::with_capacity_and_hasher(50, crate::hashing::deterministic_state());
-
-    if !templates.is_empty() {
-        // Collect family boundaries
-        let mut family_boundaries: Vec<usize> = vec![0];
-        let mut current_mi = templates[0].mi.to_vec_index();
-
-        for (i, template) in templates.iter().enumerate().skip(1) {
-            let mi = template.mi.to_vec_index();
-            if mi != current_mi {
-                family_boundaries.push(i);
-                current_mi = mi;
-            }
+    for family in templates.chunk_by_mut(|a, b| a.template.mi == b.template.mi) {
+        // Skip unassigned templates
+        if !family[0].template.mi.is_assigned() {
+            continue;
         }
-        family_boundaries.push(templates.len());
-
-        // Process each family
-        for window in family_boundaries.windows(2) {
-            let start = window[0];
-            let end = window[1];
-            let family_size = end - start;
-
-            // Skip unassigned templates
-            if templates[start].mi.to_vec_index().is_none() {
-                continue;
-            }
-
-            *family_sizes.entry(family_size).or_insert(0) += 1;
-
-            // Get mutable references to family templates (single collection, not double)
-            let mut family_refs: Vec<&mut Template> = templates[start..end].iter_mut().collect();
-            mark_duplicates_in_family(&mut family_refs, &mut dedup_counts);
+        *family_sizes.entry(family.len()).or_insert(0) += 1;
+        for copy in family.iter_mut().filter(|candidate| candidate.copy) {
+            mark_template_as_duplicate(&mut copy.template, &mut dedup_counts);
+            dedup_counts.duplicate_templates += 1;
+        }
+        let sets = family.iter().map(|candidate| candidate.set).max().unwrap_or(0);
+        for set in 0..=sets {
+            let mut kept: Vec<&mut Template> = family
+                .iter_mut()
+                .filter(|candidate| !candidate.copy && candidate.set == set)
+                .map(|candidate| &mut candidate.template)
+                .collect();
+            mark_duplicates_in_family(&mut kept, &mut dedup_counts);
         }
     }
+    let mut templates: Vec<Template> =
+        templates.into_iter().map(|candidate| candidate.template).collect();
 
     // Count reads and check for missing tc tags
     let tc_tag_bytes: [u8; 2] = *TC_TAG.as_ref();
@@ -1272,8 +1858,14 @@ pub(crate) fn process_position_group(
     // so `max(id) + 1` equals the count of distinct IDs used. Derived from the
     // templates the MI Assign hook will mutate, which decouples the cumulative MI
     // counter from how `family_sizes` is populated.
-    let distinct_mi_count: u64 =
-        templates.iter().filter_map(|t| t.mi.id()).max().map(|max_id| max_id + 1).unwrap_or(0);
+    let distinct_mi_count = distinct_molecules(&templates);
+
+    // With the join, a group keyed by one end may be deduplicated again with another part of its
+    // position group (see [`DedupSettings::merge`]), and a head half-mapped template may be
+    // marked, so its counts wait for the join.
+    let counts_deferred = join
+        && (!templates.is_empty() && !group_key.has_mate_position()
+            || templates.iter().any(is_head_half_mapped));
 
     Ok(ProcessedDedupGroup {
         templates,
@@ -1283,7 +1875,14 @@ pub(crate) fn process_position_group(
         input_record_count,
         distinct_mi_count,
         order: None,
+        group_key,
+        counts_deferred,
     })
+}
+
+/// Whether the template has been marked as a duplicate, which marks all of its records.
+pub(crate) fn is_marked(template: &Template) -> bool {
+    template.records().first().is_some_and(RawRecord::is_duplicate)
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -1430,9 +2029,30 @@ pub struct DedupOptions {
     /// (see "Grouping key" in `fgumi dedup --help`).
     #[arg(long = "no-umi", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub no_umi: bool,
+
+    /// Turn off the half-mapped join: do not mark half-mapped pairs (one read mapped, its mate
+    /// not) that copy a full pair, and (in `fgumi runall`) do not stamp them.
+    ///
+    /// By default, dedup marks a half-mapped pair as a duplicate when it is a copy of a full pair
+    /// (see "Half-mapped templates" above). This needs input that `fgumi zipper` stamped (its
+    /// default) and `fgumi sort --order template-coordinate` sorted; unstamped pairs are
+    /// deduplicated as with this flag, with a warning. In `fgumi runall`, a chain that aligns or
+    /// zips stamps them.
+    ///
+    /// With this flag, dedup deduplicates half-mapped pairs by their mapped end with the other
+    /// templates keyed by that one end (unpaired fragments too), as before the join existed. In
+    /// `fgumi runall`, the chain then stamps nothing, as with `--zipper::no-half-mapped-join`.
+    #[arg(long = "no-half-mapped-join", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub no_half_mapped_join: bool,
 }
 
 impl DedupOptions {
+    /// What this dedup does with half-mapped pairs: marks their copies unless
+    /// `--no-half-mapped-join`.
+    pub(crate) fn half_mapped_mode(&self) -> HalfMappedMode {
+        HalfMappedMode::from_opt_out(self.no_half_mapped_join)
+    }
+
     /// The strategy and edit distance dedup actually runs with: `--no-umi` forces
     /// the identity strategy, and identity forces zero edits.
     #[must_use]
@@ -1641,6 +2261,59 @@ requires every read 1 in a molecule to be the same physical strand read from the
 start — which is why `fgumi group` keeps the split even under --no-umi, and why the two
 commands deliberately differ here. `dedup` runs no consensus and so needs no such split.
 
+# Half-mapped templates
+
+A half-mapped template has only one of a pair's two primary reads mapped. By default dedup marks it
+as a duplicate, whatever the scores, when it is a copy of a fully mapped pair. A half-mapped
+template never makes a pair a duplicate, nor changes which pair is kept.
+
+What is a copy is decided as `fgumi group` decides what joins a molecule ("Matching rule" in the UMI
+grouping guide), under dedup's own --strategy and --edits:
+
+- Its mapped end is an end of the pair: the same library, cell (CB tag), contig, unclipped 5'
+  position and strand. A pair whose reads map to two contigs counts at both of its ends. A pair
+  whose other record is missing from the input does not count.
+- Its UMI is linked to the pair's as the strategy links UMIs, directly or through the UMIs of other
+  half-mapped templates at that end.
+- It is on a strand of the molecule that has a pair. The two strands are never duplicates of each
+  other when UMIs are used (see above).
+
+A template as close to two molecules as to any is a copy of one of them, so it is marked if either
+has a pair on its strand. (`fgumi group` leaves it out of both, as it cannot tell which it belongs
+to, and dedup on group's output then does not mark it.) With --no-umi, any pair at its end makes it a copy, as Picard
+`MarkDuplicates` marks a read at the end of any pair; unlike Picard, unpaired fragments are not
+marked.
+
+Stamped half-mapped templates that are no copies are deduplicated with each other, end by end, and
+not with the unpaired fragments there. A copy keeps a molecule id (MI) of its own. Every record of
+it is marked, or dropped with --remove-duplicates, and it counts as a duplicate orphan in --metrics.
+
+Running dedup again on its own output marks the same templates. On the output of `fgumi group`, the
+templates group joined are marked as the copies they are, and those it joined to nothing are
+deduplicated with each other but not compared with the pairs again, even if dedup's options would
+match them. Merge files before deduplicating them, not after: the half-mapped templates that two
+runs of dedup kept are not compared with each other.
+
+The join needs input stamped by `fgumi zipper` (its default) and sorted with `fgumi sort --order
+template-coordinate`, which puts each contig's half-mapped templates ahead of its pairs. Dedup holds
+them until the pairs that could share their end have gone by, and writes them at the end of their
+contig with the one-primary form of `tc`, so the output is in template-coordinate order. It keeps
+their reads in a quarter of --max-memory and spills them to temporary files past that; their
+positions and UMIs stay in memory (see Memory).
+
+Unstamped half-mapped templates (from `fgumi zipper --no-half-mapped-join` or `--skip-tc-tags`, an
+older fgumi, or another tool) are deduplicated as with --no-half-mapped-join, and one warning at the
+end gives their count. To mark their copies, re-run `fgumi zipper`, then `fgumi sort --order
+template-coordinate`. Each record goes by its own `tc`, so input that mixes stamped and unstamped
+templates is accepted, with one warning per kind that names a read of each. A lone mate (a mapped
+read whose unmapped mate's record is missing) is never marked as a copy of a pair: it is
+deduplicated with the fragments at its end, and counted in a warning of its own. One that an earlier
+`fgumi group` joined to a pair stays beside that pair, and is deduplicated only with the other such
+lone mates at its end.
+
+With --no-half-mapped-join, a half-mapped template is deduplicated only with the other templates
+keyed by its mapped end (half-mapped templates and unpaired fragments).
+
 # Cell Barcodes
 
 If the input data contains cell barcodes (e.g. from single-cell sequencing), reads at the same
@@ -1689,8 +2362,8 @@ where its first read belongs, and `fgumi sort --verify` can report the output as
 
 # Memory
 
-dedup streams the input and processes one genomic position group at a time, so memory scales with
-parallelism, not input size. The contributors are:
+dedup streams the input and processes one genomic position group at a time, so memory scales mostly
+with parallelism, not input size. The contributors are:
 
   - Pipeline queue: bounded by --max-memory, which is per thread by default. With the default
     (768 MiB/thread), --threads 16 budgets ~12 GiB of queue alone and --threads 8 budgets ~6 GiB.
@@ -1702,6 +2375,13 @@ parallelism, not input size. The contributors are:
     temporary file in the first FGUMI_TMP_DIRS directory, else the system one (TMPDIR).
   - With --include-unmapped, the fully unmapped templates of a library (and cell) form one group,
     so memory also grows with their number.
+  - Unless --no-half-mapped-join, the half-mapped join: dedup holds the half-mapped templates of
+    stamped input (see "Half-mapped templates"), and the far ends of pairs across contigs, within
+    a quarter of --max-memory (the queue gets the rest), spilling to temporary files past it (in
+    the directories of FGUMI_TMP_DIRS when set). The keys of the held templates (the UMI of each
+    and a few words) stay in memory outside that quarter, as do the spill files' buffers, a few
+    tens of MB, so a very small --max-memory spills early but does not shrink the process below
+    them. The output never depends on --max-memory or --threads.
 
 A practical rule of thumb for WGS-scale input is to budget ~2 GiB per thread of total RSS. On a
 fixed-RAM host, prefer one of:
@@ -1971,6 +2651,44 @@ impl crate::pipeline::core::item::Ordered for BatchedProcessedDedupGroups {
 
 #[cfg(test)]
 mod tests {
+
+    /// The words of a group's counts, which a spill writes, give back every field in its place:
+    /// each of the fields is set to a value of its own, filter counts included.
+    #[test]
+    fn dedup_counts_round_trip_through_words() {
+        let filter_words: [u64; fgumi_metrics::TemplateFilterCounts::WORDS] =
+            std::array::from_fn(|i| 101 + i as u64);
+        let counts = DedupCounts {
+            total_templates: 1,
+            duplicate_templates: 2,
+            unique_templates: 3,
+            total_reads: 4,
+            duplicate_reads: 5,
+            unique_reads: 6,
+            secondary_reads: 7,
+            supplementary_reads: 8,
+            missing_tc_tag: 9,
+            filter_counts: fgumi_metrics::TemplateFilterCounts::from_words(filter_words),
+            passthrough_unmapped: 10,
+            passthrough_missing_umi: 11,
+            passthrough_ns_in_umi: 12,
+            passthrough_umi_too_short: 13,
+            mapped_pair_reads: 14,
+            duplicate_pair_reads: 15,
+            mapped_orphans: 16,
+            duplicate_orphans: 17,
+            unmapped_pairs: 18,
+            unmapped_orphans: 19,
+            unmated_templates: 20,
+            too_long_to_correct: 21,
+        };
+        let words = counts.to_words();
+        let mut distinct = words.to_vec();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), DedupCounts::WORDS, "every word is its own field's");
+        assert_eq!(format!("{:?}", DedupCounts::from_words(&words)), format!("{counts:?}"));
+    }
     /// `metrics_outputs` lists each set output with its standalone and runall
     /// flag, in a fixed order, and omits the unset ones.
     #[rstest::rstest]
@@ -2020,6 +2738,48 @@ mod tests {
         let cmd = MarkDuplicates::try_parse_from(args).expect("parses");
 
         assert_eq!(cmd.opts.min_map_q, expected);
+    }
+
+    /// `--no-half-mapped-join` opts out of marking half-mapped copies, which is the default; there
+    /// is no `--half-mapped` option, so one is rejected as unknown.
+    #[rstest]
+    #[case::absent(&[], Some(HalfMappedMode::Join))]
+    #[case::bare(&["--no-half-mapped-join"], Some(HalfMappedMode::Separate))]
+    #[case::explicit_true(&["--no-half-mapped-join=true"], Some(HalfMappedMode::Separate))]
+    #[case::explicit_false(&["--no-half-mapped-join=false"], Some(HalfMappedMode::Join))]
+    #[case::half_mapped_join_rejected(&["--half-mapped", "join"], None)]
+    #[case::half_mapped_separate_rejected(&["--half-mapped", "separate"], None)]
+    fn no_half_mapped_join_flag(#[case] extra: &[&str], #[case] expected: Option<HalfMappedMode>) {
+        use clap::Parser;
+        let mut args = vec!["dedup", "-i", "in.bam", "-o", "out.bam"];
+        args.extend_from_slice(extra);
+        match (MarkDuplicates::try_parse_from(args), expected) {
+            (Ok(cmd), Some(mode)) => assert_eq!(cmd.opts.half_mapped_mode(), mode),
+            (Err(err), None) => {
+                assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument, "{err}");
+            }
+            (result, _) => panic!("unexpected parse result for {extra:?}: {result:?}"),
+        }
+    }
+    /// `runall`'s `--dedup::no-half-mapped-join` reaches the dedup options it builds, and its
+    /// absence leaves the join on.
+    #[rstest]
+    #[case::absent(&[], HalfMappedMode::Join)]
+    #[case::bare(&["--dedup::no-half-mapped-join"], HalfMappedMode::Separate)]
+    #[case::explicit_false(&["--dedup::no-half-mapped-join=false"], HalfMappedMode::Join)]
+    fn runall_no_half_mapped_join_flag(#[case] extra: &[&str], #[case] expected: HalfMappedMode) {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct PrefixedDedup {
+            #[command(flatten)]
+            opts: MultiDedupOptions,
+        }
+        let opts = PrefixedDedup::try_parse_from(std::iter::once("x").chain(extra.iter().copied()))
+            .expect("parses")
+            .opts
+            .validate()
+            .expect("valid");
+        assert_eq!(opts.half_mapped_mode(), expected);
     }
     use crate::umi::truncate_umis;
     use fgumi_raw_bam::{RawRecord, SamBuilder as RawSamBuilder, flags, testutil::encode_op};
@@ -2358,6 +3118,24 @@ mod tests {
         TemplateFilterConfig { min_mapq: 20, ..Default::default() }
     }
 
+    /// Settings that deduplicate by identical `RX` UMIs with `filter_config` and `passthrough`.
+    fn identity_settings(
+        filter_config: TemplateFilterConfig,
+        passthrough: DedupPassthrough,
+    ) -> DedupSettings {
+        DedupSettings {
+            filter_config,
+            strategy: Strategy::Identity,
+            edits: 0,
+            index_threshold: IndexThreshold::default(),
+            assigner_pool: fgumi_umi::AssignerPool::new(1),
+            raw_tag: SamTag::RX,
+            min_umi_length: None,
+            no_umi: false,
+            passthrough,
+        }
+    }
+
     /// Helper to create a mapped template with UMI tag
     fn create_mapped_template_with_umi(name: &str, umi: &str, mapq: u8) -> Template {
         let mut b = RawSamBuilder::new();
@@ -2666,6 +3444,132 @@ mod tests {
         );
     }
 
+    /// What `group` and `dedup` do with a half-mapped template whose mapped read's CIGAR runs
+    /// past the end of its record (the join leaves the unmapped read without `MC`): its aux block
+    /// reads as empty, so the filter rejects it as missing its UMI (`group`'s filter is
+    /// `check_template`, and `dedup`'s default route); `dedup` with `--include-invalid-umis`
+    /// counts it as malformed rather than passing it through. Never fatal, never emitted.
+    #[rstest]
+    #[case::group_and_dedup(DedupPassthrough::default(), TemplateFilterReason::MissingUmi)]
+    #[case::dedup_include_invalid_umis(
+        DedupPassthrough { include_unmapped: false, include_invalid_umis: true },
+        TemplateFilterReason::MalformedRecord
+    )]
+    fn a_truncated_record_is_rejected_by_the_template_filter(
+        #[case] passthrough: DedupPassthrough,
+        #[case] expected_reason: TemplateFilterReason,
+    ) {
+        let mut mapped = invalid_umi_read(flags::FIRST_SEGMENT, 0, 30, Some(b"ACGTACGT"), Some(30));
+        // `n_cigar_op`, the fixed field at bytes 12-13, past the record's end.
+        mapped.as_mut_vec()[12..14].copy_from_slice(&100_u16.to_le_bytes());
+        let mut b = RawSamBuilder::new();
+        b.read_name(b"q1")
+            .sequence(b"ACGT")
+            .qualities(&[30, 30, 30, 30])
+            .flags(flags::PAIRED | flags::LAST_SEGMENT | flags::UNMAPPED);
+        b.add_string_tag(SamTag::RX, b"ACGTACGT");
+        let template = Template::from_records(vec![mapped, b.build()])
+            .expect("test template construction should not fail");
+        assert_eq!(
+            check_template(&template, &default_filter_config()).map_err(|(reason, _)| reason),
+            Err(TemplateFilterReason::MissingUmi)
+        );
+        assert_eq!(
+            route_candidate(&template, &default_filter_config(), passthrough),
+            CandidateRoute::Rejected(expected_reason, 2)
+        );
+    }
+
+    /// End to end, the rule above: the grouper joins a half-mapped template whose mapped read's
+    /// CIGAR runs past the end of its record to its unmapped read (in either order), and the group
+    /// goes on to the template filter, which rejects it as for
+    /// [`a_truncated_record_is_rejected_by_the_template_filter`]: `group`'s filter and `dedup`'s
+    /// processing of the joined group, by default and with `--include-invalid-umis`.
+    #[rstest]
+    fn a_truncated_record_is_joined_then_rejected_by_the_template_filter(
+        #[values(true, false)] unmapped_first: bool,
+    ) {
+        use crate::grouper::RecordPositionGrouper;
+        use crate::read_info::LibraryIndex;
+        use crate::template_filter::filter_template;
+        use fgumi_bam_io::{DecodedRecord, Grouper, compute_group_key_from_raw};
+
+        let decoded = |raw: RawRecord| {
+            let key = compute_group_key_from_raw(&raw, &LibraryIndex::default(), None);
+            DecodedRecord::from_raw_bytes(raw, key)
+        };
+        // The reads, joined by the grouper into one group.
+        let join = || {
+            let mut mapped = decoded(invalid_umi_read(
+                flags::FIRST_SEGMENT,
+                flags::MATE_UNMAPPED,
+                30,
+                Some(b"ACGTACGT"),
+                None,
+            ));
+            // The key is computed from the record before: `n_cigar_op`, the fixed field at bytes
+            // 12-13, past the record's end, as a corrupt record read from a file.
+            mapped.raw_bytes_mut().as_mut_vec()[12..14].copy_from_slice(&100_u16.to_le_bytes());
+            let mut b = RawSamBuilder::new();
+            b.read_name(b"q1")
+                .sequence(b"ACGT")
+                .qualities(&[30, 30, 30, 30])
+                .ref_id(0)
+                .pos(99)
+                .mate_ref_id(0)
+                .mate_pos(99)
+                .flags(flags::PAIRED | flags::LAST_SEGMENT | flags::UNMAPPED);
+            b.add_string_tag(SamTag::RX, b"ACGTACGT");
+            b.add_string_tag(SamTag::MC, b"4M");
+            let unmapped = decoded(b.build());
+            let records = if unmapped_first { [unmapped, mapped] } else { [mapped, unmapped] };
+            let mut grouper = RecordPositionGrouper::with_secondary_supplementary();
+            let mut groups = Vec::new();
+            for record in records {
+                groups.extend(grouper.add_record(record).expect("a truncated CIGAR is no error"));
+            }
+            while let Some(group) = grouper.finish().expect("no error") {
+                groups.push(group);
+            }
+            let [group] = <[RawPositionGroup; 1]>::try_from(groups).expect("one joined group");
+            assert_eq!(group.records.len(), 2, "both reads in one group");
+            group
+        };
+
+        // `group`'s filter.
+        let templates = build_templates_from_records(join().records).expect("templates");
+        let mut counts = fgumi_metrics::TemplateFilterCounts::new();
+        assert!(templates.iter().all(|t| !filter_template(
+            t,
+            &default_filter_config(),
+            &mut counts
+        )));
+        assert_eq!(counts.rejected_templates(TemplateFilterReason::MissingUmi), 1);
+
+        // `dedup`'s processing, by default and with `--include-invalid-umis`.
+        for (include_invalid_umis, reason) in [
+            (false, TemplateFilterReason::MissingUmi),
+            (true, TemplateFilterReason::MalformedRecord),
+        ] {
+            let processed = process_position_group(
+                join(),
+                &identity_settings(
+                    default_filter_config(),
+                    DedupPassthrough { include_unmapped: false, include_invalid_umis },
+                ),
+                &IdentityUmiAssigner::new(),
+                HalfMappedMode::Separate,
+            )
+            .expect("not fatal")
+            .pop()
+            .expect("one processed group without the half-mapped join");
+            assert!(processed.templates.is_empty(), "never emitted");
+            let filter_counts = &processed.dedup_counts.filter_counts;
+            assert_eq!(filter_counts.rejected_templates(reason), 1, "{include_invalid_umis}");
+            assert_eq!(filter_counts.total_rejected_templates(), 1);
+        }
+    }
+
     /// A record whose header-declared `l_seq` overruns its stored bytes: it is at least
     /// `MIN_BAM_RECORD_LEN` long, so the minimum-length check passes, but its sequence and
     /// quality payloads do not fit. Its aux block reads as empty, so it has no UMI.
@@ -2744,14 +3648,16 @@ mod tests {
         let filter_config = TemplateFilterConfig { min_mapq: 10, ..default_filter_config() };
         let processed = process_position_group(
             group,
-            &filter_config,
+            &identity_settings(
+                filter_config,
+                DedupPassthrough { include_unmapped: false, include_invalid_umis },
+            ),
             &IdentityUmiAssigner::new(),
-            SamTag::RX,
-            None,
-            false,
-            DedupPassthrough { include_unmapped: false, include_invalid_umis },
+            HalfMappedMode::Separate,
         )
-        .expect("process_position_group should succeed");
+        .expect("process_position_group should succeed")
+        .pop()
+        .expect("one processed group without the half-mapped join");
 
         let counts = &processed.dedup_counts;
         assert!(processed.templates.is_empty(), "the template must be dropped");
@@ -4439,6 +5345,8 @@ mod tests {
             input_record_count: 1,
             distinct_mi_count: 0,
             order: None,
+            group_key: GroupKey::default(),
+            counts_deferred: false,
         };
 
         let estimate = batch.estimate_heap_size();
@@ -4719,14 +5627,13 @@ mod tests {
         let assigner = IdentityUmiAssigner::new();
         let processed = process_position_group(
             group,
-            &filter_config,
+            &identity_settings(filter_config, DedupPassthrough::default()),
             &assigner,
-            SamTag::RX,
-            None,
-            false,
-            DedupPassthrough::default(),
+            HalfMappedMode::Separate,
         )
-        .expect("process_position_group should succeed on this well-formed fixture");
+        .expect("process_position_group should succeed on this well-formed fixture")
+        .pop()
+        .expect("one processed group without the half-mapped join");
 
         assert_eq!(
             processed.distinct_mi_count, 1,

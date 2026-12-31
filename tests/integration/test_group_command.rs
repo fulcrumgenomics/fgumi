@@ -1326,7 +1326,7 @@ fn test_group_assign_census_records_serial_leftover_reassignment(
 ) {
     use crate::helpers::assertions::assert_bam_sorted;
     use crate::helpers::cli::run_and_capture_logs;
-    use crate::test_group_half_mapped::tc_of;
+    use crate::helpers::half_mapped::tc_of;
     use noodles::sam::alignment::record_buf::data::field::Value;
 
     let dir = TempDir::new().expect("temp dir");

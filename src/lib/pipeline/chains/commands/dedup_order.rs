@@ -11,12 +11,15 @@
 //!
 //! - The position grouper cuts the input into contiguous runs, so the first
 //!   input record of the group after `g` sorts no later than any record of
-//!   that group or of any group after it. Dedup changes only the duplicate flag
-//!   and `MI`, so a record's coordinate prefix (every key lane before `MI`) is
-//!   the same in the output as in the input. That first record's prefix is
+//!   that group or of any group after it. Of a record read in place, dedup
+//!   changes only the duplicate flag and `MI`, so its coordinate prefix (every key lane before
+//!   `MI`) is the same in the output as in the input. That first record's prefix is
 //!   therefore a lower bound — `g`'s [`ReleaseBound`] — on every output record
 //!   still to come. (Fully unmapped reads that will be rejected come in parts
 //!   that are not contiguous, but nothing of them is written.)
+//!   The half-mapped join also moves templates: it writes those it held at the
+//!   end of their contig, with a new `tc`. It holds every bound back to the first
+//!   of them not yet written, so the bound still holds.
 //! - The serialize step gives a molecule's records one prefix (see below) and
 //!   orders each group's records by (prefix, molecule), a duplex molecule's
 //!   strands by their own smallest prefix.

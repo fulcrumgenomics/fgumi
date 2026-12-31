@@ -17,11 +17,11 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use fgumi_lib::sam::SamTag;
+use fgumi_metrics::UmiGroupingHalfMappedMetrics;
 use fgumi_raw_bam::TemplateCoordinateTag;
 use noodles::sam::alignment::RecordBuf;
 use noodles::sam::alignment::io::Write as _;
 use noodles::sam::alignment::record_buf::data::field::Value;
-use noodles::sam::alignment::record_buf::data::field::value::Array;
 use rstest::rstest;
 use tempfile::TempDir;
 
@@ -32,14 +32,13 @@ use crate::helpers::cli::{
     run_args_and_capture_logs, run_cell, utf8_path as p,
 };
 use crate::helpers::cutover::{decompressed_records_without_pg, fnv1a};
+use crate::helpers::half_mapped::{
+    ADJACENCY, CROSS_FAR, CROSS_LOWER, EDIT, HEADER, IDENTITY, LOWER, MAX, NO_UMI, OPT_OUT, PAIRED,
+    Site, UPPER, assert_mixed_unstamped_count, base, first_tc, five_prime, grouping_metrics,
+    lone_unmapped_line, max_tc, mi_of, molecule_inventory, molecules, name_of, names,
+    record_inventory, tc_of, tc_text, tid,
+};
 use crate::helpers::read_bam_output;
-
-const HEADER: &str = "@HD\tVN:1.6\tSO:unsorted\n\
-                      @SQ\tSN:chr1\tLN:1000000\n\
-                      @SQ\tSN:chr2\tLN:1000000\n\
-                      @SQ\tSN:chr3\tLN:1000000\n\
-                      @RG\tID:A\tSM:s\tLB:l1\n\
-                      @RG\tID:B\tSM:s\tLB:l2\n";
 
 /// [`HEADER`] with a fourth contig, chr4.
 const HEADER_WITH_CHR4: &str = "@HD\tVN:1.6\tSO:unsorted\n\
@@ -50,52 +49,10 @@ const HEADER_WITH_CHR4: &str = "@HD\tVN:1.6\tSO:unsorted\n\
                                 @RG\tID:A\tSM:s\tLB:l1\n\
                                 @RG\tID:B\tSM:s\tLB:l2\n";
 
-const PAIRED: &[&str] = &["--strategy", "paired"];
-const IDENTITY: &[&str] = &["--strategy", "identity"];
-const ADJACENCY: &[&str] = &["--strategy", "adjacency"];
-const EDIT: &[&str] = &["--strategy", "edit"];
-const NO_UMI: &[&str] = &["--strategy", "identity", "--no-umi"];
-
-/// Opts out of the half-mapped join, which `group` does by default.
-const OPT_OUT: &[&str] = &["--no-half-mapped-join"];
-
-/// The one-primary form's second slot.
-const MAX: i32 = i32::MAX;
-
-/// Where a read maps: contig, 1-based position, and whether it is on the reverse strand. Reads
-/// are 10 bases long, so a reverse read's unclipped 5' position is 9 bases to the right.
-type Site = (&'static str, u32, bool);
-
-const LOWER: Site = ("chr1", 501, false);
-const UPPER: Site = ("chr1", 701, true);
-
 /// The `tc` a half-mapped pair joined to the molecule of a full pair with R1 at [`LOWER`] and R2
 /// at [`UPPER`] carries: that pair's coordinate `[0, 501, 0, 0, 710, 1]` in the "joined" form,
 /// the joined bit (2) set in the second slot's strand value.
 const JOINED_TC: [i32; 6] = [0, 501, 0, 0, 710, 3];
-
-fn tid(contig: &str) -> i32 {
-    ["chr1", "chr2", "chr3", "chr4"]
-        .iter()
-        .position(|c| *c == contig)
-        .map(|i| i32::try_from(i).unwrap())
-        .expect("a known contig")
-}
-
-/// A site's 1-based unclipped 5' position.
-fn five_prime((_, pos, reverse): Site) -> i32 {
-    i32::try_from(pos).unwrap() + if reverse { 9 } else { 0 }
-}
-
-/// The "first" form of `tc` for a half-mapped pair mapped at `site`.
-fn first_tc(site: Site) -> [i32; 6] {
-    [tid(site.0), five_prime(site), i32::from(site.2), -1, 0, 0]
-}
-
-/// The one-primary (`i32::MAX`) form of `tc` for a half-mapped pair mapped at `site`.
-fn max_tc(site: Site) -> [i32; 6] {
-    [tid(site.0), five_prime(site), i32::from(site.2), MAX, MAX, 0]
-}
 
 /// The "carried" form of `tc` (marker 8) of a molecule from `lower` to `far` on a later contig,
 /// with the "joined" marker (2) too if `joined`, as `group` writes it on the molecule's records
@@ -303,11 +260,11 @@ impl Pair {
                 write!(sam, "\tMC:Z:10M\tMQ:i:{}", self.mapq).unwrap();
             }
             if let (true, false, Some(site)) = (stamp, self.lone, self.half_site()) {
-                let tc = first_tc(site).map(|v| v.to_string()).join(",");
+                let tc = tc_text(first_tc(site));
                 write!(sam, "\ttc:B:i,{tc}").unwrap();
             }
             if let (true, false, Some(tc)) = (stamp, self.lone, self.cross_tc()) {
-                let tc = tc.map(|v| v.to_string()).join(",");
+                let tc = tc_text(tc);
                 write!(sam, "\ttc:B:i,{tc}").unwrap();
             }
             sam.push('\n');
@@ -394,7 +351,10 @@ fn join(pairs: &[Pair], args: &[&str]) -> Vec<RecordBuf> {
 
 /// [`join`], also returning the half-mapped columns of the grouping metrics, which must be the
 /// same from both runs, with `half_mapped_seen` the sum of the five outcome columns.
-fn join_with_metrics(pairs: &[Pair], args: &[&str]) -> (Vec<RecordBuf>, BTreeMap<String, u64>) {
+fn join_with_metrics(
+    pairs: &[Pair],
+    args: &[&str],
+) -> (Vec<RecordBuf>, UmiGroupingHalfMappedMetrics) {
     let dir = TempDir::new().unwrap();
     let input = sorted_input(&dir, pairs);
     let outputs = ["1", "4"].map(|threads| {
@@ -424,56 +384,26 @@ fn join_with_metrics(pairs: &[Pair], args: &[&str]) -> (Vec<RecordBuf>, BTreeMap
 /// The half-mapped columns of grouping metrics `metrics`, checking that `half_mapped_seen` is the
 /// sum of the five outcome columns and that `half_mapped_joined_cross` is at most the joins at
 /// either end.
-fn half_mapped_counts(metrics: &BTreeMap<String, String>) -> BTreeMap<String, u64> {
-    let counts: BTreeMap<String, u64> = metrics
-        .iter()
-        .filter(|(column, _)| column.starts_with("half_mapped_"))
-        .map(|(column, value)| (column.clone(), value.parse().unwrap()))
-        .collect();
-    let outcomes = ["joined_lower", "joined_upper", "ambiguous", "no_match", "late"]
-        .map(|outcome| counts[&format!("half_mapped_{outcome}")]);
-    assert_eq!(counts["half_mapped_seen"], outcomes.iter().sum::<u64>(), "{counts:?}");
+fn half_mapped_counts(metrics: &UmiGroupingHalfMappedMetrics) -> UmiGroupingHalfMappedMetrics {
+    let outcomes = [
+        metrics.half_mapped_joined_lower,
+        metrics.half_mapped_joined_upper,
+        metrics.half_mapped_ambiguous,
+        metrics.half_mapped_no_match,
+        metrics.half_mapped_late,
+    ];
+    assert_eq!(metrics.half_mapped_seen, outcomes.iter().sum::<u64>(), "{metrics:?}");
     assert!(
-        counts["half_mapped_joined_cross"]
-            <= counts["half_mapped_joined_lower"] + counts["half_mapped_joined_upper"],
-        "{counts:?}"
+        metrics.half_mapped_joined_cross
+            <= metrics.half_mapped_joined_lower + metrics.half_mapped_joined_upper,
+        "{metrics:?}"
     );
     assert!(
-        counts["half_mapped_joined_chained"]
-            <= counts["half_mapped_joined_lower"] + counts["half_mapped_joined_upper"],
-        "{counts:?}"
+        metrics.half_mapped_joined_chained
+            <= metrics.half_mapped_joined_lower + metrics.half_mapped_joined_upper,
+        "{metrics:?}"
     );
-    counts
-}
-
-fn name_of(record: &RecordBuf) -> String {
-    record.name().expect("named record").to_string()
-}
-
-/// Complete record multiplicities, ignoring only the MI and tc assigned by group.
-/// Aux order and integer storage widths are not alignment-record content.
-fn record_inventory(records: &[RecordBuf]) -> BTreeMap<String, usize> {
-    let mut inventory = BTreeMap::new();
-    for mut record in records.iter().cloned() {
-        let mut tags: Vec<_> = record
-            .data()
-            .iter()
-            .filter(|(tag, _)| {
-                ![SamTag::MI.to_noodles_tag(), SamTag::TC.to_noodles_tag()].contains(tag)
-            })
-            .map(|(tag, value)| {
-                let value = value
-                    .as_int()
-                    .and_then(|v| i32::try_from(v).ok())
-                    .map_or_else(|| value.clone(), Value::Int32);
-                (tag, value)
-            })
-            .collect();
-        tags.sort_by_key(|(tag, _)| *tag);
-        *record.data_mut() = tags.into_iter().collect();
-        *inventory.entry(format!("{record:?}")).or_default() += 1;
-    }
-    inventory
+    metrics.clone()
 }
 
 /// Decode the generated SAM directly, without running sort or group.
@@ -508,26 +438,6 @@ fn record_inventory_detects_loss_and_corruption(#[case] change: &str, #[case] eq
         _ => unreachable!(),
     }
     assert_eq!(record_inventory(&output) == record_inventory(&input), equal);
-}
-
-fn mi_of(record: &RecordBuf) -> Option<String> {
-    match record.data().get(&SamTag::MI.to_noodles_tag())? {
-        Value::String(mi) => Some(mi.to_string()),
-        other => panic!("MI is not a string: {other:?}"),
-    }
-}
-
-/// The `tc` of `record`, if it has one.
-pub(crate) fn tc_of(record: &RecordBuf) -> Option<[i32; 6]> {
-    match record.data().get(&SamTag::TC.to_noodles_tag())? {
-        Value::Array(Array::Int32(values)) => Some(values.clone().try_into().expect("6 values")),
-        other => panic!("tc is not a B:i array: {other:?}"),
-    }
-}
-
-/// The base (without strand suffix) of an MI.
-fn base(mi: &str) -> &str {
-    mi.split('/').next().unwrap()
 }
 
 /// Checks every record of a joined output: all records of one molecule (both strands) are
@@ -609,25 +519,6 @@ fn check_records(records: &[RecordBuf]) {
             );
         }
     }
-}
-
-/// The templates of each molecule, both strands together, requiring its records to be adjacent.
-fn molecules(records: &[RecordBuf]) -> BTreeSet<BTreeSet<String>> {
-    let mut molecules: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut last: Option<String> = None;
-    for record in records {
-        let mi = base(&mi_of(record).expect("an MI")).to_string();
-        if last.as_ref() != Some(&mi) {
-            assert!(!molecules.contains_key(&mi), "molecule {mi} is not contiguous");
-        }
-        molecules.entry(mi.clone()).or_default().insert(name_of(record));
-        last = Some(mi);
-    }
-    molecules.into_values().collect()
-}
-
-fn names(names: &[&str]) -> BTreeSet<String> {
-    names.iter().map(ToString::to_string).collect()
 }
 
 /// The `MI` of template `name`, which all its records must have.
@@ -829,7 +720,7 @@ fn a_tie_joins_nothing(
     let (records, counts) = join_with_metrics(&pairs, &[args, edits].concat());
     let expected: BTreeSet<_> = alone.iter().map(|name| names(&[name])).collect();
     assert_eq!(molecules(&records), expected);
-    assert_eq!((counts["half_mapped_ambiguous"], counts["half_mapped_no_match"]), (1, 0));
+    assert_eq!((counts.half_mapped_ambiguous, counts.half_mapped_no_match), (1, 0));
 }
 
 /// The molecule with the closest UMI gets the template, whatever its second end is; one out of
@@ -977,7 +868,7 @@ fn the_end_segment_ranks_first_only_under_paired(
         let full = mi_of_template(&records, &format!("full{i}"));
         assert_eq!(base(&half) == base(&full), expected == Some(i), "{i}: {half} {full}");
     }
-    assert_eq!(counts["half_mapped_ambiguous"], u64::from(expected.is_none()));
+    assert_eq!(counts.half_mapped_ambiguous, u64::from(expected.is_none()));
 }
 
 /// A UMI of three or more segments is compared whole, its dashes in the same places, within
@@ -1062,9 +953,9 @@ fn copies_are_joined_as_the_strategy_groups_pairs(
     let args = [args, &["--grouping-metrics", p(&metrics)]].concat();
     join_file(&input, &once, &args);
     let counts = half_mapped_counts(&grouping_metrics(&metrics));
-    let joined = counts["half_mapped_joined_lower"] + counts["half_mapped_joined_upper"];
+    let joined = counts.half_mapped_joined_lower + counts.half_mapped_joined_upper;
     assert_eq!(
-        (joined, counts["half_mapped_joined_chained"], counts["half_mapped_no_match"]),
+        (joined, counts.half_mapped_joined_chained, counts.half_mapped_no_match),
         expected,
         "{counts:?}"
     );
@@ -1107,7 +998,7 @@ fn an_end_with_thousands_of_umis_does_not_depend_on_threads_or_memory() {
     let counts = &outputs[0].1;
     // One UMI is the pair's and 18 are one error from it; the rest are reached through others.
     assert_eq!(
-        (counts["half_mapped_joined_lower"], counts["half_mapped_joined_chained"]),
+        (counts.half_mapped_joined_lower, counts.half_mapped_joined_chained),
         (4_096, 4_077)
     );
     let records = read_bam_output(&dir.path().join(format!("1.{LARGE}.bam"))).1;
@@ -1187,7 +1078,7 @@ fn the_far_end_mark_of_sort_changes_no_molecule(
         (molecules(&records), metrics.map(Result::unwrap), counts)
     });
     assert_eq!(with, without);
-    assert_eq!(with.2["half_mapped_joined_cross"], joined, "{:?}", with.2);
+    assert_eq!(with.2.half_mapped_joined_cross, joined, "{:?}", with.2);
 }
 
 /// Copies joined at both ends of a pair across contigs are evidence for the event it spans: each
@@ -1274,17 +1165,13 @@ fn joined_copies_give_a_fusion_its_consensus(
     assert!(consensus(&without_far).is_empty(), "no consensus without the copy at the far end");
 }
 
-/// A pair from chr1:1000 to chr3:5000.
-const CROSS_LOWER: Site = ("chr1", 1_000, false);
-const CROSS_FAR: Site = ("chr3", 5_000, true);
-
 /// The far end of a pair on the forward strand, whose 5' end is its position whatever its CIGAR.
 const FUSION_FAR: Site = ("chr3", 5_000, false);
 
 /// Groups `pairs`, stamped, joining with `args` plus
 /// the grouping metrics: the records written, in template-coordinate order, and the half-mapped
 /// columns of the metrics.
-fn join_stamped(pairs: &[Pair], args: &[&str]) -> (Vec<RecordBuf>, BTreeMap<String, u64>) {
+fn join_stamped(pairs: &[Pair], args: &[&str]) -> (Vec<RecordBuf>, UmiGroupingHalfMappedMetrics) {
     let dir = TempDir::new().unwrap();
     let input = sorted_sam(&dir, &sam_of(pairs, true), &[]);
     let (output, metrics) = (dir.path().join("out.bam"), dir.path().join("metrics.txt"));
@@ -1306,7 +1193,7 @@ fn copies_join_cross_contig_molecules_at_their_lower_end() {
     assert_eq!(records.len(), 4, "every record is written");
     assert_eq!(mi_of_template(&records, "copy"), mi_of_template(&records, "cross"));
     assert_eq!(molecules(&records), BTreeSet::from([names(&["cross", "copy"])]));
-    assert_eq!(counts["half_mapped_joined_lower"], 1, "{counts:?}");
+    assert_eq!(counts.half_mapped_joined_lower, 1, "{counts:?}");
 }
 
 /// A copy as close to a pair across contigs set aside as to a pair on one contig at the same end
@@ -1340,9 +1227,9 @@ fn a_tie_with_a_set_aside_molecule_leaves_the_copy_unjoined(
         BTreeSet::from([names(&["cross"]), names(&["full"]), names(&["copy"])])
     );
     assert_eq!(tc_of_template(&records, "copy"), Some(max_tc(copy_at)));
-    assert_eq!(counts["half_mapped_ambiguous"], 1, "{counts:?}");
+    assert_eq!(counts.half_mapped_ambiguous, 1, "{counts:?}");
     assert_eq!(
-        (counts["half_mapped_joined_lower"], counts["half_mapped_joined_upper"]),
+        (counts.half_mapped_joined_lower, counts.half_mapped_joined_upper),
         (0, 0),
         "{counts:?}"
     );
@@ -1372,8 +1259,8 @@ fn a_copy_joins_the_closer_of_a_set_aside_and_a_same_contig_molecule(
     let other = if joins == "cross" { "full" } else { "cross" };
     assert_eq!(molecules(&records), BTreeSet::from([names(&[joins, "copy"]), names(&[other])]));
     assert_eq!(mi_of_template(&records, "copy"), mi_of_template(&records, joins));
-    assert_eq!(counts["half_mapped_joined_lower"], 1, "{counts:?}");
-    assert_eq!(counts["half_mapped_ambiguous"], 0, "{counts:?}");
+    assert_eq!(counts.half_mapped_joined_lower, 1, "{counts:?}");
+    assert_eq!(counts.half_mapped_ambiguous, 0, "{counts:?}");
 }
 
 /// `sorted` without the marks `fgumi sort` puts on the pairs across contigs that no half-mapped
@@ -1390,7 +1277,7 @@ fn join_and_resort(
     header: &str,
     pairs: &[Pair],
     args: &[&str],
-) -> (Vec<RecordBuf>, BTreeMap<String, u64>) {
+) -> (Vec<RecordBuf>, UmiGroupingHalfMappedMetrics) {
     let dir = TempDir::new().unwrap();
     let input = sorted_sam(&dir, &sam_with_header(header, pairs, true), &[]);
     let input = unmarked(&input);
@@ -1472,9 +1359,9 @@ fn a_skipped_contig_keeps_a_later_standard_cross_pair(
     assert!(span(&records, "x0").1 < span(&records, "y0").0);
     assert!(span(&records, "y0").1 < span(&records, "h").0);
     let counts = half_mapped_counts(&grouping_metrics(&metrics));
-    assert_eq!(counts["half_mapped_no_match"], 1);
-    assert_eq!(counts["half_mapped_joined_upper"], 0);
-    assert_eq!(counts["half_mapped_late"], 0);
+    assert_eq!(counts.half_mapped_no_match, 1);
+    assert_eq!(counts.half_mapped_joined_upper, 0);
+    assert_eq!(counts.half_mapped_late, 0);
     if !lone {
         assert_eq!(
             mixed_stamping_warned(&logs, "pairs across contigs"),
@@ -1515,7 +1402,7 @@ fn copies_join_cross_contig_molecules_at_their_far_end() {
     assert!(span(&records, "chr3pair").1 < first, "after chr3's pairs");
     assert!(last < span(&records, "leftover").0, "before chr3's leftovers");
     assert_eq!(
-        (counts["half_mapped_joined_upper"], counts["half_mapped_joined_cross"]),
+        (counts.half_mapped_joined_upper, counts.half_mapped_joined_cross),
         (1, 1),
         "{counts:?}"
     );
@@ -1596,7 +1483,7 @@ fn several_carried_molecules_on_one_far_contig_keep_block_order() {
 #[rstest]
 fn group_join_output_resorts_unchanged(#[values(PAIRED, ADJACENCY)] args: &[&str]) {
     let (records, counts) = join_and_resort(HEADER_WITH_CHR4, &carried_fixture(), args);
-    assert!(counts["half_mapped_joined_cross"] > 0, "{counts:?}");
+    assert!(counts.half_mapped_joined_cross > 0, "{counts:?}");
     assert!(records.iter().any(|r| tc_of(r).is_some_and(|tc| tc[5] & 8 != 0)));
 }
 
@@ -1642,7 +1529,7 @@ fn a_carried_molecule_with_secondary_and_supplementary_records_stays_sorted() {
     );
     let tc =
         Pair::new("cross", Some(CROSS_LOWER), Some(CROSS_FAR), "AAAA-CCCC").cross_tc().unwrap();
-    let tc = tc.map(|v| v.to_string()).join(",");
+    let tc = tc_text(tc);
     for (flags, contig, pos, mate) in [
         (0x800 | 0x41 | 0x20, "chr2", 300, "chr3\t5000"),
         (0x100 | 0x81 | 0x10, "chr1", 700, "=\t1000"),
@@ -1677,7 +1564,7 @@ fn a_late_template_with_a_stamped_supplementary_keeps_its_primaries_without_tc()
     let dir = TempDir::new().unwrap();
     let pairs = [Pair::full("AAAA-CCCC"), Pair::r1_only(LOWER, "GGGG-TTTT").named("half")];
     let mut sam = sam_of(&pairs, false);
-    let tc = max_tc(LOWER).map(|v| v.to_string()).join(",");
+    let tc = tc_text(max_tc(LOWER));
     writeln!(
         sam,
         "half\t{}\tchr1\t300\t60\t10M\t=\t{}\t0\tACGTACGTAC\t{}\tRG:Z:A\tRX:Z:GGGG-TTTT\t\
@@ -1698,7 +1585,7 @@ fn a_late_template_with_a_stamped_supplementary_keeps_its_primaries_without_tc()
         assert_eq!(tc_of_template(&records, "half"), None, "{args:?}");
         if args == PAIRED {
             let metrics = grouping_metrics(&dir.path().join("metrics.grouping_metrics.txt"));
-            assert_eq!(half_mapped_counts(&metrics)["half_mapped_late"], 1);
+            assert_eq!(half_mapped_counts(&metrics).half_mapped_late, 1);
         }
     }
 }
@@ -1914,7 +1801,7 @@ fn leftovers_are_written_at_the_contig_end_with_max_form_tc() {
     pairs.push(Pair::r1_only(("chr1", 1_000, false), "GGGG-TTTT").named("half0"));
     pairs.push(Pair::r1_only(("chr1", 50, true), "GGGG-TTTT").named("half1"));
     let (records, counts) = join_with_metrics(&pairs, PAIRED);
-    assert_eq!((counts["half_mapped_no_match"], counts["half_mapped_ambiguous"]), (2, 0));
+    assert_eq!((counts.half_mapped_no_match, counts.half_mapped_ambiguous), (2, 0));
     let order: Vec<String> = records.iter().map(name_of).collect();
     let position = |name: &str| order.iter().position(|n| n == name).unwrap();
     let last_full = (0..5).map(|i| position(&format!("full{i}"))).max().unwrap();
@@ -1925,15 +1812,6 @@ fn leftovers_are_written_at_the_contig_end_with_max_form_tc() {
     assert!(position("half1") < position("half0"), "leftovers are in position order: {order:?}");
     assert_eq!(tc_of_template(&records, "half0"), Some(max_tc(("chr1", 1_000, false))));
     assert_eq!(tc_of_template(&records, "half1"), Some(max_tc(("chr1", 50, true))));
-}
-
-/// Reads the grouping metrics file at `path` as a map from column to value.
-fn grouping_metrics(path: &Path) -> BTreeMap<String, String> {
-    let text = fs::read_to_string(path).unwrap();
-    let mut lines = text.lines();
-    let header: Vec<&str> = lines.next().unwrap().split('\t').collect();
-    let values: Vec<&str> = lines.next().unwrap().split('\t').collect();
-    header.iter().zip(values).map(|(k, v)| ((*k).to_string(), v.to_string())).collect()
 }
 
 /// Half-mapped pairs far past a quarter of `--max-memory` are all held: the join spills them and
@@ -1958,8 +1836,8 @@ fn pairs_past_the_memory_budget_are_held_and_joined() {
         );
         assert_eq!(spilled(&logs).records > 0, memory == "256KiB", "{logs}");
         let metrics = grouping_metrics(&metrics);
-        assert_eq!(metrics["half_mapped_joined_lower"], "400");
-        assert_eq!(metrics["half_mapped_seen"], "400");
+        assert_eq!(metrics.half_mapped_joined_lower, 400);
+        assert_eq!(metrics.half_mapped_seen, 400);
         assert_eq!(record_inventory(&read_bam_output(&output).1), expected, "{memory}");
         output
     });
@@ -2003,10 +1881,7 @@ fn an_upper_end_match_past_the_memory_budget_is_joined() {
         );
         assert_eq!(spilled(&logs).groups > 0, memory == "64KiB", "{logs}");
         let metrics = grouping_metrics(&metrics);
-        assert_eq!(
-            (metrics["half_mapped_seen"].as_str(), metrics["half_mapped_joined_upper"].as_str()),
-            ("1", "1"),
-        );
+        assert_eq!((metrics.half_mapped_seen, metrics.half_mapped_joined_upper), (1, 1),);
         assert_eq!(record_inventory(&read_bam_output(&output).1), expected, "{memory}");
         output
     });
@@ -2041,14 +1916,13 @@ fn regrouping_join_output_keeps_the_molecules_without_a_late_warning() {
 
     assert!(!logs.contains("came too late to be joined"), "{logs}");
     let (before, after) = (read_bam_output(&first).1, read_bam_output(&second).1);
-    assert_eq!(molecules(&after), molecules(&before));
-    assert_eq!(molecules(&after).len(), 3);
+    let expected =
+        BTreeSet::from([names(&["full", "joined"]), names(&["leftover"]), names(&["other"])]);
+    assert_eq!(molecules(&before), expected, "the first run's molecules");
+    assert_eq!(molecules(&after), expected, "the second run's molecules");
     assert_eq!(tc_of_template(&after, "leftover"), Some(max_tc(("chr1", 900, true))));
     let metrics = grouping_metrics(&metrics);
-    assert_eq!(
-        (metrics["half_mapped_late"].as_str(), metrics["half_mapped_seen"].as_str()),
-        ("0", "0")
-    );
+    assert_eq!((metrics.half_mapped_late, metrics.half_mapped_seen), (0, 0));
 }
 
 /// The records of `records`, in order, each without `tag`, for comparing outputs that may differ
@@ -2122,7 +1996,7 @@ fn regrouping_join_output_with_carried_molecules(
         "re-grouping changes no record but its MI"
     );
     let counts = half_mapped_counts(&grouping_metrics(&metrics));
-    assert_eq!((counts["half_mapped_late"], counts["half_mapped_seen"]), (0, 0), "{counts:?}");
+    assert_eq!((counts.half_mapped_late, counts.half_mapped_seen), (0, 0), "{counts:?}");
     assert_resorts_unchanged(&second);
 }
 
@@ -2178,7 +2052,7 @@ fn new_molecules_are_carried_beside_regrouped_carried_molecules() {
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
     let counts = half_mapped_counts(&grouping_metrics(&metrics));
     assert_eq!(
-        (counts["half_mapped_joined_upper"], counts["half_mapped_joined_cross"]),
+        (counts.half_mapped_joined_upper, counts.half_mapped_joined_cross),
         (1, 1),
         "{counts:?}"
     );
@@ -2213,12 +2087,9 @@ const MIXED_UNSTAMPED_WARNING: &str = "half-mapped templates were not joined (co
                                        input that mixes stamped and unstamped half-mapped \
                                        templates (see the warning above)";
 
-/// Asserts `logs` count `unstamped` half-mapped templates with [`MIXED_UNSTAMPED_WARNING`], once,
-/// and never give the full [`UNSTAMPED_WARNING`].
-fn assert_mixed_unstamped_count(logs: &str, unstamped: usize) {
-    let warning = format!("{unstamped} {MIXED_UNSTAMPED_WARNING}");
-    assert_eq!(logs.matches(&warning).count(), 1, "{logs}");
-    assert!(!logs.contains(UNSTAMPED_WARNING), "{logs}");
+/// [`assert_mixed_unstamped_count`] with this command's warnings.
+fn assert_mixed_count(logs: &str, unstamped: usize) {
+    assert_mixed_unstamped_count(logs, unstamped, MIXED_UNSTAMPED_WARNING, UNSTAMPED_WARNING);
 }
 
 /// Group join output with a molecule carried to its far contig (`a`, stamped with the carried
@@ -2249,43 +2120,6 @@ fn a_stream_mixing_stamped_and_unstamped_pairs_across_contigs_warns(
     let records = read_bam_output(&output).1;
     assert_eq!(record_inventory(&records), record_inventory(&read_bam_output(&input).1));
     assert_ne!(mi_of_template(&records, "bcopy"), mi_of_template(&records, "b"));
-}
-
-/// [`record_inventory`] keeping `tc`, with each `MI` replaced by its molecule's first template
-/// name (and the strand suffix), so outputs that number molecules differently compare equal.
-fn molecule_inventory(records: &[RecordBuf]) -> BTreeMap<String, usize> {
-    let mut first: BTreeMap<String, String> = BTreeMap::new();
-    for record in records {
-        let (mi, name) = (mi_of(record).expect("an MI"), name_of(record));
-        let entry = first.entry(base(&mi).to_string()).or_insert_with(|| name.clone());
-        if name < *entry {
-            *entry = name;
-        }
-    }
-    let mut inventory = BTreeMap::new();
-    for mut record in records.iter().cloned() {
-        let mi = mi_of(&record).expect("an MI");
-        let canonical = format!("{}{}", first[base(&mi)], &mi[base(&mi).len()..]);
-        let mut tags: Vec<_> = record
-            .data()
-            .iter()
-            .map(|(tag, value)| {
-                let value = if tag == SamTag::MI.to_noodles_tag() {
-                    Value::String(canonical.clone().into())
-                } else {
-                    value
-                        .as_int()
-                        .and_then(|v| i32::try_from(v).ok())
-                        .map_or_else(|| value.clone(), Value::Int32)
-                };
-                (tag, value)
-            })
-            .collect();
-        tags.sort_by_key(|(tag, _)| *tag);
-        *record.data_mut() = tags.into_iter().collect();
-        *inventory.entry(format!("{record:?}")).or_default() += 1;
-    }
-    inventory
 }
 
 /// The stamped and the unstamped templates of [`a_mixed_stream_joins_only_its_stamped_templates`],
@@ -2360,7 +2194,7 @@ fn a_mixed_stream_joins_only_its_stamped_templates(#[values(PAIRED, ADJACENCY)] 
                 assert!(names(&unstamped).contains(&u), "{u} is stamped");
             }
             // `ucopy`, `uother` and `ucrosscopy`.
-            assert_mixed_unstamped_count(&logs, 3);
+            assert_mixed_count(&logs, 3);
             output
         },
     );
@@ -2392,7 +2226,7 @@ fn clip_output_mixing_stamping_is_grouped_with_a_warning() {
             mixed_stamping_warned(&logs, "half-mapped templates"),
             ("scopy".to_string(), "victim".to_string())
         );
-        assert_mixed_unstamped_count(&logs, 1);
+        assert_mixed_count(&logs, 1);
         output
     });
     assert!(
@@ -2429,7 +2263,7 @@ fn a_filtered_cross_contig_pair_at_the_contig_head_does_not_end_it() {
     assert_eq!(tc_of_template(&records, "cross"), Some(carried_tc(lower, far, false)));
     assert!(span(&records, "chr2pair").1 < span(&records, "cross").0, "carried to chr2");
     assert_eq!(
-        (counts["half_mapped_joined_lower"], counts["half_mapped_joined_cross"]),
+        (counts.half_mapped_joined_lower, counts.half_mapped_joined_cross),
         (1, 1),
         "{counts:?}"
     );
@@ -2540,9 +2374,13 @@ fn stamped_input_in_another_order_fails_with_a_clear_message(#[case] how: Resort
 /// same filter counts it in without the join, both its records) and never joins a molecule; the
 /// full pair's molecule is unchanged.
 #[rstest]
-#[case::no_umi(Pair::r1_only(LOWER, "").without_umi(), "discarded_poor_alignment")]
-#[case::n_in_umi(Pair::r1_only(LOWER, "AANA-CCCC"), "discarded_ns_in_umi")]
-fn pair_without_usable_umi_is_filtered_and_never_joins(#[case] half: Pair, #[case] column: &str) {
+#[case::no_umi(Pair::r1_only(LOWER, "").without_umi(), 2, 0)]
+#[case::n_in_umi(Pair::r1_only(LOWER, "AANA-CCCC"), 0, 2)]
+fn pair_without_usable_umi_is_filtered_and_never_joins(
+    #[case] half: Pair,
+    #[case] poor_alignment: u64,
+    #[case] ns_in_umi: u64,
+) {
     let pairs = [Pair::full("AAAA-CCCC"), half];
     let records = join(&pairs, PAIRED);
     assert_eq!(molecules(&records), BTreeSet::from([names(&["full"])]));
@@ -2552,7 +2390,10 @@ fn pair_without_usable_umi_is_filtered_and_never_joins(#[case] half: Pair, #[cas
     let (output, metrics) = (dir.path().join("out.bam"), dir.path().join("metrics.txt"));
     group_file(&input, &output, &[PAIRED, &["--grouping-metrics", p(&metrics)]].concat());
     let metrics = grouping_metrics(&metrics);
-    assert_eq!((metrics[column].as_str(), metrics["half_mapped_seen"].as_str()), ("2", "0"));
+    assert_eq!(
+        (metrics.discarded_poor_alignment, metrics.discarded_ns_in_umi, metrics.half_mapped_seen),
+        (poor_alignment, ns_in_umi, 0)
+    );
 }
 
 /// `group` output fed back into `group` keeps every full pair's molecule: with
@@ -2858,10 +2699,15 @@ fn unstamped_input_is_grouped_as_with_the_opt_out(
         let read = |prefix: &str| fs::read_to_string(format!("{prefix}.{metric}.txt")).unwrap();
         assert_eq!(read(&joined_prefix), read(&opted_out_prefix), "the {metric} metrics differ");
     }
-    let joined_metrics =
-        grouping_metrics(Path::new(&format!("{joined_prefix}.grouping_metrics.txt")));
-    let opt_out_metrics =
-        grouping_metrics(Path::new(&format!("{opted_out_prefix}.grouping_metrics.txt")));
+    // The opt-out's metrics have no half-mapped columns, so both are read as columns.
+    let columns = |prefix: &str| -> BTreeMap<String, String> {
+        let text = fs::read_to_string(format!("{prefix}.grouping_metrics.txt")).unwrap();
+        let mut lines = text.lines();
+        let header: Vec<&str> = lines.next().unwrap().split('\t').collect();
+        let values: Vec<&str> = lines.next().unwrap().split('\t').collect();
+        header.iter().zip(values).map(|(k, v)| ((*k).to_string(), v.to_string())).collect()
+    };
+    let (joined_metrics, opt_out_metrics) = (columns(&joined_prefix), columns(&opted_out_prefix));
     let without_half_mapped = |metrics: &BTreeMap<String, String>| -> BTreeMap<String, String> {
         metrics
             .iter()
@@ -2870,14 +2716,16 @@ fn unstamped_input_is_grouped_as_with_the_opt_out(
             .collect()
     };
     assert_eq!(without_half_mapped(&joined_metrics), without_half_mapped(&opt_out_metrics));
-    let counts = half_mapped_counts(&joined_metrics);
-    assert_eq!(counts["half_mapped_seen"], counts["half_mapped_late"], "{counts:?}");
+    let counts = half_mapped_counts(&grouping_metrics(Path::new(&format!(
+        "{joined_prefix}.grouping_metrics.txt"
+    ))));
+    assert_eq!(counts.half_mapped_seen, counts.half_mapped_late, "{counts:?}");
     // Lone mates are warned about apart, with their own count.
     let lone: u64 = logs.lines().find(|line| line.contains(LONE_WARNING)).map_or(0, |line| {
         let message = line.split("] ").nth(1).expect("a log message");
         message.split_whitespace().next().unwrap().parse().unwrap()
     });
-    let unstamped = counts["half_mapped_late"] - lone;
+    let unstamped = counts.half_mapped_late - lone;
     let warning = format!("{unstamped} {UNSTAMPED_WARNING}");
     assert_eq!(logs.matches(&warning).count(), usize::from(unstamped > 0), "{logs}");
     assert_eq!(logs.matches(UNSTAMPED_FIX).count(), usize::from(unstamped > 0), "{logs}");
@@ -2900,8 +2748,8 @@ fn a_lone_mate_is_never_joined(#[case] half: Pair, #[values(false, true)] stamp:
     assert_ne!(mi("lone"), mi("full"));
     assert_eq!(tc_of_template(&records, "lone"), None);
     let counts = half_mapped_counts(&grouping_metrics(&metrics));
-    assert_eq!(counts["half_mapped_late"], 1, "{counts:?}");
-    assert_eq!(counts["half_mapped_seen"], 1, "{counts:?}");
+    assert_eq!(counts.half_mapped_late, 1, "{counts:?}");
+    assert_eq!(counts.half_mapped_seen, 1, "{counts:?}");
 }
 
 /// The warning `group` gives, after the count, for lone mates it could not join.
@@ -2990,7 +2838,7 @@ fn unstamped_input_joins_nothing_and_warns_once(#[values("1", "4")] threads: &st
     assert_ne!(mi("half0"), mi("full"));
     assert_ne!(mi("half1"), mi("full2"));
     let counts = half_mapped_counts(&grouping_metrics(&metrics));
-    assert_eq!((counts["half_mapped_seen"], counts["half_mapped_late"]), (2, 2), "{counts:?}");
+    assert_eq!((counts.half_mapped_seen, counts.half_mapped_late), (2, 2), "{counts:?}");
 }
 
 /// Leftovers of several cells at one end are written in the order the template-coordinate sort
@@ -3106,13 +2954,12 @@ fn a_template_keyed_by_one_end_does_not_end_the_head(
     assert_ne!(mi("extra"), mi("full"));
     assert!(records.iter().filter(|r| name_of(r) == "extra").all(|r| tc_of(r).is_none()));
     let metrics = grouping_metrics(&metrics);
-    let count = |column: &str| metrics[column].parse::<u64>().unwrap();
     assert_eq!(
-        (count("half_mapped_joined_lower"), count("half_mapped_joined_upper")),
+        (metrics.half_mapped_joined_lower, metrics.half_mapped_joined_upper),
         (1, 1),
         "{metrics:?}"
     );
-    assert_eq!(count("half_mapped_late"), late, "{metrics:?}");
+    assert_eq!(metrics.half_mapped_late, late, "{metrics:?}");
 }
 
 /// A fragment spliced in by hand right after the head (input in another order) at a position
@@ -3142,24 +2989,18 @@ fn a_template_spliced_past_a_held_end_resolves_it_unjoined() {
     assert_eq!(mi("half1"), mi("full"));
     let counts = half_mapped_counts(&grouping_metrics(&metrics));
     assert_eq!(
-        (counts["half_mapped_no_match"], counts["half_mapped_joined_upper"]),
+        (counts.half_mapped_no_match, counts.half_mapped_joined_upper),
         (1, 1),
         "{counts:?}"
     );
 }
 
 /// `fgumi dedup` on group's joined output keys a joined half by its joined `tc`, so it lands in
-/// its molecule's position group, where dedup's own rules decide its molecule: joined at the
-/// upper end (unmapped R1 counted forward, R2 reverse) it is in the full pair's orientation class
-/// and is marked a duplicate of it; joined at the lower end (R1 forward, unmapped R2 counted
-/// forward) it is not, and stays a molecule of its own.
+/// its molecule's position group, where it is marked as the copy it is, whichever end it shares.
 #[rstest]
-#[case::upper_end(Pair::r2_only(UPPER, "AAAA-CCCC"), true)]
-#[case::lower_end(Pair::r1_only(LOWER, "AAAA-CCCC"), false)]
-fn dedup_on_joined_output_keys_a_half_with_its_molecule(
-    #[case] half: Pair,
-    #[case] duplicate: bool,
-) {
+#[case::upper_end(Pair::r2_only(UPPER, "AAAA-CCCC"))]
+#[case::lower_end(Pair::r1_only(LOWER, "AAAA-CCCC"))]
+fn dedup_on_joined_output_marks_a_half_in_its_molecule(#[case] half: Pair) {
     let pairs = [Pair::full("AAAA-CCCC"), half];
     let dir = TempDir::new().unwrap();
     let input = sorted_input(&dir, &pairs);
@@ -3170,7 +3011,7 @@ fn dedup_on_joined_output_keys_a_half_with_its_molecule(
     run_and_capture_logs("dedup", &grouped, &deduped, &[]);
     let mut expected = generated_records(&pairs);
     for record in &mut expected {
-        if name_of(record) == "half" && duplicate {
+        if name_of(record) == "half" {
             *record.flags_mut() |= noodles::sam::alignment::record::Flags::DUPLICATE;
         }
     }
@@ -3324,12 +3165,10 @@ fn the_output_does_not_depend_on_threads_or_memory(#[values(PAIRED, ADJACENCY)] 
             if got_metrics != expected_metrics {
                 fail("the metrics differ from the reference run".to_owned());
             }
-            if joined["half_mapped_joined_lower"] == "0"
-                || joined["half_mapped_joined_upper"] == "0"
-            {
+            if joined.half_mapped_joined_lower == 0 || joined.half_mapped_joined_upper == 0 {
                 fail("nothing was joined at one end".to_owned());
             }
-            if joined["half_mapped_joined_cross"] == "0" {
+            if joined.half_mapped_joined_cross == 0 {
                 fail("nothing was joined to a molecule across contigs".to_owned());
             }
             let Spilled { records, groups, queue_file_bytes, set_aside, .. } = spilled;
@@ -3648,17 +3487,19 @@ fn carried_readback_preserves_complete_families(
     }
     let counts =
         grouping_metrics(&dir.path().join(format!("metrics-{memory}.grouping_metrics.txt")));
-    for (column, value) in [
-        ("half_mapped_seen", "216"),
-        ("half_mapped_joined_lower", "144"),
-        ("half_mapped_joined_upper", "72"),
-        ("half_mapped_joined_cross", "216"),
-        ("half_mapped_no_match", "0"),
-        ("half_mapped_ambiguous", "0"),
-        ("half_mapped_late", "0"),
-    ] {
-        assert_eq!(counts[column], value, "{column}");
-    }
+    assert_eq!(
+        (
+            counts.half_mapped_seen,
+            counts.half_mapped_joined_lower,
+            counts.half_mapped_joined_upper,
+            counts.half_mapped_joined_cross,
+            counts.half_mapped_no_match,
+            counts.half_mapped_ambiguous,
+            counts.half_mapped_late,
+        ),
+        (216, 144, 72, 216, 0, 0, 0),
+        "{counts:?}"
+    );
     assert_resorts_unchanged(&output);
 }
 
@@ -3711,8 +3552,8 @@ fn adjacent_cross_placement_forms_stay_separate(
     assert_eq!(tc_of_template(&records, "half"), Some(carried_tc(LOWER, far, true)));
     assert_eq!(tc_of_template(&records, "sibling"), carried.then(|| carried_tc(LOWER, far, false)));
     let counts = half_mapped_counts(&grouping_metrics(&metrics));
-    assert_eq!(counts["half_mapped_joined_lower"], 1);
-    assert_eq!(counts["half_mapped_joined_cross"], 1);
+    assert_eq!(counts.half_mapped_joined_lower, 1);
+    assert_eq!(counts.half_mapped_joined_cross, 1);
     assert_resorts_unchanged(&output);
     let regrouped = dir.path().join("regrouped.bam");
     group_file(&output, &regrouped, &["--strategy", "paired", "--edits", "0", "--verify"]);
@@ -3888,12 +3729,9 @@ fn first_form_lone_primary_never_joins(
     let joins = !lone && stamped;
     assert_eq!(mi_of_template(&records, "half") == mi_of_template(&records, "full"), joins);
     let counts = half_mapped_counts(&grouping_metrics(&metrics));
-    assert_eq!(counts["half_mapped_seen"], 1);
-    assert_eq!(counts["half_mapped_late"], u64::from(!joins));
-    assert_eq!(
-        counts["half_mapped_joined_lower"] + counts["half_mapped_joined_upper"],
-        u64::from(joins)
-    );
+    assert_eq!(counts.half_mapped_seen, 1);
+    assert_eq!(counts.half_mapped_late, u64::from(!joins));
+    assert_eq!(counts.half_mapped_joined_lower + counts.half_mapped_joined_upper, u64::from(joins));
     assert_resorts_unchanged(&output);
 }
 
@@ -3908,7 +3746,7 @@ fn earlier_joined_lone_primary_keeps_its_molecule(#[case] r2: bool) {
     let mut sam = sam_of(&[Pair::full("AAAA-CCCC")], true);
     let mut half_sam = String::new();
     half.lone().write_sam(&mut half_sam, false);
-    let tc = JOINED_TC.map(|v| v.to_string()).join(",");
+    let tc = tc_text(JOINED_TC);
     for line in half_sam.lines() {
         writeln!(sam, "{line}\ttc:B:i,{tc}").unwrap();
     }
@@ -3925,7 +3763,7 @@ fn earlier_joined_lone_primary_keeps_its_molecule(#[case] r2: bool) {
     assert_join_inventory(&read_bam_output(&input).1, &records);
     assert_eq!(molecules(&records), BTreeSet::from([names(&["full", "half"])]));
     assert_eq!(tc_of_template(&records, "half"), Some(JOINED_TC));
-    assert_eq!(half_mapped_counts(&grouping_metrics(&metrics))["half_mapped_seen"], 0);
+    assert_eq!(half_mapped_counts(&grouping_metrics(&metrics)).half_mapped_seen, 0);
     assert_resorts_unchanged(&output);
 }
 
@@ -3948,13 +3786,7 @@ fn a_lone_unmapped_read_stamped_first_beside_a_fragment_is_written_in_order(
         ],
         true,
     );
-    let tc = first_tc(end).map(|v| v.to_string()).join(",");
-    writeln!(
-        sam,
-        "lone\t133\tchr2\t501\t0\t*\t=\t501\t0\tACGTACGTAC\tIIIIIIIIII\tRG:Z:A\tRX:Z:AAAA-CCCC\t\
-         MC:Z:10M\ttc:B:i,{tc}"
-    )
-    .unwrap();
+    sam.push_str(&lone_unmapped_line(end, "AAAA-CCCC"));
     let input = sorted_sam(&dir, &sam, &[]);
     let output = dir.path().join("joined.bam");
     join_file(&input, &output, &[PAIRED, &["--allow-unmapped", "--threads", threads]].concat());
@@ -3996,7 +3828,7 @@ fn partial_paired_umis_join_at_either_end(
     assert_join_inventory(&read_bam_output(&input).1, &records);
     assert_eq!(mi_of_template(&records, "half"), mi_of_template(&records, "full"));
     let counts = half_mapped_counts(&grouping_metrics(&metrics));
-    assert_eq!(counts["half_mapped_joined_lower"] + counts["half_mapped_joined_upper"], 1);
-    assert_eq!(counts["half_mapped_joined_cross"], u64::from(cross));
+    assert_eq!(counts.half_mapped_joined_lower + counts.half_mapped_joined_upper, 1);
+    assert_eq!(counts.half_mapped_joined_cross, u64::from(cross));
     assert_resorts_unchanged(&output);
 }
