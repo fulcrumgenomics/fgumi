@@ -2754,8 +2754,8 @@ mod tests {
     /// registers the target while the producer runs `on_progress`; the
     /// target's first pass is sequenced after its registration (as in
     /// `Pipeline::run`, where a thread is registered before it can run a pass on
-    /// pushed work). A lost unpark leaves the target parked for 10 s and the
-    /// watchdog fires. Not fence coverage: the channel that sequences the pass
+    /// pushed work). A lost unpark leaves the target parked for a minute, so the 30 s
+    /// watchdog fires on the first one. Not fence coverage: the channel that sequences the pass
     /// after the registration hides a missing fence; the loom registration
     /// models in `tests/loom_wake.rs` are what check the fences.
     #[test]
@@ -2785,7 +2785,7 @@ mod tests {
                     // `Relaxed`, as a queue publish is: only the registration
                     // and delivery fences may order this load against the store.
                     if !work_t.load(std::sync::atomic::Ordering::Relaxed) {
-                        std::thread::park_timeout(Duration::from_secs(10));
+                        std::thread::park_timeout(Duration::from_mins(1));
                     }
                 });
                 let plan_r = Arc::clone(&plan);
@@ -4389,7 +4389,18 @@ mod e2e {
         }
     }
 
+    /// The slow consumer's delay in the two `*_held_item_resolves_by_reverse_wake`
+    /// tests and `held_clone_on_the_reader_worker_is_unparked_by_the_pop`, and
+    /// the poll interval of a source waiting to finish (`finish_after_sink`).
+    /// These sleep hundreds of times or more, and at utility `QoS` macOS can
+    /// stretch each sleep many times over, so about a thousand 1 ms sleeps can
+    /// pass the 5 s watchdog with no wake lost.
+    const SHORT_DELAY: Duration = Duration::from_micros(100);
+
     /// Run `f` on its own thread; fail if it has not returned in `secs`.
+    /// Where only a test's long timer could rescue a lost wake, `secs` must stay
+    /// well below that timer, or the loss would make the run slow instead of
+    /// failing it.
     pub(super) fn run_under_watchdog(context: &str, secs: u64, f: impl FnOnce() + Send + 'static) {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
@@ -4402,7 +4413,7 @@ mod e2e {
                 std::panic::resume_unwind(handle.join().expect_err("closure panicked"));
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                panic!("{context}: WEDGED — only a 10 s timer would have finished it")
+                panic!("{context}: WEDGED — only a long test timer would have finished it")
             }
         }
     }
@@ -4508,7 +4519,7 @@ mod e2e {
                 if let Some(seen) = &self.finish_after_sink
                     && seen.load(AO::Relaxed) < u64::from(self.n)
                 {
-                    std::thread::sleep(Duration::from_millis(1));
+                    std::thread::sleep(SHORT_DELAY);
                     return Ok(StepOutcome::NoProgress);
                 }
                 return Ok(StepOutcome::Finished);
@@ -6186,20 +6197,20 @@ mod e2e {
     }
 
     /// `Source(Exclusive w0) → Holder(Parallel, one-item edge) →
-    /// SlowRecordingPass(Serial, w0, 1 ms) → Det(Detached) → Sink(Serial, w0)` at
-    /// t2, every worker and driver on a 10 s timer. Worker 1 runs only its
-    /// Holder clone, and no forward wake targets it once the source has pushed
-    /// everything (every consumer downstream of the holder is on worker 0 or a
-    /// driver). Its retries are push-gated, so when its clone holds an item the
-    /// slow pass's pop must unpark it through the edge's holder set. The source
-    /// finishes only after the sink has seen every item, so no `Finished`
-    /// broadcast can release a held item instead; the sink shares worker 0 with
-    /// the source, so the pass that counts the last item lets the source finish.
-    /// (Worker 0 also pays the source's 1 ms wait per pass, ~4.5 ms per item, so
-    /// 300 items keep the run well inside the watchdog.) Preconditions, from the
-    /// run's own stats: the Holder held items (299 of 300 when measured) and the
-    /// slow pass delivered reverse wakes, so the run went through the mechanism
-    /// the test is named for.
+    /// SlowRecordingPass(Serial, w0) → Det(Detached) → Sink(Serial, w0)` at t2,
+    /// with `SHORT_DELAY` per item in the slow pass and every worker and driver
+    /// on a 10 s timer. Worker 1 runs only its Holder clone, and no forward
+    /// wake targets it once the source has pushed everything (every consumer
+    /// downstream of the holder is on worker 0 or a driver). Its retries are
+    /// push-gated, so when its clone holds an item the slow pass's pop must
+    /// unpark it through the edge's holder set. The source finishes only after
+    /// the sink has seen every item, so no `Finished` broadcast can release a
+    /// held item instead; the sink shares worker 0 with the source, so the pass
+    /// that counts the last item lets the source finish. (Worker 0 also pays
+    /// the source's wait on every pass, about two per item.) Preconditions,
+    /// from the run's own stats: the Holder held items (299 of 300 when
+    /// measured) and the slow pass delivered reverse wakes, so the run went
+    /// through the mechanism the test is named for.
     #[test]
     fn directed_held_item_resolves_by_reverse_wake() {
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -6211,7 +6222,7 @@ mod e2e {
         run_under_watchdog("directed held item", 5, move || {
             let mut holder = Pass::new("Holder", StepKind::Parallel);
             holder.edge = ONE_BLOB;
-            let mut slow = SlowRecordingPass::serial(&s2, Duration::from_millis(1));
+            let mut slow = SlowRecordingPass::serial(&s2, SHORT_DELAY);
             slow.affinity = Affinity::Worker(0);
             let mut sink = Sink::new(StepKind::Serial, &c2);
             sink.affinity = Affinity::Worker(0);
@@ -6537,7 +6548,7 @@ mod e2e {
                     .chain(RecordingSink {
                         seen: s2,
                         affinity: Affinity::Writer,
-                        delay: Duration::from_millis(1),
+                        delay: SHORT_DELAY,
                     })
                     .into_sink_marker();
             }));
@@ -6557,7 +6568,10 @@ mod e2e {
     /// slow Serial sink, every worker on a 10 s timer. As in the twin, `holds`
     /// and the sink's `reverse_wakes` confirm the run went through the
     /// mechanism; the source's one early `Finished` broadcast cannot stand in
-    /// for the ~1,000 holds after it.
+    /// for the ~1,000 holds after it. The sink is on worker 0, so the Holder's
+    /// forward wake targets that worker; a `Pool` forward wake could release a
+    /// held clone in place of the reverse wake. This catches reverse wakes that
+    /// are missing altogether; a single lost one can still pass.
     #[test]
     fn plain_held_item_resolves_by_reverse_wake() {
         let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -6572,8 +6586,8 @@ mod e2e {
                     .chain(holder)
                     .chain(RecordingSink {
                         seen: s2,
-                        affinity: Affinity::None,
-                        delay: Duration::from_millis(1),
+                        affinity: Affinity::Worker(0),
+                        delay: SHORT_DELAY,
                     })
                     .into_sink_marker();
             }));
