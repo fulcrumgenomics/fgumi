@@ -9,7 +9,7 @@ use crate::caller::{
     ConsensusCaller, ConsensusCallingStats, ConsensusOutput, RejectionReason,
     consensus_read_name_too_long_context, select_lowest_ranking, write_consensus_read_name,
 };
-use crate::mate_clip::{MateClipper, is_half_mapped, missing_mate_error};
+use crate::mate_clip::{MateClipper, is_half_mapped, is_unmapped_mate, missing_mate_error};
 use crate::phred::{
     MIN_PHRED, NO_CALL_BASE, NO_CALL_BASE_LOWER, PhredScore, ln_error_prob_two_trials,
     ln_prob_to_phred, phred_to_ln_error_prob,
@@ -40,8 +40,8 @@ type ConsensusResult = (Vec<u8>, Vec<PhredScore>, Vec<u16>, Vec<u16>);
 ///
 /// This is the core logic for `filterToMostCommonAlignment` from fgbio's `UmiConsensusCaller`.
 /// It groups reads by compatible CIGAR patterns (using prefix matching) and returns the
-/// indices of reads in the largest group. In case of ties, deterministic tie-breaking is
-/// used: larger group size wins, then smaller CIGAR wins. See
+/// indices of reads in the largest group. Unmapped reads, whose CIGAR is empty, group only with
+/// each other. Ties go to a group with an alignment, then to the smaller CIGAR. See
 /// [`select_most_common_alignment_group_by_strand`] for a strand-aware tie-break.
 ///
 /// # Arguments
@@ -56,7 +56,7 @@ pub(crate) fn select_most_common_alignment_group(indexed: &[IndexedSourceRead]) 
     select_most_common_alignment_group_by_strand(indexed, |_| false, |_| true)
 }
 
-/// Like [`select_most_common_alignment_group`], but on a tie between group sizes prefers the
+/// Like [`select_most_common_alignment_group`], but on a tie between aligned groups prefers the
 /// group with the fewest reads of half-mapped templates, then the group with the most reads on its
 /// weaker strand, before falling back to the smaller CIGAR.
 ///
@@ -88,8 +88,12 @@ pub(crate) fn select_most_common_alignment_group_by_strand(
         // Note: fgbio does NOT break after finding a match - a read can be added to
         // multiple groups if its cigar is a prefix of multiple group cigars. This matches
         // fgbio's `groups.foreach { g => if (simpleCigar.isPrefixOf(g.cigar)) { g.add(i); found = true } }`
+        // The empty CIGAR of an unmapped read is a prefix of every CIGAR, but matches only another
+        // empty one.
         for (group_cigar, indices) in &mut groups {
-            if cigar_utils::is_cigar_prefix(cigar, group_cigar) {
+            if cigar.is_empty() == group_cigar.is_empty()
+                && cigar_utils::is_cigar_prefix(cigar, group_cigar)
+            {
                 indices.push(*idx);
                 found = true;
                 // Don't break - continue checking other groups (matches fgbio)
@@ -144,14 +148,16 @@ pub(crate) fn select_most_common_alignment_group_by_strand(
     let half_mapped_size =
         |indices: &[usize]| -> usize { indices.iter().filter(|&&i| half_mapped(i)).count() };
 
-    // Deterministic tie-breaking: by size (larger wins), then by reads of half-mapped templates
-    // (fewer wins), then by weaker-strand support (larger wins), then by CIGAR (smaller wins)
+    // Deterministic tie-breaking: by size (larger wins), then by alignment (aligned wins over
+    // unmapped), then by reads of half-mapped templates (fewer wins), then by weaker-strand support
+    // (larger wins), then by CIGAR (smaller wins)
     groups
         .into_iter()
         .max_by(|(cigar_a, indices_a), (cigar_b, indices_b)| {
             indices_a
                 .len()
                 .cmp(&indices_b.len())
+                .then_with(|| cigar_b.is_empty().cmp(&cigar_a.is_empty()))
                 .then_with(|| half_mapped_size(indices_b).cmp(&half_mapped_size(indices_a)))
                 .then_with(|| weaker_strand_size(indices_a).cmp(&weaker_strand_size(indices_b)))
                 .then_with(|| cmp_cigar(cigar_b, cigar_a))
@@ -177,7 +183,7 @@ pub(crate) struct SourceRead {
     pub(crate) quals: Vec<u8>,
     /// Simplified CIGAR (reversed if originally negative strand, truncated to the trimmed length
     /// if the read was trimmed, then simplified). Hard clips become `M`, so it can be longer
-    /// than `bases`.
+    /// than `bases`. Empty for an unmapped read, even one whose record has a CIGAR.
     pub(crate) simplified_cigar: SimplifiedCigar,
     /// Raw BAM flags from the original record (used by duplex caller for R1/R2 splitting)
     pub(crate) flags: u16,
@@ -186,7 +192,7 @@ pub(crate) struct SourceRead {
     /// 0-based alignment start from the original record (for methylation annotation)
     pub(crate) alignment_start: i64,
     /// The record's CIGAR as aligned (not reversed, not simplified: clips kept), for mapping
-    /// query positions to the reference (methylation annotation)
+    /// query positions to the reference (methylation annotation). Empty for an unmapped read.
     pub(crate) original_cigar: SimplifiedCigar,
     /// fgbio-compatible rank of the record's read name, from
     /// [`fgumi_raw_bam::hash::fgbio_read_name_rank`].
@@ -741,8 +747,8 @@ impl VanillaUmiConsensusCaller {
 
     /// Filters `SourceReads` by common alignment pattern.
     /// This is the public wrapper for use by `DuplexConsensusCaller`, whose pools mix AB and BA
-    /// reads that the first-of-pair flag tells apart, so ties are broken by fewer reads of
-    /// half-mapped templates and then by strand support.
+    /// reads that the first-of-pair flag tells apart, so ties go to mapped reads over unmapped
+    /// ones, then to fewer reads of half-mapped templates, and then to strand support.
     ///
     /// Returns the filtered `SourceReads` and a set of rejected original indices.
     pub(crate) fn filter_by_alignment(
@@ -834,9 +840,9 @@ impl VanillaUmiConsensusCaller {
 
     /// Counts methylation evidence (unconverted vs converted bases) at informative positions.
     ///
-    /// Returns `None` when no reference is configured or the reads are unmapped. The
-    /// annotation records the read type's conversion pattern. The source reads are not
-    /// modified.
+    /// Returns `None` when no reference is configured or an aligned read has no position on it.
+    /// Unmapped reads are annotated with no informative position. The annotation records the read
+    /// type's conversion pattern. The source reads are not modified.
     fn annotate_methylation(
         &self,
         source_reads: &[SourceRead],
@@ -853,14 +859,27 @@ impl VanillaUmiConsensusCaller {
         // reference position comes from any read that aligns it, and a read is counted only
         // where it is aligned. The result does not depend on read order.
         let first = source_reads.first()?;
+        let pattern = methylation::ConversionPattern::from_read_flags(first.flags);
+        let consensus_len = source_reads.iter().map(|sr| sr.bases.len()).max().unwrap_or(0);
+
+        // Unmapped reads are never combined with aligned ones, and their RNAME and POS say nothing
+        // about their bases.
+        if first.original_cigar.is_empty() {
+            return Some(methylation::annotate_simplex_methylation(
+                consensus_len,
+                source_reads,
+                &[],
+                pattern,
+                &[],
+                self.methylation_count_all_positions,
+            ));
+        }
         if first.ref_id < 0 || first.alignment_start < 0 {
             return None;
         }
         let ref_name = ref_names.get(usize::try_from(first.ref_id).unwrap_or(usize::MAX))?;
-        let pattern = methylation::ConversionPattern::from_read_flags(first.flags);
         let is_reverse = first.flags & flags::REVERSE != 0;
 
-        let consensus_len = source_reads.iter().map(|sr| sr.bases.len()).max().unwrap_or(0);
         let mut ref_positions: Vec<Option<i64>> = vec![None; consensus_len];
         let mut read_aligned: Vec<Vec<bool>> = Vec::with_capacity(source_reads.len());
         for sr in source_reads {
@@ -1230,11 +1249,16 @@ impl VanillaUmiConsensusCaller {
         bases.truncate(final_len);
         quals.truncate(final_len);
 
-        // Reorient and truncate the full cigar, then simplify it (see `source_read_cigar`)
-        let cigar_ops = bam_fields::get_cigar_ops(raw);
-        let original_cigar = bam_fields::cigar_from_raw(&cigar_ops);
-        let simplified_cigar =
-            Self::source_read_cigar(&original_cigar, is_negative_strand, final_len, read_len);
+        // Reorient and truncate the full cigar, then simplify it (see `source_read_cigar`). That of
+        // an unmapped read means nothing, so it is ignored.
+        let (original_cigar, simplified_cigar) = if flg & flags::UNMAPPED == 0 {
+            let original = bam_fields::cigar_from_raw(&bam_fields::get_cigar_ops(raw));
+            let simplified =
+                Self::source_read_cigar(&original, is_negative_strand, final_len, read_len);
+            (original, simplified)
+        } else {
+            (SimplifiedCigar::new(), SimplifiedCigar::new())
+        };
 
         let rid = view.ref_id();
         let astart = i64::from(view.pos());
@@ -1266,31 +1290,34 @@ impl VanillaUmiConsensusCaller {
         if self.options.max_reads.is_some() { fgbio_read_name_rank(name) } else { 0 }
     }
 
-    /// Drops unmapped reads when the set also contains at least one mapped read.
+    /// Drops the unmapped reads that may not compete with the mapped reads of the set. A read
+    /// flagged mapped but without a cigar counts as unmapped here.
     ///
-    /// An unmapped read has no cigar, and an empty cigar is a prefix of every cigar, so
-    /// `select_most_common_alignment_group` would match it against whichever alignment group it
-    /// was tested against first rather than letting it form a group of its own. It would then
-    /// contribute bases and depth to the consensus with no alignment supporting it. A read
-    /// flagged mapped but without a cigar is the same, and counts as unmapped here.
+    /// Beside a mapped read of a full pair or fragment, every unmapped read is dropped. Beside
+    /// mapped reads of half-mapped pairs only, the unmapped reads whose mates are mapped are kept,
+    /// and [`select_most_common_alignment_group_by_strand`] uses the larger of the mapped and
+    /// unmapped groups. Any other unmapped read, such as one of a fully unmapped pair, is dropped.
     ///
     /// A wholly unmapped set is returned untouched, so molecules from
-    /// `fgumi group --allow-unmapped` (e.g. ribosome display) still produce consensus reads.
+    /// `fgumi group --allow-unmapped` (e.g. ribosome display) are consensus called.
     ///
     /// Returns the retained reads and the original indices of any dropped unmapped reads.
-    fn drop_unmapped_if_any_mapped(
+    fn drop_outranked_unmapped(
         &mut self,
         source_reads: Vec<SourceRead>,
     ) -> (Vec<SourceRead>, HashSet<usize>) {
-        let is_unmapped =
-            |sr: &SourceRead| sr.flags & flags::UNMAPPED != 0 || sr.simplified_cigar.is_empty();
+        // `create_source_read` leaves the CIGAR of an unmapped read empty.
+        let is_unmapped = |sr: &SourceRead| sr.simplified_cigar.is_empty();
 
         if !source_reads.iter().any(is_unmapped) || source_reads.iter().all(is_unmapped) {
             return (source_reads, HashSet::new());
         }
 
-        let (retained, dropped): (Vec<SourceRead>, Vec<SourceRead>) =
-            source_reads.into_iter().partition(|sr| !is_unmapped(sr));
+        let only_half_mapped =
+            source_reads.iter().all(|sr| is_unmapped(sr) || is_half_mapped(sr.flags));
+        let (retained, dropped): (Vec<SourceRead>, Vec<SourceRead>) = source_reads
+            .into_iter()
+            .partition(|sr| !is_unmapped(sr) || (only_half_mapped && is_unmapped_mate(sr.flags)));
 
         self.stats.record_rejection(RejectionReason::Unmapped, dropped.len());
         (retained, dropped.into_iter().map(|sr| sr.original_idx).collect())
@@ -1300,9 +1327,8 @@ impl VanillaUmiConsensusCaller {
     /// This matches fgbio's filterToMostCommonAlignment behavior, except that where alignments tie,
     /// the reads of full pairs win over those of half-mapped templates.
     ///
-    /// Unmapped reads are dropped first whenever any mapped read is present: fgumi always
-    /// prefers to build a consensus from mapped reads. A wholly unmapped set is left intact so
-    /// that `fgumi group --allow-unmapped` workflows still produce consensus reads.
+    /// Mapped and unmapped reads are never combined, and the mapped reads win a tie between them
+    /// (see [`Self::drop_outranked_unmapped`]).
     ///
     /// Returns the filtered `SourceReads` and a set of rejected original indices.
     fn filter_source_reads_by_alignment(
@@ -1319,7 +1345,7 @@ impl VanillaUmiConsensusCaller {
         source_reads: Vec<SourceRead>,
         strand: impl Fn(&SourceRead) -> bool,
     ) -> (Vec<SourceRead>, HashSet<usize>) {
-        let (source_reads, unmapped_rejected) = self.drop_unmapped_if_any_mapped(source_reads);
+        let (source_reads, unmapped_rejected) = self.drop_outranked_unmapped(source_reads);
 
         if source_reads.len() < 2 {
             return (source_reads, unmapped_rejected);
@@ -3061,6 +3087,19 @@ mod tests {
         assert!(!cigar_utils::is_cigar_prefix(&a, &b));
     }
 
+    /// An empty CIGAR is a prefix of every CIGAR.
+    #[rstest]
+    #[case::both_empty(&[], &[], true)]
+    #[case::empty_and_aligned(&[], &[(Kind::Match, 50)], true)]
+    #[case::aligned_and_empty(&[(Kind::Match, 50)], &[], false)]
+    fn test_is_cigar_prefix_empty(
+        #[case] a: &[(Kind, usize)],
+        #[case] b: &[(Kind, usize)],
+        #[case] expected: bool,
+    ) {
+        assert_eq!(cigar_utils::is_cigar_prefix(a, b), expected);
+    }
+
     // Tests based on fgbio's AlignmentTest.scala for isPrefixOf
     #[test]
     fn test_is_cigar_prefix_same_cigar_is_prefix_of_itself() {
@@ -4263,14 +4302,15 @@ mod tests {
         assert_eq!(kept, expected_kept);
     }
 
-    /// A read with no CIGAR would match every alignment group, so it is dropped when
-    /// any read is aligned, whether or not it is flagged unmapped, and kept when
-    /// none is.
+    /// A read with no CIGAR is dropped when any read of a full pair or fragment is aligned, whether
+    /// or not it is flagged unmapped, and kept when no read is aligned. Beside aligned reads of
+    /// half-mapped pairs only, alignment grouping decides; see
+    /// `test_filter_keeps_unmapped_reads_of_half_mapped_pairs_apart`.
     #[rstest]
     #[case::unmapped(flags::UNMAPPED, &["", "25M", "10M5D15M"], &[2], &[0, 1])]
     #[case::mapped(0, &["", "25M", "10M5D15M"], &[2], &[0, 1])]
     #[case::mapped_none_aligned(0, &["", ""], &[0, 1], &[])]
-    fn test_filter_drops_reads_without_a_cigar_when_any_is_aligned(
+    fn test_filter_drops_reads_without_a_cigar_when_a_full_pair_or_fragment_is_aligned(
         #[case] no_cigar_flags: u16,
         #[case] cigars: &[&str],
         #[case] expected_kept: &[usize],
@@ -4300,6 +4340,127 @@ mod tests {
         let kept: Vec<usize> = filtered.iter().map(|read| read.original_idx).collect();
         assert_eq!(kept, expected_kept);
         assert_eq!(rejected, expected_rejected.iter().copied().collect::<HashSet<_>>());
+    }
+
+    /// The flags of an R1 that is mapped with an unmapped mate, unmapped with a mapped one, and
+    /// unmapped with an unmapped one.
+    const MAPPED: u16 = flags::PAIRED | flags::FIRST_SEGMENT | flags::MATE_UNMAPPED;
+    const MATE: u16 = flags::PAIRED | flags::FIRST_SEGMENT | flags::UNMAPPED;
+    const UNMAPPED: u16 = MATE | flags::MATE_UNMAPPED;
+    /// An unpaired read flagged mapped, which the tests give no CIGAR.
+    const NO_CIGAR: u16 = 0;
+
+    /// Among the mapped and unmapped reads of half-mapped pairs, unmapped reads are combined only
+    /// with each other. The larger group wins, and a mapped one wins a tie.
+    ///
+    /// Each read is `(CIGAR, length)`; those at the indices in `unmapped` are flagged unmapped.
+    #[rstest]
+    #[case::mapped_majority(&[("25M", 25), ("", 25), ("25M", 25)], &[1], &[0, 2])]
+    #[case::unmapped_majority(&[("", 25), ("25M", 25), ("", 25)], &[0, 2], &[0, 2])]
+    #[case::tie(&[("", 25), ("25M", 25)], &[0], &[1])]
+    #[case::tie_reversed(&[("25M", 25), ("", 25)], &[1], &[0])]
+    #[case::tie_with_a_shorter_unmapped_read(&[("", 20), ("25M", 25)], &[0], &[1])]
+    #[case::tie_with_a_longer_unmapped_read(&[("", 30), ("25M", 25)], &[0], &[1])]
+    #[case::all_unmapped(&[("", 20), ("", 25)], &[0, 1], &[0, 1])]
+    #[case::unmapped_outnumber_each_alignment(
+        &[("25M", 25), ("10M5D15M", 25), ("", 25), ("", 25)], &[2, 3], &[2, 3]
+    )]
+    #[case::unmapped_read_with_a_cigar(&[("25M", 25), ("25M", 25), ("25M", 25)], &[1], &[0, 2])]
+    fn test_filter_keeps_unmapped_reads_of_half_mapped_pairs_apart(
+        #[case] reads: &[(&str, usize)],
+        #[case] unmapped: &[usize],
+        #[case] expected_kept: &[usize],
+        #[values(false, true)] duplex: bool,
+    ) {
+        let options = VanillaUmiConsensusOptions::default();
+        let mut caller = VanillaUmiConsensusCaller::new("c".to_string(), "A".to_string(), options);
+        let source_reads = reads
+            .iter()
+            .enumerate()
+            .map(|(original_idx, &(cigar, len))| {
+                let own = if unmapped.contains(&original_idx) {
+                    flags::UNMAPPED
+                } else {
+                    flags::MATE_UNMAPPED
+                };
+                let ops = fgumi_raw_bam::parse_cigar_string_ops(cigar).unwrap_or_default();
+                let mut b = SamBuilder::new();
+                b.read_name(b"r")
+                    .flags(flags::PAIRED | flags::FIRST_SEGMENT | own)
+                    .cigar_ops(&ops)
+                    .sequence(&vec![b'A'; len])
+                    .qualities(&vec![30; len]);
+                let raw = b.build();
+                caller.create_source_read(raw.as_ref(), original_idx, 0).unwrap().unwrap()
+            })
+            .collect();
+
+        let (kept, rejected) = if duplex {
+            caller.filter_by_alignment(source_reads)
+        } else {
+            caller.filter_source_reads_by_alignment(source_reads)
+        };
+
+        let kept: Vec<usize> = kept.iter().map(|read| read.original_idx).collect();
+        assert_eq!(kept, expected_kept);
+        let expected_rejected: HashSet<usize> =
+            (0..reads.len()).filter(|i| !expected_kept.contains(i)).collect();
+        assert_eq!(rejected, expected_rejected);
+        let minority = caller.stats.rejection_reasons.get(&RejectionReason::MinorityAlignment);
+        assert_eq!(minority.copied().unwrap_or(0), expected_rejected.len());
+    }
+
+    /// Beside a mapped read, only the unmapped mates of half-mapped pairs compete with it. A read
+    /// of a fully unmapped pair or fragment, or one flagged mapped that has no CIGAR, is dropped,
+    /// and counted as unmapped. With no mapped read, all unmapped reads are combined.
+    #[rstest]
+    #[case::pairs_beside_the_mapped_read(&[MAPPED, UNMAPPED, UNMAPPED], &[0], 2)]
+    #[case::pairs_beside_both_reads(&[MATE, UNMAPPED, MAPPED, UNMAPPED], &[2], 2)]
+    #[case::pairs_beside_an_unmapped_majority(&[MATE, MAPPED, UNMAPPED, MATE], &[0, 3], 1)]
+    #[case::fragments(&[flags::UNMAPPED, MAPPED, flags::UNMAPPED], &[1], 2)]
+    #[case::no_cigar(&[NO_CIGAR, MAPPED, NO_CIGAR], &[1], 2)]
+    #[case::none_mapped(&[UNMAPPED, MATE, UNMAPPED], &[0, 1, 2], 0)]
+    fn test_filter_drops_fully_unmapped_pairs_beside_a_mapped_read(
+        #[case] read_flags: &[u16],
+        #[case] expected_kept: &[usize],
+        #[case] expected_unmapped: usize,
+        #[values(false, true)] duplex: bool,
+    ) {
+        let options = VanillaUmiConsensusOptions::default();
+        let mut caller = VanillaUmiConsensusCaller::new("c".to_string(), "A".to_string(), options);
+        let source_reads = read_flags
+            .iter()
+            .enumerate()
+            .map(|(original_idx, &flag)| {
+                let cigar: &[u32] = if flag == MAPPED { &[encode_op(0, 25)] } else { &[] };
+                let mut b = SamBuilder::new();
+                b.read_name(b"r")
+                    .flags(flag)
+                    .cigar_ops(cigar)
+                    .sequence(&[b'A'; 25])
+                    .qualities(&[30; 25]);
+                let raw = b.build();
+                caller.create_source_read(raw.as_ref(), original_idx, 0).unwrap().unwrap()
+            })
+            .collect();
+
+        let (kept, rejected) = if duplex {
+            caller.filter_by_alignment(source_reads)
+        } else {
+            caller.filter_source_reads_by_alignment(source_reads)
+        };
+
+        let kept: Vec<usize> = kept.iter().map(|read| read.original_idx).collect();
+        assert_eq!(kept, expected_kept);
+        let expected_rejected: HashSet<usize> =
+            (0..read_flags.len()).filter(|i| !expected_kept.contains(i)).collect();
+        assert_eq!(rejected, expected_rejected);
+        let count = |reason| caller.stats.rejection_reasons.get(&reason).copied().unwrap_or(0);
+        assert_eq!(count(RejectionReason::Unmapped), expected_unmapped);
+        assert_eq!(
+            count(RejectionReason::MinorityAlignment),
+            expected_rejected.len() - expected_unmapped
+        );
     }
 
     /// Reads whose CIGARs are prefixes of other reads' CIGARs (`40M` is a prefix of both `50M`
@@ -6917,6 +7078,42 @@ mod tests {
     /// Convenience wrapper for EM-Seq caller.
     fn create_em_seq_caller(ref_seq: &[u8]) -> VanillaUmiConsensusCaller {
         create_methylation_caller(ref_seq, crate::MethylationMode::EmSeq)
+    }
+
+    /// An end built from unmapped reads has no methylation calls, whether the reads have no
+    /// position, that of their mate, or even a CIGAR. Its `cu` and `ct` are present and zero.
+    #[rstest]
+    #[case::unplaced(-1, &[])]
+    #[case::placed(0, &[])]
+    #[case::placed_with_a_cigar(0, &[encode_op(0, 10)])]
+    fn test_simplex_em_seq_unmapped_end_has_no_calls(#[case] ref_id: i32, #[case] cigar: &[u32]) {
+        let mut caller = create_em_seq_caller(&[vec![b'N'; 99], b"GGGGGGGGGG".to_vec()].concat());
+        let mapped_cigar = [encode_op(0, 10)];
+        let reads = [
+            (flags::FIRST_SEGMENT | flags::MATE_UNMAPPED, 0, &mapped_cigar[..]),
+            (flags::LAST_SEGMENT | flags::UNMAPPED, ref_id, cigar),
+        ]
+        .map(|(read_flags, ref_id, cigar)| {
+            let mut b = SamBuilder::new();
+            b.read_name(b"q")
+                .ref_id(ref_id)
+                .pos(if ref_id < 0 { -1 } else { 99 })
+                .flags(flags::PAIRED | read_flags)
+                .cigar_ops(cigar)
+                .sequence(b"AGAGAGAGAG")
+                .qualities(&[30; 10]);
+            b.add_string_tag(SamTag::MI, b"UMI1");
+            b.build()
+        });
+
+        let output = caller.consensus_reads(reads.to_vec()).unwrap();
+
+        let records = ParsedBamRecord::parse_all(&output.data);
+        let r2 = records.iter().find(|r| r.flag & flags::LAST_SEGMENT != 0).unwrap();
+        assert_eq!(String::from_utf8_lossy(&r2.bases), "AGAGAGAGAG");
+        assert_no_modification_tags(r2);
+        assert_eq!(r2.get_i16_array_tag(SamTag::CU), Some(vec![0; 10]));
+        assert_eq!(r2.get_i16_array_tag(SamTag::CT), Some(vec![0; 10]));
     }
 
     /// Simplex SEQ keeps the observed bases, which MM/ML cannot describe, so none of MM, ML,

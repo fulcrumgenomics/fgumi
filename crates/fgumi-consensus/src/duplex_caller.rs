@@ -888,10 +888,11 @@ impl DuplexConsensusCaller {
         min_total_reads <= total && min_xy_reads <= num_xy && min_yx_reads <= num_yx
     }
 
-    /// Check if all reads in an iterator are on the same strand.
-    /// Returns true if all reads have the same orientation (all forward or all reverse).
-    /// Also returns true for empty iterators.
-    fn are_all_same_strand<'a>(mut reads: impl Iterator<Item = &'a RawRecord>) -> bool {
+    /// Check if all mapped reads in an iterator are on the same strand.
+    /// Returns true if they have the same orientation (all forward or all reverse), or if there are
+    /// none. The strand flag of an unmapped read says nothing about its alignment and is ignored.
+    fn are_all_same_strand<'a>(reads: impl Iterator<Item = &'a RawRecord>) -> bool {
+        let mut reads = reads.filter(|r| !r.is_unmapped());
         let Some(first) = reads.next() else {
             return true;
         };
@@ -2408,8 +2409,6 @@ impl DuplexConsensusCaller {
             ba_r1_consensus.is_some(),
             ba_r2_consensus.is_some()
         );
-        let has_mapped_pair =
-            a_records.iter().chain(&b_records).any(|r| crate::is_mapped_pair(r.flags()));
         match (ab_r1_consensus, ab_r2_consensus, ba_r1_consensus, ba_r2_consensus) {
             (Some(ref r1_a), Some(ref r2_a), Some(ref r1_b), Some(ref r2_b)) => {
                 // Both strands have both R1 and R2 - create full duplex
@@ -2524,83 +2523,11 @@ impl DuplexConsensusCaller {
                     return Ok((ConsensusOutput::default(), stats, rejected_raw));
                 }
             }
-            (Some(ref r1_a), Some(ref r2_a), None, None) => {
-                // Only AB strand - check if single-strand consensus is allowed (min_yx_reads == 0)
-                if min_yx_reads == 0 {
-                    // Use duplex_consensus with only AB (no BA)
-                    let duplex_r1 = Self::duplex_consensus(Some(r1_a), None, None);
-                    let duplex_r2 = Self::duplex_consensus(Some(r2_a), None, None);
-
-                    // Re-check the thresholds against the post-filter depths, as the
-                    // both-strand arm does: `has_minimum_number_of_reads` above ran on the
-                    // raw pre-filter counts, and `filter_by_alignment` can drop reads after
-                    // it passed. Without this a group whose surviving depth falls below
-                    // `--min-reads` still emits a consensus. Falls through to the rejection
-                    // at the end of the function, which records `InsufficientReads`.
-                    //
-                    // fgbio applies its equivalent (`duplexHasMinimumNumberOfReads`) to
-                    // every emitted consensus, single-strand included
-                    // (`DuplexConsensusCaller.scala:221`), for exactly this reason; before
-                    // this PR `min_yx_reads == 0` was unreachable, so the gap was dormant.
-                    if let (Some(dr1), Some(dr2)) = (duplex_r1, duplex_r2)
-                        && Self::duplex_consensus_has_minimum_reads(
-                            &dr1,
-                            min_total_reads,
-                            min_xy_reads,
-                            min_yx_reads,
-                        )
-                        && Self::duplex_consensus_has_minimum_reads(
-                            &dr2,
-                            min_total_reads,
-                            min_xy_reads,
-                            min_yx_reads,
-                        )
-                    {
-                        let empty: &[&RawRecord] = &[];
-                        Self::duplex_read_into(
-                            &mut builder,
-                            &mut read_name_buf,
-                            &mut output,
-                            &dr1,
-                            ReadType::R1,
-                            &base_mi,
-                            &filtered_ab_r1_raws,
-                            empty,
-                            produce_per_base_tags,
-                            read_name_prefix,
-                            read_group_id,
-                            true,
-                            methylation_mode,
-                            cell_tag,
-                            cell_barcode.as_deref(),
-                        )?;
-                        Self::duplex_read_into(
-                            &mut builder,
-                            &mut read_name_buf,
-                            &mut output,
-                            &dr2,
-                            ReadType::R2,
-                            &base_mi,
-                            &filtered_ab_r2_raws,
-                            empty,
-                            produce_per_base_tags,
-                            read_name_prefix,
-                            read_group_id,
-                            false,
-                            methylation_mode,
-                            cell_tag,
-                            cell_barcode.as_deref(),
-                        )?;
-                        stats.record_consensus_pair();
-                        return Ok((output, stats, DuplexGroupOutcome::Kept));
-                    }
-                }
-            }
             (None, None, Some(ref r1_b), Some(ref r2_b)) if a_records.is_empty() => {
                 // Only BA strand - check if single-strand consensus is allowed.
                 //
-                // Each consensus read is built from the input reads of the same end, as in
-                // the AB-only arm above and as fgbio does: with one strand group present it
+                // Each consensus read is built from the input reads of the same end, as for a
+                // molecule with only AB and as fgbio does: with one strand group present it
                 // treats that group as "AB", so output R1 comes from its R1s and output R2
                 // from its R2s. Mapping output R1 from BA-R2 instead -- to keep output R1 on
                 // the physical strand that AB-R1 would have sequenced -- would be the more
@@ -2615,7 +2542,7 @@ impl DuplexConsensusCaller {
                     let duplex_r1 = Self::duplex_consensus(None, Some(r1_b), None);
                     let duplex_r2 = Self::duplex_consensus(None, Some(r2_b), None);
 
-                    // Post-filter threshold re-check, as in the AB-only arm above.
+                    // Re-check the thresholds against the post-filter depths, as the last arm does.
                     if let (Some(dr1), Some(dr2)) = (duplex_r1, duplex_r2)
                         && Self::duplex_consensus_has_minimum_reads(
                             &dr1,
@@ -2672,12 +2599,9 @@ impl DuplexConsensusCaller {
             }
             // Each end is called from whichever strands still have reads there, as fgbio does. A
             // strand can lose an end to an unmapped mate, to alignment filtering, or to reads with
-            // no usable base. Unlike in fgbio, a molecule with no fully mapped pair is not called
-            // if a strand has one end only. It is if /A lost both ends and /B has both, as the
-            // AB-only arm does for the reverse.
+            // no usable base.
             (ref r1_a, ref r2_a, ref r1_b, ref r2_b)
                 if min_yx_reads == 0
-                    && (has_mapped_pair || (r1_a.is_none() && r2_a.is_none()))
                     && (r1_a.is_some() || r2_b.is_some())
                     && (r2_a.is_some() || r1_b.is_some()) =>
             {
@@ -2691,6 +2615,10 @@ impl DuplexConsensusCaller {
                     let sources = sources.as_deref().filter(|reads| !reads.is_empty());
                     Self::duplex_consensus(ab.as_ref(), ba.as_ref(), sources)
                 };
+                // `has_minimum_number_of_reads` above ran on the counts before alignment filtering,
+                // which can drop reads, so the depths left are checked too, as in fgbio's
+                // `duplexHasMinimumNumberOfReads`. A molecule that fails is rejected at the end of
+                // the function.
                 let enough = |read: &DuplexConsensusRead| {
                     Self::duplex_consensus_has_minimum_reads(
                         read,
@@ -6118,6 +6046,23 @@ mod tests {
         assert!(!DuplexConsensusCaller::is_error(b'N', b'N')); // Both N
     }
 
+    /// Only mapped reads say which strand a molecule aligns to.
+    #[rstest]
+    #[case::unmapped_disagrees(&[0, flags::UNMAPPED | flags::REVERSE], true)]
+    #[case::unmapped_first(&[flags::UNMAPPED | flags::REVERSE, 0, 0], true)]
+    #[case::unmapped_alone(&[flags::UNMAPPED | flags::REVERSE, flags::UNMAPPED], true)]
+    #[case::mapped_disagree_after_unmapped(&[flags::UNMAPPED, 0, flags::REVERSE], false)]
+    fn test_are_all_same_strand_ignores_unmapped_reads(
+        #[case] read_flags: &[u16],
+        #[case] expected: bool,
+    ) {
+        let reads: Vec<RawRecord> = read_flags
+            .iter()
+            .map(|&flag| fgumi_raw_bam::make_bam_bytes(0, 0, flag, b"r", &[], 0, 0, 0, &[]).into())
+            .collect();
+        assert_eq!(DuplexConsensusCaller::are_all_same_strand(reads.iter()), expected);
+    }
+
     #[test]
     fn test_are_all_same_strand() {
         // Create test records
@@ -7940,6 +7885,100 @@ mod tests {
             Some(vec![0, 3, 3, 0, 0, 0, 0, 3, 3, 3]),
             "duplex R2 converted counts"
         );
+        Ok(())
+    }
+
+    /// The alignment fields of an unmapped read say nothing about its bases, so an end built from
+    /// unmapped reads is the same whether they have no position, that of their mate, or even a
+    /// CIGAR. With reads of both strands it has the molecule's sequence and calls. With reads of
+    /// one strand it keeps the converted bases and has no calls, as it has no reference position.
+    ///
+    /// The molecule `GCATCGGATC` (in R2 orientation) is unmethylated: `/A` R2 shows its `G` as
+    /// `A`, and `/B` R1 its `C` as `T`.
+    #[rstest]
+    #[case::both_strands(&["foo/A", "foo/B"], "GCATCGGATC", Some("C+m?,0,0,0;G-m?,0,0,0;"),
+        [2, 2, 0, 0, 2, 2, 2, 0, 0, 2])]
+    #[case::one_strand(&["foo/A"], "ACATCAAATC", None, [0; 10])]
+    fn test_duplex_em_seq_ignores_the_placement_of_unmapped_reads(
+        #[case] strands: &[&str],
+        #[case] bases: &str,
+        #[case] modifications: Option<&str>,
+        #[case] converted: [i16; 10],
+        #[values((-1, None), (0, None), (0, Some(10)))] placement: (i32, Option<usize>),
+    ) -> Result<()> {
+        use crate::methylation::tests::TestRef;
+        use std::sync::Arc;
+
+        let call = |(ref_id, aligned): (i32, Option<usize>)| {
+            let mut caller = DuplexConsensusCaller::new(
+                "consensus".to_string(),
+                "RG1".to_string(),
+                vec![1, 1, 0],
+                0,
+                true,
+                false,
+                None,
+                None,
+                false,
+                45,
+                40,
+            )?;
+            let ref_seq = [vec![b'N'; 99], b"CCCAAAAGGT".to_vec(), vec![b'N'; 20]].concat();
+            caller.set_reference(
+                Arc::new(TestRef::new(&[("chr1", &ref_seq)])),
+                Arc::new(vec!["chr1".to_string()]),
+                crate::MethylationMode::EmSeq,
+            );
+            let mut reads = Vec::new();
+            for (name, &mi) in
+                ["q0", "q1"].iter().flat_map(|name| strands.iter().map(move |mi| (name, mi)))
+            {
+                let (mapped_segment, unmapped_segment, mapped_bases, unmapped_bases) =
+                    if mi == "foo/A" {
+                        (flags::FIRST_SEGMENT, flags::LAST_SEGMENT, b"TTTAAAAGGT", b"ACATCAAATC")
+                    } else {
+                        (flags::LAST_SEGMENT, flags::FIRST_SEGMENT, b"CCCAAAAAAT", b"GTATTGGATT")
+                    };
+                let unmapped_cigar: Vec<u32> =
+                    aligned.iter().map(|&len| encode_op(0, len)).collect();
+                for (read_flags, ref_id, cigar, seq) in [
+                    (
+                        mapped_segment | flags::MATE_UNMAPPED,
+                        0,
+                        &[encode_op(0, 10)][..],
+                        mapped_bases,
+                    ),
+                    (unmapped_segment | flags::UNMAPPED, ref_id, &unmapped_cigar, unmapped_bases),
+                ] {
+                    let mut b = SamBuilder::new();
+                    b.ref_id(ref_id)
+                        .pos(if ref_id < 0 { -1 } else { 99 })
+                        .flags(flags::PAIRED | read_flags)
+                        .mate_ref_id(0)
+                        .mate_pos(99)
+                        .read_name(name.as_bytes())
+                        .cigar_ops(cigar)
+                        .sequence(seq)
+                        .qualities(&[30u8; 10]);
+                    b.add_string_tag(SamTag::MI, mi.as_bytes());
+                    b.add_string_tag(SamTag::RG, b"A");
+                    reads.push(b.build());
+                }
+            }
+            anyhow::Ok(caller.consensus_reads(reads)?.data)
+        };
+
+        let output = call(placement)?;
+        assert_eq!(output, call((0, None))?, "the unmapped reads placed at their mates");
+        let records = ParsedBamRecord::parse_all(&output);
+        let r2 = records.iter().find(|r| r.flag & flags::LAST_SEGMENT != 0).unwrap();
+        assert_eq!(String::from_utf8_lossy(&r2.bases), bases);
+        let text = |tag| r2.get_string_tag(tag).map(|v| String::from_utf8_lossy(&v).into_owned());
+        assert_eq!(text(SamTag::MM).as_deref(), modifications);
+        assert_eq!(text(SamTag::AC).as_deref(), Some(bases), "the /A bases");
+        assert_eq!(text(SamTag::BC_BASES).as_deref(), modifications.map(|_| bases), "the /B bases");
+        assert_eq!(r2.get_i16_array_tag(SamTag::CT), Some(converted.to_vec()));
+        assert_eq!(r2.get_i16_array_tag(SamTag::CU), Some(vec![0; 10]));
         Ok(())
     }
 

@@ -182,7 +182,7 @@ fgumi fastq --input consensus.bam \
   | fgumi zipper --unmapped consensus.bam --reference ref.fa --output consensus.mapped.bam
 ```
 
-**Duplex** reads of either chemistry carry the molecule's sequence, so align them with a standard aligner:
+**Duplex** reads of either chemistry carry the molecule's sequence, so align them with a standard aligner. The exception is an end built only from unmapped reads of one strand, which keeps its converted bases and has no calls (see [Single-Strand Duplex Records](methylation-concepts.md#single-strand-duplex-records)), so a standard aligner may misalign it or leave it unmapped:
 
 ```bash
 fgumi fastq --input consensus.bam \
@@ -307,7 +307,7 @@ Per-base arrays are in read orientation on the unaligned consensus; after re-ali
 | `cu` | `B:s` | Per base: reads showing the unconverted base at an informative position |
 | `ct` | `B:s` | Per base: reads showing the converted base at an informative position |
 
-Informative positions are reference C for Read 1 and unpaired reads and reference G for Read 2, in read orientation. `cu` and `ct` are zero everywhere else.
+Informative positions are reference C for Read 1 and unpaired reads and reference G for Read 2, in read orientation. `cu` and `ct` are zero everywhere else, and so at every base of an end built only from unmapped reads.
 
 **Duplex:** `cu`/`ct` combined over both strands, at the molecule's methylation calls rather than at reference positions (see [Duplex Consensus](methylation-concepts.md#duplex-consensus)), plus:
 

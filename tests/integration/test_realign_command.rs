@@ -1502,7 +1502,7 @@ fn primary_ends(path: &Path) -> Vec<(String, bool, bool, bool)> {
 /// The simulated standalone chain (needs `fgumi simulate`).
 #[cfg(feature = "simulate")]
 mod chain {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::fmt::Write as _;
     use std::io::Write;
     use std::path::{Path, PathBuf};
@@ -1573,9 +1573,9 @@ mod chain {
     /// pair of each [`UNMAPPED_MATE_EVERY`]-th molecule gets its R2 unmapped
     /// (placed at its mate, as aligners do) and the result is re-sorted
     /// template-coordinate. `group --realign-window` stamps only the mapped
-    /// R1s; simplex then calls no R2 consensus from the unmapped R2s and drops
-    /// those molecules as orphans, so the chain must carry mate-unmapped input
-    /// through group, consensus and realign without tripping the `rw` check.
+    /// R1s; simplex then calls R2 from the unmapped R2s, without `rw`, so the
+    /// chain must carry mate-unmapped input through group, consensus and realign
+    /// without tripping the `rw` check.
     fn simulate_with_unmapped_mates(dir: &Path, reference: &Path, seed: u64) -> PathBuf {
         use noodles::sam::alignment::io::Write as _;
         use noodles::sam::alignment::record::Flags;
@@ -1650,15 +1650,15 @@ mod chain {
     /// every consensus pair whose `MI` is a multiple of `every`: stands in for
     /// the consensus ends that carry no window in a window-grouped input (a
     /// duplex strand or CODEC end without mapped raw reads, `--allow-unmapped`
-    /// families). Returns how many ends lost `rw`.
-    fn strip_some_r2_windows(src: &Path, dst: &Path, every: usize) -> u64 {
+    /// families). Returns how many ends lost `rw`, and how many had none in `src`.
+    fn strip_some_r2_windows(src: &Path, dst: &Path, every: usize) -> (u64, u64) {
         use noodles::sam::alignment::io::Write as _;
 
         let mut reader = noodles::bam::io::reader::Builder.build_from_path(src).expect("open");
         let header = reader.read_header().expect("header");
         let mut writer = noodles::bam::io::writer::Builder.build_from_path(dst).expect("create");
         writer.write_header(&header).expect("write header");
-        let mut stripped = 0;
+        let (mut stripped, mut without) = (0, 0);
         for result in reader.record_bufs(&header) {
             let mut record = result.expect("record");
             let mi: usize = match record.data().get(&SamTag::MI.to_noodles_tag()) {
@@ -1667,14 +1667,30 @@ mod chain {
                 }
                 other => panic!("consensus read without a string MI: {other:?}"),
             };
-            if record.flags().is_last_segment() && mi.is_multiple_of(every) {
-                record.data_mut().remove(&SamTag::RW.to_noodles_tag()).expect("consensus rw");
+            if record.data().get(&SamTag::RW.to_noodles_tag()).is_none() {
+                without += 1;
+            } else if record.flags().is_last_segment() && mi.is_multiple_of(every) {
+                record.data_mut().remove(&SamTag::RW.to_noodles_tag());
                 stripped += 1;
             }
             writer.write_alignment_record(&header, &record).expect("write record");
         }
         writer.try_finish().expect("finish");
-        stripped
+        (stripped, without)
+    }
+
+    /// The ends of each molecule of the grouped BAM `grouped` that have a mapped read, as
+    /// `(MI, end)`: those whose consensus read has a window.
+    fn mapped_ends(grouped: &Path) -> HashSet<(String, u8)> {
+        let mut reader = noodles::bam::io::reader::Builder.build_from_path(grouped).expect("open");
+        reader.read_header().expect("header");
+        let records = reader.records().map(|record| record.expect("record"));
+        records.filter(|record| !record.flags().is_unmapped()).map(|r| molecule_end(&r)).collect()
+    }
+
+    /// The `MI` of a record and which end it is.
+    fn molecule_end(record: &noodles::bam::Record) -> (String, u8) {
+        (string_tag(record, SamTag::MI).expect("MI"), segment_key(record).1)
     }
 
     /// Segment key of a record: the read name and which end it is.
@@ -1852,14 +1868,20 @@ mod chain {
             "false",
         ]);
 
-        // The lone ends of the filtered input, by name.
+        // The lone ends of the filtered input, by name. Only the ends called from
+        // unmapped raw reads have no window.
+        let mapped_ends = mapped_ends(&grouped);
+        let mut windowless = 0u64;
         let mut primaries: HashMap<String, Vec<(u8, Tags)>> = HashMap::new();
         let mut reader =
             noodles::bam::io::reader::Builder.build_from_path(&filtered).expect("open");
         reader.read_header().expect("header");
         for record in reader.records() {
             let record = record.expect("record");
-            assert!(string_tag(&record, SamTag::RW).is_some(), "every filtered end has rw");
+            let end = molecule_end(&record);
+            let has_window = string_tag(&record, SamTag::RW).is_some();
+            assert_eq!(has_window, mapped_ends.contains(&end), "{end:?}: rw");
+            windowless += u64::from(!has_window);
             let (name, seg) = segment_key(&record);
             primaries.entry(name).or_default().push((seg, tag_values(&record)));
         }
@@ -1891,7 +1913,12 @@ mod chain {
         }
         let stderr =
             run_args_and_capture_logs(&args.iter().map(std::ffi::OsStr::new).collect::<Vec<_>>());
-        assert!(!stderr.contains("Without a window"), "a lone mate's rw must be used:\n{stderr}");
+        assert!(windowless > 0, "no end was called from unmapped raw reads");
+        assert_eq!(
+            realign_count(&stderr, "Without a window:"),
+            windowless,
+            "a lone mate's rw must be used:\n{stderr}"
+        );
 
         // Every read name's primaries: one per end, and a real pair's two ends
         // name each other as mates.
@@ -2016,8 +2043,9 @@ mod chain {
             "--realign-window",
         ]);
         run_ok(&["simplex", "-i", p(&grouped), "-o", p(&simplex), "--min-reads", "1"]);
-        let stripped = strip_some_r2_windows(&simplex, &consensus, 10);
+        let (stripped, without) = strip_some_r2_windows(&simplex, &consensus, 10);
         assert!(stripped > 0, "no consensus R2 lost its window");
+        assert!(without > 0, "no end was called from unmapped raw reads");
 
         let preset = match backend {
             Backend::Subprocess => "bwa-mem3",
@@ -2043,17 +2071,23 @@ mod chain {
 
         // Each consensus end's window, from the unmapped consensus BAM.
         // `None`: a consensus end whose raw reads never mapped (no window).
+        let mapped_ends = mapped_ends(&grouped);
         let mut windows: HashMap<(String, u8), Option<String>> = HashMap::new();
         let mut reader =
             noodles::bam::io::reader::Builder.build_from_path(&consensus).expect("open");
         reader.read_header().expect("header");
         for record in reader.records() {
             let record = record.expect("record");
-            windows.insert(segment_key(&record), string_tag(&record, SamTag::RW));
+            let (mi, seg) = molecule_end(&record);
+            let is_stripped = seg == 2 && mi.parse::<usize>().expect("numeric MI") % 10 == 0;
+            let window = string_tag(&record, SamTag::RW);
+            let expected = !is_stripped && mapped_ends.contains(&(mi.clone(), seg));
+            assert_eq!(window.is_some(), expected, "{mi} R{seg}: rw");
+            windows.insert(segment_key(&record), window);
         }
         assert!(!windows.is_empty(), "simplex produced no consensus reads");
         let windowless = windows.values().filter(|w| w.is_none()).count() as u64;
-        assert_eq!(windowless, stripped, "only the stripped ends lack rw");
+        assert_eq!(windowless, stripped + without);
 
         let mut reader = noodles::bam::io::reader::Builder.build_from_path(&sorted).expect("open");
         let header = reader.read_header().expect("header");

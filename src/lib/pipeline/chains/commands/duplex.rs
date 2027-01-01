@@ -292,7 +292,8 @@ fn make_duplex_consensus_init(
             "--min-reads allows single-strand duplex consensus reads (bD = 0) with \
              --methylation-mode: their SEQ is restored from one strand with no other strand \
              to confirm the genotype, so a C>T mutation at an informative site reads as an \
-             unconverted C. Exclude records with bD = 0 when calling variants."
+             unconverted C. Exclude records with bD = 0 when calling variants. An end built only \
+             from unmapped reads keeps its converted bases and has no methylation calls."
         );
     }
     move || {
