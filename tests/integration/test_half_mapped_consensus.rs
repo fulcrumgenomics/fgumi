@@ -873,3 +873,60 @@ fn a_duplex_alignment_tie_is_decided_as_by_the_pairs_alone(
     assert_eq!(with_half_mapped, expected);
     assert_eq!(bases(&call("duplex", &templates[..full.len()], &args)), expected, "pairs alone");
 }
+
+/// Two templates with one UMI at one position, one with only R1 mapped and one with only R2, are
+/// not the two ends of a molecule: `group` keeps them apart, so `simplex` has no pair to call and
+/// rejects both mapped reads as orphans. The unmapped reads are dropped and not counted.
+#[rstest]
+#[case::forward([[73, 133], [69, 137]])]
+#[case::reverse_with_bwa_mate_strand([[121, 181], [117, 185]])]
+fn mapped_r1_and_mapped_r2_at_one_end_give_no_false_pair(
+    #[case] flags: [[u16; 2]; 2],
+    #[values(&["--strategy", "adjacency"], &["--no-umi", "--strategy", "identity"])]
+    group_args: &[&str],
+) {
+    let dir = TempDir::new().unwrap();
+    let [input, grouped, output, rejects, stats] =
+        ["in.sam", "grouped.bam", "out.bam", "rejects.bam", "stats.txt"]
+            .map(|name| dir.path().join(name));
+    let mut sam = HEADER.to_string();
+    for (name, flags) in ["r1_mapped", "r2_mapped"].iter().zip(flags) {
+        for flags in flags {
+            let (mapq, cigar, mate) = if flags & 0x4 == 0 {
+                (60, "10M", "MQ:i:0")
+            } else {
+                (0, "*", "MC:Z:10M\tMQ:i:60")
+            };
+            writeln!(
+                sam,
+                "{name}\t{flags}\tchr1\t501\t{mapq}\t{cigar}\t=\t501\t0\tACGTACGTAC\tIIIIIIIIII\
+                 \tRG:Z:A\tRX:Z:ACGTACGT\t{mate}"
+            )
+            .unwrap();
+        }
+    }
+    fs::write(&input, sam).unwrap();
+    let run = |args: &[&str]| {
+        run_args_and_capture_logs(&args.iter().map(OsStr::new).collect::<Vec<_>>());
+    };
+    run(&[&["group", "-i", p(&input), "-o", p(&grouped)], group_args].concat());
+    run(&[
+        "simplex",
+        "-i",
+        p(&grouped),
+        "-o",
+        p(&output),
+        "--min-reads",
+        "1",
+        "--rejects",
+        p(&rejects),
+        "--stats",
+        p(&stats),
+    ]);
+
+    assert_eq!(names_and_flags(&read_bam_output(&output).1), []);
+    let mapped = [("r1_mapped".to_string(), flags[0][0]), ("r2_mapped".to_string(), flags[1][1])];
+    assert_eq!(names_and_flags(&read_bam_output(&rejects).1), mapped);
+    let stats = fs::read_to_string(&stats).unwrap();
+    assert!(stats.contains("raw_reads_rejected_for_orphan_consensus\t2\t"), "{stats}");
+}

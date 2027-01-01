@@ -638,6 +638,23 @@ impl Template {
         fgumi_raw_bam::pair_orientation_raw(self.r1()?, self.r2()?)
     }
 
+    /// The strand of the mapped R1 and of the mapped R2. Among templates that share their 5'
+    /// positions, it tells F1R2 pairs from F2R1 pairs, and half-mapped templates whose mapped read
+    /// is R1 from those whose mapped read is R2. It does not tell the two strands of a same-strand
+    /// (FF or RR) pair apart: both have the same key.
+    ///
+    /// Each element is `Some(is_forward)`, or `None` if that read is unmapped or absent. The strand
+    /// bit of an unmapped read says nothing about the molecule, and aligners set it differently
+    /// (some copy the mapped mate's), so it is ignored. An absent read is unknown even if its mate
+    /// is flagged as having a mapped mate, so such a template never has the key of a full pair. A
+    /// fragment has the key of a pair in which only R1 is mapped.
+    #[must_use]
+    pub(crate) fn strand_of_origin_key(&self) -> (Option<bool>, Option<bool>) {
+        let strand =
+            |read: Option<&RawRecord>| read.filter(|r| !r.is_unmapped()).map(|r| !r.is_reverse());
+        (strand(self.r1()), strand(self.r2()))
+    }
+
     /// Fixes mate information for paired-end reads.
     ///
     /// Modifies `self.records` in place, setting RNEXT, PNEXT, TLEN, mate flags,
@@ -3647,6 +3664,37 @@ mod tests {
             "R2 should have MC"
         );
 
+        Ok(())
+    }
+
+    /// The key holds the strands of the mapped reads only. Templates are given by the SAM flags of
+    /// their reads.
+    #[rstest]
+    #[case::full_f1r2(&[99, 147], (Some(true), Some(false)))]
+    #[case::full_f2r1(&[83, 163], (Some(false), Some(true)))]
+    #[case::full_forward_tandem(&[65, 129], (Some(true), Some(true)))]
+    #[case::full_reverse_tandem(&[113, 177], (Some(false), Some(false)))]
+    #[case::r1_fwd_mate_unmapped(&[73, 133], (Some(true), None))]
+    #[case::r1_fwd_mate_reverse_bit(&[105, 149], (Some(true), None))]
+    #[case::r2_fwd_mate_unmapped(&[69, 137], (None, Some(true)))]
+    #[case::r1_rev_mate_reverse_bit(&[121, 181], (Some(false), None))]
+    #[case::r2_rev_mate_reverse_bit(&[117, 185], (None, Some(false)))]
+    #[case::fragment_fwd(&[0], (Some(true), None))]
+    #[case::fragment_rev(&[16], (Some(false), None))]
+    #[case::r1_fwd_mapped_mate_absent(&[99], (Some(true), None))]
+    #[case::r1_rev_mapped_mate_absent(&[83], (Some(false), None))]
+    #[case::r2_rev_mapped_mate_absent(&[147], (None, Some(false)))]
+    #[case::both_unmapped(&[77, 141], (None, None))]
+    #[case::both_unmapped_reverse_bit(&[93, 173], (None, None))]
+    fn strand_of_origin_key_uses_mapped_reads_only(
+        #[case] flags: &[u16],
+        #[case] expected: (Option<bool>, Option<bool>),
+    ) -> Result<()> {
+        let records = flags
+            .iter()
+            .map(|&flags| RawSamBuilder::new().read_name(b"q").flags(flags).build())
+            .collect();
+        assert_eq!(Template::from_records(records)?.strand_of_origin_key(), expected);
         Ok(())
     }
 

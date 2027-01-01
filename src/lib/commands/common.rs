@@ -3,7 +3,7 @@
 //! This module provides shared argument structures that can be composed into
 //! command structs using `#[command(flatten)]`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 #[cfg(feature = "consensus")]
@@ -14,6 +14,7 @@ use crate::assigner::Strategy;
 #[cfg(feature = "consensus")]
 use crate::logging::OperationTimer;
 use crate::scheduler_strategy::SchedulerStrategy;
+use crate::template::Template;
 use crate::validation::validate_input_exists;
 use bytesize::ByteSize;
 use clap::Args;
@@ -2468,6 +2469,20 @@ pub(crate) fn is_r1_genomically_earlier_raw(r1: &[u8], r2: &[u8]) -> bool {
         return r1_pos < r2_pos;
     }
     (RawRecordView::new(r1).flags() & fgumi_raw_bam::flags::REVERSE) == 0
+}
+
+/// Partitions `templates` by [`Template::strand_of_origin_key`], returning the indices of each
+/// subgroup in input order.
+///
+/// Shared by `group` and `dedup` so their strand-of-origin split can't drift; each decides for
+/// itself when to split. The subgroups are in key order, because molecule ids are numbered in the
+/// order the subgroups are assigned and must not differ between runs.
+pub(crate) fn strand_of_origin_subgroups(templates: &[Template]) -> Vec<Vec<usize>> {
+    let mut subgroups = BTreeMap::<_, Vec<usize>>::new();
+    for (idx, template) in templates.iter().enumerate() {
+        subgroups.entry(template.strand_of_origin_key()).or_default().push(idx);
+    }
+    subgroups.into_values().collect()
 }
 
 // Re-export from the library crate for backward compatibility.

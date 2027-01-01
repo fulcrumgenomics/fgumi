@@ -112,12 +112,34 @@ strand. `group` and `dedup` end the run with a warning that counts the templates
 
 > **Note:** `fgumi group` and fgbio's `GroupReadsByUmi` produce identical groupings (for UMIs
 > that share one dash layout and are within the encoding limits above, which fgbio does not have;
-> released fgbio, 4.1.1 and earlier, also compares UMIs whose dashes fall in different places)
+> released fgbio, 4.1.1 and earlier, also compares UMIs whose dashes fall in different places,
+> and groups some [half-mapped templates](migration-from-fgbio.md#half-mapped-pairs-in-grouping)
+> differently, with each other or with unpaired reads)
 > but generally assign different integer `MI` values to the same
 > molecules. This is a known, expected divergence — the `MI` integer is only a label for an
 > equivalence class. See
 > [Migration from fgbio → MI Tag Values](migration-from-fgbio.md#mi-tag-values) for why, and use
 > `fgumi compare bams --mode grouping` (not a raw `MI` diff) to check equivalence.
+
+### Strand of origin
+
+With `identity`, `edit`, `adjacency` or `--no-umi`, `group` also splits templates by strand of
+origin, because in consensus calling every R1 of a molecule must be from the same strand. It compares
+the strands of the mapped reads:
+
+- F1R2 and F2R1 pairs at the same positions get different `MI` values.
+- Two half-mapped templates (one read mapped, its mate not) at the same position get different `MI`
+  values if the mapped read is R1 in one and R2 in the other.
+- The strand flag of an unmapped read is ignored, as aligners set it differently.
+- An unpaired read is grouped with half-mapped templates whose mapped read is R1, and never with
+  those whose mapped read is R2.
+- A paired read whose mate is flagged as mapped, but whose mate record is missing from the BAM, is
+  kept apart from full pairs, as the strand of the missing read is taken as unknown.
+
+This does not separate the two strands of a molecule whose reads both map to the same strand (FF or
+RR pairs): they get one `MI` if their UMIs match.
+
+`paired` does not split templates this way: it tells the strands apart by their UMIs.
 
 ## Cell Barcode Support
 
@@ -238,7 +260,7 @@ Template-coordinate order sorts reads by:
 Reads grouped by `fgumi group` with the same MI will share the same outer start/stop coordinates.
 Because 5' coordinates are strand-aware, reads from opposite strands with the same UMI and
 position will not be grouped together (they belong to different strands of the same duplex
-molecule).
+molecule), except for FF and RR pairs (see [Strand of origin](#strand-of-origin)).
 
 ### Upgrading from fgumi 0.9.0 or earlier
 
@@ -256,7 +278,16 @@ using files from an earlier release:
   apart from its primaries, and `dedup` can drop it. Nothing detects this, `--verify` included; the
   only trace is a `no_primary_reads` count in `dedup`'s log.
 
-Families and duplicate calls change only where a primary alignment is hard-clipped. The sort
-position can also change for a hard-clipped secondary or supplementary record without a `tc` tag.
+The change in hard clipping alters families and duplicate calls only where a primary alignment is
+hard-clipped. The sort position can also change for a hard-clipped secondary or supplementary record
+without a `tc` tag.
+
+fgumi 0.9.0 and earlier could also give one `MI` to two half-mapped templates at one
+position when the mapped read was R1 in one and R2 in the other, and `simplex` then called a false
+read pair from them. They could also give separate `MI` values to two templates with the same read
+mapped (see [Strand of origin](#strand-of-origin)). They took a read whose record is missing from the
+BAM as forward, so a reverse-strand read whose mate record is missing could join the full pairs at
+its position; it is now kept apart from them. If the input has half-mapped templates, or paired reads
+whose mate record is missing, run `group` again, and call consensus again from its output.
 
 See also: [Consensus Calling](consensus-calling.md), [Duplex Consensus Calling](duplex-consensus-calling.md), [Best Practices](best-practices.md)

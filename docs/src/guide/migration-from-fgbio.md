@@ -121,13 +121,40 @@ strand, as `fgumi sort` and `samtools sort` do. fgbio places a reverse-strand on
 both reads of a pair are mapped and either has no CIGAR, the pair cannot be placed and both commands
 stop with an error.
 
+### Half-Mapped Pairs in Grouping
+
+In fgbio 3.0.0 to 4.1.1, `GroupReadsByUmi` separates the strands of a molecule by the strand
+flags of both reads of a pair, even if one is unmapped. `fgumi group` uses only the mapped reads.
+With the `identity`, `edit` and `adjacency` strategies, this changes two results for half-mapped
+pairs at the same position with the same UMI:
+
+- If the mapped read is R1 in one pair and R2 in the other, fgumi gives them different `MI` values.
+  Those fgbio versions give them the same one if all four strand flags are the same. `fgumi simplex`
+  would take the R1 and the R2 of such a molecule for its two ends, and write a false read pair.
+- If the mapped read is R1 in both, or R2 in both, fgumi gives them the same `MI` even if the
+  strand flags of their unmapped mates differ. Those fgbio versions give them different ones.
+
+An unpaired read is grouped with half-mapped pairs whose mapped read is R1, and never with those
+whose mapped read is R2. Those fgbio versions compare its strand flags with the pair's, counting its
+missing read as forward, so they can group it with an R2-mapped pair or keep it apart from an
+R1-mapped one.
+
+With the same strategies, if a read's mate is flagged as mapped but the mate's record is missing from
+the BAM, fgumi keeps the read apart from full pairs. Those fgbio versions do the same for a lone R1,
+and stop with an error on a lone R2.
+
+fgumi 0.9.0 and earlier grouped half-mapped pairs as those fgbio versions do, and could group a lone
+read whose mate record is missing with full pairs; see
+[Upgrading from fgumi 0.9.0 or earlier](umi-grouping.md#upgrading-from-fgumi-090-or-earlier).
+
 ### MI Tag Values
 
 `fgumi group` and fgbio's `GroupReadsByUmi` produce **identical UMI groupings** — the same reads are
 assigned to the same molecule (for UMIs that share one dash layout; released fgbio, 4.1.1 and
 earlier, also compares UMIs whose dashes fall in different places, which fulcrumgenomics/fgbio#1185
-changes to match fgumi) — but they generally write **different integer `MI` values** for those
-molecules. This is a known, expected divergence: the grouping is what is biologically meaningful,
+changes to match fgumi, and groups some [half-mapped pairs](#half-mapped-pairs-in-grouping)
+differently, with each other or with unpaired reads) — but they generally write **different integer
+`MI` values** for those molecules. This is a known, expected divergence: the grouping is what is biologically meaningful,
 while the `MI` integer is only an arbitrary label for an equivalence class. Verify equivalence with
 `fgumi compare bams --mode grouping`, which compares the partition of reads into families rather
 than the raw integers; it reports 0 mismatches between the two tools' outputs (run on the same

@@ -1083,8 +1083,8 @@ fn census_input_with_unmapped(path: &std::path::Path) {
 /// One proper pair (`8M` each, `MC` tags as `group` requires) with UMI `umi`, its reads
 /// at 200 (forward) and 400 (reverse). With `r1_first` R1 is the forward read at 200
 /// (an FR pair); otherwise R1 is the reverse read at 400 (an RF pair). Both shapes have
-/// the same template-coordinate key, so they share one position group, but differ in
-/// `(r1_positive, r2_positive)`, so `group` assigns them in separate orientation
+/// the same template-coordinate key, so they share one position group, but the strands
+/// of their R1 and R2 differ, so `group` assigns them in separate strand-of-origin
 /// subgroups.
 fn census_pair(name: &str, umi: &str, r1_first: bool) -> Vec<RawRecord> {
     let read = |first_segment: bool, at_200: bool| -> RawRecord {
@@ -1239,7 +1239,7 @@ fn run_census(
 /// `--assign-census` records each `assign` call `group` makes, and each position group,
 /// after filtering: fully unmapped templates count only under `--allow-unmapped`, where
 /// they form one position group. One position group of FR and RF pairs makes one call per
-/// orientation subgroup, and its group row takes the larger subgroup's distinct count.
+/// strand-of-origin subgroup, and its group row takes the larger subgroup's distinct count.
 /// Times are machine-dependent, so the table pins the counts and the time columns are
 /// only checked for consistency.
 #[rstest]
@@ -1632,21 +1632,43 @@ fn write_same_umi_records(path: &std::path::Path, records: &[(&str, u16, bool)])
     writer.try_finish().unwrap();
 }
 
-/// Every record must be written, all in one molecule. An unmapped pair whose
+/// The read names of each molecule's records, joined by commas and sorted.
+fn names_by_molecule(records: &[noodles::sam::alignment::RecordBuf]) -> Vec<String> {
+    let mut molecules = std::collections::BTreeMap::<String, Vec<String>>::new();
+    let mi = SamTag::MI.to_noodles_tag();
+    for record in records {
+        molecules
+            .entry(format!("{:?}", record.data().get(&mi).unwrap()))
+            .or_default()
+            .push(record.name().unwrap().to_string());
+    }
+    let mut families: Vec<_> = molecules.into_values().map(|names| names.join(",")).collect();
+    families.sort();
+    families
+}
+
+/// Every record must be written, in the expected molecules. An unmapped pair whose
 /// flags omit `MATE_UNMAPPED` (69/133) groups with ordinary unmapped pairs
-/// (77/141), and a pair with only R2 mapped groups with one with only R1 mapped.
+/// (77/141). Pairs with only R2 mapped group with each other, and apart from one
+/// with only R1 mapped, which is from the other strand.
 #[rstest]
 #[case::mate_claimed_mapped_but_unplaced(
     &[("a", 69, false), ("a", 133, false), ("b", 77, false), ("b", 141, false)],
-    &["--allow-unmapped"]
+    &["--allow-unmapped"],
+    &["a,a,b,b"]
 )]
 #[case::unmapped_first_of_pair(
-    &[("a", 73, true), ("a", 133, true), ("b", 69, true), ("b", 137, true)],
-    &[]
+    &[
+        ("a", 73, true), ("a", 133, true), ("b", 69, true), ("b", 137, true), ("c", 69, true),
+        ("c", 137, true),
+    ],
+    &[],
+    &["a,a", "b,b,c,c"]
 )]
-fn test_group_unmapped_reads_join_one_molecule(
+fn test_group_unmapped_reads_join_their_molecule(
     #[case] records: &[(&str, u16, bool)],
     #[case] extra: &[&str],
+    #[case] expected_molecules: &[&str],
     #[values("1", "4")] threads: &str,
 ) {
     let dir = TempDir::new().unwrap();
@@ -1662,8 +1684,7 @@ fn test_group_unmapped_reads_join_one_molecule(
         records.iter().map(|&(name, flag, _)| (name.to_string(), flag)).collect();
     expected.sort();
     assert_eq!(written, expected);
-    let mi = SamTag::MI.to_noodles_tag();
-    assert!(output.iter().all(|r| r.data().get(&mi) == output[0].data().get(&mi)));
+    assert_eq!(names_by_molecule(&output), expected_molecules);
 }
 
 /// Write `(name, 0-based position, flags)` records without a CIGAR,
@@ -1719,17 +1740,7 @@ fn test_group_keeps_mapped_reads_without_a_cigar(
 
     let output = run_group_records(dir.path(), "out", &input, &["--verify", "--threads", threads]);
 
-    let mut molecules = std::collections::BTreeMap::<String, Vec<String>>::new();
-    let mi = SamTag::MI.to_noodles_tag();
-    for record in &output {
-        molecules
-            .entry(format!("{:?}", record.data().get(&mi).unwrap()))
-            .or_default()
-            .push(record.name().unwrap().to_string());
-    }
-    let mut families: Vec<_> = molecules.into_values().map(|names| names.join(",")).collect();
-    families.sort();
-    assert_eq!(families, expected);
+    assert_eq!(names_by_molecule(&output), expected);
 }
 
 /// A mapped pair cannot be placed when either end lacks a CIGAR; `group` and
