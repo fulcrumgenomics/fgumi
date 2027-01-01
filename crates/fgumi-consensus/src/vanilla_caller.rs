@@ -453,8 +453,8 @@ pub struct VanillaUmiConsensusCaller {
     /// Reusable buffer holding the read name of the consensus record being built.
     read_name_buf: Vec<u8>,
 
-    /// Whether a molecule with no fully mapped pair whose consensus has one end only is written
-    /// as an unpaired read rather than rejected (see [`Self::set_rescue_half_mapped`]).
+    /// Whether a molecule made only of half-mapped pairs whose consensus has one end only is
+    /// written as an unpaired read rather than rejected (see [`Self::set_rescue_half_mapped`]).
     rescue_half_mapped: bool,
 }
 
@@ -587,13 +587,25 @@ impl VanillaUmiConsensusCaller {
         self.methylation_count_all_positions = count_all_positions;
     }
 
-    /// Calls a molecule that has mapped reads but no fully mapped pair from its mapped reads
-    /// alone, writing one unpaired consensus read when they cover one end of the molecule.
+    /// Calls a molecule made only of half-mapped pairs from its mapped reads alone, instead of as a
+    /// pair in which an end may be built from unmapped reads. Where only one end has enough mapped
+    /// reads, it is written as one unpaired consensus read.
     ///
-    /// The unmapped reads of such a molecule are expected to have been removed before
-    /// [`ConsensusCaller::consensus_reads`]; any left behind are consensus called as usual.
+    /// A molecule that holds an unpaired read is not made only of half-mapped pairs, whether that
+    /// read is mapped or not, and is called as without this option.
+    /// [`ConsensusCaller::consensus_reads`] drops the unmapped reads itself and does not count them.
     pub fn set_rescue_half_mapped(&mut self, rescue: bool) {
         self.rescue_half_mapped = rescue;
+    }
+
+    /// Drops the unmapped reads from `reads`, all the reads of one molecule, if the caller is to call
+    /// it from its mapped reads alone (see [`Self::set_rescue_half_mapped`]), and returns whether it
+    /// is.
+    ///
+    /// [`ConsensusCaller::consensus_reads`] does this too. Call it earlier only to count or reject
+    /// reads before that.
+    pub fn drop_unmapped_if_rescued(&self, reads: &mut Vec<RawRecord>) -> bool {
+        self.rescue_half_mapped && crate::drop_unmapped_reads_of_half_mapped_pairs(reads)
     }
 
     /// Returns the rejected reads
@@ -1447,8 +1459,15 @@ impl VanillaUmiConsensusCaller {
         (fragment_reads, r1_reads, r2_reads)
     }
 
-    /// Processes a single UMI group to produce consensus reads
-    fn process_group(&mut self, umi: &str, records: Vec<RawRecord>) -> Result<ConsensusOutput> {
+    /// Processes a single UMI group to produce consensus reads. `rescue` says that the group is
+    /// called from its mapped reads alone, which `records` are (see
+    /// [`Self::drop_unmapped_if_rescued`]).
+    fn process_group(
+        &mut self,
+        umi: &str,
+        records: Vec<RawRecord>,
+        rescue: bool,
+    ) -> Result<ConsensusOutput> {
         let input_count = records.len();
         self.stats.record_input(input_count);
 
@@ -1484,9 +1503,6 @@ impl VanillaUmiConsensusCaller {
             self.flush_group_rejects(group_rejects);
             return Ok(ConsensusOutput::default());
         }
-
-        let rescue = self.rescue_half_mapped
-            && crate::is_rescuable(reads.iter().map(|(_, raw)| raw.flags()));
 
         // Sub-group by read type
         let (fragment_reads, r1_reads, r2_reads) = self.subgroup_reads(reads);
@@ -2052,10 +2068,11 @@ impl VanillaUmiConsensusCaller {
 }
 
 impl ConsensusCaller for VanillaUmiConsensusCaller {
-    fn consensus_reads(&mut self, records: Vec<RawRecord>) -> Result<ConsensusOutput> {
+    fn consensus_reads(&mut self, mut records: Vec<RawRecord>) -> Result<ConsensusOutput> {
         if records.is_empty() {
             return Ok(ConsensusOutput::default());
         }
+        let rescue = self.drop_unmapped_if_rescued(&mut records);
 
         // Extract UMI from first record
         let tag_bytes = self.options.tag.as_bytes();
@@ -2075,7 +2092,7 @@ impl ConsensusCaller for VanillaUmiConsensusCaller {
 
         let umi = String::from_utf8_lossy(tag_value).into_owned();
 
-        self.process_group(&umi, records)
+        self.process_group(&umi, records, rescue)
     }
 
     fn total_reads(&self) -> usize {
@@ -2742,7 +2759,9 @@ mod tests {
             .collect();
         assert_eq!(expected_dropped.len(), 7, "a cap of 3 over 10 reads discards seven");
 
-        caller.process_group("UMI123", reads).expect("the three kept reads must still consense");
+        caller
+            .process_group("UMI123", reads, false)
+            .expect("the three kept reads must still consense");
 
         assert_eq!(
             caller.stats.rejection_reasons.get(&RejectionReason::Downsampled),

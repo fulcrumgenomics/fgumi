@@ -78,8 +78,6 @@ pub(crate) struct CollectedSimplexMetrics {
 pub(crate) struct ConsensusState {
     pub(crate) caller: VanillaUmiConsensusCaller,
     pub(crate) overlapping: Option<OverlappingBasesConsensusCaller>,
-    /// Whether to rescue molecules seen only as half-mapped pairs (`--rescue-half-mapped`).
-    pub(crate) rescue_half_mapped: bool,
     /// Input header + library index, threaded in for the inline-metrics T2
     /// path so the metrics-on batch body can build `TemplateInfo`s via
     /// `push_mi_group_entries` (Task 11). `Some` only on the metrics-on path —
@@ -216,7 +214,8 @@ pub(crate) struct SimplexConsensusCaptures {
     pub(crate) track_rejects: bool,
     pub(crate) overlapping_enabled: bool,
     pub(crate) consensus_options: VanillaUmiConsensusOptions,
-    /// Whether to rescue molecules seen only as half-mapped pairs (`--rescue-half-mapped`).
+    /// Whether to call molecules made only of half-mapped pairs from their mapped reads alone
+    /// (`--rescue-half-mapped`).
     pub(crate) rescue_half_mapped: bool,
     pub(crate) read_name_prefix: String,
     pub(crate) read_group_id: String,
@@ -272,7 +271,6 @@ fn make_simplex_consensus_init(
         ConsensusState {
             caller,
             overlapping,
-            rescue_half_mapped,
             header: header.clone(),
             library_index: library_index.clone(),
             sizer: OutputSizer::new(output_ceiling),
@@ -312,7 +310,8 @@ fn run_simplex_consensus_batch(
     let mut total_input_records: u64 = 0;
     for MiGroup { mi, records: mut raw_records } in groups {
         state.caller.clear();
-        crate::commands::common::drop_unmapped_ends(&mut raw_records, state.rescue_half_mapped);
+        crate::commands::common::drop_unmapped_ends(&mut raw_records);
+        state.caller.drop_unmapped_if_rescued(&mut raw_records);
         total_input_records += raw_records.len() as u64;
 
         if raw_records.len() < min_reads {

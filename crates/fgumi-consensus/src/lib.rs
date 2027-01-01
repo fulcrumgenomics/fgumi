@@ -80,19 +80,26 @@ pub fn is_mapped_pair(flags: u16) -> bool {
     flags & PAIRED != 0 && flags & (UNMAPPED | MATE_UNMAPPED) == 0
 }
 
-/// Returns true for a molecule, given the flags of its reads, that has a mapped paired read but no
-/// fully mapped pair: one seen only through half-mapped pairs, once their unmapped reads are gone.
-#[must_use]
-pub fn is_rescuable(flags: impl IntoIterator<Item = u16>) -> bool {
-    use fgumi_raw_bam::flags::{PAIRED, UNMAPPED};
-    let mut has_mapped_read = false;
-    for flags in flags {
-        if is_mapped_pair(flags) {
-            return false;
-        }
-        has_mapped_read |= flags & PAIRED != 0 && flags & UNMAPPED == 0;
+/// Drops the unmapped reads from `reads` if all of them are paired, some are mapped, and none is of a
+/// fully mapped pair, and returns whether that is so. Otherwise keeps them all.
+///
+/// `reads` are all the reads of a molecule that the caller would use, so an unpaired read among them
+/// keeps the molecule from being made only of half-mapped pairs. Fully unmapped pairs do not, and are
+/// dropped too.
+///
+/// What it drops makes no difference to what it returns, so a second call on the same molecule
+/// returns the same and drops nothing.
+#[cfg(feature = "simplex")]
+pub(crate) fn drop_unmapped_reads_of_half_mapped_pairs(
+    reads: &mut Vec<fgumi_raw_bam::RawRecord>,
+) -> bool {
+    use fgumi_raw_bam::flags::PAIRED;
+    let is_half_mapped = reads.iter().any(|read| !read.is_unmapped())
+        && reads.iter().all(|read| read.flags() & PAIRED != 0 && !is_mapped_pair(read.flags()));
+    if is_half_mapped {
+        reads.retain(|read| !read.is_unmapped());
     }
-    has_mapped_read
+    is_half_mapped
 }
 
 /// Selects the reads whose UMIs build the consensus UMI: the reads of mapped pairs, or every
@@ -139,23 +146,109 @@ pub use codec_caller::{
     CodecConsensusCaller, CodecConsensusError, CodecConsensusOptions, CodecConsensusStats,
 };
 
-#[cfg(test)]
+#[cfg(all(test, feature = "simplex"))]
 mod tests {
-    use fgumi_raw_bam::flags::{MATE_UNMAPPED, PAIRED, UNMAPPED};
+    use super::*;
+    use fgumi_raw_bam::{RawRecord, flags};
     use rstest::rstest;
 
-    const MAPPED_PAIR: u16 = PAIRED;
-    const MATE_UNMAPPED_READ: u16 = PAIRED | MATE_UNMAPPED;
-    const UNMAPPED_READ: u16 = PAIRED | UNMAPPED;
+    const MAPPED_PAIR: u16 = flags::PAIRED;
+    const HALF: u16 = flags::PAIRED | flags::MATE_UNMAPPED;
+    const MATE: u16 = flags::PAIRED | flags::UNMAPPED;
+    const UNMAPPED_PAIR: u16 = flags::PAIRED | flags::UNMAPPED | flags::MATE_UNMAPPED;
+    const FRAGMENT: u16 = 0;
+    const UNMAPPED_FRAGMENT: u16 = flags::UNMAPPED;
 
+    /// `kept` is the flags of the reads kept in a molecule made only of half-mapped pairs, and
+    /// `None` for any other, which keeps them all.
     #[rstest]
-    #[case::half_mapped_reads(&[MATE_UNMAPPED_READ, MATE_UNMAPPED_READ], true)]
-    #[case::half_mapped_pair(&[MATE_UNMAPPED_READ, UNMAPPED_READ], true)]
-    #[case::with_a_mapped_pair(&[MATE_UNMAPPED_READ, MAPPED_PAIR], false)]
-    #[case::unmapped_reads(&[UNMAPPED_READ | MATE_UNMAPPED], false)]
-    #[case::mapped_fragments(&[0], false)]
-    #[case::empty(&[], false)]
-    fn test_is_rescuable(#[case] flags: &[u16], #[case] rescuable: bool) {
-        assert_eq!(super::is_rescuable(flags.iter().copied()), rescuable);
+    #[case::half_mapped_pairs(&[HALF, MATE, HALF, MATE], Some(&[HALF, HALF][..]))]
+    #[case::unmapped_pair_beside_them(&[HALF, MATE, UNMAPPED_PAIR], Some(&[HALF][..]))]
+    #[case::mapped_reads_alone(&[HALF, HALF], Some(&[HALF, HALF][..]))]
+    #[case::mapped_pair_beside_them(&[HALF, MATE, MAPPED_PAIR, MAPPED_PAIR], None)]
+    #[case::unmapped_pairs(&[UNMAPPED_PAIR, UNMAPPED_PAIR], None)]
+    #[case::unpaired_reads(&[FRAGMENT, UNMAPPED_FRAGMENT], None)]
+    #[case::mapped_unpaired_read_beside_them(&[FRAGMENT, HALF, MATE], None)]
+    #[case::unmapped_unpaired_read_beside_them(&[HALF, MATE, UNMAPPED_FRAGMENT], None)]
+    #[case::no_reads(&[], None)]
+    fn unmapped_reads_are_dropped_from_molecules_of_half_mapped_pairs(
+        #[case] molecule: &[u16],
+        #[case] kept: Option<&[u16]>,
+    ) {
+        let mut reads: Vec<RawRecord> = molecule
+            .iter()
+            .map(|&flag| fgumi_raw_bam::make_bam_bytes(0, 0, flag, b"r", &[], 0, 0, 0, &[]).into())
+            .collect();
+        // The simplex chain and then the caller apply it, so a second call has to agree with the first.
+        for _ in 0..2 {
+            let rescued = drop_unmapped_reads_of_half_mapped_pairs(&mut reads);
+            assert_eq!(rescued, kept.is_some());
+            let flags: Vec<u16> = reads.iter().map(RawRecord::flags).collect();
+            assert_eq!(flags, kept.unwrap_or(molecule));
+        }
+    }
+
+    /// The callers drop the unmapped reads themselves, so that code which uses them without the
+    /// `fgumi` commands cannot get an end built from unmapped reads and counted as a rescue.
+    #[cfg(feature = "duplex")]
+    #[rstest]
+    fn callers_drop_the_unmapped_reads_of_a_rescued_molecule(
+        #[values(true, false)] is_duplex: bool,
+    ) {
+        use fgumi_raw_bam::{RawRecordView, SamBuilder, testutil::encode_op};
+        use fgumi_sam::SamTag;
+
+        let read = |segment: u16, mapped: bool, bases: &[u8]| {
+            let mut read = SamBuilder::new();
+            read.read_name(b"q")
+                .flags(segment | if mapped { HALF } else { MATE })
+                .ref_id(0)
+                .pos(500)
+                .sequence(bases)
+                .qualities(&[40; 10])
+                .add_string_tag(SamTag::MI, b"0/A");
+            if mapped {
+                read.cigar_ops(&[encode_op(0, 10)]);
+            }
+            read.build()
+        };
+        let molecule = vec![
+            read(flags::FIRST_SEGMENT, true, b"ACGTACGTAC"),
+            read(flags::LAST_SEGMENT, false, b"GGGGGGGGGG"),
+        ];
+        let name = || "c".to_string();
+        let mut caller: Box<dyn ConsensusCaller> = if is_duplex {
+            let caller = DuplexConsensusCaller::new(
+                name(),
+                name(),
+                vec![1, 1, 0],
+                0,
+                false,
+                false,
+                None,
+                None,
+                false,
+                45,
+                40,
+            );
+            Box::new(caller.unwrap().with_half_mapped_rescue(true))
+        } else {
+            let options = VanillaUmiConsensusOptions {
+                min_reads: 1,
+                min_consensus_base_quality: 2,
+                ..Default::default()
+            };
+            let mut caller = VanillaUmiConsensusCaller::new(name(), name(), options);
+            caller.set_rescue_half_mapped(true);
+            Box::new(caller)
+        };
+        let output = caller.consensus_reads(molecule).unwrap();
+        assert_eq!(output.count, 1);
+        let record = RawRecordView::new(&output.data[4..]);
+        assert_eq!(record.flags(), flags::UNMAPPED);
+        assert_eq!(record.sequence_vec(), b"ACGTACGTAC");
+        let stats = caller.statistics();
+        assert_eq!(stats.half_mapped_molecules_rescued, 1);
+        assert_eq!(stats.total_reads, 1);
     }
 }

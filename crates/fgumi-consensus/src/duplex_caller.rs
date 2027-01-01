@@ -333,7 +333,7 @@ pub struct DuplexConsensusCaller {
     /// Whether to track rejected reads
     track_rejects: bool,
 
-    /// Whether to call molecules seen only as half-mapped pairs (see
+    /// Whether to call molecules made only of half-mapped pairs from their mapped reads alone (see
     /// [`Self::with_half_mapped_rescue`]).
     rescue_half_mapped: bool,
 }
@@ -552,13 +552,14 @@ impl DuplexConsensusCaller {
         self
     }
 
-    /// Returns the caller with molecules that have mapped reads but no fully mapped pair called
-    /// from their mapped reads alone.
+    /// Returns the caller with molecules made only of half-mapped pairs called from their mapped
+    /// reads alone, instead of as a pair in which an end may be built from unmapped reads.
     ///
-    /// Each end with reads is called from both strands where both have reads there and from one
-    /// strand otherwise, subject to `min_reads`. Where only one end is called, it is written as a
-    /// single unpaired consensus read rather than the molecule being rejected. The unmapped reads
-    /// of such a molecule are expected to have been removed beforehand.
+    /// Each end with mapped reads is called from both strands where both have reads there and from
+    /// one strand otherwise, and checked against `min_reads` on its own. Where only one end is
+    /// called, it is written as a single unpaired consensus read. Unpaired reads are rejected as
+    /// without this option, and make no difference to which molecules are called this way.
+    /// [`ConsensusCaller::consensus_reads`] drops the unmapped reads itself and does not count them.
     #[must_use]
     pub fn with_half_mapped_rescue(mut self, rescue: bool) -> Self {
         self.rescue_half_mapped = rescue;
@@ -2145,7 +2146,7 @@ impl DuplexConsensusCaller {
         read_group_id: &str,
         cell_tag: Option<Tag>,
         track_rejects: bool,
-        rescue_half_mapped: bool,
+        rescue: bool,
     ) -> Result<(ConsensusOutput, ConsensusCallingStats, DuplexGroupOutcome)> {
         let mut stats = ConsensusCallingStats::new();
         let mut builder = UnmappedSamBuilder::new();
@@ -2174,9 +2175,6 @@ impl DuplexConsensusCaller {
         if a_records.is_empty() && b_records.is_empty() {
             return Ok((ConsensusOutput::default(), stats, DuplexGroupOutcome::Kept));
         }
-
-        let rescue = rescue_half_mapped
-            && crate::is_rescuable(a_records.iter().chain(&b_records).map(RawRecord::flags));
 
         // Check if we have enough input reads (matching fgbio's hasMinimumNumberOfReads). This counts
         // R1s, which a rescued molecule may not have, so there the reads of each end are counted
@@ -2842,19 +2840,40 @@ impl DuplexConsensusCaller {
 
 impl ConsensusCaller for DuplexConsensusCaller {
     fn consensus_reads(&mut self, records: Vec<RawRecord>) -> Result<ConsensusOutput> {
-        self.stats.record_input(records.len());
-
         // Partition out unpaired/fragment reads and reject them as NonPairedReads,
         // matching fgbio's DuplexConsensusCaller
         // (`val (pairs, frags) = recs.partition(_.paired); rejectRecords(frags, NonPairedReads)`).
         // fgumi previously folded fragments into the strand groups where they were
         // ignored but mis-accounted (R2-UCC-01).
-        let (paired, fragments): (Vec<RawRecord>, Vec<RawRecord>) =
+        let (mut paired, fragments): (Vec<RawRecord>, Vec<RawRecord>) =
             records.into_iter().partition(Self::is_paired);
+
+        // Whether to call the molecule from its mapped reads alone. Unpaired reads have no say in it,
+        // as they are not called. The unmapped reads that this drops are not counted.
+        let rescue =
+            self.rescue_half_mapped && crate::drop_unmapped_reads_of_half_mapped_pairs(&mut paired);
+        self.stats.record_input(fragments.len() + paired.len());
+
         if !fragments.is_empty() {
             self.stats.record_rejection(RejectionReason::FragmentRead, fragments.len());
             if self.track_rejects {
                 self.rejected_reads.extend(fragments.into_iter().map(RawRecord::into_inner));
+            }
+        }
+
+        // A read flagged as neither an R1 nor an R2, or as both, belongs to no one end. In a rescued
+        // molecule, whose ends are called and counted on their own, it is rejected before it can have
+        // a say in how the others are called. By default such reads are not singled out.
+        if rescue {
+            let (one_segment, others): (Vec<RawRecord>, Vec<RawRecord>) = paired
+                .into_iter()
+                .partition(|read| Self::is_paired_r1(read) != Self::is_paired_r2(read));
+            paired = one_segment;
+            if !others.is_empty() {
+                self.stats.record_rejection(RejectionReason::InsufficientReads, others.len());
+                if self.track_rejects {
+                    self.rejected_reads.extend(others.into_iter().map(RawRecord::into_inner));
+                }
             }
         }
 
@@ -2880,7 +2899,7 @@ impl ConsensusCaller for DuplexConsensusCaller {
             &self.read_group_id,
             self.cell_tag,
             self.track_rejects,
-            self.rescue_half_mapped,
+            rescue,
         )?;
 
         self.stats.merge(&group_stats);

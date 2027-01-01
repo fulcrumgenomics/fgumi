@@ -85,8 +85,6 @@ pub(crate) struct DuplexState {
     /// [`run_duplex_consensus_batch`], mirroring the oracle's
     /// `(single_strand_allowed || has_both_strands_raw(..))` condition.
     pub(crate) single_strand_allowed: bool,
-    /// Whether to rescue molecules seen only as half-mapped pairs (`--rescue-half-mapped`).
-    pub(crate) rescue_half_mapped: bool,
     /// Input header + library index for the inline-metrics T2 path (Task 11);
     /// `Some` only on the metrics-on path and read only by the metrics-on batch
     /// body — the metrics-off default builds and carries neither.
@@ -247,7 +245,8 @@ pub(crate) struct DuplexConsensusCaptures {
     /// Resolved tie-breaking rule (`--tie-rule`). Threaded through so the chain
     /// caller applies `.with_tie_rule(..)`.
     pub(crate) tie_rule: fgumi_consensus::TieRule,
-    /// Whether to rescue molecules seen only as half-mapped pairs (`--rescue-half-mapped`).
+    /// Whether to call molecules made only of half-mapped pairs from their mapped reads alone
+    /// (`--rescue-half-mapped`).
     pub(crate) rescue_half_mapped: bool,
     pub(crate) cell_tag: noodles::sam::alignment::record::data::field::Tag,
     pub(crate) accumulators: Arc<PerThreadAccumulator<CollectedDuplexMetrics>>,
@@ -339,7 +338,6 @@ fn make_duplex_consensus_init(
             caller,
             overlapping,
             single_strand_allowed,
-            rescue_half_mapped,
             header: header.clone(),
             library_index: library_index.clone(),
             sizer: OutputSizer::new(output_ceiling),
@@ -377,7 +375,7 @@ fn run_duplex_consensus_batch(
     let mut total_input_records: u64 = 0;
     for MiGroup { mi, records: mut group_reads } in groups {
         state.caller.clear();
-        crate::commands::common::drop_unmapped_ends(&mut group_reads, state.rescue_half_mapped);
+        crate::commands::common::drop_unmapped_ends(&mut group_reads);
         total_input_records += group_reads.len() as u64;
 
         if let Some(ref mut oc) = state.overlapping
