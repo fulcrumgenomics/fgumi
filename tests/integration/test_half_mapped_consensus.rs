@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
 
-use fgoxide::io::DelimFile;
+use fgoxide::io::{DelimFile, DelimFileReader};
 use fgumi_lib::sam::SamTag;
 use fgumi_metrics::consensus::ConsensusKvMetric;
 use noodles::sam::alignment::RecordBuf;
@@ -1347,10 +1347,12 @@ fn call_with_stats(
 
 /// The value of `key` in a `--stats` file, if it has that row.
 fn stat(stats: &str, key: &str) -> Option<u64> {
-    stats.lines().find_map(|line| {
-        let mut fields = line.split('\t');
-        (fields.next() == Some(key)).then(|| fields.next().unwrap().parse().unwrap())
-    })
+    let text = Box::new(std::io::Cursor::new(stats.to_owned().into_bytes()));
+    DelimFileReader::<ConsensusKvMetric>::new(text, b'\t', false)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|row| row.key == key)
+        .map(|row| row.value.parse().unwrap())
 }
 
 /// Rescued molecules and their unpaired reads are counted in the statistics, which still add up:
@@ -1386,13 +1388,52 @@ fn rescued_molecules_are_counted(
     let (records, rejects, stats) = call_with_stats(&pairs, &args, dir.path());
 
     assert_eq!(flags(&records), [4, 77, 141, 4]);
-    assert_eq!(rejects.len(), 1, "the one read at the end without enough reads");
+    // The one read at the end without enough reads, which is the R2 of a strand A pair.
+    assert_eq!(names_and_flags(&rejects), [("h1".to_string(), 153)]);
+    assert_eq!(stat(&stats, "raw_reads_rejected_for_insufficient_support"), Some(1));
     assert_eq!(stat(&stats, "half_mapped_molecules_rescued"), Some(2));
     assert_eq!(stat(&stats, "half_mapped_fragments_emitted"), Some(2));
     assert_eq!(stat(&stats, "consensus_reads_emitted"), Some(records.len() as u64));
     assert_eq!(stat(&stats, "raw_reads_considered"), Some(9));
     assert_eq!(stat(&stats, "raw_reads_rejected"), Some(rejects.len() as u64));
     assert_eq!(stat(&stats, "raw_reads_used"), Some(9 - rejects.len() as u64));
+}
+
+/// A molecule called at both ends is counted, but gives no unpaired read.
+#[rstest]
+#[case::simplex("simplex", "1")]
+#[case::duplex("duplex", "1,1,0")]
+fn a_molecule_rescued_as_a_pair_is_counted(#[case] command: &str, #[case] min_reads: &str) {
+    let pairs = half_mapped_pairs(&[("A", Ends::Lower), ("A", Ends::Upper)]);
+    let (records, _, stats) = outputs(&pairs, command, &["--min-reads", min_reads, RESCUE]);
+    assert_eq!(flags(&records), [77, 141]);
+    assert_eq!(stat(&stats, "half_mapped_molecules_rescued"), Some(1));
+    assert_eq!(stat(&stats, "half_mapped_fragments_emitted"), Some(0));
+}
+
+/// The log summary says how many molecules the flag called, if any.
+#[rstest]
+#[case::rescued(&[RESCUE], Some("2 (1 as unpaired reads)"))]
+#[case::default(&[], None)]
+fn the_log_says_how_many_molecules_were_rescued(
+    #[case] flag: &[&str],
+    #[case] expected: Option<&str>,
+    #[values("simplex", "duplex")] command: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let (input, output) = (dir.path().join("in.sam"), dir.path().join("out.bam"));
+    let pairs = [
+        pair_in("0", "q0", "A", umi("A"), Ends::Lower),
+        pair_in("1", "q1", "A", umi("A"), Ends::Lower),
+        pair_in("1", "q2", "A", umi("A"), Ends::Upper),
+    ];
+    fs::write(&input, HEADER.to_string() + &pairs.concat()).unwrap();
+    let min_reads = if command == "duplex" { "1,1,0" } else { "1" };
+    let args = [command, "-i", p(&input), "-o", p(&output), "--min-reads", min_reads];
+    let logs = run_args_and_capture_logs(&[&args[..], flag].concat().map_os());
+    let message = "Half-mapped molecules called from mapped reads alone: ";
+    let logged = logs.lines().find_map(|line| line.split_once(message)).map(|(_, counts)| counts);
+    assert_eq!(logged, expected);
 }
 
 /// Without the flag the statistics have no rescue rows.
@@ -1550,6 +1591,11 @@ fn rescued_reads_survive_zipper_filter_and_sort(#[values("simplex", "duplex")] c
 
 /// Writes the SAM file `sam` as the BAM file `bam`.
 fn sam_to_bam(sam: &std::path::Path, bam: &std::path::Path) {
+    write_bam(sam, &[], bam);
+}
+
+/// Writes the header and reads of the SAM file `sam`, then `records`, as the BAM file `bam`.
+fn write_bam(sam: &std::path::Path, records: &[RecordBuf], bam: &std::path::Path) {
     use noodles::sam::alignment::io::Write as _;
     let mut reader =
         noodles::sam::io::Reader::new(std::io::BufReader::new(fs::File::open(sam).unwrap()));
@@ -1558,6 +1604,9 @@ fn sam_to_bam(sam: &std::path::Path, bam: &std::path::Path) {
     writer.write_header(&header).unwrap();
     for record in reader.record_bufs(&header) {
         writer.write_alignment_record(&header, &record.unwrap()).unwrap();
+    }
+    for record in records {
+        writer.write_alignment_record(&header, record).unwrap();
     }
     writer.try_finish().unwrap();
 }
@@ -1612,6 +1661,13 @@ fn duplex_rescues_are_counted(
     assert_eq!(rejects.len() as u64, rejected);
 }
 
+/// The header for the one-contig [`create_test_reference`].
+///
+/// [`create_test_reference`]: crate::helpers::bam_generator::create_test_reference
+fn one_contig_header() -> String {
+    HEADER.replace("@SQ\tSN:chr2\tLN:1000000\n", "")
+}
+
 /// In methylation mode a rescued unpaired read carries the per-base methylation counts.
 #[rstest]
 fn rescued_reads_carry_methylation_counts(#[values("simplex", "duplex")] command: &str) {
@@ -1633,6 +1689,201 @@ fn rescued_reads_carry_methylation_counts(#[values("simplex", "duplex")] command
     }
 }
 
+/// Turning `--metrics` on, with or without `--rejects`, does not change what the flag calls.
+#[rstest]
+fn rescue_does_not_depend_on_metrics(
+    #[values("simplex", "duplex")] command: &str,
+    #[values(true, false)] rejects: bool,
+) {
+    let dir = TempDir::new().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let (input, metrics, rejected) = (file("in.sam"), file("qc"), file("rejects.bam"));
+    let pairs = half_mapped_pairs(&[("A", Ends::Lower), ("A", Ends::Upper), ("A", Ends::Lower)]);
+    fs::write(&input, HEADER.to_string() + &pairs.concat()).unwrap();
+    let min_reads = if command == "duplex" { "2,2,0" } else { "2" };
+    let [with, without] = [true, false].map(|has_metrics| {
+        let output = file("out.bam");
+        let mut args = vec![command, "-i", p(&input), "-o", p(&output), "--min-reads", min_reads];
+        args.push(RESCUE);
+        if has_metrics {
+            args.extend(["--metrics", p(&metrics)]);
+        }
+        if rejects {
+            args.extend(["--rejects", p(&rejected)]);
+        }
+        run_args_and_capture_logs(&args.map_os());
+        let rejected = rejects.then(|| names_and_flags(&read_bam_output(&rejected).1));
+        (read_bam_output(&output).1, rejected)
+    });
+    assert_eq!(with, without);
+    assert_eq!(flags(&with.0), [4]);
+    assert_eq!(with.1, rejects.then(|| vec![("q1".to_string(), 153)]));
+}
+
+/// A rescued duplex read counts each base of both strands that differs from the duplex consensus.
+///
+/// All three strand B reads do at the third base, but not with the same base. The counts of the two
+/// single-strand consensus reads alone would give two errors.
+#[test]
+fn errors_of_a_rescued_read_count_both_strands() {
+    let templates = ["A", "A", "A", "B", "B", "B"].map(|strand| (strand, Ends::Lower));
+    let mut pairs = half_mapped_pairs(&templates);
+    for (pair, bases) in pairs[3..].iter_mut().zip(["ACCTACGTAC", "ACTTACGTAC", "ACTTACGTAC"]) {
+        *pair = pair.replace(LOWER, bases).replace("IIIIIIIIII", "++++++++++");
+    }
+    let default = call("duplex", &pairs, &["--min-reads", "6,3,3"]);
+    let rescued = call("duplex", &pairs, &["--min-reads", "6,3,3", RESCUE]);
+    assert_eq!(flags(&rescued), [4]);
+    assert_eq!(rescued[0].data(), default[0].data());
+    let rate = rescued[0].data().get(&SamTag::CE.to_noodles_tag());
+    assert!(
+        matches!(rate, Some(Value::Float(rate)) if (rate - 3.0 / 60.0).abs() < 1e-6),
+        "{rate:?}"
+    );
+}
+
+/// Rescued reads keep the cell barcode.
+#[rstest]
+fn rescued_reads_keep_the_cell_barcode(
+    #[values("simplex", "duplex")] command: &str,
+    #[values("A", "B")] strand: &str,
+    #[values(Ends::Lower, Ends::Upper)] end: Ends,
+) {
+    let pairs: Vec<String> = half_mapped_pairs(&[(strand, end); 2])
+        .iter()
+        .map(|sam| sam.replace("\tRG:Z:A", "\tRG:Z:A\tCB:Z:ACGT"))
+        .collect();
+    let min_reads = if command == "duplex" { "1,1,0" } else { "1" };
+    let records = call(command, &pairs, &["--min-reads", min_reads, RESCUE]);
+    let [record] = &records[..] else { panic!("{} records", records.len()) };
+    let barcode = record.data().get(&SamTag::CB.to_noodles_tag());
+    assert_eq!(barcode, Some(&Value::String("ACGT".into())));
+}
+
+/// A simplex molecule with too few mapped reads is rejected without its unmapped ones, which are
+/// not counted.
+#[rstest]
+#[case::more_than_its_mapped_reads("3")]
+#[case::more_than_all_its_reads("5")]
+fn a_small_simplex_molecule_is_rejected_without_its_unmapped_reads(#[case] min_reads: &str) {
+    let pairs = half_mapped_pairs(&[("A", Ends::Lower); 2]);
+    let (records, rejects, stats) = outputs(&pairs, "simplex", &["--min-reads", min_reads, RESCUE]);
+    assert_eq!(records, []);
+    let expected = ["q0", "q1"].map(|name| (name.to_string(), 73));
+    assert_eq!(names_and_flags(&rejects), expected);
+    assert_eq!(stat(&stats, "raw_reads_considered"), Some(2));
+}
+
+/// An unpaired read in molecule 0, mapped at the lower end or unmapped.
+fn unpaired_read(mapped: bool) -> String {
+    let place = if mapped { "0\tchr1\t501\t60\t10M" } else { "4\t*\t0\t0\t*" };
+    format!("f\t{place}\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\tRG:Z:A\tRX:Z:AAAA-CCCC\tMI:Z:0/A\n")
+}
+
+/// `simplex` calls unpaired reads, so a molecule that holds one is not made only of half-mapped
+/// pairs, and the flag leaves it as it is by default: its output, rejects and statistics.
+#[rstest]
+#[case::mapped_r1_only(true, Ends::Lower)]
+#[case::mapped_r2_only(true, Ends::Upper)]
+#[case::unmapped_r1_only(false, Ends::Lower)]
+#[case::unmapped_r2_only(false, Ends::Upper)]
+fn simplex_does_not_rescue_a_molecule_with_an_unpaired_read(
+    #[case] mapped: bool,
+    #[case] end: Ends,
+    #[values("1", "2", "4")] min_reads: &str,
+) {
+    let mut reads = vec![unpaired_read(mapped)];
+    reads.extend(half_mapped_pairs(&[("A", end); 2]));
+    let args = ["--min-reads", min_reads, "--allow-unmapped=true"];
+    let default = outputs(&reads, "simplex", &args);
+    let expected: &[u16] = match min_reads {
+        "1" => &[4, 77, 141],
+        "2" => &[77, 141],
+        _ => &[],
+    };
+    assert_eq!(flags(&default.0), expected);
+    let rescued = outputs(&reads, "simplex", &[&args[..], &[RESCUE]].concat());
+    assert_eq!(rescued, default);
+}
+
+/// `duplex` rejects unpaired reads and calls the molecule without them, so there they make no
+/// difference to what the flag does.
+#[rstest]
+#[case::mapped(true)]
+#[case::unmapped(false)]
+fn duplex_rescues_a_molecule_with_an_unpaired_read(
+    #[case] mapped: bool,
+    #[values(Ends::Lower, Ends::Upper)] end: Ends,
+    #[values("A", "B")] strand: &str,
+) {
+    let pairs = half_mapped_pairs(&[(strand, end); 2]);
+    let args = ["--min-reads", "1,1,0", "--allow-unmapped=true", RESCUE];
+    let (expected, _, _) = outputs(&pairs, "duplex", &args);
+    assert_eq!(flags(&expected), [4]);
+    let reads = [&[unpaired_read(mapped)][..], &pairs].concat();
+    let (records, rejects, stats) = outputs(&reads, "duplex", &args);
+    assert_eq!(records, expected);
+    assert_eq!(names_and_flags(&rejects), [("f".to_string(), if mapped { 0 } else { 4 })]);
+    assert_eq!(stat(&stats, "raw_reads_considered"), Some(3));
+    assert_eq!(stat(&stats, "raw_reads_rejected_for_non_paired_reads"), Some(1));
+    assert_eq!(stat(&stats, "raw_reads_used"), Some(2));
+}
+
+/// The simplex output for a molecule that has an unpaired read beside half-mapped pairs can be
+/// split into pairs and unpaired reads, aligned, zipped and filtered with the flag too.
+#[rstest]
+fn zipper_and_filter_accept_a_molecule_with_an_unpaired_read(
+    #[values(true, false)] mapped: bool,
+    #[values(Ends::Lower, Ends::Upper)] end: Ends,
+) {
+    let mut reads = vec![unpaired_read(mapped)];
+    reads.extend(half_mapped_pairs(&[("A", end); 2]));
+    let records = call("simplex", &reads, &["--min-reads", "1", "--allow-unmapped=true", RESCUE]);
+    let dir = TempDir::new().unwrap();
+    let reference = crate::helpers::bam_generator::create_test_reference(dir.path());
+    for paired in [true, false] {
+        let file = |name: &str| dir.path().join(name);
+        let (aligned, sam, unmapped) = (file("aligned.sam"), file("un.sam"), file("un.bam"));
+        let (zipped, filtered) = (file("zipped.bam"), file("filtered.bam"));
+        let part: Vec<RecordBuf> =
+            records.iter().filter(|r| r.flags().is_segmented() == paired).cloned().collect();
+        fs::write(&sam, one_contig_header()).unwrap();
+        write_bam(&sam, &part, &unmapped);
+        fs::write(&aligned, aligned_sam(&part)).unwrap();
+        run_args_and_capture_logs(
+            &[
+                "zipper",
+                "--input",
+                p(&aligned),
+                "--unmapped",
+                p(&unmapped),
+                "--reference",
+                p(&reference),
+                "--output",
+                p(&zipped),
+            ]
+            .map_os(),
+        );
+        let args = ["filter", "-i", p(&zipped), "-o", p(&filtered), "--ref", p(&reference)];
+        run_args_and_capture_logs(&[&args[..], &["-M", "1"]].concat().map_os());
+        let reads: Vec<_> = read_bam_output(&filtered).1;
+        let depths: Vec<_> = reads.iter().map(|read| depth(read, SamTag::CD)).collect();
+        // `aligned_sam` places both reads of a pair by their bases.
+        let (expected, depth) = match (paired, end) {
+            (false, _) => (&[0][..], 1),
+            (true, Ends::Upper) => (&[115, 179][..], 2),
+            (true, _) => (&[99, 147][..], 2),
+        };
+        assert_eq!(flags(&reads), expected);
+        assert_eq!(depths, vec![depth; expected.len()]);
+        for read in &reads {
+            assert_eq!(read.name(), part[0].name());
+            let mi = read.data().get(&SamTag::MI.to_noodles_tag());
+            assert_eq!(mi, Some(&Value::from("0/A")));
+        }
+    }
+}
+
 /// The output, rejects and statistics of `command` on `pairs`.
 fn outputs(
     pairs: &[String],
@@ -1640,6 +1891,149 @@ fn outputs(
     args: &[&str],
 ) -> (Vec<RecordBuf>, Vec<RecordBuf>, String) {
     call_with_stats(pairs, &[&[command], args].concat(), TempDir::new().unwrap().path())
+}
+
+/// Turning the flag off is the default, in the output, rejects and statistics.
+#[rstest]
+#[case::simplex("simplex", "2", &[("A", Ends::Lower), ("A", Ends::Lower), ("A", Ends::Upper)])]
+#[case::duplex("duplex", "1,1,0", &[("A", Ends::Lower), ("B", Ends::Lower), ("B", Ends::Upper)])]
+fn rescue_is_off_by_default(
+    #[case] command: &str,
+    #[case] min_reads: &str,
+    #[case] templates: &[(&str, Ends)],
+    #[values("1", "4")] threads: &str,
+) {
+    let pairs = half_mapped_pairs(templates);
+    let args = ["--min-reads", min_reads, "--threads", threads];
+    let default = outputs(&pairs, command, &args);
+    assert_eq!(flags(&default.0), [77, 141]);
+    let off = outputs(&pairs, command, &[&args[..], &["--rescue-half-mapped=false"]].concat());
+    assert_eq!(off, default);
+}
+
+/// With the flag, no unmapped read is used at any end, however many there are: the bases are those
+/// of the mapped reads, and only these count in the depths.
+///
+/// `expected` is the flags, bases and depths of each read, as in
+/// [`a_molecule_of_half_mapped_pairs_is_called_as_a_pair`]. R1 is the end that the mapped reads give
+/// by default: the lower one, except in a molecule of strand B alone.
+#[rstest]
+#[case::r1_mapped("simplex", "2", &[("A", Ends::Lower); 2], &[(4, LOWER, [2, 0])])]
+#[case::r2_mapped("simplex", "2", &[("A", Ends::Upper); 2], &[(4, UPPER, [2, 0])])]
+#[case::opposite_ends(
+    "simplex", "1", &[("A", Ends::Lower), ("A", Ends::Upper)],
+    &[(77, LOWER, [1, 0]), (141, UPPER, [1, 0])]
+)]
+#[case::opposite_ends_unmapped_majority(
+    "simplex", "1", &[("A", Ends::Lower), ("A", Ends::Upper), ("A", Ends::Lower)],
+    &[(77, LOWER, [2, 0]), (141, UPPER, [1, 0])]
+)]
+#[case::one_end_short(
+    "simplex", "2", &[("A", Ends::Upper), ("A", Ends::Lower), ("A", Ends::Upper)],
+    &[(4, UPPER, [2, 0])]
+)]
+#[case::strand_a_r1_mapped("duplex", "1,1,0", &[("A", Ends::Lower); 2], &[(4, LOWER, [2, 0])])]
+#[case::strand_a_r2_mapped("duplex", "1,1,0", &[("A", Ends::Upper); 2], &[(4, UPPER, [2, 0])])]
+#[case::strand_b_r1_mapped("duplex", "1,1,0", &[("B", Ends::Upper); 2], &[(4, UPPER, [2, 0])])]
+#[case::strand_b_r2_mapped("duplex", "1,1,0", &[("B", Ends::Lower); 2], &[(4, LOWER, [2, 0])])]
+#[case::strand_a_opposite_ends(
+    "duplex", "1,1,0", &[("A", Ends::Lower), ("A", Ends::Upper)],
+    &[(77, LOWER, [1, 0]), (141, UPPER, [1, 0])]
+)]
+#[case::strand_b_opposite_ends(
+    "duplex", "1,1,0", &[("B", Ends::Lower), ("B", Ends::Upper)],
+    &[(77, UPPER, [1, 0]), (141, LOWER, [1, 0])]
+)]
+#[case::strand_b_opposite_ends_one_short(
+    "duplex", "2,2,0", &[("B", Ends::Lower), ("B", Ends::Upper), ("B", Ends::Lower)],
+    &[(4, LOWER, [2, 0])]
+)]
+#[case::both_strands(
+    "duplex", "3,2,1", &[("A", Ends::Upper), ("B", Ends::Upper), ("B", Ends::Upper)],
+    &[(4, UPPER, [1, 2])]
+)]
+#[case::strands_at_opposite_ends(
+    "duplex", "1,1,0", &[("A", Ends::Lower), ("A", Ends::Lower), ("B", Ends::Upper)],
+    &[(77, LOWER, [2, 0]), (141, UPPER, [1, 0])]
+)]
+fn rescued_ends_are_built_from_mapped_reads_alone(
+    #[case] command: &str,
+    #[case] min_reads: &str,
+    #[case] templates: &[(&str, Ends)],
+    #[case] expected: &[(u16, &str, [i64; 2])],
+    #[values("true", "false")] allow_unmapped: &str,
+) {
+    let unmapped = format!("--allow-unmapped={allow_unmapped}");
+    let args = ["--min-reads", min_reads, &unmapped, RESCUE];
+    let pairs = half_mapped_pairs(templates);
+
+    let records = call(command, &pairs, &args);
+
+    let reads: Vec<_> =
+        flags(&records).into_iter().zip(bases_and_depths(command, &records)).collect();
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|(flag, bases, depths)| (*flag, ((*bases).to_string(), *depths)))
+        .collect();
+    assert_eq!(reads, expected);
+    // As in any duplex read, the UMI of the strand that gives R1 comes first.
+    let rx = umi(if templates.iter().any(|(strand, _)| *strand == "A") { "A" } else { "B" });
+    for record in &records {
+        assert_rx_tag(record, rx);
+    }
+
+    // No field or tag of the consensus depends on the unmapped reads, their UMIs included.
+    let other_unmapped = |line: &str| {
+        let line = if line.contains("\t0\t*\t") {
+            line.replace(UNMAPPED_BASES, "CATCATCATC")
+                .replace("IIIIIIIIII", "5555555555")
+                .replace("AAAA-CCCC", "GGGG-GGGG")
+                .replace("CCCC-AAAA", "GGGG-GGGG")
+        } else {
+            line.to_string()
+        };
+        line + "\n"
+    };
+    let changed: Vec<String> =
+        pairs.iter().map(|sam| sam.lines().map(other_unmapped).collect()).collect();
+    assert_ne!(changed, pairs);
+    assert_eq!(call(command, &changed, &args), records);
+}
+
+/// The use the flag is meant for: several pairs of a molecule whose mates fall in inserted sequence
+/// that the reference does not have. By default the consensus is a pair, and its second read is the
+/// inserted sequence. With the flag only the aligned end is written, with the same bases,
+/// qualities, depths and errors as in the pair.
+#[rstest]
+#[case::simplex("simplex", "3", &["A", "A", "A"])]
+#[case::duplex("duplex", "4,3,1", &["A", "A", "A", "B"])]
+fn mates_in_inserted_sequence_are_kept_by_default_and_dropped_by_rescue(
+    #[case] command: &str,
+    #[case] min_reads: &str,
+    #[case] strands: &[&str],
+) {
+    const INSERTED: &str = "TTGACCATGA";
+    let pairs: Vec<String> = strands
+        .iter()
+        .enumerate()
+        .map(|(i, strand)| {
+            // One read at the aligned end disagrees, so that there are errors to compare.
+            let sam = half_mapped(&format!("q{i}"), strand, Ends::Lower);
+            let sam = sam.replace(UNMAPPED_BASES, INSERTED);
+            if i == 0 { sam.replace(LOWER, "ACGTTCGTAC") } else { sam }
+        })
+        .collect();
+    let default = call(command, &pairs, &["--min-reads", min_reads]);
+    assert_eq!(flags(&default), [77, 141]);
+    assert_eq!(bases(&default), [LOWER, INSERTED]);
+
+    let rescued = call(command, &pairs, &["--min-reads", min_reads, RESCUE]);
+
+    assert_eq!(flags(&rescued), [4]);
+    assert_eq!(bases(&rescued), [LOWER]);
+    assert_eq!(rescued[0].name(), default[0].name());
+    assert_eq!(rescued[0].quality_scores(), default[0].quality_scores());
+    assert_eq!(rescued[0].data(), default[0].data());
 }
 
 /// Every mapped read of a duplex molecule called with the flag is either used or rejected, and the
@@ -1692,10 +2086,176 @@ fn rescue_rejects_reads_for_the_true_reason(
     let observed = ["insufficient_support", "single_strand_only", "minority_alignment"]
         .map(|reason| stat(&stats, &format!("raw_reads_rejected_for_{reason}")).unwrap());
     assert_eq!(observed, reasons);
+    // A molecule with enough reads of which neither end is called in the end is not a rescued one.
+    let rescued = stat(&stats, "half_mapped_molecules_rescued").unwrap_or(0);
+    assert_eq!(rescued, u64::from(!records.is_empty()));
     let used: i64 = records.iter().map(|r| depth(r, SamTag::AD) + depth(r, SamTag::BD)).sum();
     let used = u64::try_from(used).unwrap();
     assert_eq!(stat(&stats, "raw_reads_considered"), Some(templates.len() as u64));
     assert_eq!(stat(&stats, "raw_reads_rejected"), Some(rejected.len() as u64));
     assert_eq!(stat(&stats, "raw_reads_used"), Some(used));
     assert_eq!(used + rejected.len() as u64, templates.len() as u64);
+}
+
+/// Where neither end of a duplex molecule has enough mapped reads for `--min-reads`, its reads are
+/// rejected for that before anything else is checked, as by default: a read without base qualities
+/// does not fail the run, and strands that disagree are not counted as a collision.
+///
+/// `edit` is a replacement to make in the reads, `rejected` has the flags of the rejected reads, and
+/// `reasons` has the counts for insufficient support and a single strand.
+#[rstest]
+#[case::no_qualities("6,3,3", &[("A", Ends::Lower)], ("IIIIIIIIII", "*"), &[73], [1, 0])]
+#[case::no_qualities_one_strand("1,1,1", &[("A", Ends::Lower)], ("IIIIIIIIII", "*"), &[73], [0, 1])]
+#[case::no_qualities_one_strand_upper("1,1,1", &[("B", Ends::Upper)], ("IIIIIIIIII", "*"), &[89], [0, 1])]
+#[case::collision("6,3,3", &[("A", Ends::Lower), ("B", Ends::Lower)], ("\t137\t", "\t153\t"), &[73, 153], [2, 0])]
+#[case::no_usable_base("6,3,3", &[("A", Ends::Lower)], ("IIIIIIIIII", "##########"), &[73], [1, 0])]
+#[case::minority_alignment(
+    "6,3,3", &[("A", Ends::Lower), ("A", Ends::Lower), ("B", Ends::Lower)],
+    ("\t137\tchr1\t501\t60\t10M", "\t137\tchr1\t501\t60\t5M1D5M"), &[73, 73, 137], [3, 0]
+)]
+fn a_molecule_too_small_at_both_ends_is_rejected_for_that(
+    #[case] min_reads: &str,
+    #[case] templates: &[(&str, Ends)],
+    #[case] edit: (&str, &str),
+    #[case] rejected: &[u16],
+    #[case] reasons: [u64; 2],
+) {
+    let pairs: Vec<String> =
+        half_mapped_pairs(templates).iter().map(|sam| sam.replace(edit.0, edit.1)).collect();
+    assert_ne!(pairs, half_mapped_pairs(templates));
+    let (records, rejects, stats) = outputs(&pairs, "duplex", &["--min-reads", min_reads, RESCUE]);
+    assert_eq!(records, []);
+    let rejected = rejected.iter().enumerate().map(|(i, flag)| (format!("q{i}"), *flag));
+    assert_eq!(names_and_flags(&rejects), rejected.collect::<Vec<_>>());
+    let observed = ["insufficient_support", "single_strand_only"]
+        .map(|reason| stat(&stats, &format!("raw_reads_rejected_for_{reason}")).unwrap());
+    assert_eq!(observed, reasons);
+    assert_eq!(stat(&stats, "raw_reads_rejected"), Some(templates.len() as u64));
+    assert_eq!(stat(&stats, "raw_reads_used"), Some(0));
+}
+
+/// Mapped reads that would be enough for `--min-reads` but disagree on the strand of their end are
+/// rejected as a collision of two molecules, as by default.
+#[test]
+fn a_rescued_molecule_whose_strands_disagree_is_a_collision() {
+    let pairs: Vec<String> = half_mapped_pairs(&[("A", Ends::Lower), ("B", Ends::Lower)])
+        .iter()
+        .map(|sam| sam.replace("\t137\t", "\t153\t"))
+        .collect();
+    let (records, rejects, stats) = outputs(&pairs, "duplex", &["--min-reads", "2,1,1", RESCUE]);
+    assert_eq!(records, []);
+    let expected = [("q0", 73), ("q1", 153)].map(|(name, flag)| (name.to_string(), flag));
+    assert_eq!(names_and_flags(&rejects), expected);
+    assert_eq!(stat(&stats, "raw_reads_rejected_for_potential_umi_collision"), Some(2));
+    assert_eq!(stat(&stats, "raw_reads_rejected"), Some(2));
+}
+
+/// Unmapped reads have no say in which end is R1 with the flag. Where the only /A reads are a fully
+/// unmapped pair, the molecule is called as one of /B alone, whose R1 is the end of the /B R1s. By
+/// default it is called as one of both strands.
+#[rstest]
+#[case::default(&[], [LOWER, UNMAPPED_BASES], "AAAA-CCCC")]
+#[case::rescue(&[RESCUE], [UPPER, LOWER], "CCCC-AAAA")]
+fn r1_of_a_molecule_whose_strand_a_is_unmapped(
+    #[case] rescue: &[&str],
+    #[case] expected: [&str; 2],
+    #[case] rx: &str,
+) {
+    let mut pairs =
+        half_mapped_pairs(&[("B", Ends::Lower), ("B", Ends::Lower), ("B", Ends::Upper)]);
+    pairs.push(unmapped_pair("u0", "A"));
+    let args = [&["--min-reads", "1,1,0", "--allow-unmapped=true"], rescue].concat();
+    let records = call("duplex", &pairs, &args);
+    assert_eq!(flags(&records), [77, 141]);
+    assert_eq!(bases(&records), expected);
+    for record in &records {
+        assert_rx_tag(record, rx);
+    }
+}
+
+/// `single_strand_only` counts reads of molecules called with the flag alone. Any other molecule that
+/// has one strand left at an end, where `--min-reads` asks for both, is rejected for insufficient
+/// support, whether the flag is given or not.
+#[rstest]
+fn a_molecule_of_mapped_pairs_is_not_rejected_for_a_single_strand(
+    #[values(&[], &[RESCUE])] rescue: &[&str],
+) {
+    let pairs = [("A", "10M"), ("A", "10M"), ("B", "5M1D5M")];
+    let pairs: Vec<String> = pairs
+        .iter()
+        .enumerate()
+        .map(|(i, (strand, lower))| pair_with_cigars(&format!("q{i}"), strand, [lower, "10M"]))
+        .collect();
+    let args = [&["--min-reads", "1,1,1"], rescue].concat();
+    let (records, _, stats) = outputs(&pairs, "duplex", &args);
+    assert_eq!(records, []);
+    let observed = ["insufficient_support", "single_strand_only", "minority_alignment"]
+        .map(|reason| stat(&stats, &format!("raw_reads_rejected_for_{reason}")).unwrap());
+    assert_eq!(observed, [5, 0, 1]);
+}
+
+/// A mapped paired read of molecule 0 with the given flags.
+fn stray_read(flags: u16, strand: &str) -> String {
+    let umi = umi(strand);
+    format!(
+        "stray\t{flags}\tchr1\t501\t60\t10M\t=\t501\t0\tACGTACGTAC\tIIIIIIIIII\
+         \tRG:Z:A\tRX:Z:{umi}\tMI:Z:0/{strand}\n"
+    )
+}
+
+/// A mapped paired read that is neither an R1 nor an R2, or both, belongs to no end. It is rejected
+/// once and changes neither the reads called from the rest of the molecule nor why others are
+/// rejected, whichever strand it is of.
+///
+/// `expected` is the flags of the consensus reads, and `rejected` names the other rejected reads.
+#[rstest]
+#[case::alone("1,1,0", &[], &[], &[])]
+#[case::strand_a_lower("1,1,0", &[("A", Ends::Lower); 2], &[4], &[])]
+#[case::strand_a_upper("1,1,0", &[("A", Ends::Upper); 2], &[4], &[])]
+#[case::strand_b_lower("1,1,0", &[("B", Ends::Lower); 2], &[4], &[])]
+#[case::strand_b_upper("1,1,0", &[("B", Ends::Upper); 2], &[4], &[])]
+#[case::both_ends("1,1,0", &[("B", Ends::Lower), ("B", Ends::Upper)], &[77, 141], &[])]
+#[case::both_strands("2,1,1", &[("A", Ends::Lower), ("B", Ends::Lower)], &[4], &[])]
+#[case::one_end_rejected(
+    "2,2,0", &[("A", Ends::Lower), ("A", Ends::Lower), ("A", Ends::Upper)], &[4], &["q2"]
+)]
+#[case::too_small("6,3,3", &[("A", Ends::Lower), ("B", Ends::Lower)], &[], &["q0", "q1"])]
+#[case::one_short("2,2,0", &[("A", Ends::Lower)], &[], &["q0"])]
+fn a_read_that_is_not_one_of_r1_and_r2_is_rejected(
+    #[case] min_reads: &str,
+    #[case] templates: &[(&str, Ends)],
+    #[case] expected: &[u16],
+    #[case] rejected: &[&str],
+    #[values(9, 201)] stray_flag: u16,
+    #[values("A", "B")] stray_strand: &str,
+) {
+    let stray = stray_read(stray_flag, stray_strand);
+    let pairs = half_mapped_pairs(templates);
+    let reads = [&[stray][..], &pairs].concat();
+    let args = ["--min-reads", min_reads, RESCUE];
+
+    let (records, rejects, stats) = outputs(&reads, "duplex", &args);
+
+    assert_eq!(flags(&records), expected);
+    if !pairs.is_empty() {
+        assert_eq!(records, outputs(&pairs, "duplex", &args).0);
+    }
+    let names: Vec<_> = rejects.iter().map(|read| read.name().unwrap().to_string()).collect();
+    assert_eq!(names, [&["stray"], rejected].concat());
+    let count = names.len() as u64;
+    assert_eq!(stat(&stats, "raw_reads_rejected"), Some(count));
+    assert_eq!(stat(&stats, "raw_reads_rejected_for_insufficient_support"), Some(count));
+    assert_eq!(stat(&stats, "raw_reads_considered"), Some(reads.len() as u64));
+    assert_eq!(stat(&stats, "raw_reads_used"), Some(reads.len() as u64 - count));
+}
+
+/// By default such a read is not singled out, and counts as used if the molecule is called.
+#[test]
+fn a_read_that_is_neither_r1_nor_r2_is_not_rejected_by_default() {
+    let mut reads = vec![stray_read(9, "A")];
+    reads.extend(half_mapped_pairs(&[("A", Ends::Lower); 2]));
+    let (records, rejects, stats) = outputs(&reads, "duplex", &["--min-reads", "1,1,0"]);
+    assert_eq!(flags(&records), [77, 141]);
+    assert_eq!(rejects, []);
+    assert_eq!(stat(&stats, "raw_reads_used"), Some(5));
 }
