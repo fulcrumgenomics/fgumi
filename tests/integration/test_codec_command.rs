@@ -25,6 +25,7 @@ use tempfile::TempDir;
 
 use crate::helpers::assertions::{int_tag, string_tag};
 use crate::helpers::bam_generator::{create_coordinate_sorted_header, create_minimal_header};
+use crate::helpers::cli::{assert_failed_run_reports_nothing, logged_count, utf8_path};
 use crate::helpers::read_bam_output;
 
 /// Creates a CODEC read pair (R1 forward, R2 reverse from opposite strand).
@@ -1993,4 +1994,37 @@ fn test_codec_options_validate_rejects_invalid(
         err.to_string().contains(expected_msg),
         "expected error containing {expected_msg:?}, got: {err:#}"
     );
+}
+
+/// A run that fails part-way does not write its `--stats` file, leaves an earlier run's file
+/// alone, and logs its partial counts but no completion line.
+#[rstest]
+fn a_failed_codec_writes_no_metrics(
+    #[values(false, true)] existing: bool,
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.bam");
+    create_codec_test_bam(&input, create_paired_codec_templates(8_000));
+    let stats = dir.path().join("stats.txt");
+    let stderr = assert_failed_run_reports_nothing(
+        &[
+            "codec",
+            "-i",
+            utf8_path(&input),
+            "-o",
+            "/dev/stdout",
+            "--min-reads",
+            "1",
+            "--stats",
+            utf8_path(&stats),
+            "--compression-level",
+            "0",
+            "--threads",
+            threads,
+        ],
+        std::slice::from_ref(&stats),
+        existing,
+    );
+    assert!(logged_count(&stderr, "Input reads: ") > 0, "{stderr}");
 }

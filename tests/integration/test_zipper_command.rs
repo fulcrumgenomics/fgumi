@@ -23,7 +23,9 @@ use std::process::{Command, Stdio};
 use tempfile::TempDir;
 
 use crate::helpers::bam_generator::{create_minimal_header, create_test_reference, to_record_buf};
+use crate::helpers::cli::{assert_failed_run_reports_nothing, utf8_path};
 use crate::helpers::cutover::{decompressed_records_without_pg, fnv1a};
+use crate::helpers::zipper::zipper_inputs;
 
 /// Create a queryname-sorted unmapped BAM with UMI tags (RX/QX).
 fn create_unmapped_bam(path: &Path, records: &[RawRecord]) {
@@ -1389,4 +1391,30 @@ fn zipper_passes_header_comments_through(
     let comments: Vec<String> = header.comments().iter().map(ToString::to_string).collect();
     assert_eq!(comments, [unmapped_comments, mapped_comments].concat());
     assert_eq!(records.len(), 4);
+}
+
+/// A run that fails part-way, at a mapped read missing from the unmapped BAM, logs no
+/// completion line.
+#[test]
+fn a_failed_zipper_logs_no_completion_line() {
+    let dir = TempDir::new().unwrap();
+    let inputs = zipper_inputs(dir.path(), 20_000);
+    let fewer = TempDir::new().unwrap();
+    let unmapped = zipper_inputs(fewer.path(), 10_000).unmapped;
+    let output = dir.path().join("out.bam");
+    let args = [
+        "zipper",
+        "-i",
+        utf8_path(&inputs.mapped),
+        "-u",
+        utf8_path(&unmapped),
+        "-r",
+        utf8_path(&inputs.reference),
+        "-o",
+        utf8_path(&output),
+        // Without `--threads` zipper runs its serial path, which has no finalize hooks.
+        "--threads",
+        "4",
+    ];
+    assert_failed_run_reports_nothing(&args, &[], false);
 }

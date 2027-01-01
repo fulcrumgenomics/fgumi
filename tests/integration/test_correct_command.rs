@@ -24,6 +24,7 @@ use crate::helpers::bam_generator::{
     create_family_with_tag, create_family_with_tags, create_minimal_header, create_umi_family,
     to_record_buf,
 };
+use crate::helpers::cli::{assert_failed_run_reports_nothing, logged_count, utf8_path};
 use crate::helpers::read_bam_output;
 
 /// Write a BAM with UMI-tagged reads.
@@ -1476,4 +1477,39 @@ fn test_build_for_ignores_correct_options_without_a_correct_stage() {
         .and_then(BuiltPipeline::run)
         .expect("correct options must be ignored by a chain without the correct stage");
     assert!(output_bam.exists(), "the simplex chain must write its output");
+}
+
+/// A run that fails part-way does not write its `--metrics` file, leaves an earlier run's file
+/// alone, and logs its partial counts but no completion line.
+#[rstest]
+fn a_failed_correct_writes_no_metrics(
+    #[values(false, true)] existing: bool,
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let (input, metrics) = (path("in.bam"), path("metrics.txt"));
+    create_umi_bam(&input, vec![create_umi_family("ACGTACGT", 10_000, "read", "ACGTACGT", 30)]);
+    let stderr = assert_failed_run_reports_nothing(
+        &[
+            "correct",
+            "-i",
+            utf8_path(&input),
+            "-o",
+            "/dev/stdout",
+            "--umis",
+            "ACGTACGT",
+            "--min-distance",
+            "1",
+            "--metrics",
+            utf8_path(&metrics),
+            "--compression-level",
+            "0",
+            "--threads",
+            threads,
+        ],
+        std::slice::from_ref(&metrics),
+        existing,
+    );
+    assert!(logged_count(&stderr, "Total templates processed: ") > 0, "{stderr}");
 }

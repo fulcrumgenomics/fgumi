@@ -6,7 +6,8 @@
 //! now holds the correct-specific types and step factories that the builder
 //! imports: `CorrectFinalizeHook` (always-run: summary/banner) and
 //! `CorrectMetricsFinalizeHook` (success-only: `--metrics` TSV write, THEN the
-//! `--min-corrected` ratio gate), both used by `ChainBuilder::add_correct`.
+//! `--min-corrected` ratio gate, THEN the completion line), both used by
+//! `ChainBuilder::add_correct`.
 //!
 //! ## fgbio parity: metrics vs. the `--min-corrected` gate
 //!
@@ -20,6 +21,11 @@
 //! within the same success-only hook, so the write always happens before the
 //! gate can error. A genuine pipeline processing failure skips the whole
 //! `finalize_on_success` list, withholding both.
+//!
+//! The command still fails when the gate does, and a failed command publishes
+//! nothing further: in a fused `runall` chain the gate runs before the
+//! success-only hooks of the stages after correct, so none of them writes its
+//! metrics files or logs completion.
 //!
 //! ## Four chain shapes
 //!
@@ -109,14 +115,14 @@ pub(crate) fn sum_correct_counts(
 }
 
 /// Post-pipeline finalize hook for correct. Reduces per-thread counters (via
-/// [`sum_correct_counts`]), logs the summary and the missing/wrong-length-UMI
-/// error banner, and calls `timer.log_completion`.
+/// [`sum_correct_counts`]) and logs the summary and the missing/wrong-length-UMI
+/// error banner.
 ///
 /// Registered on the **always-run** `finalize` list, so the summary/banner are
 /// reported even after a pipeline processing failure. The `--metrics` TSV
-/// write and the `--min-corrected` ratio gate live on the success-only
-/// [`CorrectMetricsFinalizeHook`] instead — see the module-level fgbio-parity
-/// note for why the gate is success-gated rather than living here. Shares the
+/// write, the `--min-corrected` ratio gate and the completion line live on the
+/// success-only [`CorrectMetricsFinalizeHook`] instead — see the module-level
+/// fgbio-parity note for why the gate is success-gated rather than living here. Shares the
 /// `metrics` accumulator with that hook via `Arc`; only the per-counter
 /// totals (not `umi_matches`) are read here, non-destructively, so both hooks
 /// can independently read the same accumulator.
@@ -126,12 +132,11 @@ pub(crate) fn sum_correct_counts(
 pub(crate) struct CorrectFinalizeHook {
     pub(crate) metrics: Arc<PerThreadAccumulator<CollectedCorrectMetrics>>,
     pub(crate) records_emitted: Arc<AtomicU64>,
-    pub(crate) timer: OperationTimer,
 }
 
 impl FinalizeHook for CorrectFinalizeHook {
     fn finalize(self: Box<Self>) -> Result<()> {
-        let CorrectFinalizeHook { metrics, records_emitted, timer } = *self;
+        let CorrectFinalizeHook { metrics, records_emitted } = *self;
 
         let counts = sum_correct_counts(&metrics);
 
@@ -160,14 +165,13 @@ impl FinalizeHook for CorrectFinalizeHook {
             error!("###################################################################");
         }
 
-        timer.log_completion(records_written);
-
         Ok(())
     }
 }
 
-/// Success-only finalize hook that writes the `--metrics` TSV and then, only
-/// when `--min-corrected` was given, enforces the ratio gate. Registered on
+/// Success-only finalize hook that writes the `--metrics` TSV, then, only when
+/// `--min-corrected` was given, enforces the ratio gate, and then logs
+/// completion, which a run that fails the gate therefore does not. Registered on
 /// `finalize_on_success` (not the always-run `finalize`), so a genuine
 /// pipeline processing failure withholds both — but, per fgbio parity, a
 /// `--min-corrected` ratio failure does NOT withhold the metrics write: the
@@ -184,6 +188,7 @@ pub(crate) struct CorrectMetricsFinalizeHook {
     /// Used by `finalize_metrics` to compute and write the metrics TSV, and
     /// to read the `--min-corrected` gate value (if any).
     pub(crate) correct: CorrectOptions,
+    pub(crate) timer: OperationTimer,
 }
 
 impl FinalizeHook for CorrectMetricsFinalizeHook {
@@ -194,6 +199,7 @@ impl FinalizeHook for CorrectMetricsFinalizeHook {
             encoded_umi_set,
             unmatched_umi,
             correct,
+            timer,
         } = *self;
 
         // Drain every PerThreadAccumulator slot's `umi_matches` into a single
@@ -222,12 +228,14 @@ impl FinalizeHook for CorrectMetricsFinalizeHook {
         // Enforce the --min-corrected ratio gate, if requested. Uses the same
         // `sum_correct_counts` reducer as CorrectFinalizeHook's summary, so
         // the two can't diverge on which counters count as "rejected".
+        let records_written = records_emitted.load(Ordering::Relaxed);
         if let Some(min) = correct.min_corrected {
             let counts = sum_correct_counts(&metrics);
-            let records_written = records_emitted.load(Ordering::Relaxed);
             let total_records = records_written + counts.rejected();
             check_min_corrected(records_written, total_records, min)?;
         }
+
+        timer.log_completion(records_written);
 
         Ok(())
     }
@@ -325,11 +333,7 @@ mod tests {
             m.wrong_length = wrong_length;
         });
 
-        let hook = CorrectFinalizeHook {
-            metrics,
-            records_emitted: Arc::new(AtomicU64::new(5)),
-            timer: OperationTimer::new("Correct"),
-        };
+        let hook = CorrectFinalizeHook { metrics, records_emitted: Arc::new(AtomicU64::new(5)) };
 
         Box::new(hook).finalize().expect("finalize must succeed");
 

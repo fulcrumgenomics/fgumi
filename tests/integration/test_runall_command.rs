@@ -38,7 +38,7 @@ use tempfile::TempDir;
 use crate::helpers::bam_generator::{
     create_minimal_header, create_test_reference, create_umi_family_at_pos, write_bam,
 };
-use crate::helpers::cli::utf8_path as p;
+use crate::helpers::cli::{assert_failed_run_reports_nothing, logged_count, utf8_path as p};
 use crate::helpers::cutover::decompressed_records_without_pg;
 use crate::helpers::fastq::{FastqFlavor, write_bgzf_fastq_with_corrupt_last_crc};
 use crate::helpers::read_bam_output;
@@ -5277,6 +5277,11 @@ pub(crate) const SAM_ECHO_ALIGNER: &str = "awk 'BEGIN { OFS = \"\\t\" } \
 /// An unmapped, UMI-tagged paired BAM for the align stage: three templates, one
 /// with no stored base qualities.
 fn unmapped_pairs_bam(dir: &Path) -> PathBuf {
+    unmapped_pairs_bam_with_umis(dir, ["ACGT"; 3])
+}
+
+/// [`unmapped_pairs_bam`] with each template's UMI given.
+fn unmapped_pairs_bam_with_umis(dir: &Path, umis: [&str; 3]) -> PathBuf {
     use fgumi_raw_bam::{SamBuilder, flags};
     let header = create_minimal_header("chr1", 10_000);
     let pairs: [(&str, &str, &str, Option<u8>); 3] = [
@@ -5285,7 +5290,7 @@ fn unmapped_pairs_bam(dir: &Path) -> PathBuf {
         ("t3", "ACACACACAC", "GTGTGTGTGT", None),
     ];
     let mut records = Vec::new();
-    for (name, seq1, seq2, qual) in pairs {
+    for ((name, seq1, seq2, qual), umi) in pairs.into_iter().zip(umis) {
         for (seg, seq) in [(flags::FIRST_SEGMENT, seq1), (flags::LAST_SEGMENT, seq2)] {
             let quals = vec![qual.unwrap_or(0xFF); seq.len()];
             let mut b = SamBuilder::new();
@@ -5293,7 +5298,7 @@ fn unmapped_pairs_bam(dir: &Path) -> PathBuf {
                 .flags(flags::PAIRED | flags::UNMAPPED | flags::MATE_UNMAPPED | seg)
                 .sequence(seq.as_bytes())
                 .qualities(&quals);
-            b.add_string_tag(fgumi_lib::sam::SamTag::RX, b"ACGT");
+            b.add_string_tag(fgumi_lib::sam::SamTag::RX, umi.as_bytes());
             records.push(b.build());
         }
     }
@@ -5439,4 +5444,99 @@ fn sam_input_format_rejected_with_preset(#[case] preset: &str) {
         "--aligner::input-format sam is only valid with --aligner::command",
         &format!("--aligner::preset {preset} --aligner::input-format sam"),
     );
+}
+
+/// A `runall` that fails part-way writes no metrics files for any of its fused stages,
+/// leaves an earlier run's files alone, and logs no completion line.
+#[cfg(feature = "consensus")]
+#[rstest::rstest]
+#[case::group_to_simplex(
+    &["--start-from", "group", "--stop-after", "consensus", "--consensus", "simplex",
+      "--group::strategy", "identity", "--group::edits", "0", "--simplex::min-reads", "1"],
+    &["--group::family-size-histogram", "--group::grouping-metrics", "--stats"],
+    &["Total records: ", "Input reads: "],
+)]
+#[case::dedup(
+    &["--start-from", "dedup", "--stop-after", "dedup",
+      "--dedup::strategy", "identity", "--dedup::edits", "0"],
+    &["--dedup::metrics", "--dedup::family-size-histogram", "--dedup::duplication-ladder"],
+    &["Deduplication: "],
+)]
+fn a_failed_runall_writes_no_stage_metrics(
+    #[case] chain: &[&str],
+    #[case] metrics_flags: &[&str],
+    #[case] counts: &[&str],
+    #[values(false, true)] existing: bool,
+) {
+    let tmp = TempDir::new().unwrap();
+    let path = |name: &str| tmp.path().join(name);
+    let input = path("input.bam");
+    let records: Vec<_> = (0..7_000)
+        .flat_map(|i| {
+            create_umi_family_at_pos("ACGT", 3, &format!("fam{i:05}"), "ACGTACGTAC", 30, 1 + i)
+        })
+        .collect();
+    write_bam(&input, &create_minimal_header("chr1", 10_000), &records);
+    let files: Vec<_> = (0..metrics_flags.len()).map(|i| path(&format!("{i}.txt"))).collect();
+    let mut args = vec!["runall", "-i", p(&input), "-o", "/dev/stdout", "--compression-level", "0"];
+    args.extend(chain);
+    args.extend(metrics_flags.iter().zip(&files).flat_map(|(flag, file)| [*flag, p(file)]));
+    let stderr = assert_failed_run_reports_nothing(&args, &files, existing);
+    for label in counts {
+        assert!(logged_count(&stderr, label) > 0, "{label}\n{stderr}");
+    }
+}
+
+/// `--correct::min-corrected` is checked once the pipeline has finished. A run that falls
+/// short fails: correct's own metrics are still written, but no later stage's are, and no
+/// stage logs completion.
+#[rstest::rstest]
+#[case::met("0.5", true)]
+#[case::missed("0.9", false)]
+fn min_corrected_gates_the_later_stages_metrics(#[case] minimum: &str, #[case] met: bool) {
+    let tmp = TempDir::new().unwrap();
+    let path = |name: &str| tmp.path().join(name);
+    // Two of the three templates have a listed UMI.
+    let input = unmapped_pairs_bam_with_umis(tmp.path(), ["ACGT", "ACGT", "TTTT"]);
+    let reference = create_test_reference(tmp.path());
+    let (correct_metrics, group_metrics) = (path("correct.txt"), path("group.txt"));
+    let output = fgumi([
+        "runall",
+        "--start-from",
+        "correct",
+        "--stop-after",
+        "group",
+        "-i",
+        p(&input),
+        "--ref",
+        p(&reference),
+        "--correct::umis",
+        "ACGT",
+        "--correct::min-distance",
+        "1",
+        "--correct::max-mismatches",
+        "0",
+        "--correct::min-corrected",
+        minimum,
+        "--correct::metrics",
+        p(&correct_metrics),
+        "--group::strategy",
+        "identity",
+        "--group::edits",
+        "0",
+        "--group::grouping-metrics",
+        p(&group_metrics),
+        "--aligner::command",
+        FASTQ_ECHO_ALIGNER,
+        "-o",
+        p(&path("out.bam")),
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.success(), met, "{stderr}");
+    assert_eq!(stderr.contains("Final ratio of reads kept / total was 0.67"), !met, "{stderr}");
+    assert!(correct_metrics.exists(), "{stderr}");
+    assert_eq!(group_metrics.exists(), met, "{stderr}");
+    for line in ["Correcting UMIs (new pipeline) completed: ", "group completed successfully"] {
+        assert_eq!(stderr.contains(line), met, "{line}\n{stderr}");
+    }
 }

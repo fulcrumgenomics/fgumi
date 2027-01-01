@@ -16,8 +16,10 @@ use rstest::rstest;
 use tempfile::TempDir;
 
 use crate::helpers::assertions::{BGZF_EOF, assert_lacks_bgzf_eof};
+use crate::helpers::cli::{assert_failed_run_reports_nothing, utf8_path};
 use crate::helpers::fastq::{
     FastqFlavor, create_bgzf_fastq, create_gzip_fastq, create_plain_fastq,
+    write_bgzf_fastq_with_corrupt_last_crc,
 };
 use crate::helpers::read_bam_output;
 
@@ -2095,4 +2097,31 @@ fn test_extract_survives_a_reader_slower_than_the_deadlock_timeout() {
 
     let expected: Vec<String> = names.iter().flat_map(|n| [n.clone(), n.clone()]).collect();
     assert_eq!(read_names, expected, "every record reaches the reader, in order");
+}
+
+/// A run that fails part-way logs no completion line, and does not blame an empty input.
+#[test]
+fn a_failed_extract_logs_no_completion_line() {
+    let dir = TempDir::new().unwrap();
+    // Quality detection samples up to 1 MiB before the chain starts, so the corrupt block sits
+    // past 4 MiB.
+    let record = format!("@q\n{}\n+\n{}\n", "ACGT".repeat(100), "I".repeat(400));
+    let fastq = dir.path().join("r1.fq.gz");
+    write_bgzf_fastq_with_corrupt_last_crc(&fastq, record.repeat(5_500).as_bytes());
+    let output = dir.path().join("out.bam");
+    let args = [
+        "extract",
+        "-i",
+        utf8_path(&fastq),
+        "-o",
+        utf8_path(&output),
+        "-r",
+        "+T",
+        "--sample",
+        "s",
+        "--library",
+        "l",
+    ];
+    let stderr = assert_failed_run_reports_nothing(&args, &[], false);
+    assert!(!stderr.contains("no records were emitted"), "{stderr}");
 }

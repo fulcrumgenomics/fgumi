@@ -37,14 +37,15 @@ use crate::pipeline::chains::FinalizeHook;
 // ExtractFinalizeHook
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Post-pipeline finalize hook for the extract stage.
+/// Success-only finalize hook for the extract stage.
 ///
 /// Logs the records-emitted count and calls `timer.log_completion` so the
 /// per-stage wall-time line appears in the log. Warns when nothing was emitted:
 /// every input template yields at least one record (a read that cannot be
-/// extracted is an error, never a silent skip), so zero records means every
-/// input was empty. That run still succeeds, writing a header-only BAM as fgbio
-/// `FastqToBam` does, but is almost always an upstream mistake worth surfacing.
+/// extracted is an error, never a silent skip), so zero records from a
+/// successful run means every input was empty. That run still succeeds, writing
+/// a header-only BAM as fgbio `FastqToBam` does, but is almost always an
+/// upstream mistake worth surfacing.
 pub(crate) struct ExtractFinalizeHook {
     /// Counter atomically incremented by `ExtractStep` as it emits
     /// `BamTemplateBatch`es downstream.

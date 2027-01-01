@@ -32,6 +32,7 @@ use crate::helpers::bam_generator::{
     create_coordinate_sorted_header, create_minimal_header, create_paired_umi_family,
     create_umi_family, to_record_buf,
 };
+use crate::helpers::cli::{assert_failed_run_reports_nothing, logged_count, utf8_path};
 use crate::helpers::read_bam_output;
 
 /// Write grouped BAM file (reads grouped by MI tag).
@@ -1473,4 +1474,37 @@ fn test_simplex_chain_rejects_coordinate_sorted_input() {
         "chain error should mention sort order: {chain_message}"
     );
     assert!(!chain_out.exists(), "chain path must not create an output file on rejection");
+}
+
+/// A run that fails part-way does not write its `--stats` file, leaves an earlier run's file
+/// alone, and logs its partial counts but no completion line.
+#[rstest]
+fn a_failed_simplex_writes_no_metrics(
+    #[values(false, true)] existing: bool,
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.bam");
+    write_parity_bam(&input, &create_parity_families(4_000));
+    let stats = dir.path().join("stats.txt");
+    let stderr = assert_failed_run_reports_nothing(
+        &[
+            "simplex",
+            "-i",
+            utf8_path(&input),
+            "-o",
+            "/dev/stdout",
+            "--min-reads",
+            "1",
+            "--stats",
+            utf8_path(&stats),
+            "--compression-level",
+            "0",
+            "--threads",
+            threads,
+        ],
+        std::slice::from_ref(&stats),
+        existing,
+    );
+    assert!(logged_count(&stderr, "Input reads: ") > 0, "{stderr}");
 }

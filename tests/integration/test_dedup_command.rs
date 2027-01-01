@@ -25,7 +25,9 @@ use tempfile::TempDir;
 
 use crate::helpers::assertions::assert_bam_sorted;
 use crate::helpers::bam_generator::{create_minimal_header, planted_umi_families, to_record_buf};
-use crate::helpers::cli::run_and_capture_logs;
+use crate::helpers::cli::{
+    assert_failed_run_reports_nothing, logged_count, run_and_capture_logs, utf8_path,
+};
 use crate::helpers::merge_fixtures::read_raw;
 use crate::helpers::umi_routing::pool_routing;
 
@@ -2817,10 +2819,16 @@ fn create_secondary_without_tc(name: &str, umi: &str, placed: bool) -> RawRecord
 /// as `secondary_reads`/`supplementary_reads`, so if the pass-through loop skipped the
 /// `tc` check, `--include-unmapped` would report the read and waive the failure that
 /// the same read triggers on any other template.
+///
+/// The failed command writes no metrics files and leaves an earlier run's files alone.
 #[rstest]
 #[case::passthrough_template("unmapped1", false)]
 #[case::filtered_template("dup1_0", true)]
-fn test_dedup_missing_tc_fails_on_every_template(#[case] name: &str, #[case] placed: bool) {
+fn test_dedup_missing_tc_fails_on_every_template(
+    #[case] name: &str,
+    #[case] placed: bool,
+    #[values(false, true)] existing: bool,
+) {
     let temp_dir = TempDir::new().unwrap();
     let input_bam = temp_dir.path().join("input.bam");
     let output_bam = temp_dir.path().join("output.bam");
@@ -2829,6 +2837,12 @@ fn test_dedup_missing_tc_fails_on_every_template(#[case] name: &str, #[case] pla
     records.extend(create_unmapped_pair("unmapped1", "TGCATGCA"));
     records.push(create_secondary_without_tc(name, "TGCATGCA", placed));
     create_sorted_bam(&input_bam, records);
+    let files = ["metrics.txt", "sizes.txt", "ladder.txt"].map(|name| temp_dir.path().join(name));
+    if existing {
+        for file in &files {
+            fs::write(file, "from an earlier run").unwrap();
+        }
+    }
 
     let cmd = MarkDuplicates::try_parse_from([
         "dedup",
@@ -2839,6 +2853,12 @@ fn test_dedup_missing_tc_fails_on_every_template(#[case] name: &str, #[case] pla
         "--strategy",
         "identity",
         "--include-unmapped",
+        "--metrics",
+        utf8_path(&files[0]),
+        "--family-size-histogram",
+        utf8_path(&files[1]),
+        "--duplication-ladder",
+        utf8_path(&files[2]),
         "--compression-level",
         "1",
     ])
@@ -2849,6 +2869,11 @@ fn test_dedup_missing_tc_fails_on_every_template(#[case] name: &str, #[case] pla
         err.to_string().contains("missing the `tc` tag"),
         "expected the tc-tag failure, got: {err}"
     );
+    for file in &files {
+        let content = file.exists().then(|| fs::read_to_string(file).unwrap());
+        let expected = existing.then(|| "from an earlier run".to_string());
+        assert_eq!(content, expected, "{}", file.display());
+    }
 }
 
 /// Mark a record as a duplicate and give it a stale `MI` tag, as an input that has already
@@ -4929,4 +4954,46 @@ fn test_dedup_pooled_discovery_matches_across_threads(
         distinct_mi.len()
     );
     assert_eq!(records1, records4, "--threads 4 output must match --threads 1 record for record");
+}
+
+/// A run that fails part-way writes none of its metrics files, leaves an earlier run's files
+/// alone, and logs its partial counts but no completion line.
+#[rstest]
+fn a_failed_dedup_writes_no_metrics(
+    #[values(false, true)] existing: bool,
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let input = path("input.bam");
+    let records = (0..3_000)
+        .flat_map(|i| create_duplicate_group(&format!("dup{i:05}"), "ACGTACGT", 3, 100 + i));
+    create_sorted_bam(&input, records.collect());
+    let files = ["metrics.txt", "sizes.txt", "ladder.txt"].map(path);
+    let stderr = assert_failed_run_reports_nothing(
+        &[
+            "dedup",
+            "-i",
+            utf8_path(&input),
+            "-o",
+            "/dev/stdout",
+            "--strategy",
+            "identity",
+            "--edits",
+            "0",
+            "--metrics",
+            utf8_path(&files[0]),
+            "--family-size-histogram",
+            utf8_path(&files[1]),
+            "--duplication-ladder",
+            utf8_path(&files[2]),
+            "--compression-level",
+            "0",
+            "--threads",
+            threads,
+        ],
+        &files,
+        existing,
+    );
+    assert!(logged_count(&stderr, "Deduplication: ") > 0, "{stderr}");
 }

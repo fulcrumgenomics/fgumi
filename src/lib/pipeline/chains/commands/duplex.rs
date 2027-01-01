@@ -4,7 +4,7 @@
 //! Phase 3 (T3a.9) lifts that logic into
 //! [`crate::pipeline::chains::builder::ChainBuilder`]; this module
 //! now holds the duplex-specific types and step factory that the builder
-//! imports: `DuplexFinalizeHook` and the `build_duplex_consensus_step_with_rejects` / `build_duplex_consensus_step_kept_only` factories, used
+//! imports: `DuplexFinalizeHook`, `DuplexStatsFinalizeHook` and the `build_duplex_consensus_step_with_rejects` / `build_duplex_consensus_step_kept_only` factories, used
 //! by `ChainBuilder::add_duplex`.
 //!
 //! Mirrors simplex (5cce86c). Duplex's chain is structurally the same with a
@@ -98,36 +98,45 @@ pub(crate) struct DuplexState {
 impl crate::pipeline::core::item::HeapSize for DuplexState {}
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DuplexFinalizeHook
+// Finalize hooks
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Post-pipeline finalize hook for duplex. Reduces per-thread metrics,
-/// writes the optional stats file, logs the overlapping-consensus stats
-/// (if enabled), logs the summary banner, finalizes the rejects writer,
-/// and calls `timer.log_completion`.
+/// The consensus statistics summed over every worker slot. Reads without draining, so both
+/// duplex finalize hooks can reduce the same accumulators.
+fn reduce_consensus_metrics(
+    accumulators: &PerThreadAccumulator<CollectedDuplexMetrics>,
+) -> fgumi_metrics::ConsensusMetrics {
+    let mut stats = ConsensusCallingStats::new();
+    for slot in accumulators.slots() {
+        stats.merge(&slot.lock().stats);
+    }
+    stats.to_metrics()
+}
+
+/// Always-run finalize hook for duplex: logs the overlapping-bases stats (if enabled), the
+/// MI-group count and the consensus summary, which cover only the records processed so far
+/// when the run failed. The stats file and completion lines belong to the success-only
+/// [`DuplexStatsFinalizeHook`].
+///
+/// Rejects are emitted on the consensus step's second output branch and closed by that
+/// branch's own sink, so no hook finishes them.
 ///
 /// `pub(crate)` so `ChainBuilder` can construct and register it in
 /// `add_duplex`.
 pub(crate) struct DuplexFinalizeHook {
     pub(crate) accumulators: Arc<PerThreadAccumulator<CollectedDuplexMetrics>>,
-    pub(crate) stats_path: Option<std::path::PathBuf>,
     pub(crate) overlapping_enabled: bool,
-    pub(crate) timer: OperationTimer,
 }
 
 impl FinalizeHook for DuplexFinalizeHook {
     fn finalize(self: Box<Self>) -> Result<()> {
-        let DuplexFinalizeHook { accumulators, stats_path, overlapping_enabled, timer } = *self;
+        let DuplexFinalizeHook { accumulators, overlapping_enabled } = *self;
 
-        // Reduce per-thread accumulators.
         let mut total_groups = 0u64;
-        let mut merged_stats = ConsensusCallingStats::new();
         let mut merged_overlapping_stats = CorrectionStats::new();
-
         for slot in accumulators.slots() {
             let m = slot.lock();
             total_groups += m.groups_processed;
-            merged_stats.merge(&m.stats);
             if let Some(ref ocs) = m.overlapping_stats {
                 merged_overlapping_stats.merge(ocs);
             }
@@ -137,12 +146,31 @@ impl FinalizeHook for DuplexFinalizeHook {
             log_overlapping_stats(&merged_overlapping_stats);
         }
 
-        info!("Duplex consensus calling complete");
         info!("Total MI groups processed: {total_groups}");
+        crate::logging::log_consensus_summary(&reduce_consensus_metrics(&accumulators));
+        Ok(())
+    }
+}
 
-        let metrics = merged_stats.to_metrics();
+/// Success-only finalize hook for duplex: writes the optional `--stats` file and logs
+/// completion. A failed run never reaches it, so it leaves no partial counts on disk.
+///
+/// `pub(crate)` so `ChainBuilder` can construct and register it in
+/// `add_duplex`.
+pub(crate) struct DuplexStatsFinalizeHook {
+    pub(crate) accumulators: Arc<PerThreadAccumulator<CollectedDuplexMetrics>>,
+    pub(crate) stats_path: Option<std::path::PathBuf>,
+    pub(crate) timer: OperationTimer,
+}
+
+impl FinalizeHook for DuplexStatsFinalizeHook {
+    fn finalize(self: Box<Self>) -> Result<()> {
+        let DuplexStatsFinalizeHook { accumulators, stats_path, timer } = *self;
+
+        let metrics = reduce_consensus_metrics(&accumulators);
         let consensus_count = metrics.consensus_reads;
-        crate::logging::log_consensus_summary(&metrics);
+
+        info!("Duplex consensus calling complete");
 
         if let Some(ref stats_path) = stats_path {
             use fgoxide::io::DelimFile;
@@ -154,9 +182,6 @@ impl FinalizeHook for DuplexFinalizeHook {
         }
 
         info!("Wrote {consensus_count} duplex consensus reads");
-
-        // Rejects are emitted on the consensus step's second output branch
-        // (fan-out) and finalized by the rejects branch's WriteBgzfFile sink.
 
         timer.log_completion(consensus_count);
 
@@ -951,5 +976,45 @@ mod tests {
         let first = batch(&mut state, 0, groups.clone());
         let second = batch(&mut state, 1, groups);
         assert_sized_from_the_previous_batch(&first, &second, state.sizer.last_reserved);
+    }
+
+    /// The stats hook writes `--stats`, summed over all worker slots, after the summary hook
+    /// has read the same accumulators; without `--stats` it writes nothing.
+    #[rstest::rstest]
+    #[case::with_stats(true)]
+    #[case::without_stats(false)]
+    fn stats_hook_writes_the_requested_file(#[case] requested: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let stats_path = dir.path().join("stats.txt");
+        let accumulators = PerThreadAccumulator::<CollectedDuplexMetrics>::new(2);
+        for slot in accumulators.slots() {
+            slot.lock().stats.consensus_reads = 3;
+        }
+
+        Box::new(DuplexFinalizeHook {
+            accumulators: Arc::clone(&accumulators),
+            overlapping_enabled: false,
+        })
+        .finalize()
+        .unwrap();
+        assert!(!stats_path.exists());
+
+        Box::new(DuplexStatsFinalizeHook {
+            accumulators,
+            stats_path: requested.then(|| stats_path.clone()),
+            timer: OperationTimer::new("test"),
+        })
+        .finalize()
+        .unwrap();
+
+        assert_eq!(stats_path.exists(), requested);
+        if requested {
+            let stats = std::fs::read_to_string(&stats_path).unwrap();
+            let consensus_reads = stats
+                .lines()
+                .find_map(|line| line.strip_prefix("consensus_reads_emitted\t"))
+                .and_then(|rest| rest.split('\t').next());
+            assert_eq!(consensus_reads, Some("6"), "{stats}");
+        }
     }
 }

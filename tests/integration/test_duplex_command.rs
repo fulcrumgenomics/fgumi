@@ -24,6 +24,7 @@ use tempfile::TempDir;
 use crate::helpers::bam_generator::{
     create_coordinate_sorted_header, create_minimal_header, create_test_reference, to_record_buf,
 };
+use crate::helpers::cli::{assert_failed_run_reports_nothing, logged_count, utf8_path};
 
 /// Create a paired-end read pair for duplex consensus testing.
 ///
@@ -2652,4 +2653,37 @@ fn test_duplex_fails_naming_a_read_whose_missing_mate_cigar_cannot_be_backfilled
          not in the same group. Add MC tags (e.g. with fgumi zipper or samtools fixmate), or keep \
          both reads of each template in the same group."
     );
+}
+
+/// A run that fails part-way does not write its `--stats` file, leaves an earlier run's file
+/// alone, and logs its partial counts but no completion line.
+#[rstest]
+fn a_failed_duplex_writes_no_metrics(
+    #[values(false, true)] existing: bool,
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.bam");
+    create_multi_batch_duplex_bam(&input, 4_000);
+    let stats = dir.path().join("stats.txt");
+    let stderr = assert_failed_run_reports_nothing(
+        &[
+            "duplex",
+            "-i",
+            utf8_path(&input),
+            "-o",
+            "/dev/stdout",
+            "--min-reads",
+            "1",
+            "--stats",
+            utf8_path(&stats),
+            "--compression-level",
+            "0",
+            "--threads",
+            threads,
+        ],
+        std::slice::from_ref(&stats),
+        existing,
+    );
+    assert!(logged_count(&stderr, "Input reads: ") > 0, "{stderr}");
 }

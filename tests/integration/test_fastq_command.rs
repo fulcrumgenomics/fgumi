@@ -14,7 +14,10 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-use crate::helpers::bam_generator::{create_minimal_header, to_record_buf};
+use crate::helpers::bam_generator::{
+    create_minimal_header, shuffled_umi_families, to_record_buf, write_bam,
+};
+use crate::helpers::cli::{assert_failed_run_reports_nothing, utf8_path};
 
 /// Create a BAM file with paired-end reads for testing.
 fn create_paired_bam(path: &PathBuf, read_pairs: Vec<(&str, &str, &str, &str, &str, bool)>) {
@@ -1113,6 +1116,16 @@ fn test_fastq_paired_duplicate_output_rejected() {
     .expect_err("--out0 colliding with --out1 must be rejected");
     assert!(err.to_string().contains("write to"), "got: {err}");
     assert!(!shared.exists(), "rejection must happen before any sink is opened");
+}
+
+/// A run that fails part-way logs no completion line.
+#[test]
+fn a_failed_fastq_logs_no_completion_line() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("in.bam");
+    write_bam(&input, &create_minimal_header("chr1", 100_000), &shuffled_umi_families(5_000, 1));
+    let args = ["fastq", "-i", utf8_path(&input), "-o", "/dev/stdout"];
+    assert_failed_run_reports_nothing(&args, &[], false);
 }
 
 /// Run `fgumi fastq` in paired-split mode with the given `--out1`/`--out2`/`--out0`

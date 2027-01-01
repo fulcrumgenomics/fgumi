@@ -24,7 +24,7 @@ use crate::pipeline::steps::tuning::BamPipelineTuning;
 // ZipperFinalizeHook
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Post-pipeline finalize hook for zipper. Logs the optional
+/// Success-only finalize hook for zipper. Logs the optional
 /// `--exclude-missing-reads` summary, logs "zipper completed
 /// successfully", and calls `timer.log_completion`.
 pub(crate) struct ZipperFinalizeHook {

@@ -4,7 +4,7 @@
 //! Phase 3 (T3a.10) lifts that logic into
 //! [`crate::pipeline::chains::builder::ChainBuilder`]; this module
 //! now holds the codec-specific types and step factory that the builder
-//! imports: `CodecFinalizeHook` and the `build_codec_consensus_step_with_rejects` / `build_codec_consensus_step_kept_only` factories, used
+//! imports: `CodecFinalizeHook`, `CodecStatsFinalizeHook` and the `build_codec_consensus_step_with_rejects` / `build_codec_consensus_step_kept_only` factories, used
 //! by `ChainBuilder::add_codec`.
 //!
 //! Mirrors duplex (2dc8bd8). Codec's chain is structurally the same with a
@@ -83,41 +83,63 @@ pub(crate) struct CodecState {
 impl crate::pipeline::core::item::HeapSize for CodecState {}
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CodecFinalizeHook
+// Finalize hooks
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Post-pipeline finalize hook for codec. Reduces per-thread metrics,
-/// writes the optional stats file, logs the summary banner, finalizes
-/// the rejects writer, and calls `timer.log_completion`.
+/// The consensus statistics summed over every worker slot. Reads without draining, so both
+/// codec finalize hooks can reduce the same accumulators.
+fn reduce_consensus_metrics(
+    accumulators: &PerThreadAccumulator<CollectedCodecMetrics>,
+) -> fgumi_metrics::ConsensusMetrics {
+    let mut stats = CodecConsensusStats::default();
+    for slot in accumulators.slots() {
+        stats.merge(&slot.lock().stats);
+    }
+    stats.to_metrics()
+}
+
+/// Always-run finalize hook for codec: logs the MI-group count and the consensus
+/// summary, which cover only the records processed so far when the run failed. The stats file
+/// and completion lines belong to the success-only [`CodecStatsFinalizeHook`].
+///
+/// Rejects are emitted on the consensus step's second output branch and closed by that
+/// branch's own sink, so no hook finishes them.
 ///
 /// `pub(crate)` so `ChainBuilder` can construct and register it in
 /// `add_codec`.
 pub(crate) struct CodecFinalizeHook {
     pub(crate) accumulators: Arc<PerThreadAccumulator<CollectedCodecMetrics>>,
-    pub(crate) stats_path: Option<std::path::PathBuf>,
-    pub(crate) timer: OperationTimer,
 }
 
 impl FinalizeHook for CodecFinalizeHook {
     fn finalize(self: Box<Self>) -> Result<()> {
-        let CodecFinalizeHook { accumulators, stats_path, timer } = *self;
+        let total_groups: u64 =
+            self.accumulators.slots().iter().map(|slot| slot.lock().groups_processed).sum();
+        info!("Total MI groups processed: {total_groups}");
+        crate::logging::log_consensus_summary(&reduce_consensus_metrics(&self.accumulators));
+        Ok(())
+    }
+}
 
-        // Reduce per-thread accumulators.
-        let mut total_groups = 0u64;
-        let mut merged_stats = CodecConsensusStats::default();
+/// Success-only finalize hook for codec: writes the optional `--stats` file and logs
+/// completion. A failed run never reaches it, so it leaves no partial counts on disk.
+///
+/// `pub(crate)` so `ChainBuilder` can construct and register it in
+/// `add_codec`.
+pub(crate) struct CodecStatsFinalizeHook {
+    pub(crate) accumulators: Arc<PerThreadAccumulator<CollectedCodecMetrics>>,
+    pub(crate) stats_path: Option<std::path::PathBuf>,
+    pub(crate) timer: OperationTimer,
+}
 
-        for slot in accumulators.slots() {
-            let m = slot.lock();
-            total_groups += m.groups_processed;
-            merged_stats.merge(&m.stats);
-        }
+impl FinalizeHook for CodecStatsFinalizeHook {
+    fn finalize(self: Box<Self>) -> Result<()> {
+        let CodecStatsFinalizeHook { accumulators, stats_path, timer } = *self;
+
+        let metrics = reduce_consensus_metrics(&accumulators);
+        let consensus_count = metrics.consensus_reads;
 
         info!("CODEC consensus calling complete");
-        info!("Total MI groups processed: {total_groups}");
-
-        let metrics = merged_stats.to_metrics();
-        let consensus_count = metrics.consensus_reads;
-        crate::logging::log_consensus_summary(&metrics);
 
         if let Some(ref stats_path) = stats_path {
             use fgoxide::io::DelimFile;
@@ -132,9 +154,6 @@ impl FinalizeHook for CodecFinalizeHook {
         }
 
         info!("Wrote {consensus_count} CODEC consensus reads");
-
-        // Rejects are emitted on the consensus step's second output branch
-        // (fan-out) and finalized by the rejects branch's WriteBgzfFile sink.
 
         timer.log_completion(consensus_count);
 
@@ -746,5 +765,40 @@ mod tests {
         let first = batch(&mut state, 0, groups.clone());
         let second = batch(&mut state, 1, groups);
         assert_sized_from_the_previous_batch(&first, &second, state.sizer.last_reserved);
+    }
+
+    /// The stats hook writes `--stats`, summed over all worker slots, after the summary hook
+    /// has read the same accumulators; without `--stats` it writes nothing.
+    #[rstest::rstest]
+    #[case::with_stats(true)]
+    #[case::without_stats(false)]
+    fn stats_hook_writes_the_requested_file(#[case] requested: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let stats_path = dir.path().join("stats.txt");
+        let accumulators = PerThreadAccumulator::<CollectedCodecMetrics>::new(2);
+        for slot in accumulators.slots() {
+            slot.lock().stats.consensus_reads_generated = 3;
+        }
+
+        Box::new(CodecFinalizeHook { accumulators: Arc::clone(&accumulators) }).finalize().unwrap();
+        assert!(!stats_path.exists());
+
+        Box::new(CodecStatsFinalizeHook {
+            accumulators,
+            stats_path: requested.then(|| stats_path.clone()),
+            timer: OperationTimer::new("test"),
+        })
+        .finalize()
+        .unwrap();
+
+        assert_eq!(stats_path.exists(), requested);
+        if requested {
+            let stats = std::fs::read_to_string(&stats_path).unwrap();
+            let consensus_reads = stats
+                .lines()
+                .find_map(|line| line.strip_prefix("consensus_reads_emitted\t"))
+                .and_then(|rest| rest.split('\t').next());
+            assert_eq!(consensus_reads, Some("6"), "{stats}");
+        }
     }
 }

@@ -11,7 +11,8 @@
 //!   2. Pushes the stage's canonical step sequence onto `self.pipeline`
 //!      via [`PipelineBuilder::append_source`] /
 //!      [`PipelineBuilder::append_step`].
-//!   3. Pushes any `FinalizeHook` impl(s) onto `self.finalize`.
+//!   3. Pushes any `FinalizeHook` impl(s) onto `self.finalize` (always run) or
+//!      `self.finalize_on_success`.
 //!
 //! ## Type-erasure compatibility note
 //!
@@ -713,19 +714,16 @@ pub struct ChainBuilder<'a> {
     pipeline: PipelineBuilder,
 
     /// Post-pipeline cleanup hooks. Populated by `add_<stage>` methods.
-    /// Always drained, even when the run fails (see [`BuiltPipeline::run`]).
+    /// Always drained, even when the run fails (see [`BuiltPipeline::run`]),
+    /// so these may log partial counts but must not write a file.
     finalize: Vec<Box<dyn FinalizeHook>>,
 
     /// Post-pipeline hooks that run **only on a fully successful run**.
-    /// Populated by `add_<stage>` methods for actions that publish a derived
-    /// artifact from the run's output (currently only `add_sort`'s
-    /// `SortSummaryFinalizeHook`, which logs the `=== Summary ===` block from
-    /// the standalone-sort stats slot). Gating these mirrors the standalone
-    /// `fgumi sort` flow: a failed run leaves a partial BAM, so publishing a
-    /// derived artifact or summary from it would be stale. The `.bai` sidecar
-    /// for `SinkSpec::BamWithIndex` is NOT one of these — it is written inline
-    /// by the `WriteBgzfFile` sink itself (see `add_sink`), not by a
-    /// finalize hook.
+    /// Populated by `add_<stage>` methods. Metrics files and lines saying that
+    /// a stage completed or wrote something go here: a failed run leaves a
+    /// partial BAM, so either would be wrong. The `.bai` sidecar for
+    /// `SinkSpec::BamWithIndex` is NOT one of these — it is written inline by
+    /// the `WriteBgzfFile` sink itself (see `add_sink`), not by a finalize hook.
     finalize_on_success: Vec<Box<dyn FinalizeHook>>,
 
     /// Shared progress counter threaded through source + stage steps for
@@ -3256,7 +3254,12 @@ impl<'a> ChainBuilder<'a> {
         self.chain_tail_kind = ChainTailKind::SerializedBytes;
 
         let format = opts.format;
-        self.finalize.push(Box::new(FastqFinalizeHook { records_written, timer, format }));
+        // Success-only: the hook logs that the stage completed.
+        self.finalize_on_success.push(Box::new(FastqFinalizeHook {
+            records_written,
+            timer,
+            format,
+        }));
         Ok(())
     }
 
@@ -4269,8 +4272,8 @@ impl<'a> ChainBuilder<'a> {
     /// For [`StagePosition::Intermediate`], the tail is left as
     /// `BamTemplateBatch` so the next stage can consume it directly.
     ///
-    /// Registers an [`ExtractFinalizeHook`] for record count + timer
-    /// logging.
+    /// Registers a success-only [`ExtractFinalizeHook`] for record count +
+    /// timer logging.
     ///
     /// # Errors
     ///
@@ -4354,7 +4357,9 @@ impl<'a> ChainBuilder<'a> {
             self.chain_tail_kind = ChainTailKind::BamTemplateBatch;
         }
 
-        self.finalize.push(Box::new(ExtractFinalizeHook { records_emitted, timer }));
+        // Success-only: the hook logs that the stage completed, and takes a zero
+        // count to mean empty input, which a failed run would make false.
+        self.finalize_on_success.push(Box::new(ExtractFinalizeHook { records_emitted, timer }));
 
         Ok(())
     }
@@ -4398,15 +4403,17 @@ impl<'a> ChainBuilder<'a> {
     /// not replace `self.header` with a consensus header), so it is used as-is.
     ///
     /// Registers two finalize hooks. Always-run: [`CorrectFinalizeHook`]
-    /// (per-thread counter reduce → summary → warn banners →
-    /// `timer.log_completion`). Success-only: [`CorrectMetricsFinalizeHook`],
-    /// which writes the `--metrics` TSV FIRST and then, only when
-    /// `--min-corrected` was given, enforces the ratio gate. That ordering
-    /// matches fgbio: `CorrectUmis` writes its metrics before checking the
+    /// (per-thread counter reduce → summary → warn banners). Success-only:
+    /// [`CorrectMetricsFinalizeHook`], which writes the `--metrics` TSV FIRST,
+    /// then, only when `--min-corrected` was given, enforces the ratio gate, and
+    /// logs completion last. Writing the TSV before the gate matches fgbio:
+    /// `CorrectUmis` writes its metrics before checking the
     /// `--min-corrected` ratio, so a ratio-below-floor failure is not treated
     /// as a processing failure and still leaves the metrics file in place. A
     /// genuine pipeline processing failure skips `finalize_on_success`
     /// entirely, withholding the metrics write (and thus the gate never runs).
+    /// A gate failure still fails the command, so the success-only hooks of the
+    /// stages after correct, registered later, do not run.
     /// The chain-level [`StageTimingFinalizeHook`] is registered by
     /// [`Self::build`] (not here), so it captures the correct `Instant`.
     ///
@@ -4573,10 +4580,11 @@ impl<'a> ChainBuilder<'a> {
         // covers the full pipeline run regardless of how many stages there are.
 
         // Success-only: writes the --metrics TSV, THEN (only when
-        // --min-corrected was given) enforces the ratio gate -- in that exact
-        // order, within one hook. This matches fgbio: a ratio-below-floor
-        // failure is not a processing failure, so the metrics file must
-        // already be on disk by the time the gate can error. Skipped
+        // --min-corrected was given) enforces the ratio gate, THEN logs
+        // completion -- in that exact order, within one hook. This matches
+        // fgbio: a ratio-below-floor failure is not a processing failure, so
+        // the metrics file must already be on disk by the time the gate can
+        // error. Skipped
         // entirely on a genuine pipeline failure, since finalize_on_success
         // does not run at all in that case.
         self.finalize_on_success.push(Box::new(CorrectMetricsFinalizeHook {
@@ -4585,10 +4593,10 @@ impl<'a> ChainBuilder<'a> {
             encoded_umi_set,
             unmatched_umi,
             correct: correct_opts.clone(),
+            timer,
         }));
-        // Always-run: summary + warn banners + timer completion. No longer
-        // includes the --min-corrected gate (see above).
-        self.finalize.push(Box::new(CorrectFinalizeHook { metrics, records_emitted, timer }));
+        // Always-run: summary + warn banners.
+        self.finalize.push(Box::new(CorrectFinalizeHook { metrics, records_emitted }));
 
         Ok(())
     }
@@ -5161,7 +5169,7 @@ impl<'a> ChainBuilder<'a> {
     /// `spec.threading.num_threads().max(4)` so `build()` forwards it to
     /// `PipelineConfig::threads`.
     ///
-    /// Registers a [`ZipperFinalizeHook`] for the missing-reads summary,
+    /// Registers a success-only [`ZipperFinalizeHook`] for the missing-reads summary,
     /// "zipper completed successfully" log, and `timer.log_completion`.
     /// The chain-level [`StageTimingFinalizeHook`] is registered by
     /// [`Self::build`], so a single timer covers the full pipeline run.
@@ -5280,11 +5288,12 @@ impl<'a> ChainBuilder<'a> {
             self.override_pipeline_threads = Some(num_threads);
         }
 
-        // Register ZipperFinalizeHook.
+        // Register ZipperFinalizeHook, success-only because it logs "zipper
+        // completed successfully".
         // The chain-level StageTimingFinalizeHook is inserted at index 0 by
         // build() after all stages have been added — that way a single timer
         // covers the full pipeline run regardless of how many stages there are.
-        self.finalize.push(Box::new(ZipperFinalizeHook {
+        self.finalize_on_success.push(Box::new(ZipperFinalizeHook {
             missing_count,
             records_emitted,
             exclude_missing_reads: zipper_opts.exclude_missing_reads,
@@ -6739,8 +6748,8 @@ impl<'a> ChainBuilder<'a> {
     /// Accepts both template-coordinate-sorted and (with `--allow-unmapped`)
     /// queryname-sorted inputs, matching `GroupReadsByUmi::execute`'s validation.
     ///
-    /// Registers a `GroupFinalizeHook` for accumulators reduce + family-size
-    /// histogram + grouping-metrics + summary banner + timer.
+    /// Registers an always-run `GroupFinalizeHook` for the summary banner, and a
+    /// success-only `GroupMetricsFinalizeHook` for the metrics files and timer.
     /// The chain-level [`StageTimingFinalizeHook`] is registered by
     /// [`Self::build`] (not here), so it captures the correct `Instant`.
     ///
@@ -6758,8 +6767,9 @@ impl<'a> ChainBuilder<'a> {
         use crate::logging::OperationTimer;
         use crate::per_thread_accumulator::PerThreadAccumulator;
         use crate::pipeline::chains::commands::group::{
-            GroupFinalizeHook, build_group_assign_step, build_group_finish_step,
-            build_group_mi_assign_step, build_group_process_step, build_group_serialize_step,
+            GroupFinalizeHook, GroupMetricsFinalizeHook, build_group_assign_step,
+            build_group_finish_step, build_group_mi_assign_step, build_group_process_step,
+            build_group_serialize_step,
         };
         use crate::pipeline::steps::group::join::JoinHalfMapped;
         use crate::pipeline::steps::group::position::GroupByPosition;
@@ -7117,11 +7127,13 @@ impl<'a> ChainBuilder<'a> {
         // stages re-derive it from `*SamTag::MI` directly (see
         // `templates_to_mi_step`), so it is not carried on `ChainBuilder`.
 
-        // Register the group finalize hook.
+        // Register the group finalize hooks: the summary always, the metrics files
+        // and completion lines only after a successful run.
         // The chain-level StageTimingFinalizeHook is inserted at index 0 by
         // build() after all stages have been added — that way a single timer
         // covers the full pipeline run regardless of how many stages there are.
-        self.finalize.push(Box::new(GroupFinalizeHook {
+        self.finalize.push(Box::new(GroupFinalizeHook { accumulators: Arc::clone(&accumulators) }));
+        self.finalize_on_success.push(Box::new(GroupMetricsFinalizeHook {
             accumulators,
             output_path,
             family_size_histogram: group.family_size_histogram.clone(),
@@ -7382,9 +7394,9 @@ impl<'a> ChainBuilder<'a> {
     /// to be set (mirrors the same check in `Simplex::execute`'s CLI
     /// pre-flight).
     ///
-    /// Registers a `SimplexFinalizeHook` for accumulators reduce, stats write,
-    /// overlapping-consensus stats log, summary banner, rejects-writer
-    /// finalize, and timer.
+    /// Registers an always-run `SimplexFinalizeHook` for the overlapping-consensus
+    /// stats and summary banner, and a success-only `SimplexStatsFinalizeHook` for
+    /// the stats file and timer.
     /// The chain-level [`StageTimingFinalizeHook`] is registered by
     /// [`Self::build`] (not here), so it captures the correct `Instant`.
     ///
@@ -7409,8 +7421,8 @@ impl<'a> ChainBuilder<'a> {
         use crate::per_thread_accumulator::PerThreadAccumulator;
         use crate::pipeline::chains::commands::simplex::{
             CollectedSimplexMetrics, SimplexConsensusCaptures, SimplexFinalizeHook,
-            build_simplex_consensus_step_kept_only, build_simplex_consensus_step_metrics,
-            build_simplex_consensus_step_with_rejects,
+            SimplexStatsFinalizeHook, build_simplex_consensus_step_kept_only,
+            build_simplex_consensus_step_metrics, build_simplex_consensus_step_with_rejects,
             build_simplex_consensus_step_with_rejects_and_metrics, simplex_consensus_options,
         };
         use crate::pipeline::steps::group::mi::GroupByMi;
@@ -7715,14 +7727,18 @@ impl<'a> ChainBuilder<'a> {
         let tail = self.finish_consensus_tail(consensus_branch0, position)?;
         self.current_tail = Some(tail);
 
-        // Register the simplex finalize hook.
+        // Register the simplex finalize hooks: the summary always, the stats file and
+        // completion lines only after a successful run.
         // The chain-level StageTimingFinalizeHook is inserted at index 0 by
         // build() after all stages have been added — that way a single timer
         // covers the full pipeline run regardless of how many stages there are.
         self.finalize.push(Box::new(SimplexFinalizeHook {
+            accumulators: Arc::clone(&accumulators),
+            overlapping_enabled,
+        }));
+        self.finalize_on_success.push(Box::new(SimplexStatsFinalizeHook {
             accumulators,
             stats_path: simplex.stats_opts.stats.clone(),
-            overlapping_enabled,
             timer,
         }));
 
@@ -7755,9 +7771,9 @@ impl<'a> ChainBuilder<'a> {
     /// to be set (mirrors the same check in `Duplex::execute`'s CLI
     /// pre-flight).
     ///
-    /// Registers a `DuplexFinalizeHook` for accumulators reduce, stats write,
-    /// overlapping-consensus stats log, summary banner, rejects-writer
-    /// finalize, and timer.
+    /// Registers an always-run `DuplexFinalizeHook` for the overlapping-consensus
+    /// stats and summary banner, and a success-only `DuplexStatsFinalizeHook` for
+    /// the stats file and timer.
     /// The chain-level [`StageTimingFinalizeHook`] is registered by
     /// [`Self::build`] (not here), so it captures the correct `Instant`.
     ///
@@ -7781,8 +7797,8 @@ impl<'a> ChainBuilder<'a> {
         use crate::per_thread_accumulator::PerThreadAccumulator;
         use crate::pipeline::chains::commands::duplex::{
             CollectedDuplexMetrics, DuplexConsensusCaptures, DuplexFinalizeHook,
-            build_duplex_consensus_step_kept_only, build_duplex_consensus_step_metrics,
-            build_duplex_consensus_step_with_rejects,
+            DuplexStatsFinalizeHook, build_duplex_consensus_step_kept_only,
+            build_duplex_consensus_step_metrics, build_duplex_consensus_step_with_rejects,
             build_duplex_consensus_step_with_rejects_and_metrics, duplex_consensus_tuning,
         };
         use crate::pipeline::steps::group::mi::GroupByMi;
@@ -8101,14 +8117,18 @@ impl<'a> ChainBuilder<'a> {
         let tail = self.finish_consensus_tail(consensus_branch0, position)?;
         self.current_tail = Some(tail);
 
-        // Register the duplex finalize hook.
+        // Register the duplex finalize hooks: the summary always, the stats file and
+        // completion lines only after a successful run.
         // The chain-level StageTimingFinalizeHook is inserted at index 0 by
         // build() after all stages have been added — that way a single timer
         // covers the full pipeline run regardless of how many stages there are.
         self.finalize.push(Box::new(DuplexFinalizeHook {
+            accumulators: Arc::clone(&accumulators),
+            overlapping_enabled,
+        }));
+        self.finalize_on_success.push(Box::new(DuplexStatsFinalizeHook {
             accumulators,
             stats_path: duplex.stats_opts.stats.clone(),
-            overlapping_enabled,
             timer,
         }));
 
@@ -8139,8 +8159,8 @@ impl<'a> ChainBuilder<'a> {
     /// input read groups — mirrors the Phase 2 behaviour in `build_codec_chain`
     /// where `prefix_or_from_header` was called on `input_header`.
     ///
-    /// Registers a `CodecFinalizeHook` for accumulators reduce, stats write,
-    /// summary banner, rejects-writer finalize, and timer.
+    /// Registers an always-run `CodecFinalizeHook` for the summary banner, and a
+    /// success-only `CodecStatsFinalizeHook` for the stats file and timer.
     /// The chain-level [`StageTimingFinalizeHook`] is registered by
     /// [`Self::build`] (not here), so it captures the correct `Instant`.
     ///
@@ -8163,9 +8183,9 @@ impl<'a> ChainBuilder<'a> {
         use crate::logging::OperationTimer;
         use crate::per_thread_accumulator::PerThreadAccumulator;
         use crate::pipeline::chains::commands::codec::{
-            CodecConsensusCaptures, CodecFinalizeHook, CollectedCodecMetrics,
-            build_codec_consensus_step_kept_only, build_codec_consensus_step_metrics,
-            build_codec_consensus_step_with_rejects,
+            CodecConsensusCaptures, CodecFinalizeHook, CodecStatsFinalizeHook,
+            CollectedCodecMetrics, build_codec_consensus_step_kept_only,
+            build_codec_consensus_step_metrics, build_codec_consensus_step_with_rejects,
             build_codec_consensus_step_with_rejects_and_metrics, codec_consensus_options,
         };
         use crate::pipeline::steps::group::mi::GroupByMi;
@@ -8436,11 +8456,13 @@ impl<'a> ChainBuilder<'a> {
         let tail = self.finish_consensus_tail(consensus_branch0, position)?;
         self.current_tail = Some(tail);
 
-        // Register the codec finalize hook.
+        // Register the codec finalize hooks: the summary always, the stats file and
+        // completion lines only after a successful run.
         // The chain-level StageTimingFinalizeHook is inserted at index 0 by
         // build() after all stages have been added — that way a single timer
         // covers the full pipeline run regardless of how many stages there are.
-        self.finalize.push(Box::new(CodecFinalizeHook {
+        self.finalize.push(Box::new(CodecFinalizeHook { accumulators: Arc::clone(&accumulators) }));
+        self.finalize_on_success.push(Box::new(CodecStatsFinalizeHook {
             accumulators,
             stats_path: codec.stats_opts.stats.clone(),
             timer,
@@ -8635,19 +8657,17 @@ impl<'a> ChainBuilder<'a> {
             self.use_drain_first_scheduler = true;
         }
 
-        // Register the clip finalize hook.
+        // Register the clip finalize hooks: the counts always, the `--metrics` TSV
+        // and the completion lines only after success.
         // The chain-level StageTimingFinalizeHook is inserted at index 0 by
         // build() after all stages have been added — that way a single timer
         // covers the full pipeline run regardless of how many stages there are.
-        self.finalize.push(Box::new(ClipFinalizeHook { metrics, progress_counter, timer }));
-
-        // Success-only: reduce the per-thread `--metrics` accumulator and write
-        // the TSV. A failed/partial run publishes no stale metrics file — a metrics
-        // TSV is only meaningful once every record was processed.
-        if let Some((accumulator, metrics_path)) = metrics_target {
-            self.finalize_on_success
-                .push(Box::new(ClipMetricsFinalizeHook { accumulator, metrics_path }));
-        }
+        self.finalize.push(Box::new(ClipFinalizeHook { metrics }));
+        self.finalize_on_success.push(Box::new(ClipMetricsFinalizeHook {
+            metrics_target,
+            progress_counter,
+            timer,
+        }));
 
         Ok(())
     }
@@ -9034,23 +9054,21 @@ impl<'a> ChainBuilder<'a> {
             }
         }
 
-        // Register the filter finalize hooks. The stats file is written by a
-        // success-only hook so a failed/partial run never publishes counts; the
-        // summary banner stays on the always-run hook so it reports even after a
-        // failure.
+        // Register the filter finalize hooks. The stats file and the completion
+        // lines come from a success-only hook so a failed/partial run never
+        // publishes counts or claims to have finished; the summary banner stays on
+        // the always-run hook so it reports even after a failure.
         // The chain-level StageTimingFinalizeHook is inserted at index 0 by
         // build() after all stages have been added — that way a single timer
         // covers the full pipeline run regardless of how many stages there are.
-        if let Some(stats_path) = filter.stats.clone() {
-            self.finalize_on_success.push(Box::new(FilterStatsFinalizeHook {
-                accumulators: Arc::clone(&accumulators),
-                stats_path,
-            }));
-        }
-        self.finalize.push(Box::new(FilterFinalizeHook {
-            accumulators,
+        self.finalize_on_success.push(Box::new(FilterStatsFinalizeHook {
+            accumulators: Arc::clone(&accumulators),
+            stats_path: filter.stats.clone(),
             has_rejects: track_rejects,
             timer,
+        }));
+        self.finalize.push(Box::new(FilterFinalizeHook {
+            accumulators,
             methylation_skips: Arc::clone(&setup.methylation_skips),
         }));
 
@@ -9067,10 +9085,11 @@ impl<'a> ChainBuilder<'a> {
     /// record. The
     /// `OperationTimer` + `Starting Retag` banner are constructed here (matching
     /// `add_filter`/`add_dedup` — the builder owns the banner, not the command's
-    /// `execute_chain`), and the timer is moved into `RetagFinalizeHook`. Two
-    /// finalize hooks are registered: a success-only `RetagMetricsFinalizeHook`
-    /// (warn-on-zero + `--metrics` TSV, so a failed run publishes neither) and an
-    /// always-run `RetagFinalizeHook` (summary banner + timer completion).
+    /// `execute_chain`), and the timer is moved into `RetagMetricsFinalizeHook`.
+    /// Two finalize hooks are registered: a success-only
+    /// `RetagMetricsFinalizeHook` (warn-on-zero + `--metrics` TSV + timer
+    /// completion, so a failed run publishes none of them) and an always-run
+    /// `RetagFinalizeHook` (summary banner).
     ///
     /// # Errors
     /// Returns an error if `position` is `Intermediate`, if the chain tail is not
@@ -9154,18 +9173,19 @@ impl<'a> ChainBuilder<'a> {
         };
         self.current_tail = Some(process_tail);
 
-        // Success-only: warn-on-zero + metrics TSV (a failed run publishes neither).
+        // Success-only: warn-on-zero + metrics TSV + timer completion.
         self.finalize_on_success.push(Box::new(RetagMetricsFinalizeHook {
             accumulators: Arc::clone(&accumulators),
             operations: retag.operations.clone(),
             metrics: retag.metrics.clone(),
+            progress: Arc::clone(&setup.progress_counter),
+            timer,
         }));
-        // Always-run: summary banner + timer completion.
+        // Always-run: summary banner.
         self.finalize.push(Box::new(RetagFinalizeHook {
             accumulators,
             operations: retag.operations.clone(),
             progress: Arc::clone(&setup.progress_counter),
-            timer,
         }));
 
         Ok(())
@@ -9190,7 +9210,9 @@ impl<'a> ChainBuilder<'a> {
     /// `Intermediate` returns `Err` as a guard until a concrete fused path
     /// requires it.
     ///
-    /// Registers a `DedupFinalizeHook` for metrics reduction + summary banner.
+    /// Registers an always-run `DedupFinalizeHook` for the missing-`tc`-tag check,
+    /// and a success-only `DedupMetricsFinalizeHook` for the metrics files, summary
+    /// and timer.
     /// The chain-level [`StageTimingFinalizeHook`] is registered by
     /// [`Self::build`] (not here), so it captures the correct `Instant`.
     ///
@@ -9209,7 +9231,8 @@ impl<'a> ChainBuilder<'a> {
         use crate::logging::OperationTimer;
         use crate::per_thread_accumulator::PerThreadAccumulator;
         use crate::pipeline::chains::commands::dedup::{
-            DedupFinalizeHook, build_mi_assign_step, build_process_step, build_serialize_step,
+            DedupFinalizeHook, DedupMetricsFinalizeHook, build_mi_assign_step, build_process_step,
+            build_serialize_step,
         };
         use crate::pipeline::chains::commands::dedup_order::DedupOrder;
         use crate::pipeline::steps::dedup_join::{DedupJoin, DedupJoinCounts, DedupJoiner};
@@ -9439,11 +9462,25 @@ impl<'a> ChainBuilder<'a> {
             self.use_drain_first_scheduler = true;
         }
 
-        // Register the dedup finalize hook.
+        // Register the dedup finalize hooks: the counts and the `tc` check always,
+        // the metrics files and completion lines only after a run that succeeds and
+        // passes it.
         // The chain-level StageTimingFinalizeHook is inserted at index 0 by
         // build() after all stages have been added — that way a single timer
         // covers the full pipeline run regardless of how many stages there are.
+        let library_index = fgumi_bam_io::LibraryIndex::from_header(&self.header)?;
+        let runtime_header = self.pending_header_handle.clone().map(|handle| {
+            crate::pipeline::chains::commands::dedup::RuntimeHeader {
+                handle,
+                sample_override: dedup.sample.clone(),
+            }
+        });
         self.finalize.push(Box::new(DedupFinalizeHook {
+            accumulators: Arc::clone(&accumulators),
+            library_index: library_index.clone(),
+            runtime_header: runtime_header.clone(),
+        }));
+        self.finalize_on_success.push(Box::new(DedupMetricsFinalizeHook {
             accumulators,
             metrics_path: dedup.metrics.clone(),
             family_size_histogram_path: dedup.family_size_histogram.clone(),
@@ -9451,14 +9488,9 @@ impl<'a> ChainBuilder<'a> {
             // `dedup.duplication_ladder`, so `zip` yields `Some` exactly when the
             // flag is set — the invariant is now in the type, not an assert.
             duplication_ladder: dedup.duplication_ladder.clone().zip(ladder_recorder),
-            library_index: fgumi_bam_io::LibraryIndex::from_header(&self.header)?,
+            library_index,
             sample: crate::commands::dedup::resolve_sample(&self.header, dedup.sample.as_deref()),
-            runtime_header: self.pending_header_handle.clone().map(|handle| {
-                crate::pipeline::chains::commands::dedup::RuntimeHeader {
-                    handle,
-                    sample_override: dedup.sample.clone(),
-                }
-            }),
+            runtime_header,
             half_mapped: half_mapped_report,
             mixed_half_mapped_warned,
             timer,

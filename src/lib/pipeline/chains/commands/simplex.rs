@@ -4,7 +4,7 @@
 //! Phase 3 (T3a.8) lifts that logic into
 //! [`crate::pipeline::chains::builder::ChainBuilder`]; this module
 //! now holds the simplex-specific types and step factory that the builder
-//! imports: `SimplexFinalizeHook` and the `build_simplex_consensus_step_with_rejects` / `build_simplex_consensus_step_kept_only` factories, used
+//! imports: `SimplexFinalizeHook`, `SimplexStatsFinalizeHook` and the `build_simplex_consensus_step_with_rejects` / `build_simplex_consensus_step_kept_only` factories, used
 //! by `ChainBuilder::add_simplex`.
 //!
 //! Mirrors the dedup (6423252), filter (8eead93), clip (8e95428), group
@@ -93,36 +93,45 @@ pub(crate) struct ConsensusState {
 impl crate::pipeline::core::item::HeapSize for ConsensusState {}
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SimplexFinalizeHook
+// Finalize hooks
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Post-pipeline finalize hook for simplex. Reduces per-thread metrics,
-/// writes the optional stats file, logs the overlapping-consensus stats
-/// (if enabled), logs the summary banner, finalizes the rejects writer,
-/// and calls `timer.log_completion`.
+/// The consensus statistics summed over every worker slot. Reads without draining, so both
+/// simplex finalize hooks can reduce the same accumulators.
+fn reduce_consensus_metrics(
+    accumulators: &PerThreadAccumulator<CollectedSimplexMetrics>,
+) -> fgumi_metrics::ConsensusMetrics {
+    let mut stats = ConsensusCallingStats::new();
+    for slot in accumulators.slots() {
+        stats.merge(&slot.lock().stats);
+    }
+    stats.to_metrics()
+}
+
+/// Always-run finalize hook for simplex: logs the overlapping-bases stats (if enabled), the
+/// MI-group count and the consensus summary, which cover only the records processed so far
+/// when the run failed. The stats file and completion lines belong to the success-only
+/// [`SimplexStatsFinalizeHook`].
+///
+/// Rejects are emitted on the consensus step's second output branch and closed by that
+/// branch's own sink, so no hook finishes them.
 ///
 /// `pub(crate)` so `ChainBuilder` can construct and register it in
 /// `add_simplex`.
 pub(crate) struct SimplexFinalizeHook {
     pub(crate) accumulators: Arc<PerThreadAccumulator<CollectedSimplexMetrics>>,
-    pub(crate) stats_path: Option<std::path::PathBuf>,
     pub(crate) overlapping_enabled: bool,
-    pub(crate) timer: OperationTimer,
 }
 
 impl FinalizeHook for SimplexFinalizeHook {
     fn finalize(self: Box<Self>) -> Result<()> {
-        let SimplexFinalizeHook { accumulators, stats_path, overlapping_enabled, timer } = *self;
+        let SimplexFinalizeHook { accumulators, overlapping_enabled } = *self;
 
-        // Reduce per-thread accumulators.
         let mut total_groups = 0u64;
-        let mut merged_stats = ConsensusCallingStats::new();
         let mut merged_overlapping_stats = CorrectionStats::new();
-
         for slot in accumulators.slots() {
             let m = slot.lock();
             total_groups += m.groups_processed;
-            merged_stats.merge(&m.stats);
             if let Some(ref ocs) = m.overlapping_stats {
                 merged_overlapping_stats.merge(ocs);
             }
@@ -132,12 +141,31 @@ impl FinalizeHook for SimplexFinalizeHook {
             log_overlapping_stats(&merged_overlapping_stats);
         }
 
-        info!("Consensus calling complete");
         info!("Total MI groups processed: {total_groups}");
+        crate::logging::log_consensus_summary(&reduce_consensus_metrics(&accumulators));
+        Ok(())
+    }
+}
 
-        let metrics = merged_stats.to_metrics();
+/// Success-only finalize hook for simplex: writes the optional `--stats` file and logs
+/// completion. A failed run never reaches it, so it leaves no partial counts on disk.
+///
+/// `pub(crate)` so `ChainBuilder` can construct and register it in
+/// `add_simplex`.
+pub(crate) struct SimplexStatsFinalizeHook {
+    pub(crate) accumulators: Arc<PerThreadAccumulator<CollectedSimplexMetrics>>,
+    pub(crate) stats_path: Option<std::path::PathBuf>,
+    pub(crate) timer: OperationTimer,
+}
+
+impl FinalizeHook for SimplexStatsFinalizeHook {
+    fn finalize(self: Box<Self>) -> Result<()> {
+        let SimplexStatsFinalizeHook { accumulators, stats_path, timer } = *self;
+
+        let metrics = reduce_consensus_metrics(&accumulators);
         let consensus_count = metrics.consensus_reads;
-        crate::logging::log_consensus_summary(&metrics);
+
+        info!("Consensus calling complete");
 
         if let Some(ref stats_path) = stats_path {
             use fgoxide::io::DelimFile;
@@ -149,10 +177,6 @@ impl FinalizeHook for SimplexFinalizeHook {
         }
 
         info!("Wrote {consensus_count} consensus reads");
-
-        // Rejects are now emitted on the consensus step's second output branch
-        // (fan-out) and finalized by the rejects branch's own WriteBgzfFile sink,
-        // so there is no rejects writer to finish here.
 
         timer.log_completion(consensus_count);
 
@@ -847,5 +871,45 @@ mod tests {
         let first = batch(&mut state, 0, groups.clone());
         let second = batch(&mut state, 1, groups);
         assert_sized_from_the_previous_batch(&first, &second, state.sizer.last_reserved);
+    }
+
+    /// The stats hook writes `--stats`, summed over all worker slots, after the summary hook
+    /// has read the same accumulators; without `--stats` it writes nothing.
+    #[rstest::rstest]
+    #[case::with_stats(true)]
+    #[case::without_stats(false)]
+    fn stats_hook_writes_the_requested_file(#[case] requested: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let stats_path = dir.path().join("stats.txt");
+        let accumulators = PerThreadAccumulator::<CollectedSimplexMetrics>::new(2);
+        for slot in accumulators.slots() {
+            slot.lock().stats.consensus_reads = 3;
+        }
+
+        Box::new(SimplexFinalizeHook {
+            accumulators: Arc::clone(&accumulators),
+            overlapping_enabled: false,
+        })
+        .finalize()
+        .unwrap();
+        assert!(!stats_path.exists());
+
+        Box::new(SimplexStatsFinalizeHook {
+            accumulators,
+            stats_path: requested.then(|| stats_path.clone()),
+            timer: OperationTimer::new("test"),
+        })
+        .finalize()
+        .unwrap();
+
+        assert_eq!(stats_path.exists(), requested);
+        if requested {
+            let stats = std::fs::read_to_string(&stats_path).unwrap();
+            let consensus_reads = stats
+                .lines()
+                .find_map(|line| line.strip_prefix("consensus_reads_emitted\t"))
+                .and_then(|rest| rest.split('\t').next());
+            assert_eq!(consensus_reads, Some("6"), "{stats}");
+        }
     }
 }

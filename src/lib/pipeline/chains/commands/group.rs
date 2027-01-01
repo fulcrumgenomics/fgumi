@@ -4,8 +4,8 @@
 //! Phase 3 (T3a.7) lifts that logic into
 //! [`crate::pipeline::chains::builder::ChainBuilder`]; this module
 //! now holds the group-specific types and step factories that the builder
-//! imports: `GroupFinalizeHook` and the step-factory functions used by
-//! `ChainBuilder::add_group`.
+//! imports: `GroupFinalizeHook`, `GroupMetricsFinalizeHook` and the step-factory
+//! functions used by `ChainBuilder::add_group`.
 //!
 //! Mirrors the dedup (6423252), filter (8eead93), clip (8e95428) reference
 //! migrations.
@@ -13,9 +13,7 @@
 use std::io;
 use std::sync::Arc;
 
-use ahash::AHashMap;
 use anyhow::Result;
-use fgumi_metrics::TemplateFilterCounts;
 
 use crate::commands::group::{
     GroupMetricsAccumulator, build_grouping_metrics, write_metrics_for_chain,
@@ -40,18 +38,48 @@ use crate::pipeline::steps::serialize_processed::{
 use crate::pipeline::steps::types::DecompressedBlock;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// GroupFinalizeHook
+// Finalize hooks
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Post-pipeline finalize hook for group. Reduces per-thread metric
-/// accumulators, writes the optional metrics files (family-size histogram,
-/// grouping-metrics, position-group-size histogram, and `--metrics PREFIX`
-/// outputs), logs the UMI grouping summary banner, and calls
-/// `timer.log_completion`.
+/// Sum the per-thread group counters. Reads without draining, so both group finalize hooks
+/// can reduce the same accumulators.
+fn reduce_group_metrics(
+    accumulators: &PerThreadAccumulator<GroupMetricsAccumulator>,
+) -> GroupMetricsAccumulator {
+    let mut totals = GroupMetricsAccumulator::default();
+    for slot in accumulators.slots() {
+        totals.merge(&slot.lock());
+    }
+    totals
+}
+
+/// Always-run finalize hook for group: logs the UMI grouping summary, which covers only the
+/// records processed so far when the run failed. Files and completion lines belong to the
+/// success-only [`GroupMetricsFinalizeHook`].
 ///
 /// `pub(crate)` so `ChainBuilder` can construct and register it in
 /// `add_group`.
 pub(crate) struct GroupFinalizeHook {
+    pub(crate) accumulators: Arc<PerThreadAccumulator<GroupMetricsAccumulator>>,
+}
+
+impl FinalizeHook for GroupFinalizeHook {
+    fn finalize(self: Box<Self>) -> Result<()> {
+        let totals = reduce_group_metrics(&self.accumulators);
+        let metrics = build_grouping_metrics(&totals.filter_counts, &totals.family_sizes);
+        crate::logging::log_umi_grouping_summary(&metrics);
+        crate::umi::warn_too_long_to_correct(totals.too_long_to_correct);
+        Ok(())
+    }
+}
+
+/// Success-only finalize hook for group: writes the optional metrics files (family-size
+/// histogram, grouping metrics, the `--metrics PREFIX` outputs and the assign census) and
+/// logs completion. A failed run never reaches it, so it leaves no partial counts on disk.
+///
+/// `pub(crate)` so `ChainBuilder` can construct and register it in
+/// `add_group`.
+pub(crate) struct GroupMetricsFinalizeHook {
     pub(crate) accumulators: Arc<PerThreadAccumulator<GroupMetricsAccumulator>>,
     pub(crate) output_path: std::path::PathBuf,
     pub(crate) family_size_histogram: Option<std::path::PathBuf>,
@@ -70,12 +98,11 @@ pub(crate) struct GroupFinalizeHook {
     pub(crate) mixed_half_mapped_warned: Arc<std::sync::atomic::AtomicBool>,
 }
 
-impl FinalizeHook for GroupFinalizeHook {
+impl FinalizeHook for GroupMetricsFinalizeHook {
     fn finalize(self: Box<Self>) -> Result<()> {
-        use crate::logging::log_umi_grouping_summary;
         use log::info;
 
-        let GroupFinalizeHook {
+        let GroupMetricsFinalizeHook {
             accumulators,
             output_path,
             family_size_histogram,
@@ -88,30 +115,11 @@ impl FinalizeHook for GroupFinalizeHook {
             mixed_half_mapped_warned,
         } = *self;
 
-        // Reduce per-thread accumulators.
-        let mut family_size_counter: AHashMap<usize, u64> = AHashMap::new();
-        let mut position_group_size_counter: AHashMap<usize, u64> = AHashMap::new();
-        let mut total_filter_counts = TemplateFilterCounts::new();
-        let mut too_long_to_correct = 0;
-        let mut census = crate::commands::group_census::AssignCensus::default();
-        for slot in accumulators.slots() {
-            let acc = slot.lock();
-            too_long_to_correct += acc.too_long_to_correct;
-            census.merge(&acc.census);
-            for (&size, &count) in &acc.family_sizes {
-                *family_size_counter.entry(size).or_insert(0) += count;
-            }
-            for (&size, &count) in &acc.position_group_sizes {
-                *position_group_size_counter.entry(size).or_insert(0) += count;
-            }
-            total_filter_counts.merge(&acc.filter_counts);
-        }
+        let totals = reduce_group_metrics(&accumulators);
+        let metrics = build_grouping_metrics(&totals.filter_counts, &totals.family_sizes);
 
-        let metrics = build_grouping_metrics(&total_filter_counts, &family_size_counter);
-
-        // Log summary banner (verbatim from the original execute).
-        log_umi_grouping_summary(&metrics);
-        crate::umi::warn_too_long_to_correct(too_long_to_correct);
+        // Logged here, not in the always-run hook: the join fills in its counts only once its
+        // input drains, so those of a failed run could be zeros.
         let half_mapped = half_mapped.map(|counts| *counts.lock());
         if let Some(counts) = &half_mapped {
             log_half_mapped_counts(
@@ -126,8 +134,8 @@ impl FinalizeHook for GroupFinalizeHook {
         {
             write_metrics_for_chain(
                 &metrics,
-                &family_size_counter,
-                &position_group_size_counter,
+                &totals.family_sizes,
+                &totals.position_group_sizes,
                 family_size_histogram.as_deref(),
                 grouping_metrics.as_deref(),
                 metrics_prefix.as_deref(),
@@ -136,7 +144,7 @@ impl FinalizeHook for GroupFinalizeHook {
         }
 
         if let Some(prefix) = &assign_census {
-            census.write(prefix)?;
+            totals.census.write(prefix)?;
         }
 
         timer.log_completion(metrics.accepted_records);
@@ -390,6 +398,8 @@ mod tests {
     use super::*;
     use crate::grouper::ProcessedPositionGroup;
     use crate::template::Template;
+    use ahash::AHashMap;
+    use fgumi_metrics::TemplateFilterCounts;
     use fgumi_umi::MoleculeId;
 
     /// Build a [`ProcessedPositionGroup`] carrying `distinct_mi_count` and the
@@ -459,5 +469,74 @@ mod tests {
             .expect_err("cumulative MI counter should overflow");
         assert_eq!(err.kind(), io::ErrorKind::Other);
         assert!(err.to_string().contains("MoleculeId offset overflow"));
+    }
+
+    /// The metrics hook writes every requested file, summed over all worker slots, after the
+    /// summary hook has read the same accumulators; with no paths set it writes nothing.
+    #[rstest::rstest]
+    #[case::every_path(true)]
+    #[case::no_paths(false)]
+    fn metrics_hook_writes_the_requested_files(#[case] requested: bool) {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| requested.then(|| dir.path().join(name));
+        let accumulators = PerThreadAccumulator::<GroupMetricsAccumulator>::new(2);
+        for slot in accumulators.slots() {
+            let mut counts = TemplateFilterCounts::new();
+            counts.record_accepted(1);
+            counts.record_accepted(1);
+            let mut acc = slot.lock();
+            // One family of two templates per slot.
+            acc.record_group([(2, 1)].into_iter().collect(), &counts);
+            acc.census.record_group(2, &[], Duration::from_nanos(1));
+        }
+
+        Box::new(GroupFinalizeHook { accumulators: Arc::clone(&accumulators) }).finalize().unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        Box::new(GroupMetricsFinalizeHook {
+            accumulators,
+            output_path: dir.path().join("out.bam"),
+            family_size_histogram: path("sizes.txt"),
+            grouping_metrics: path("grouping.txt"),
+            metrics_prefix: path("prefix"),
+            assign_census: path("census"),
+            side_output: None,
+            timer: OperationTimer::new("test"),
+            half_mapped: None,
+            mixed_half_mapped_warned: Arc::default(),
+        })
+        .finalize()
+        .unwrap();
+
+        let mut written: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        written.sort_unstable();
+        let expected: &[&str] = if requested {
+            &[
+                "census.assign_calls.txt",
+                "census.position_groups.txt",
+                "grouping.txt",
+                "prefix.family_sizes.txt",
+                "prefix.grouping_metrics.txt",
+                "prefix.position_group_sizes.txt",
+                "sizes.txt",
+            ]
+        } else {
+            &[]
+        };
+        assert_eq!(written, expected);
+        if requested {
+            let sizes = std::fs::read_to_string(dir.path().join("sizes.txt")).unwrap();
+            let row: Vec<_> = sizes.lines().nth(1).unwrap().split('\t').take(2).collect();
+            assert_eq!(row, ["2", "2"], "families of size 2, one from each slot: {sizes}");
+            let census =
+                std::fs::read_to_string(dir.path().join("census.position_groups.txt")).unwrap();
+            let groups = census.lines().nth(1).unwrap().split('\t').nth(2);
+            assert_eq!(groups, Some("2"), "one position group from each slot: {census}");
+        }
     }
 }

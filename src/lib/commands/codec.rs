@@ -584,8 +584,8 @@ impl Command for Codec {
         // `execute_chain`, with or without `--threads` (absent `--threads` runs
         // the chain at a single worker). `add_codec` logs the `Calling CODEC
         // consensus` timer, the `Starting CODEC consensus calling` banner +
-        // option lines, and the codec finalize hook logs the summary and the
-        // `--stats` TSV. Running any of those here would double-log and
+        // option lines, and the codec finalize hooks log the summary and write
+        // the `--stats` TSV. Running any of those here would double-log and
         // pre-consume stdin, so `execute` only does the pre-flight above.
         self.execute_chain(command_line)
     }
@@ -595,8 +595,8 @@ impl Codec {
     /// execution path, with or without `--threads`.
     ///
     /// The chain opens its own source, validates the template-coordinate sort
-    /// order, calls consensus, writes the output BAM, and writes the
-    /// rejects/stats via the codec finalize hook. `--threads 1` (or absent
+    /// order, calls consensus, writes the output BAM and rejects, and
+    /// writes the stats via `CodecStatsFinalizeHook`. `--threads 1` (or absent
     /// `--threads`) runs the chain at a single worker, which is the in-process
     /// parity oracle for the multi-worker case (see
     /// `test_codec_chain_matches_single_threaded`).
