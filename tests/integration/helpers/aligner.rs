@@ -10,9 +10,19 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// Returns the first real aligner binary found on `PATH` (`bwa-mem3`
-/// preferred, then classic `bwa`), or `None` if neither is installed.
+/// preferred, then classic `bwa`), or `None` if neither is installed. Like
+/// [`bwa_mem3_or_skip`], finding none fails instead when
+/// `FGUMI_BWA_MEM3_REQUIRE_TOOLS` is set.
+///
+/// A test that calls this or `bwa_mem3_or_skip` runs for real only if the filter
+/// of the `e2e-parity` job in `check.yml` selects it; elsewhere it skips.
 pub fn aligner_binary() -> Option<&'static str> {
-    ["bwa-mem3", "bwa"].into_iter().find(|bin| which::which(bin).is_ok())
+    let binary = ["bwa-mem3", "bwa"].into_iter().find(|bin| which::which(bin).is_ok());
+    assert!(
+        binary.is_some() || std::env::var_os("FGUMI_BWA_MEM3_REQUIRE_TOOLS").is_none(),
+        "FGUMI_BWA_MEM3_REQUIRE_TOOLS is set but neither bwa-mem3 nor bwa is on PATH"
+    );
+    binary
 }
 
 /// Whether `bwa-mem3` is on `PATH` for a real-aligner test. Without it the test

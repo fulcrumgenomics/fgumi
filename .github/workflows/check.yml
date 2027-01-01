@@ -22,6 +22,11 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
 
+# Where the full suite runs. It is the slow part of CI, so each feature set runs
+# it once; a job for one feature runs only that feature's tests.
+#   - `test`: x86_64, without `cram` or `aligner-bwa-mem3`.
+#   - `coverage-shard`: x86_64, with `cram`.
+#   - `test-arm64`: aarch64, with `cram`.
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -44,6 +49,42 @@ jobs:
       - name: Doctests
         run: cargo ci-doctest
 
+  # The full suite on a real (not emulated) arm64 runner, with `cram`: htscodecs
+  # has separate NEON code. Each shard builds the suite and runs a third of it.
+  # `aligner-bwa-mem3` stays out: it turns on `mimalloc/override` for the whole
+  # build, which changes the allocator behavior `fgumi-sort` tests.
+  test-arm64:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build deps and samtools
+        # C toolchain for the vendored htslib. Some tests compare with samtools,
+        # and pass without comparing when it is missing.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential zlib1g-dev samtools
+          samtools --version
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - name: Set up compilation cache (sccache)
+        uses: ./.github/actions/setup-sccache
+      - name: Install nextest
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: nextest
+      - name: Tests
+        run: |
+          cargo ci-test --features cram \
+            --partition slice:${{ matrix.shard }}/${{ strategy.job-total }}
+
   # Termination-signal handling (`src/lib/termination.rs`) differs by platform
   # where it matters: the inherited-SIG_IGN probe (`/proc` on Linux, a `/bin/sh`
   # child elsewhere) and re-raising a default-action signal from a non-main
@@ -65,7 +106,9 @@ jobs:
         with:
           tool: nextest
       - name: Signal regressions
+        # One build for both; two runs, so a filter that matches nothing fails.
         run: |
+          cargo nextest run -p fgumi --locked --lib --test integration --no-run
           cargo nextest run -p fgumi --locked --lib -E 'test(/termination/)'
           cargo nextest run -p fgumi --locked --test integration -E 'test(/signal_termination/)'
 
@@ -138,16 +181,23 @@ jobs:
         uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: nextest
-      - name: Unit tests (aligner-bwa-mem3)
-        run: cargo nextest run --features aligner-bwa-mem3 -p fgumi --locked
+      - name: Tests (aligner-bwa-mem3)
+        # Only the modules that name the feature; `test` and `test-arm64` run the
+        # others. The feature also replaces `malloc` and links bwa-mem3's C++ into
+        # every test binary; the other modules are deliberately not run that way.
+        run: |
+          filter="$(scripts/ci/feature-test-filter.sh aligner-bwa-mem3)"
+          cargo nextest run -p fgumi --locked \
+            --features compare,simulate,profile-adjacency,aligner-bwa-mem3 -E "$filter"
       - name: Clippy (aligner-bwa-mem3, pedantic)
         # Lints compare,simulate,profile-adjacency,aligner-bwa-mem3 together:
         # the first three are already part of every default dev/test build's
         # assumed surface (`cargo ci-lint` compiles them), so linting them
         # together with the aligner feature catches any interaction between the
-        # two rather than linting the aligner feature in isolation.
+        # two rather than linting the aligner feature in isolation. Only `fgumi`
+        # has the feature; `lint` covers the other crates.
         run: |
-          cargo clippy --workspace --all-targets \
+          cargo clippy -p fgumi --all-targets \
             --features compare,simulate,profile-adjacency,aligner-bwa-mem3 --locked \
             -- -D warnings -W clippy::pedantic -W clippy::undocumented_unsafe_blocks
       - name: Rustdoc (aligner-bwa-mem3, -D warnings)
@@ -159,14 +209,11 @@ jobs:
         run: cargo doc --no-deps -p fgumi --document-private-items --features aligner-bwa-mem3 --locked
 
   # The opt-in `cram` feature: CRAM input and output through the vendored,
-  # patched htslib in `crates/fgumi-htslib` (C, built with `cc`). The FFI crate
-  # itself is a workspace member, so every `--workspace` job builds and tests
-  # it; this is the job that enables the `cram` code paths in `fgumi`,
-  # `fgumi-bam-io` and `fgumi-pipeline-io` (pipeline steps, CLI paths) for
-  # tests, clippy and rustdoc, on both architectures (htscodecs has separate
-  # x86_64 SIMD and aarch64 NEON code). The `coverage` job also enables it, on
-  # x86_64 only. `cargo package` checks the new crate, with its vendored C
-  # tree, can be published.
+  # patched htslib in `crates/fgumi-htslib` (C, built with `cc`). This job runs
+  # the indexed-query tests that need samtools, lints and documents the `cram` code paths on both
+  # architectures, and checks with `cargo package` that the FFI crate, with its
+  # vendored C tree, can be published. The full suite with `cram` enabled runs in
+  # `coverage-shard` (x86_64) and `test-arm64`.
   cram:
     strategy:
       fail-fast: false
@@ -186,18 +233,15 @@ jobs:
         with:
           components: clippy
       - name: Set up compilation cache (sccache)
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        uses: ./.github/actions/setup-sccache
       - name: Install nextest
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: nextest
-      - name: Tests (cram)
-        run: |
-          cargo nextest run --workspace --locked --no-tests=pass \
-            --features compare,simulate,profile-adjacency,cram
       - name: Indexed CRAM queries (samtools)
         run: |
-          cargo nextest run -p fgumi --test integration --locked --features cram \
+          cargo nextest run -p fgumi --test integration --locked \
+            --features compare,simulate,profile-adjacency,cram \
             --run-ignored ignored-only -E 'test(cram_index_queries_return_expected_records)'
       - name: Clippy (cram, pedantic)
         run: |
@@ -396,11 +440,11 @@ jobs:
         env:
           FGUMI_BWA_MEM3_REQUIRE_TOOLS: "1"
         run: |
-          cargo nextest run --features aligner-bwa-mem3 -p fgumi --locked \
+          cargo nextest run --features aligner-bwa-mem3,simulate -p fgumi --locked \
             --test align_inproc_parity --test align_subprocess_split_parity --no-fail-fast
       - name: In-process engine smoke test against a real index
         # The unit tests that need a real bwa-mem3 index: the BwaMem3Engine
-        # smoke test, and the real `[Align(inproc), Sort]` chain whose
+        # tests, and the real `[Align(inproc), Sort]` chain whose
         # refill-drain scheduler carries both stages' hints. They load the index
         # built above from FGUMI_BWA_MEM3_TEST_REF; with
         # FGUMI_BWA_MEM3_REQUIRE_TOOLS set, a missing index fails instead of
@@ -408,21 +452,27 @@ jobs:
         env:
           FGUMI_BWA_MEM3_REQUIRE_TOOLS: "1"
         run: |
-          cargo nextest run --features aligner-bwa-mem3 -p fgumi --locked --lib \
-            -E 'test(bwa_mem3_engine_smoke_pair_emit) | test(runall_sort_chains_carry_the_sort_refill_hint) | test(align_and_realign_share_one_inproc_index)'
-      - name: Realign end-to-end tests with a real aligner
-        # The realign integration tests that need bwa-mem3 on PATH (standalone
-        # chain, runall parity, filter -> realign, extract -> ... -> realign), and
-        # the runall --group::output tests (whose align_chain_bwa_mem3 case runs
-        # the real aligner). They build and index their own reference with the
-        # bwa-mem3 put on PATH above.
-        # With FGUMI_BWA_MEM3_REQUIRE_TOOLS set, a missing bwa-mem3 fails instead of
+          cargo nextest run --features aligner-bwa-mem3,simulate -p fgumi --locked --lib \
+            -E 'test(/::bwa_mem3_engine_/) | test(runall_sort_chains_carry_the_sort_refill_hint) | test(align_and_realign_share_one_inproc_index)'
+      - name: End-to-end tests with a real aligner
+        # The integration tests that use the bwa-mem3 put on PATH above, and skip
+        # without it: the realign suite, the chains fed by
+        # `Input::Fastq(Aligner::BwaMem3)`, and the callers of `aligner_binary`.
+        # They build and index their own reference. `test` runs the rest. A new one
+        # that this filter misses runs nowhere, so check its name against it.
+        # With FGUMI_BWA_MEM3_REQUIRE_TOOLS set, a missing aligner fails instead of
         # skipping. `simulate` builds their simulated inputs.
         env:
           FGUMI_BWA_MEM3_REQUIRE_TOOLS: "1"
         run: |
           cargo nextest run --features aligner-bwa-mem3,simulate -p fgumi --locked \
-            --test integration -E 'test(/realign/) | test(/group_output/)'
+            --test integration -E 'test(/^test_realign_command::/)
+              | test(/bwa_mem3|BwaMem3/)
+              | test(/^test_runall_group_output_order::.*::case_[0-9]+_(align_chain|realign)/)
+              | test(/_to_(align|sort)_chain_builds_and_runs_or_validates$/)
+              | test(extract_to_zipper_guard_is_dropped)
+              | test(extract_to_group_no_umi_runs_end_to_end)
+              | test(runall_extract_to_duplex_fusion_matches_staged)'
 
   # `merge_slots.rs` and `merge_demand.rs` (fgumi-sort) and `admission.rs`
   # (fgumi-pipeline-core) swap their sync primitives for loom's under
@@ -475,11 +525,16 @@ jobs:
         env:
           RUSTFLAGS: --cfg loom
 
-  coverage:
+  # The full suite with `cram`, instrumented for coverage. Each shard builds the
+  # suite, runs a third of it and hands its report to the `coverage` job. Needs
+  # no secret, so it also runs for Dependabot.
+  coverage-shard:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    if: github.actor != 'dependabot[bot]'
-    environment: github-actions
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -497,9 +552,12 @@ jobs:
         uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: nextest
-      - name: Install build deps (C toolchain for the vendored htslib)
-        # Same deps as the `cram` job; the `cram` feature below needs them.
-        run: sudo apt-get update && sudo apt-get install -y build-essential zlib1g-dev
+      - name: Install build deps and samtools
+        # As in `test-arm64`: tests that compare with samtools need it.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential zlib1g-dev samtools
+          samtools --version
       - name: Generate coverage
         # Includes `fgumi-pipeline-io/stress-tests`: the soak/matrix/proptest
         # suites are gated off the fast `test` job, but they cover ~200 lines that
@@ -508,11 +566,71 @@ jobs:
         # Includes `cram` for the same reason: without it the CRAM code paths
         # (`cram_input.rs`, `read_cram.rs`, `write_cram.rs`, the builder's CRAM
         # arms) are not compiled, so the patch-coverage gate never sees them.
-        run: cargo llvm-cov nextest --workspace --features compare,simulate,profile-adjacency,cram,fgumi-pipeline-io/stress-tests --no-tests=pass --lcov --output-path lcov.info
+        run: |
+          cargo llvm-cov nextest --workspace --no-tests=pass \
+            --features compare,simulate,profile-adjacency,cram,fgumi-pipeline-io/stress-tests \
+            --partition slice:${{ matrix.shard }}/${{ strategy.job-total }} \
+            --lcov --output-path lcov-${{ matrix.shard }}-of-${{ strategy.job-total }}.info
+      - name: Hand the report to the coverage job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lcov-${{ matrix.shard }}
+          path: lcov-${{ matrix.shard }}-of-${{ strategy.job-total }}.info
+          if-no-files-found: error
+          # Long enough to re-run only `coverage` or one failed shard days later.
+          retention-days: 7
+
+  # The required check for the shards above. It uploads their reports together,
+  # so Codecov never judges a partial one.
+  coverage:
+    needs: coverage-shard
+    # A skipped required check counts as passing, and without `always()` a failed
+    # shard would skip this job.
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: github-actions
+    steps:
+      - name: Every shard passed
+        env:
+          RESULT: ${{ needs.coverage-shard.result }}
+        run: |
+          if [ "$RESULT" != success ]; then
+            echo "::error::coverage-shard finished with '$RESULT'"
+            exit 1
+          fi
+      # Codecov reads the checkout for its file list.
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Collect the shard reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lcov-*
+          merge-multiple: true
+      - name: Every report arrived
+        # Codecov accepts a partial set without an error. The names carry the
+        # shard count, so this follows the matrix.
+        id: reports
+        run: |
+          shopt -s nullglob
+          reports=(lcov-*-of-*.info)
+          total="${reports[0]:-}"
+          total="${total##*-of-}"
+          total="${total%.info}"
+          if [ "${#reports[@]}" != "$total" ]; then
+            echo "::error::found ${#reports[@]} of ${total:-?} shard reports; re-run all jobs"
+            exit 1
+          fi
+          echo "files=$(IFS=,; echo "${reports[*]}")" >> "$GITHUB_OUTPUT"
       - name: Upload to Codecov
+        # Dependabot runs have no CODECOV_TOKEN.
+        if: github.actor != 'dependabot[bot]'
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
-          files: lcov.info
+          files: ${{ steps.reports.outputs.files }}
+          disable_search: true
           fail_ci_if_error: true
           token: ${{ secrets.CODECOV_TOKEN }}
 

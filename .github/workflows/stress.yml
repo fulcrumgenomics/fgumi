@@ -1,12 +1,10 @@
 name: Nightly Stress Tests
 
-# The concurrency stress tests (`test_pipeline_concurrency::stress_tests`, behind the
-# `stress-tests` feature) exercise the BAM pipeline under adversarial thread counts,
-# tiny queues, injected failures, and deadlock detection. They are timing-sensitive,
-# so they run on a schedule (and on demand) rather than per-PR, where an occasional
-# flake would block unrelated changes. The `all-features-check` job in check.yml only
-# *compiles* the suite (via `--all-features`); no other CI job runs it, so without this
-# workflow the tests never execute.
+# The sort steps' soak, matrix and property suites, behind the `stress-tests`
+# feature of `fgumi-pipeline-io`. They are timing-sensitive, so they run on a
+# schedule (and on demand) rather than per-PR, where an occasional flake would
+# block unrelated changes. The `coverage-shard` job in check.yml also runs them,
+# but with fewer soak iterations (see `soak_iterations` in `sort/tests.rs`).
 on:
   schedule:
     - cron: "0 7 * * *" # daily at 07:00 UTC
@@ -37,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     # The suite exercises deadlock detection and timing-sensitive concurrency, so a
     # regression could otherwise hang until the runner's 6h hard limit. This bound is
-    # well above the normal runtime (build + ~6s of tests) but fails fast on a hang.
+    # well above the normal runtime (a build and one crate's tests) but fails fast on a hang.
     timeout-minutes: 20
     steps:
       - name: Checkout code
