@@ -317,7 +317,7 @@ fgumi sort \
   --max-memory 4G
 ```
 
-Each `--input` takes one path. Reference names, lengths and order must match. Conflicting read-group and program IDs are renamed, including their record tags. Program definitions differing only in their command line (`CL`) are combined, retaining the first input's command line. Undeclared `RG`/`PG` tag values are left unchanged; reconciliation does not repair missing declarations. Inputs are not deduplicated: listing a regular file twice includes its records twice. The output and optional index must not alias an input. `--verify` still accepts only one input.
+Each `--input` takes one path. Reference names, lengths and order must match. Conflicting read-group and program IDs are renamed, including their record tags. Program definitions differing only in their command line (`CL`) are combined, retaining the first input's command line, unless they ran different fgumi or samtools subcommands. Undeclared `RG`/`PG` tag values are left unchanged; reconciliation does not repair missing declarations. Inputs are not deduplicated: listing a regular file twice includes its records twice. The output and optional index must not alias an input. `--verify` still accepts only one input.
 
 BAM inputs are decompressed, SAM inputs parsed, CRAM inputs (with the `cram` feature) decoded, and read-group and program IDs renamed in parallel. If any input is not BGZF, or any ID is renamed, that work takes an eighth of the sort's total memory budget while reading (at most 64 MiB, or 512 MiB if an input is CRAM; more for records over 1 MB, or when one CRAM slice needs more: about 32 MB for 10,000 short reads); the log states the amount. Plain-gzip inputs are decompressed on a single thread. Multiple inputs are read sequentially, sharing one sort budget and worker pool. Independent streams are supported, but a stream must not be listed twice, even through aliases. One program writing several of the streams, such as `tee`, can block on a stream that is not being read yet, and then neither side finishes; use an independent producer or a regular file for each input. When there are several streams, `fgumi` logs a warning naming the input it has waited on for 30 seconds. Multi-input CRC verification defaults to on, including stdin.
 
@@ -346,7 +346,9 @@ fgumi merge \
 
 For single-cell data, the `CB` cell barcode tag is automatically included in the merge key.
 
-All inputs must be sorted in the same order as `--order`. Do not use `samtools merge` for
+All inputs must be sorted in the same order as `--order`, and must have the same reference names
+and lengths in the same order. `@RG` and `@PG` records are reconciled exactly as `fgumi sort` does
+for repeated `--input`. Do not use `samtools merge` for
 template-coordinate BAMs — it does not understand the `tc` tag that `fgumi zipper` adds, and
 will produce incorrect ordering.
 

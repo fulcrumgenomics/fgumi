@@ -734,12 +734,12 @@ fn test_merge_rewrites_read_tags_of_conflicting_ids(#[case] order: SortOrderArg)
     let in2 = dir.path().join("in2.bam");
     write_bam(
         &in1,
-        &header_with_lines(&["@RG\tID:A\tLB:libX", "@PG\tID:bwa\tCL:bwa ref1.fa"]),
+        &header_with_lines(&["@RG\tID:A\tLB:libX", "@PG\tID:bwa\tVN:1"]),
         &[tagged_record(b"r1", 100, Some("A"), Some("bwa"))],
     );
     write_bam(
         &in2,
-        &header_with_lines(&["@RG\tID:A\tLB:libY", "@PG\tID:bwa\tCL:bwa ref2.fa"]),
+        &header_with_lines(&["@RG\tID:A\tLB:libY", "@PG\tID:bwa\tVN:2"]),
         &[
             tagged_record(b"r2", 200, Some("A"), Some("bwa")),
             tagged_record(b"r3", 300, Some("undeclared"), None),
@@ -754,8 +754,8 @@ fn test_merge_rewrites_read_tags_of_conflicting_ids(#[case] order: SortOrderArg)
         [
             "@RG\tID:A\tLB:libX".to_string(),
             "@RG\tID:A.1\tLB:libY".to_string(),
-            "@PG\tID:bwa\tCL:bwa ref1.fa".to_string(),
-            "@PG\tID:bwa.1\tCL:bwa ref2.fa".to_string(),
+            "@PG\tID:bwa\tVN:1".to_string(),
+            "@PG\tID:bwa.1\tVN:2".to_string(),
             merge_pg_line("fgumi", Some("bwa.1")),
         ]
     );
@@ -842,6 +842,116 @@ fn test_merge_template_coordinate_orders_by_renamed_read_group_library(
     assert_eq!(names, expected);
 }
 
+/// A combined @PG is logged by both commands, and identical records are not.
+#[rstest::rstest]
+#[case::command_lines_differ("bwa b.fq", true)]
+#[case::identical("bwa a.fq", false)]
+fn combined_programs_are_logged(
+    #[case] second_command_line: &str,
+    #[case] logged: bool,
+    #[values("merge", "sort")] command: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let paths = ["bwa a.fq", second_command_line].map(|command_line| {
+        let path = dir.path().join(format!("{}.bam", fs::read_dir(dir.path()).unwrap().count()));
+        let header = header_with_lines(&[&format!("@PG\tID:bwa\tCL:{command_line}")]);
+        write_bam(&path, &header, &[tagged_record(b"r", 100, None, None)]);
+        path
+    });
+    let mut cli = std::process::Command::new(FGUMI);
+    cli.env("RUST_LOG", "info").args([command, "--order", "coordinate", "-o"]);
+    cli.arg(dir.path().join("out.bam"));
+    for path in &paths {
+        if command == "sort" {
+            cli.arg("-i");
+        }
+        cli.arg(path);
+    }
+    let output = cli.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stderr.contains("@PG bwa: combining input definitions"), logged, "{stderr}");
+}
+
+/// Merging sorted inputs gives the same @RG/@PG records (beside each command's own @PG)
+/// and the same read tags as sorting those inputs together.
+#[rstest::rstest]
+#[case::command_lines_differ(
+    ["@PG\tID:bwa\tVN:1\tCL:bwa a.fq", "@PG\tID:zip\tPN:fgumi\tPP:bwa\tCL:fgumi zipper a", "@RG\tID:A\tLB:x\tPG:zip"],
+    ["@PG\tID:bwa\tVN:1\tCL:bwa b.fq", "@PG\tID:zip\tPN:fgumi\tPP:bwa\tCL:fgumi zipper b", "@RG\tID:A\tLB:x\tPG:zip"],
+    &[
+        "@RG\tID:A\tLB:x\tPG:zip",
+        "@PG\tID:bwa\tVN:1\tCL:bwa a.fq",
+        "@PG\tID:zip\tPN:fgumi\tPP:bwa\tCL:fgumi zipper a",
+    ],
+    ("A", "zip")
+)]
+#[case::versions_differ(
+    ["@PG\tID:bwa\tVN:1\tCL:bwa a.fq", "@PG\tID:zip\tPN:fgumi\tPP:bwa\tCL:fgumi zipper a", "@RG\tID:A\tLB:x\tPG:zip"],
+    ["@PG\tID:bwa\tVN:2\tCL:bwa b.fq", "@PG\tID:zip\tPN:fgumi\tPP:bwa\tCL:fgumi zipper b", "@RG\tID:A\tLB:x\tPG:zip"],
+    &[
+        "@RG\tID:A\tLB:x\tPG:zip",
+        "@RG\tID:A.1\tLB:x\tPG:zip.1",
+        "@PG\tID:bwa\tVN:1\tCL:bwa a.fq",
+        "@PG\tID:zip\tPN:fgumi\tPP:bwa\tCL:fgumi zipper a",
+        "@PG\tID:bwa.1\tVN:2\tCL:bwa b.fq",
+        "@PG\tID:zip.1\tPN:fgumi\tPP:bwa.1\tCL:fgumi zipper b",
+    ],
+    ("A.1", "zip.1")
+)]
+#[case::subcommands_differ(
+    ["@PG\tID:bwa\tVN:1\tCL:bwa a.fq", "@PG\tID:zip\tPN:fgumi\tPP:bwa\tCL:fgumi zipper a", "@RG\tID:A\tLB:x"],
+    ["@PG\tID:bwa\tVN:1\tCL:bwa b.fq", "@PG\tID:zip\tPN:fgumi\tPP:bwa\tCL:fgumi sort b", "@RG\tID:A\tLB:x"],
+    &[
+        "@RG\tID:A\tLB:x",
+        "@PG\tID:bwa\tVN:1\tCL:bwa a.fq",
+        "@PG\tID:zip\tPN:fgumi\tPP:bwa\tCL:fgumi zipper a",
+        "@PG\tID:zip.1\tPN:fgumi\tPP:bwa\tCL:fgumi sort b",
+    ],
+    ("A", "zip.1")
+)]
+fn merge_and_sort_reconcile_headers_alike(
+    #[case] first: [&str; 3],
+    #[case] second: [&str; 3],
+    #[case] expected_lines: &[&str],
+    #[case] second_tags: (&str, &str),
+) {
+    let dir = TempDir::new().unwrap();
+    let in1 = dir.path().join("in1.bam");
+    let in2 = dir.path().join("in2.bam");
+    for (path, lines, name, pos) in [(&in1, first, "r1", 100), (&in2, second, "r2", 200)] {
+        let record = tagged_record(name.as_bytes(), pos, Some("A"), Some("zip"));
+        write_bam(path, &header_with_lines(&lines), &[record]);
+    }
+
+    let merged = dir.path().join("merged.bam");
+    merge(&merged, vec![in1.clone(), in2.clone()], SortOrderArg::Coordinate)
+        .expect("merge should succeed");
+    let sorted = dir.path().join("sorted.bam");
+    let status = std::process::Command::new(FGUMI)
+        .args(["sort", "--order", "coordinate", "-i"])
+        .arg(&in1)
+        .arg("-i")
+        .arg(&in2)
+        .arg("-o")
+        .arg(&sorted)
+        .status()
+        .unwrap();
+    assert!(status.success(), "sort failed: {status}");
+
+    let (rg, pg) = second_tags;
+    let tags = [("r1", "A", "zip"), ("r2", rg, pg)]
+        .map(|(name, rg, pg)| (name.to_string(), Some(rg.to_string()), Some(pg.to_string())));
+    for output in [&merged, &sorted] {
+        let lines: Vec<String> = read_group_and_program_lines(output)
+            .into_iter()
+            .filter(|line| !line.starts_with("@PG\tID:fgumi\t"))
+            .collect();
+        assert_eq!(lines, expected_lines, "{}", output.display());
+        assert_eq!(read_name_rg_pg(output), tags, "{}", output.display());
+    }
+}
+
 /// `fgumi merge` adds one @PG of its own, with its command line, chained to the newest
 /// program in the merged header (the last chain end in header order), as every other
 /// fgumi command does, and under a fresh ID when an input already has `ID:fgumi`. A
@@ -874,13 +984,21 @@ fn test_merge_template_coordinate_orders_by_renamed_read_group_library(
         merge_pg_line("fgumi.1", Some("fgumi")),
     ],
 )]
-// Sharded fgumi runs: the inputs' fgumi @PGs differ, so the second is renamed `fgumi.1`
-// and the merge's own @PG takes the next free ID and chains to it.
-#[case::fresh_id_after_conflicting_fgumi_programs(
-    vec![vec!["@PG\tID:fgumi\tCL:fgumi zipper a"], vec!["@PG\tID:fgumi\tCL:fgumi zipper b"]],
+// Sharded fgumi runs: the inputs' fgumi @PGs differ only in `CL`, so they are combined.
+#[case::combines_fgumi_programs_that_differ_only_in_command_line(
+    vec![vec!["@PG\tID:fgumi\tPN:fgumi\tCL:fgumi zipper a"], vec!["@PG\tID:fgumi\tPN:fgumi\tCL:fgumi zipper b"]],
     vec![
-        "@PG\tID:fgumi\tCL:fgumi zipper a".to_string(),
-        "@PG\tID:fgumi.1\tCL:fgumi zipper b".to_string(),
+        "@PG\tID:fgumi\tPN:fgumi\tCL:fgumi zipper a".to_string(),
+        merge_pg_line("fgumi.1", Some("fgumi")),
+    ],
+)]
+// The inputs' fgumi @PGs differ in `VN`, so the second is renamed `fgumi.1` and the
+// merge's own @PG takes the next free ID and chains to it.
+#[case::fresh_id_after_conflicting_fgumi_programs(
+    vec![vec!["@PG\tID:fgumi\tVN:1"], vec!["@PG\tID:fgumi\tVN:2"]],
+    vec![
+        "@PG\tID:fgumi\tVN:1".to_string(),
+        "@PG\tID:fgumi.1\tVN:2".to_string(),
         merge_pg_line("fgumi.2", Some("fgumi.1")),
     ],
 )]

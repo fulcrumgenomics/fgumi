@@ -145,7 +145,8 @@ Sort alignment files using high-performance external merge-sort.
 Repeat -i/--input to sort multiple inputs together, in the order given. Inputs
 need not be sorted. Reference names, lengths and order must match. Conflicting
 read-group and program IDs are renamed and their record tags updated. Programs
-that differ only in their command line (CL) are combined, keeping the first CL.
+that differ only in their command line (CL) are combined, keeping the first
+input's, unless they ran different fgumi or samtools subcommands.
 Multiple inputs support BAM and SAM (and CRAM with feature cram), and require a
 destination distinct from every input. --verify takes one input. Streams must
 not be repeated, including aliases of stdin or one FIFO. Use an independent
@@ -241,7 +242,8 @@ pub struct Sort {
     /// Inputs are read in the order given and need not be sorted. Their
     /// reference names, lengths and order must match. Conflicting read-group
     /// and program IDs are renamed; programs differing only in CL are combined
-    /// with the first command line retained. With multiple inputs,
+    /// with the first input's retained, unless they ran different
+    /// subcommands of one tool. With multiple inputs,
     /// --verify and in-place output are not supported, and CRC checks default
     /// to on even when one input is stdin. Streams must not be repeated, even
     /// through aliases, and need independent producers: one program writing
