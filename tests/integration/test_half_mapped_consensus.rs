@@ -1893,6 +1893,56 @@ fn simplex_rescue_is_refused_in_methylation_mode(#[case] args: &[&str], #[case] 
     assert!(!output.exists());
 }
 
+/// `runall` warns that the flag makes it align pairs and unpaired reads together, if it goes on to
+/// align the consensus reads. The warning says how to align them with `fgumi realign` instead, which
+/// needs the window that `--realign` makes group record: a run that groups has to be told to, and
+/// the input of one that does not must already have it.
+///
+/// `advice` is the part of the warning that depends on the run.
+#[rstest]
+#[case::from_group(
+    "group", &["--realign"], Some("Replace --realign and its options with --group::realign-window")
+)]
+#[case::from_sort(
+    "sort", &["--realign"], Some("Replace --realign and its options with --group::realign-window")
+)]
+#[case::from_consensus(
+    "consensus",
+    &["--realign"],
+    Some("this needs an input grouped with `fgumi group --realign-window`")
+)]
+#[case::no_realign("group", &[], None)]
+#[case::as_advised("group", &["--group::realign-window"], None)]
+fn runall_warns_when_it_aligns_rescued_reads(
+    #[case] start: &str,
+    #[case] realign: &[&str],
+    #[case] advice: Option<&str>,
+    #[values("simplex", "duplex")] command: &str,
+    #[values(true, false)] rescue: bool,
+) {
+    let [min_reads, flag] =
+        ["min-reads", "rescue-half-mapped"].map(|o| format!("--{command}::{o}"));
+    let strategy = if command == "duplex" { "paired" } else { "adjacency" };
+    let mut args = vec!["runall", "--explain", "--start-from", start, "--stop-after", "consensus"];
+    args.extend(["--consensus", command, &min_reads, "1", "-i", "in.bam", "-o", "out.bam"]);
+    if start != "consensus" {
+        args.extend(["--group::strategy", strategy]);
+    }
+    args.extend(realign);
+    if realign == ["--realign"] {
+        args.extend(["--aligner::preset", "bwa-mem3", "--ref", "ref.fa"]);
+    }
+    args.extend(rescue.then_some(flag.as_str()));
+    let logs = run_args_and_capture_logs(&args.map_os());
+    let warning = format!("{flag} writes both pairs and unpaired consensus reads");
+    let expected = advice.filter(|_| rescue);
+    assert_eq!(logs.contains(&warning), expected.is_some(), "{logs}");
+    for text in ["Replace --realign", "this needs an input"] {
+        assert_eq!(logs.contains(text), expected.is_some_and(|e| e.starts_with(text)), "{logs}");
+    }
+    assert!(logs.contains(expected.unwrap_or_default()), "{logs}");
+}
+
 /// A simplex molecule with too few mapped reads is rejected without its unmapped ones, which are
 /// not counted.
 #[rstest]
