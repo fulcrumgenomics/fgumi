@@ -454,10 +454,28 @@ impl SimplexOptions {
         {
             bail!("--max-reads ({}) must be >= --min-reads ({})", max, self.min_reads);
         }
+        self.validate_half_mapped_rescue("--rescue-half-mapped")?;
         MinConsensusBaseQualityOptions {
             min_consensus_base_quality: self.min_consensus_base_quality,
         }
         .validate()
+    }
+}
+
+impl SimplexOptions {
+    /// Refuses `--rescue-half-mapped`, given as `flag`, in methylation mode. An unpaired read called
+    /// from R2s does not say so, and `filter` and `clip` would take it for an R1 and look for
+    /// conversions of the other strand. (A duplex read holds the sequence of the molecule, so there
+    /// they do not need to know.)
+    pub(crate) fn validate_half_mapped_rescue(&self, flag: &str) -> Result<()> {
+        if self.rescue_half_mapped && self.methylation_mode.is_enabled() {
+            bail!(
+                "{flag} cannot be used with --methylation-mode in simplex: an unpaired consensus \
+                 read does not record whether it was called from R1s or R2s, which filter and clip \
+                 need to tell converted bases from mismatches"
+            );
+        }
+        Ok(())
     }
 }
 

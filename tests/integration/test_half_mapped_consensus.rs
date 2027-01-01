@@ -1668,24 +1668,129 @@ fn one_contig_header() -> String {
     HEADER.replace("@SQ\tSN:chr2\tLN:1000000\n", "")
 }
 
-/// In methylation mode a rescued unpaired read carries the per-base methylation counts.
+/// In methylation mode a rescued duplex read has the methylation counts and calls of its end. Every
+/// C of the reference (every G on the other strand) is unconverted in both reads.
 #[rstest]
-fn rescued_reads_carry_methylation_counts(#[values("simplex", "duplex")] command: &str) {
+#[case::lower_end_of_strand_a("A", Ends::Lower, 'C', "C+m?,0,0,0;")]
+#[case::upper_end_of_strand_a("A", Ends::Upper, 'G', "G-m?,0,0,0;")]
+#[case::lower_end_of_strand_b("B", Ends::Lower, 'G', "G-m?,0,0;")]
+#[case::upper_end_of_strand_b("B", Ends::Upper, 'C', "C+m?,0,0;")]
+fn rescued_duplex_reads_carry_methylation_counts(
+    #[case] strand: &str,
+    #[case] end: Ends,
+    #[case] cytosine: char,
+    #[case] calls: &str,
+) {
     let dir = TempDir::new().unwrap();
     let reference = crate::helpers::bam_generator::create_test_reference(dir.path());
-    let pairs = half_mapped_pairs(&[("A", Ends::Lower), ("A", Ends::Lower)]);
-    let min_reads = if command == "duplex" { "1,1,0" } else { "1" };
-    // The reference has chr1 alone.
-    let header = HEADER.replace("@SQ\tSN:chr2\tLN:1000000\n", "");
+    let pairs = half_mapped_pairs(&[(strand, end); 2]);
     let (input, output) = (dir.path().join("in.sam"), dir.path().join("out.bam"));
-    fs::write(&input, header + &pairs.concat()).unwrap();
-    let args = [command, "-i", p(&input), "-o", p(&output), "--min-reads", min_reads, RESCUE];
+    fs::write(&input, one_contig_header() + &pairs.concat()).unwrap();
+    let args = ["duplex", "-i", p(&input), "-o", p(&output), "--min-reads", "1,1,0", RESCUE];
     let args = [&args[..], &["--methylation-mode", "em-seq", "--ref", p(&reference)]].concat();
     run_args_and_capture_logs(&args.map_os());
     let records = read_bam_output(&output).1;
     assert_eq!(flags(&records), [4]);
-    for tag in [SamTag::CU, SamTag::CT] {
-        assert!(per_base(&records[0], tag).is_some(), "{tag:?}");
+    let sequence = if end == Ends::Lower { LOWER } else { UPPER };
+    assert_eq!(bases(&records), [sequence]);
+    let counts = sequence.chars().map(|base| if base == cytosine { 2 } else { 0 }).collect();
+    assert_eq!(per_base(&records[0], SamTag::CU), Some(counts));
+    assert_eq!(per_base(&records[0], SamTag::CT), Some(vec![0; 10]));
+    let mm = records[0].data().get(&SamTag::MM.to_noodles_tag());
+    assert_eq!(mm, Some(&Value::String(calls.into())));
+}
+
+/// `zipper`, `filter` and `clip` treat a duplex read called from one end like the same read of a
+/// pair: a duplex read holds the sequence of the molecule, so nothing depends on whether it is an
+/// R1 or an R2, which an unpaired read does not say.
+///
+/// Strand A reads show `ACGTATGTAT` where the reference has `ACGTACGTAC`, and strand B reads
+/// `ACGTACATAC`.
+#[rstest]
+#[case::strand_a_r1(&[("A", Ends::Lower); 2], "1,1,0")]
+#[case::strand_a_r2(&[("A", Ends::Upper); 2], "1,1,0")]
+#[case::strand_b_r1(&[("B", Ends::Upper); 2], "1,1,0")]
+#[case::strand_b_r2(&[("B", Ends::Lower); 2], "1,1,0")]
+#[case::both_strands_r1(&[("A", Ends::Lower), ("B", Ends::Lower)], "1,1,1")]
+#[case::both_strands_r2(&[("A", Ends::Upper), ("B", Ends::Upper)], "1,1,1")]
+fn methylation_of_rescued_duplex_reads_survives_filter_and_clip(
+    #[case] templates: &[(&str, Ends)],
+    #[case] min_reads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let reference = crate::helpers::bam_generator::create_test_reference(dir.path());
+    let pairs: Vec<String> = half_mapped_pairs(templates)
+        .iter()
+        .zip(templates)
+        .map(|(sam, (strand, _))| {
+            sam.replace(LOWER, if *strand == "A" { "ACGTATGTAT" } else { "ACGTACATAC" })
+        })
+        .collect();
+    fs::write(file("in.sam"), one_contig_header() + &pairs.concat()).unwrap();
+    let is_lower = templates[0].1 == Ends::Lower;
+    let is_r1 = is_lower == templates.iter().any(|(strand, _)| *strand == "A");
+    let methylation = ["--methylation-mode", "em-seq", "--ref", p(&reference)];
+
+    let results = [(None, if is_r1 { 73 } else { 137 }), (Some(RESCUE), 0)].map(|(flag, bits)| {
+        let run = |args: &[&str]| run_args_and_capture_logs(&args.map_os());
+        let [input, consensus, aligned] = ["in.sam", "cons.bam", "aligned.sam"].map(file);
+        let [zipped, filtered, clipped] = ["zipped.bam", "filtered.bam", "clipped.bam"].map(file);
+        let args = ["duplex", "-i", p(&input), "-o", p(&consensus), "--min-reads", min_reads];
+        run(&[&args[..], &methylation, flag.as_slice()].concat());
+        let consensus_reads = read_bam_output(&consensus).1;
+        // Only the end with mapped reads aligns. `zipper` writes the other read, if any, unmapped.
+        let index = usize::from(flag.is_none() && !is_r1);
+        let read = &bases(&consensus_reads)[index];
+        let (bits, pos, read) = if is_lower {
+            (bits, 501, read.clone())
+        } else {
+            (bits | 0x10, 701, reverse_complement(read))
+        };
+        let name = consensus_reads[index].name().unwrap();
+        fs::write(
+            &aligned,
+            format!(
+                "@HD\tVN:1.6\tSO:unsorted\n@SQ\tSN:chr1\tLN:10000\n\
+                 {name}\t{bits}\tchr1\t{pos}\t60\t10M\t*\t0\t0\t{read}\tIIIIIIIIII\n"
+            ),
+        )
+        .unwrap();
+        run(&[
+            "zipper",
+            "--input",
+            p(&aligned),
+            "--unmapped",
+            p(&consensus),
+            "--reference",
+            p(&reference),
+            "--output",
+            p(&zipped),
+            "--tags-to-reverse",
+            "Consensus",
+            "--tags-to-revcomp",
+            "Consensus",
+        ]);
+        let args = ["filter", "-i", p(&zipped), "-o", p(&filtered), "-M", min_reads];
+        let options = ["--min-methylation-depth", "1", "--filter-by-template", "false"];
+        run(&[&args[..], &options, &methylation].concat());
+        let args = ["clip", "-i", p(&zipped), "-o", p(&clipped), "-r", p(&reference)];
+        run(&[&args[..], &["--clip-overlapping-reads"]].concat());
+        [filtered, clipped].map(|path| {
+            let mut reads = read_bam_output(&path).1;
+            reads.retain(|read| !read.flags().is_unmapped());
+            let [read] = &reads[..] else { panic!("{} reads", reads.len()) };
+            let nm = depth(read, SamTag::NM);
+            let md = read.data().get(&SamTag::MD.to_noodles_tag()).cloned();
+            let counts = [SamTag::CU, SamTag::CT].map(|tag| per_base(read, tag));
+            (bases(&reads), read.quality_scores().as_ref().to_vec(), nm, md, counts)
+        })
+    });
+
+    let [default, rescued] = results;
+    for (default, rescued) in default.into_iter().zip(rescued) {
+        assert_eq!(rescued, default);
+        assert_eq!((&rescued.0[..], rescued.2), (&[LOWER.to_string()][..], 0));
     }
 }
 
@@ -1758,6 +1863,34 @@ fn rescued_reads_keep_the_cell_barcode(
     let [record] = &records[..] else { panic!("{} records", records.len()) };
     let barcode = record.data().get(&SamTag::CB.to_noodles_tag());
     assert_eq!(barcode, Some(&Value::String("ACGT".into())));
+}
+
+/// `simplex` refuses the flag with `--methylation-mode`, as `filter` and `clip` could not tell which
+/// strand an unpaired simplex read comes from.
+#[rstest]
+#[case::standalone(&["simplex", "--min-reads", "1", RESCUE], "--rescue-half-mapped")]
+#[case::runall(
+    &["runall", "--start-from", "consensus", "--stop-after", "consensus", "--consensus", "simplex",
+      "--simplex::min-reads", "1", "--simplex::rescue-half-mapped"],
+    "--simplex::rescue-half-mapped"
+)]
+fn simplex_rescue_is_refused_in_methylation_mode(#[case] args: &[&str], #[case] flag: &str) {
+    let dir = TempDir::new().unwrap();
+    let reference = crate::helpers::bam_generator::create_test_reference(dir.path());
+    let (input, output) = (dir.path().join("in.sam"), dir.path().join("out.bam"));
+    let pairs = half_mapped_pairs(&[("A", Ends::Lower)]);
+    fs::write(&input, one_contig_header() + &pairs.concat()).unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .args(args)
+        .args(["--methylation-mode", "em-seq", "--ref", p(&reference)])
+        .args(["-i", p(&input), "-o", p(&output)])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    let message = format!("{flag} cannot be used with --methylation-mode");
+    assert!(stderr.contains(&message), "{stderr}");
+    assert!(!output.exists());
 }
 
 /// A simplex molecule with too few mapped reads is rejected without its unmapped ones, which are

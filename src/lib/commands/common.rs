@@ -1322,7 +1322,8 @@ pub struct RescueHalfMappedOptions {
     /// only consensus reads that are built from aligned reads. Trim adapters before alignment, as
     /// an unpaired read cannot be trimmed against its mate. Molecules with a fully mapped pair, or
     /// with no mapped read, do not change. Nor, in simplex, do those that also hold an unpaired
-    /// read; duplex rejects unpaired reads and applies the option to the rest.
+    /// read; duplex rejects unpaired reads and applies the option to the rest. Simplex refuses this
+    /// option with --methylation-mode.
     #[arg(id = "rescue_half_mapped", long = "rescue-half-mapped", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub enabled: bool,
 }

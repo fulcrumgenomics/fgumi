@@ -190,5 +190,7 @@ these molecules as pairs.
   `fgumi zipper`, `fgumi filter`, `fgumi sort` and `fgumi merge` accept both in one file, unless a
   `simplex` molecule has both unpaired reads and pairs. Its consensus reads then share a name, with or
   without the flag, so give `zipper` and `filter` the pairs and the unpaired reads separately.
-- **For methylation data, prefer the default.** Aligners for converted reads take an unpaired read to
-  be an R1, so they can misalign a simplex read that was called from R2s.
+- **For methylation data, use the flag only in `duplex`.** `simplex` refuses it with
+  `--methylation-mode`: an unpaired simplex read does not record whether it was called from R1s or
+  R2s, which aligners for converted reads, `fgumi filter` and `fgumi clip` need to know. A duplex read
+  holds the sequence of the molecule, so they do not need it there.

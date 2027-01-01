@@ -2573,6 +2573,7 @@ impl RunAll {
                     opts.methylation_mode =
                         crate::commands::common::resolve_methylation_mode(self.methylation_mode);
                     opts.reference = self.methylation_reference();
+                    opts.validate_half_mapped_rescue("--simplex::rescue-half-mapped")?;
                     if opts.metrics.is_none() {
                         opts.metrics = self.derived_metrics_prefix("simplex")?;
                     }
