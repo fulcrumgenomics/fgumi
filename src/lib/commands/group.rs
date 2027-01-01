@@ -4,7 +4,7 @@ use crate::assigner::{PairedUmiAssigner, Strategy, UmiAssigner};
 use crate::commands::command::Command;
 use crate::commands::common::{
     BamIoOptions, CompressionOptions, QueueMemoryOptions, SchedulerOptions, ThreadingOptions,
-    append_suffix, is_r1_genomically_earlier_raw,
+    append_suffix, is_r1_genomically_earlier_raw, strand_of_origin_subgroups,
 };
 use crate::commands::group_census::AssignCensus;
 use crate::metrics::TemplateFilterCounts;
@@ -59,24 +59,6 @@ impl GroupMetricsAccumulator {
 }
 
 // =============================================================================
-// Raw-byte filter and helper functions
-// =============================================================================
-
-/// Get pair orientation from raw-byte template.
-fn get_pair_orientation_raw(template: &Template) -> (bool, bool) {
-    use fgumi_raw_bam;
-    use fgumi_raw_bam::RawRecordView;
-
-    let r1_positive = template
-        .r1()
-        .is_none_or(|r| (RawRecordView::new(r).flags() & fgumi_raw_bam::flags::REVERSE) == 0);
-    let r2_positive = template
-        .r2()
-        .is_none_or(|r| (RawRecordView::new(r).flags() & fgumi_raw_bam::flags::REVERSE) == 0);
-    (r1_positive, r2_positive)
-}
-
-// =============================================================================
 // Static _impl functions - core logic used by both closures and &self methods
 // =============================================================================
 
@@ -108,12 +90,6 @@ fn umi_for_read_impl(umi: &str, is_r1_earlier: bool, assigner: &dyn UmiAssigner)
     }
 }
 
-/// Get pair orientation for a template.
-#[cfg(test)]
-fn get_pair_orientation_impl(template: &Template) -> (bool, bool) {
-    get_pair_orientation_raw(template)
-}
-
 /// Assign UMI groups to templates (static implementation).
 ///
 /// Returns the number of templates whose UMI was too long to error-correct, so it was grouped
@@ -138,26 +114,10 @@ pub(crate) fn assign_umi_groups_impl(
     // same split on `!no_umi` (see `dedup::splits_by_strand_of_origin`); this site
     // deliberately does not, so do not "harmonize" the two by adding `&& !no_umi` here.
     if assigner.split_templates_by_pair_orientation() {
-        // Group by pair orientation
-        let mut subgroups: AHashMap<(bool, bool), Vec<usize>> =
-            AHashMap::with_hasher(crate::hashing::deterministic_state());
-        for (idx, template) in templates.iter().enumerate() {
-            let orientation = get_pair_orientation_raw(template);
-            subgroups.entry(orientation).or_default().push(idx);
-        }
-
-        // Process each subgroup separately, in deterministic orientation
-        // order. `subgroups` is an `AHashMap` whose iteration order varies
-        // per process; without sorting, two runs would walk FR/RF (etc.)
-        // subgroups in different orders and assign different local
-        // `MoleculeId`s to the same templates.
-        let mut ordered_subgroups: Vec<((bool, bool), Vec<usize>)> =
-            subgroups.into_iter().collect();
-        ordered_subgroups.sort_by_key(|(orientation, _)| *orientation);
-        for (_orientation, indices) in &ordered_subgroups {
+        for indices in strand_of_origin_subgroups(templates) {
             too_long_to_correct += assign_umi_groups_for_indices_impl(
                 templates,
-                indices,
+                &indices,
                 assigner,
                 raw_tag,
                 min_umi_length,
@@ -320,28 +280,34 @@ Grouping of UMIs is performed by one of four strategies:
 Strategies edit, adjacency, and paired make use of the --edits parameter to control the matching of
 non-identical UMIs.
 
+The identity, edit, and adjacency strategies, and --no-umi, also split templates by strand of
+origin, which they take from the strands of the mapped reads: F1R2 and F2R1 pairs are never grouped
+together. Nor are two templates with a single mapped read at the same end, if that read is R1 in one
+and R2 in the other; an unpaired read counts as R1. The strand flag of an unmapped read is ignored.
+The two strands of a molecule whose reads both map to the same strand (FF or RR) are not kept apart.
+
 By default, with the edit, adjacency, and paired strategies, the UMIs grouped together must all be
 the same length, or the command exits with an error. The edit and adjacency strategies only compare
 UMIs whose dashes are in the same places: UMIs whose dash-delimited segments differ in length
 (ACGT-ACGT and ACGTA-CGT, or ACGTACGT and ACGT-ACGT) are never grouped together, whatever --edits
 is. UMIs are grouped together when their reads are at the same position and, for edit and adjacency,
-also have the same pair orientation, so UMIs of different lengths on reads with different pair
-orientations do not cause an error. UMIs that cannot be encoded as bases are not checked: single
-UMIs longer than 32 bases or (without --min-umi-length) 64 characters, paired UMIs with a half
-longer than 32 bases, and UMIs with a character other than A, C, G, T in either case (or the dash
-between UMI segments). These UMIs cannot be error-corrected: each is grouped only with identical
-UMIs and, for paired, is not matched with its opposite strand. When UMIs too long to encode are
-found by edit or adjacency with --edits above 0, or by paired, the run ends with a warning counting
-the templates that had one. If --min-umi-length=len is specified (len must be at least 1) then
-reads that have a UMI shorter than len bases will be discarded, and when comparing UMIs of
-different lengths, the first m bases will be compared, where m is the number of bases in the
-shortest UMI being compared. The UMI length is the number of bases (A, C, G, T) in the UMI; dashes
-and all other characters are not counted. When comparing, these other characters are removed, so
-the bases of a multi-segment UMI (e.g. ACG-TACGT) are compared as one sequence and the position of
-the dash is ignored. For the identity strategy, and for other strategies with --edits=0, UMIs are
-first split by their first len bases and m is computed separately for each split. This option is
-not implemented for reads with UMI pairs (i.e. using the paired assigner). UMIs are compared
-case-insensitively.
+their templates are also from the same strand of origin (see above), so UMIs of different lengths on
+templates from different strands of origin do not cause an error. UMIs that cannot be encoded as
+bases are not checked: single UMIs longer than 32 bases or (without --min-umi-length) 64 characters,
+paired UMIs with a half longer than 32 bases, and UMIs with a character other than A, C, G, T in
+either case (or the dash between UMI segments). These UMIs cannot be error-corrected: each is
+grouped only with identical UMIs and, for paired, is not matched with its opposite strand. When UMIs
+too long to encode are found by edit or adjacency with --edits above 0, or by paired, the run ends
+with a warning counting the templates that had one. If --min-umi-length=len is specified (len must
+be at least 1) then reads that have a UMI shorter than len bases will be discarded, and when
+comparing UMIs of different lengths, the first m bases will be compared, where m is the number of
+bases in the shortest UMI being compared. The UMI length is the number of bases (A, C, G, T) in the
+UMI; dashes and all other characters are not counted. When comparing, these other characters are
+removed, so the bases of a multi-segment UMI (e.g. ACG-TACGT) are compared as one sequence and the
+position of the dash is ignored. For the identity strategy, and for other strategies with --edits=0,
+UMIs are first split by their first len bases and m is computed separately for each split. This
+option is not implemented for reads with UMI pairs (i.e. using the paired assigner). UMIs are
+compared case-insensitively.
 
 Note: the --min-map-q parameter defaults to 1 and is directly settable on the command line.
 (Duplicate marking is not performed by this command in fgumi; it is handled by `fgumi dedup`.)
@@ -2956,21 +2922,32 @@ mod tests {
             records.push(r1);
             records.push(r2);
         }
-        let input = create_test_bam(records)?;
-        let paths = TestPaths::new()?;
-        let threading = path.threading();
         let cmd = GroupReadsByUmi {
-            io: BamIoOptions {
-                input: input.path().to_path_buf(),
-                output: paths.output.clone(),
-                async_reader: false,
-                check_crc: false,
-                no_check_crc: false,
-            },
             min_umi_length,
-            threading,
+            threading: path.threading(),
             ..test_group_cmd(strategy, edits)
         };
+        families_of(records, cmd)
+    }
+
+    /// Runs `cmd` on `records`, which must be in template-coordinate order, and returns the read
+    /// names grouped by molecule id.
+    fn families_of(
+        records: Vec<fgumi_raw_bam::RawRecord>,
+        cmd: GroupReadsByUmi,
+    ) -> Result<BTreeSet<BTreeSet<String>>> {
+        Ok(names_by_mi(records, cmd)?.into_values().collect())
+    }
+
+    /// As [`families_of`], keyed by the `MI` value.
+    fn names_by_mi(
+        records: Vec<fgumi_raw_bam::RawRecord>,
+        mut cmd: GroupReadsByUmi,
+    ) -> Result<BTreeMap<String, BTreeSet<String>>> {
+        let input = create_test_bam(records)?;
+        let paths = TestPaths::new()?;
+        cmd.io.input = input.path().to_path_buf();
+        cmd.io.output.clone_from(&paths.output);
         cmd.execute("test")?;
 
         let mut families: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -2979,7 +2956,7 @@ mod tests {
             let name = String::from_utf8_lossy(record.name().expect("record has a name"));
             families.entry(mi).or_default().insert(name.into_owned());
         }
-        Ok(families.into_values().collect())
+        Ok(families)
     }
 
     /// Builds the expected families from a spec such as `"a01 a04 | a02"`: families are
@@ -5562,253 +5539,129 @@ mod tests {
     // Tests for split_templates_by_pair_orientation (commit 2175c44)
     // ========================================================================
 
-    /// Helper to create a pair with explicit strand orientations
-    /// `r1_reverse`: if true, R1 is on reverse strand (flag 0x10 set)
-    /// `r2_reverse`: if true, R2 is on reverse strand (flag 0x10 set)
-    #[allow(clippy::cast_sign_loss)]
-    fn build_test_pair_with_orientation(
-        name: &str,
-        ref_id: usize,
-        pos1: i32,
-        pos2: i32,
-        umi: &str,
-        r1_reverse: bool,
-        r2_reverse: bool,
-    ) -> (fgumi_raw_bam::RawRecord, fgumi_raw_bam::RawRecord) {
-        let seq = vec![b'A'; 100];
-        let quals = vec![30u8; 100];
-        let cigar = encode_op(0, 100); // 100M
-
-        let r1_flags = flags::PAIRED
-            | flags::FIRST_SEGMENT
-            | (if r1_reverse { flags::REVERSE } else { 0 })
-            | (if r2_reverse { flags::MATE_REVERSE } else { 0 });
-        let r2_flags = flags::PAIRED
-            | flags::LAST_SEGMENT
-            | (if r2_reverse { flags::REVERSE } else { 0 })
-            | (if r1_reverse { flags::MATE_REVERSE } else { 0 });
-
-        let mut b1 = RawSamBuilder::new();
-        b1.read_name(name.as_bytes())
-            .flags(r1_flags)
-            .ref_id(ref_id as i32)
-            .pos(pos1 - 1)
-            .mapq(60)
-            .cigar_ops(&[cigar])
-            .sequence(&seq)
-            .qualities(&quals)
-            .mate_ref_id(ref_id as i32)
-            .mate_pos(pos2 - 1);
-        b1.add_string_tag(SamTag::RX, umi.as_bytes());
-        b1.add_string_tag(SamTag::MC, b"100M");
-        let r1 = b1.build();
-
-        let mut b2 = RawSamBuilder::new();
-        b2.read_name(name.as_bytes())
-            .flags(r2_flags)
-            .ref_id(ref_id as i32)
-            .pos(pos2 - 1)
-            .mapq(60)
-            .cigar_ops(&[cigar])
-            .sequence(&seq)
-            .qualities(&quals)
-            .mate_ref_id(ref_id as i32)
-            .mate_pos(pos1 - 1);
-        b2.add_string_tag(SamTag::RX, umi.as_bytes());
-        b2.add_string_tag(SamTag::MC, b"100M");
-        let r2 = b2.build();
-
-        (r1, r2)
-    }
-
-    #[test]
-    fn test_get_pair_orientation_f1r2() -> Result<()> {
-        // F1R2: R1 forward, R2 reverse -> (true, false)
-        let (r1, r2) = build_test_pair_with_orientation("test", 0, 100, 200, "AAAAAA", false, true);
-
-        let template = Template::from_records(vec![r1, r2])?;
-
-        let orientation = get_pair_orientation_impl(&template);
-        assert_eq!(orientation, (true, false), "F1R2 should have orientation (true, false)");
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_get_pair_orientation_f2r1() -> Result<()> {
-        // F2R1: R1 reverse, R2 forward -> (false, true)
-        let (r1, r2) = build_test_pair_with_orientation("test", 0, 100, 200, "AAAAAA", true, false);
-
-        let template = Template::from_records(vec![r1, r2])?;
-
-        let orientation = get_pair_orientation_impl(&template);
-        assert_eq!(orientation, (false, true), "F2R1 should have orientation (false, true)");
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_get_pair_orientation_forward_tandem() -> Result<()> {
-        // F1F2: Both forward -> (true, true)
-        let (r1, r2) =
-            build_test_pair_with_orientation("test", 0, 100, 200, "AAAAAA", false, false);
-
-        let template = Template::from_records(vec![r1, r2])?;
-
-        let orientation = get_pair_orientation_impl(&template);
-        assert_eq!(
-            orientation,
-            (true, true),
-            "Forward tandem should have orientation (true, true)"
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_get_pair_orientation_reverse_tandem() -> Result<()> {
-        // R1R2: Both reverse -> (false, false)
-        let (r1, r2) = build_test_pair_with_orientation("test", 0, 100, 200, "AAAAAA", true, true);
-
-        let template = Template::from_records(vec![r1, r2])?;
-
-        let orientation = get_pair_orientation_impl(&template);
-        assert_eq!(
-            orientation,
-            (false, false),
-            "Reverse tandem should have orientation (false, false)"
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_identity_assigner_splits_by_pair_orientation() -> Result<()> {
-        // Two pairs at the SAME genomic position with same UMI but different orientations
-        // When both reads are at the same position, the strand normalization would give
-        // them the same ReadInfo key. The split_templates_by_pair_orientation=true
-        // ensures they still get DIFFERENT MI values.
+    /// The records of `templates`, all with the UMI `umi`, such as `"a:73,133 b:0"`: each template's
+    /// name and the SAM flags of its reads. A mapped read is 100M at 101 if forward and at 301 if
+    /// reverse; an unmapped one is placed at its mate, as aligners write it.
+    fn records_with_flags(templates: &str, umi: &str) -> Vec<fgumi_raw_bam::RawRecord> {
+        let position =
+            |flags: u16, reverse_bit: u16| if flags & reverse_bit == 0 { 100 } else { 300 };
         let mut records = Vec::new();
-
-        // F1R2 pair: R1 forward at 100, R2 reverse at 100
-        // After normalization: (100, forward, 100, reverse) = (100, 0, 100, 1)
-        let (r1_f1r2, r2_f1r2) =
-            build_test_pair_with_orientation("f1r2", 0, 100, 100, "AAAAAA", false, true);
-        records.push(r1_f1r2);
-        records.push(r2_f1r2);
-
-        // F2R1 pair: R1 reverse at 100, R2 forward at 100
-        // After normalization: (100, forward, 100, reverse) = (100, 0, 100, 1) - SAME KEY!
-        // But with split_templates_by_pair_orientation=true, they should still be separated
-        let (r1_f2r1, r2_f2r1) =
-            build_test_pair_with_orientation("f2r1", 0, 100, 100, "AAAAAA", true, false);
-        records.push(r1_f2r1);
-        records.push(r2_f2r1);
-
-        let input = create_test_bam(records)?;
-        let paths = TestPaths::new()?;
-
-        let cmd = GroupReadsByUmi {
-            io: BamIoOptions {
-                input: input.path().to_path_buf(),
-                output: paths.output.clone(),
-                async_reader: false,
-                check_crc: false,
-                no_check_crc: false,
-            },
-            ..test_group_cmd(Strategy::Identity, 0)
-        };
-
-        cmd.execute("test")?;
-
-        let output_records = read_bam_records(&paths.output)?;
-        assert_eq!(output_records.len(), 4, "Should have 4 records");
-
-        // Extract MI values grouped by read name
-        let mi_tag = sam::alignment::record::data::field::Tag::from([b'M', b'I']);
-        let mut mi_by_name: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        for record in &output_records {
-            let name = String::from_utf8_lossy(record.name().expect("record should have a name"))
-                .to_string();
-            if let Some(noodles::sam::alignment::record_buf::data::field::Value::String(mi)) =
-                record.data().get(&mi_tag)
-            {
-                mi_by_name.insert(name.clone(), String::from_utf8_lossy(mi).to_string());
+        for template in templates.split_whitespace() {
+            let (name, reads) = template.split_once(':').expect("name:flags");
+            for read_flags in reads.split(',') {
+                let read_flags: u16 = read_flags.parse().expect("SAM flags");
+                let mapped = read_flags & flags::UNMAPPED == 0;
+                let paired = read_flags & flags::PAIRED != 0;
+                let mate_mapped = paired && read_flags & flags::MATE_UNMAPPED == 0;
+                let own = position(read_flags, flags::REVERSE);
+                let mate = position(read_flags, flags::MATE_REVERSE);
+                let (own, mate) = match (mapped, mate_mapped) {
+                    (true, false) => (own, own),
+                    (false, true) => (mate, mate),
+                    _ => (own, mate),
+                };
+                let mut b = RawSamBuilder::new();
+                b.read_name(name.as_bytes())
+                    .flags(read_flags)
+                    .ref_id(0)
+                    .pos(own)
+                    .mapq(if mapped { 60 } else { 0 })
+                    .sequence(&[b'A'; 100])
+                    .qualities(&[30; 100]);
+                if mapped {
+                    b.cigar_ops(&[encode_op(0, 100)]);
+                }
+                if paired {
+                    b.mate_ref_id(0).mate_pos(mate);
+                }
+                b.add_string_tag(SamTag::RX, umi.as_bytes());
+                if mate_mapped {
+                    b.add_string_tag(SamTag::MC, b"100M");
+                }
+                records.push(b.build());
             }
         }
+        records
+    }
 
-        let mi_f1r2 = mi_by_name.get("f1r2").expect("f1r2 should have MI tag");
-        let mi_f2r1 = mi_by_name.get("f2r1").expect("f2r1 should have MI tag");
-
-        assert_ne!(
-            mi_f1r2, mi_f2r1,
-            "F1R2 and F2R1 pairs with same UMI should get DIFFERENT MI values with Identity assigner"
-        );
-
+    /// Templates with one UMI at one position are one molecule only if the same read numbers are
+    /// mapped, on the same strands. The strand bit of an unmapped mate, which aligners set
+    /// differently, does not matter. A read missing from the input is unknown, although its mate is
+    /// flagged as having a mapped mate, so its template stays apart from full pairs. `--no-umi`
+    /// keeps this split.
+    #[rstest]
+    #[case::fwd_r1_vs_r2_split("r1:73,133 r2:69,137", "r1 | r2")]
+    // bwa-mem3 gives the unmapped mate the strand bit of the mapped read.
+    #[case::rev_bwa_flags_split("r1:121,181 r2:117,185", "r1 | r2")]
+    #[case::same_read_number_odd_mate_bit_joined("a:73,133 b:105,149", "a b")]
+    #[case::fragment_with_r1_half_mapped_shared(
+        "fragment:0 r1:73,133 r2:69,137",
+        "fragment r1 | r2"
+    )]
+    #[case::f1r2_vs_f2r1_split("f1r2:99,147 f1r2b:99,147 f2r1:83,163", "f1r2 f1r2b | f2r1")]
+    #[case::full_f2r1_vs_reverse_r1_only_split("full:83,163 lone:83", "full | lone")]
+    #[case::full_f1r2_vs_reverse_r2_only_split("full:99,147 lone:147", "full | lone")]
+    #[case::full_f1r2_vs_forward_r1_only_split("full:99,147 lone:99", "full | lone")]
+    fn test_templates_are_split_by_strand_of_origin(
+        #[case] templates: &str,
+        #[case] expected: &str,
+        #[values(
+            (Strategy::Identity, 0, false),
+            (Strategy::Edit, 1, false),
+            (Strategy::Adjacency, 1, false),
+            (Strategy::Identity, 0, true)
+        )]
+        strategy_edits_no_umi: (Strategy, u32, bool),
+    ) -> Result<()> {
+        let (strategy, edits, no_umi) = strategy_edits_no_umi;
+        let cmd = GroupReadsByUmi { no_umi, ..test_group_cmd(strategy, edits) };
+        let records = records_with_flags(templates, "ACGTACGT");
+        assert_eq!(families_of(records, cmd)?, families(expected));
         Ok(())
     }
 
-    #[test]
-    fn test_paired_assigner_groups_same_orientation_templates() -> Result<()> {
-        // Two pairs at the SAME genomic position with same UMI AND same orientation
-        // With Paired assigner, templates with the same orientation and matching UMIs
-        // should get the SAME MI value.
-        let mut records = Vec::new();
+    /// Templates with no mapped read have no strand of origin, whatever their strand bits.
+    #[rstest]
+    fn test_unmapped_templates_are_not_split_by_strand_bits(
+        #[values(Strategy::Identity, Strategy::Edit, Strategy::Adjacency)] strategy: Strategy,
+    ) -> Result<()> {
+        let templates = "a:77,141 b:93,173";
+        let cmd = GroupReadsByUmi { allow_unmapped: true, ..test_group_cmd(strategy, 0) };
+        let records = records_with_flags(templates, "ACGTACGT");
+        assert_eq!(families_of(records, cmd)?, families("a b"));
+        Ok(())
+    }
 
-        // First F1R2 pair: R1 forward at 100, R2 reverse at 100
-        let (r1_a, r2_a) =
-            build_test_pair_with_orientation("pair_a", 0, 100, 100, "AA-TT", false, true);
-        records.push(r1_a);
-        records.push(r2_a);
+    /// The paired strategy does not split templates, so it can pair the strands of a duplex
+    /// molecule, whose UMIs are complementary: both get one molecule number, as `/A` and `/B`.
+    #[rstest]
+    #[case::f1r2_and_f2r1("a:99,147", "b:83,163")]
+    #[case::fwd_r1_and_r2("a:73,133", "b:69,137")]
+    #[case::rev_r1_and_r2("a:121,181", "b:117,185")]
+    fn test_paired_strategy_does_not_split_by_strand_of_origin(
+        #[case] top: &str,
+        #[case] bottom: &str,
+    ) -> Result<()> {
+        let mut records = records_with_flags(top, "ACGT-TTGA");
+        records.extend(records_with_flags(bottom, "TTGA-ACGT"));
+        let molecules = names_by_mi(records, test_group_cmd(Strategy::Paired, 1))?;
+        assert_eq!(molecules.keys().collect::<Vec<_>>(), ["0/A", "0/B"]);
+        Ok(())
+    }
 
-        // Second F1R2 pair with same orientation and same UMI
-        let (r1_b, r2_b) =
-            build_test_pair_with_orientation("pair_b", 0, 100, 100, "AA-TT", false, true);
-        records.push(r1_b);
-        records.push(r2_b);
-
-        let input = create_test_bam(records)?;
-        let paths = TestPaths::new()?;
-
-        let cmd = GroupReadsByUmi {
-            io: BamIoOptions {
-                input: input.path().to_path_buf(),
-                output: paths.output.clone(),
-                async_reader: false,
-                check_crc: false,
-                no_check_crc: false,
-            },
-            ..test_group_cmd(Strategy::Paired, 0)
-        };
-
-        cmd.execute("test")?;
-
-        let output_records = read_bam_records(&paths.output)?;
-        assert_eq!(output_records.len(), 4, "Should have 4 records");
-
-        // Extract MI values grouped by read name
-        let mi_tag = sam::alignment::record::data::field::Tag::from([b'M', b'I']);
-        let mut mi_by_name: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        for record in &output_records {
-            let name = String::from_utf8_lossy(record.name().expect("record should have a name"))
-                .to_string();
-            if let Some(noodles::sam::alignment::record_buf::data::field::Value::String(mi)) =
-                record.data().get(&mi_tag)
-            {
-                mi_by_name.insert(name.clone(), String::from_utf8_lossy(mi).to_string());
-            }
-        }
-
-        let mi_a = mi_by_name.get("pair_a").expect("pair_a should have MI tag");
-        let mi_b = mi_by_name.get("pair_b").expect("pair_b should have MI tag");
-
-        assert_eq!(
-            mi_a, mi_b,
-            "Two F1R2 pairs with same UMI should get SAME MI value with Paired assigner"
-        );
-
+    /// With the paired strategy, templates whose UMIs are the same string are one molecule only if
+    /// they are from the same strand.
+    #[rstest]
+    #[case::two_f1r2("a:99,147 b:99,147", "a b")]
+    #[case::f1r2_vs_f2r1("f1r2:99,147 f2r1:83,163", "f1r2 | f2r1")]
+    #[case::fwd_r1_vs_r2("r1:73,133 r2:69,137", "r1 | r2")]
+    #[case::rev_r1_vs_r2("r1:121,181 r2:117,185", "r1 | r2")]
+    fn test_paired_strategy_groups_identical_umis_within_a_strand(
+        #[case] templates: &str,
+        #[case] expected: &str,
+    ) -> Result<()> {
+        let records = records_with_flags(templates, "ACGT-TTGA");
+        assert_eq!(families_of(records, test_group_cmd(Strategy::Paired, 1))?, families(expected));
         Ok(())
     }
 

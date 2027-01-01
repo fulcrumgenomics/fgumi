@@ -2,13 +2,13 @@
 //!
 //! Assignment cost follows the number of distinct UMIs handed to one
 //! [`UmiAssigner::assign`](fgumi_umi::assigner::UmiAssigner::assign) call. `group`
-//! makes one call per pair-orientation subgroup of a position group (one per group for
+//! makes one call per strand-of-origin subgroup of a position group (one per group for
 //! the paired strategy), after template filtering. `--metrics`' `position_group_sizes.txt`
 //! cannot show that: it counts the UMI families each position group produced (summed over
-//! its orientation subgroups, after assignment), so it counts neither templates nor the
+//! its strand-of-origin subgroups, after assignment), so it counts neither templates nor the
 //! distinct UMIs an `assign` call receives. This census records what each call actually
 //! received and how long it took, inside a real run, so it covers every filter, the
-//! orientation split, `--allow-unmapped` and `--min-umi-length` (counted after truncation,
+//! strand-of-origin split, `--allow-unmapped` and `--min-umi-length` (counted after truncation,
 //! one call per prefix split for an identity-only assigner) exactly as `group` applies
 //! them.
 //!
@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn record_group_builds_both_histograms_and_subtracts_overhead() {
         let mut census = AssignCensus::default();
-        // An FR/RF-split group: two calls, the larger has 7 distinct UMIs.
+        // A group split by strand of origin: two calls, the larger has 7 distinct UMIs.
         census.record_group(
             15,
             &[call(10, 7, 100, 5), call(5, 3, 40, 5)],

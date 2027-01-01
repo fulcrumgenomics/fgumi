@@ -48,7 +48,7 @@ use noodles::sam::Header;
 use crate::commands::command::Command;
 use crate::commands::common::{
     BamIoOptions, CompressionOptions, QueueMemoryOptions, SchedulerOptions, ThreadingOptions,
-    is_r1_genomically_earlier_raw,
+    is_r1_genomically_earlier_raw, strand_of_origin_subgroups,
 };
 use crate::sam::TC_TAG;
 use fgumi_raw_bam;
@@ -763,17 +763,6 @@ fn umi_for_read(umi: &str, is_r1_earlier: bool, assigner: &dyn UmiAssigner) -> R
     }
 }
 
-/// Get pair orientation for a template.
-fn get_pair_orientation(template: &Template) -> (bool, bool) {
-    let r1_positive = template
-        .r1()
-        .is_none_or(|r| (RawRecordView::new(r).flags() & fgumi_raw_bam::flags::REVERSE) == 0);
-    let r2_positive = template
-        .r2()
-        .is_none_or(|r| (RawRecordView::new(r).flags() & fgumi_raw_bam::flags::REVERSE) == 0);
-    (r1_positive, r2_positive)
-}
-
 /// Assign UMI groups to a subset of templates. Returns the number of templates whose UMI was
 /// too long to error-correct.
 fn assign_umi_groups_for_indices(
@@ -868,9 +857,10 @@ fn splits_by_strand_of_origin(assigner: &dyn UmiAssigner, no_umi: bool) -> bool 
 
 /// Assign UMI groups to templates.
 ///
-/// Templates are normally sub-partitioned by strand of origin (which mate defines
-/// the forward end) before grouping, so the two strands of a duplex molecule stay
-/// separate for consensus calling. `--no-umi` is the exception: it deliberately
+/// Templates are normally sub-partitioned by strand of origin (the strands of their
+/// mapped reads) before grouping, as in `group`, so the F1R2 and F2R1 pairs of a duplex
+/// molecule stay separate. The two strands of a same-strand (FF or RR) pair do not: see
+/// [`Template::strand_of_origin_key`]. `--no-umi` is the exception: it deliberately
 /// groups orientation-agnostically, like Picard `MarkDuplicates`. See
 /// [`splits_by_strand_of_origin`] for why.
 fn assign_umi_groups(
@@ -882,24 +872,10 @@ fn assign_umi_groups(
 ) -> Result<u64> {
     let mut too_long_to_correct = 0;
     if splits_by_strand_of_origin(assigner, no_umi) {
-        let mut subgroups: AHashMap<(bool, bool), Vec<usize>> =
-            AHashMap::with_hasher(crate::hashing::deterministic_state());
-        for (idx, template) in templates.iter().enumerate() {
-            let orientation = get_pair_orientation(template);
-            subgroups.entry(orientation).or_default().push(idx);
-        }
-
-        // Iterate orientation subgroups in a deterministic order.
-        // `AHashMap`'s per-process random hasher would otherwise walk
-        // FR/RF subgroups in different orders across runs and assign
-        // different local `MoleculeId`s to the same templates.
-        let mut ordered_subgroups: Vec<((bool, bool), Vec<usize>)> =
-            subgroups.into_iter().collect();
-        ordered_subgroups.sort_by_key(|(orientation, _)| *orientation);
-        for (_orientation, indices) in &ordered_subgroups {
+        for indices in strand_of_origin_subgroups(templates) {
             too_long_to_correct += assign_umi_groups_for_indices(
                 templates,
-                indices,
+                &indices,
                 assigner,
                 raw_tag,
                 min_umi_length,
@@ -1159,7 +1135,7 @@ pub(crate) fn process_position_group(
     // `cached_umi_position` (recorded during the parallel Decode step; see
     // `GroupKeyConfig::with_umi_tag` and `Template::from_decoded_records`) is
     // still valid. `assign_umi_groups` only reads record state (`cached_umi()`,
-    // and R1/R2 orientation for `get_pair_orientation`) and writes
+    // and the mapped reads' strands, `strand_of_origin_key()`) and writes
     // `Template::mi`; it never calls `records_mut()` or touches the BAM bytes.
     let mut templates: Vec<Template> = filtered_templates;
     match assign_umi_groups(&mut templates, assigner, raw_tag, min_umi_length, no_umi) {
@@ -1620,6 +1596,12 @@ kept as separate molecules. This matches `fgbio GroupReadsByUmi`, whose model ex
 tell the two strands of a duplex molecule apart for consensus calling, and it applies to
 every strategy except `paired`, which re-introduces the same separation through the
 `/A` and `/B` molecule-id suffixes instead.
+
+Strand of origin is taken from the mapped reads only. Two templates with a single mapped read
+at the same end are also separate molecules if that read is R1 in one and R2 in the other; an
+unpaired read counts as R1. The strand flag of an unmapped read is ignored. fgbio 3.0.0 to 4.1.1
+use that flag, and count an unpaired read's absent mate as forward, so they can group such
+templates differently.
 
 The unclipped 5' position counts soft clips and ignores hard clips, with or without UMIs.
 Picard `MarkDuplicates` counts both, so --no-umi can call different duplicates from Picard
@@ -3222,118 +3204,6 @@ mod tests {
     }
 
     // ========================================================================
-    // get_pair_orientation tests
-    // ========================================================================
-
-    #[test]
-    fn test_get_pair_orientation_both_forward() {
-        // Both R1 and R2 on forward strand (no REVERSE flag)
-        let r1 = {
-            let mut b = RawSamBuilder::new();
-            b.read_name(b"q1")
-                .sequence(b"ACGT")
-                .qualities(&[30, 30, 30, 30])
-                .ref_id(0)
-                .pos(99)
-                .cigar_ops(&[encode_op(0, 4)])
-                .mapq(30)
-                .flags(flags::PAIRED | flags::FIRST_SEGMENT);
-            b.add_string_tag(SamTag::RX, b"ACGT-TGCA");
-            b.build()
-        };
-        let r2 = {
-            let mut b = RawSamBuilder::new();
-            b.read_name(b"q1")
-                .sequence(b"TGCA")
-                .qualities(&[30, 30, 30, 30])
-                .ref_id(0)
-                .pos(199)
-                .cigar_ops(&[encode_op(0, 4)])
-                .mapq(30)
-                .flags(flags::PAIRED | flags::LAST_SEGMENT);
-            b.add_string_tag(SamTag::RX, b"ACGT-TGCA");
-            b.build()
-        };
-        let template = Template::from_records(vec![r1, r2])
-            .expect("test template construction should not fail");
-        let (r1_positive, r2_positive) = get_pair_orientation(&template);
-        assert!(r1_positive);
-        assert!(r2_positive);
-    }
-
-    #[test]
-    fn test_get_pair_orientation_r1_reverse() {
-        // R1 on reverse strand, R2 on forward strand
-        let r1 = {
-            let mut b = RawSamBuilder::new();
-            b.read_name(b"q1")
-                .sequence(b"ACGT")
-                .qualities(&[30, 30, 30, 30])
-                .ref_id(0)
-                .pos(99)
-                .cigar_ops(&[encode_op(0, 4)])
-                .mapq(30)
-                .flags(flags::PAIRED | flags::FIRST_SEGMENT | flags::REVERSE);
-            b.add_string_tag(SamTag::RX, b"ACGT-TGCA");
-            b.build()
-        };
-        let r2 = {
-            let mut b = RawSamBuilder::new();
-            b.read_name(b"q1")
-                .sequence(b"TGCA")
-                .qualities(&[30, 30, 30, 30])
-                .ref_id(0)
-                .pos(199)
-                .cigar_ops(&[encode_op(0, 4)])
-                .mapq(30)
-                .flags(flags::PAIRED | flags::LAST_SEGMENT);
-            b.add_string_tag(SamTag::RX, b"ACGT-TGCA");
-            b.build()
-        };
-        let template = Template::from_records(vec![r1, r2])
-            .expect("test template construction should not fail");
-        let (r1_positive, r2_positive) = get_pair_orientation(&template);
-        assert!(!r1_positive);
-        assert!(r2_positive);
-    }
-
-    #[test]
-    fn test_get_pair_orientation_both_reverse() {
-        // Both R1 and R2 on reverse strand
-        let r1 = {
-            let mut b = RawSamBuilder::new();
-            b.read_name(b"q1")
-                .sequence(b"ACGT")
-                .qualities(&[30, 30, 30, 30])
-                .ref_id(0)
-                .pos(99)
-                .cigar_ops(&[encode_op(0, 4)])
-                .mapq(30)
-                .flags(flags::PAIRED | flags::FIRST_SEGMENT | flags::REVERSE);
-            b.add_string_tag(SamTag::RX, b"ACGT-TGCA");
-            b.build()
-        };
-        let r2 = {
-            let mut b = RawSamBuilder::new();
-            b.read_name(b"q1")
-                .sequence(b"TGCA")
-                .qualities(&[30, 30, 30, 30])
-                .ref_id(0)
-                .pos(199)
-                .cigar_ops(&[encode_op(0, 4)])
-                .mapq(30)
-                .flags(flags::PAIRED | flags::LAST_SEGMENT | flags::REVERSE);
-            b.add_string_tag(SamTag::RX, b"ACGT-TGCA");
-            b.build()
-        };
-        let template = Template::from_records(vec![r1, r2])
-            .expect("test template construction should not fail");
-        let (r1_positive, r2_positive) = get_pair_orientation(&template);
-        assert!(!r1_positive);
-        assert!(!r2_positive);
-    }
-
-    // ========================================================================
     // strand-of-origin split (--no-umi is orientation-agnostic)
     // ========================================================================
 
@@ -3540,6 +3410,64 @@ mod tests {
         }
 
         templates.iter().filter(|t| is_duplicate(t)).count()
+    }
+
+    /// Builds a template from the SAM flags of its reads, at a fixed 5' end for each strand.
+    fn template_with_flags(name: &[u8], read_flags: &[u16]) -> Template {
+        let build = |read_flags: u16| {
+            let mut b = RawSamBuilder::new();
+            b.read_name(name)
+                .sequence(b"ACGT")
+                .qualities(&[30, 30, 30, 30])
+                .ref_id(0)
+                .pos(99)
+                .flags(read_flags);
+            if read_flags & flags::UNMAPPED == 0 {
+                b.cigar_ops(&[encode_op(0, 4)]).mapq(30);
+            }
+            b.add_string_tag(SamTag::RX, b"ACGT-TGCA");
+            b.build()
+        };
+        Template::from_records(read_flags.iter().copied().map(build).collect())
+            .expect("test template construction should not fail")
+    }
+
+    /// With UMIs, a template whose R1 is the mapped read and one whose R2 is are from opposite
+    /// strands and are not duplicates, whatever the strand bit of the unmapped mate; `--no-umi`
+    /// does not keep the strands apart.
+    #[rstest]
+    #[case::fwd_r1_vs_r2([73, 133], [69, 137], false, 0)]
+    #[case::fwd_r1_vs_r2_no_umi([73, 133], [69, 137], true, 1)]
+    #[case::rev_r1_vs_r2_bwa_flags([121, 181], [117, 185], false, 0)]
+    #[case::rev_r1_vs_r2_bwa_flags_no_umi([121, 181], [117, 185], true, 1)]
+    #[case::same_read_number_odd_mate_bit([73, 133], [105, 149], false, 1)]
+    #[case::same_read_number_odd_mate_bit_no_umi([73, 133], [105, 149], true, 1)]
+    fn half_mapped_templates_of_opposite_strands_are_duplicates_only_without_umis(
+        #[case] a: [u16; 2],
+        #[case] b: [u16; 2],
+        #[case] no_umi: bool,
+        #[case] expected_marked: usize,
+    ) {
+        let templates = vec![template_with_flags(b"a", &a), template_with_flags(b"b", &b)];
+        assert_eq!(mark_and_count_duplicates(templates, no_umi), expected_marked);
+    }
+
+    /// With UMIs, a template whose mate record is missing, though flagged as mapped, is not a
+    /// duplicate of a full pair, as the strand of the missing read is unknown. `--no-umi` does not
+    /// split templates, so there it is.
+    #[rstest]
+    #[case::f2r1_vs_reverse_r1_only(&[83, 163], &[83])]
+    #[case::f1r2_vs_reverse_r2_only(&[99, 147], &[147])]
+    #[case::f1r2_vs_forward_r1_only(&[99, 147], &[99])]
+    fn template_missing_a_mate_record_is_a_duplicate_of_a_full_pair_only_without_umis(
+        #[case] full: &[u16],
+        #[case] lone: &[u16],
+        #[values((false, 0), (true, 1))] no_umi_and_expected_marked: (bool, usize),
+    ) {
+        let (no_umi, expected_marked) = no_umi_and_expected_marked;
+        let templates =
+            vec![template_with_flags(b"full", full), template_with_flags(b"lone", lone)];
+        assert_eq!(mark_and_count_duplicates(templates, no_umi), expected_marked);
     }
 
     #[rstest]
