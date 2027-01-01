@@ -182,13 +182,18 @@ impl CramErrorContext {
     /// reference is configured.
     #[must_use]
     pub fn wrap_decode(&self, e: &io::Error) -> io::Error {
-        let msg = if self.has_reference {
-            format!("CRAM input {}: {e}", self.label)
-        } else {
-            format!("CRAM input {}: {e} ({NO_REFERENCE_HINT})", self.label)
-        };
-        io::Error::new(e.kind(), msg)
+        hint_reference(self.wrap_read(e), self.has_reference)
     }
+}
+
+/// Slice-decode failure `error`, with [`NO_REFERENCE_HINT`] appended unless a
+/// reference is configured (`has_reference`).
+#[must_use]
+pub fn hint_reference(error: io::Error, has_reference: bool) -> io::Error {
+    if has_reference {
+        return error;
+    }
+    io::Error::new(error.kind(), format!("{error} ({NO_REFERENCE_HINT})"))
 }
 
 /// Set how many threads decode CRAM slices (default: half the CPUs, at least

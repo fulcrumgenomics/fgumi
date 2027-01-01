@@ -438,9 +438,12 @@ size_t fgumi_cram_slice_bytes(const cram_slice *s) {
 
 /* Admission estimate, not an adversarial allocation limit: account for the
  * whole container's bases (slice base counts are not stored), decoded blocks,
- * record structs/names and repeated tag-dictionary labels. The multiplier
- * covers native scratch, growing CIGAR/aux buffers and native + Rust BAM copies.
- * Reference caches are shared file state and are outside this per-slice charge. */
+ * record structs/names and repeated tag-dictionary labels. Four times the bases
+ * and blocks more is the one reserve for everything else a slice needs:
+ * regenerated MD, growing CIGAR/aux buffers and native + Rust BAM copies. A
+ * decode of 10,000 150 bp reads, estimated at 32 MB, was measured to take about
+ * 25 MB. Outside this per-slice charge are reference caches, which a file's
+ * slices share, and codec tables kept per thread (about 68 MB for fqzcomp). */
 int fgumi_cram_slice_decoded_size(const cram_container *c, const cram_slice *s,
                                  uint64_t *out) {
     if (!s->hdr || c->num_bases < 0 || s->hdr->num_records < 0 ||
@@ -465,13 +468,12 @@ int fgumi_cram_slice_decoded_size(const cram_container *c, const cram_slice *s,
         if ((uint64_t)b->uncomp_size > UINT64_MAX - base_and_block_bytes) return -1;
         base_and_block_bytes += (uint64_t)b->uncomp_size;
     }
-    /* A worst-case span * records MD allowance serializes normal mapped slices.
-     * Reserve four times the bases/blocks instead. Repeated exceptional long
-     * deletions may exceed this heuristic; this is not a hard allocation cap. */
+    /* Not span * records, MD's worst case: it would serialize normal mapped
+     * slices. Repeated exceptional long deletions may exceed this. */
     if (base_and_block_bytes > (UINT64_MAX - n) / 4) return -1;
     n += 4 * base_and_block_bytes;
-    if (n > (UINT64_MAX - (1 << 20)) / 16) return -1;
-    *out = n * 16 + (1 << 20);
+    if (n > UINT64_MAX - (1 << 20)) return -1;
+    *out = n + (1 << 20);
     return 0;
 }
 

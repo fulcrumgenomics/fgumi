@@ -2,13 +2,14 @@
 //! worker pool.
 //!
 //! Used when at least one input is not BGZF or has IDs that clash with
-//! another's. The reader only reads (and gunzips; it also still decodes CRAM);
-//! everything else done per byte or per record is parallel:
+//! another's. The reader only reads (and removes plain gzip, which cannot be
+//! split); everything else done per byte or per record is parallel:
 //!
 //! ```text
-//! ReadInputChunks    Serial (reader)  compressed blocks, BAM bytes or SAM lines
+//! ReadInputChunks    Serial (reader)  compressed blocks, BAM bytes, SAM lines or
+//!                                     CRAM slices
 //!   ↓
-//! DecodeInputs       Parallel         blocks or SAM lines → BAM bytes
+//! DecodeInputs       Parallel         blocks, SAM lines or slices → BAM bytes
 //!   ↓
 //! CutInputRecords    Serial           BAM bytes → whole records, by length prefix
 //!   ↓
@@ -31,9 +32,12 @@
 //!   read sizes, so neither do the sort's runs.
 //! - An item holds a [`DecodeLease`] for its estimated memory from the read until
 //!   its last block is handed on, so items take at most the lane's allowance (or
-//!   one larger item). Not charged: the chunk waiting to be admitted, and what a
-//!   record that straddles chunks takes beyond its last chunk's lease (gathered,
-//!   then framed again), which matters only for records longer than a chunk.
+//!   one larger item). Once it is decoded, the lease shrinks to what is left.
+//!   Not charged: the chunk waiting to be admitted; what a record that straddles
+//!   chunks takes beyond its last chunk's lease (gathered, then framed again),
+//!   which matters only for records longer than a chunk; and the reference
+//!   sequences htslib loads for a CRAM and its codecs' per-thread tables. Only one
+//!   CRAM is open at a time, so there is one copy of the reference.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -65,9 +69,12 @@ const CHUNK_BLOCKS: usize = 16;
 /// Items a serial step handles per dispatch.
 const ITEMS_PER_DISPATCH: usize = 8;
 
-/// The lane's share of a sort budget of `max_memory` bytes.
-pub(crate) fn lane_memory(max_memory: usize) -> usize {
-    (max_memory / 8).min(64 * 1024 * 1024)
+/// The lane's share of a sort budget of `max_memory` bytes. A CRAM slice takes
+/// about 32 MB to decode, so with a CRAM input the share may be larger, or few
+/// slices could be decoded at once.
+pub(crate) fn lane_memory(max_memory: usize, has_cram: bool) -> usize {
+    let most = if has_cram { 512 } else { 64 };
+    (max_memory / 8).min(most * 1024 * 1024)
 }
 
 /// What the lane's steps know about the inputs, by input index.
@@ -205,6 +212,9 @@ pub(crate) enum Encoded {
     Bam(Vec<u8>),
     /// Whole lines of records.
     Sam(SamChunk),
+    /// A slice of records, compressed, and about how much memory decoding it takes.
+    #[cfg(feature = "cram")]
+    Cram { job: fgumi_htslib::SliceJob, decode_memory: u64, open: super::OpenCram },
 }
 
 /// BAM bytes that may begin and end inside the header or a record.
@@ -242,6 +252,8 @@ impl HeapSize for Encoded {
             Self::Blocks(blocks) => blocks_heap_size(blocks),
             Self::Bam(bytes) => bytes.capacity(),
             Self::Sam(lines) => lines.heap_size(),
+            #[cfg(feature = "cram")]
+            Self::Cram { job, .. } => usize::try_from(job.compressed_bytes()).unwrap_or(usize::MAX),
         }
     }
 }
@@ -282,13 +294,16 @@ impl Chunk {
             }
             Payload::Convert(Encoded::Bam(bytes)) => bytes.len() as u64,
             Payload::Convert(Encoded::Sam(lines)) => lines.bytes.len() as u64,
+            #[cfg(feature = "cram")]
+            Payload::Convert(Encoded::Cram { job, .. }) => job.compressed_bytes(),
         }
     }
 
-    /// The memory the chunk is charged: what was read and, unless it passes
-    /// through, its BAM bytes and the blocks framed from them, which longer IDs
-    /// make slightly larger than this. SAM text is taken to be as long as its BAM,
-    /// which is nearly always shorter.
+    /// The memory the chunk is charged: what was read and, for a CRAM slice, what
+    /// decoding it is estimated to take. Otherwise, unless it passes through, its
+    /// BAM bytes and the blocks framed from them, which longer IDs make slightly
+    /// larger than this. SAM text is taken to be as long as its BAM, which is
+    /// nearly always shorter.
     fn memory(&self) -> u64 {
         let copies = match &self.payload {
             Payload::Ready(_) => 0,
@@ -298,8 +313,10 @@ impl Chunk {
             // The bytes read are the BAM bytes.
             Payload::Convert(Encoded::Bam(bytes)) => bytes.len() as u64,
             Payload::Convert(Encoded::Sam(lines)) => 2 * lines.bytes.len() as u64,
+            #[cfg(feature = "cram")]
+            Payload::Convert(Encoded::Cram { decode_memory, .. }) => *decode_memory,
         };
-        self.read_size() + copies
+        self.read_size().saturating_add(copies)
     }
 }
 
@@ -404,6 +421,11 @@ impl Step for ReadInputChunks {
             let Some(chunks) = self.chunks.as_mut() else {
                 return Ok(StepOutcome::Finished);
             };
+            if chunks.blocks.awaits_cram() {
+                // Its slices are decoded by a later step, off this step's queue.
+                let _ = ctx.pool.request_worker();
+                return Ok(StepOutcome::Contention);
+            }
             // A read from a slow pipe writer blocks on the outside world.
             let Some(chunk) = external_wait(|| chunks.next_chunk())? else {
                 self.chunks = None;
@@ -511,7 +533,7 @@ impl<W: LaneWork> Step for LaneMap<W> {
 }
 
 /// Turns an input's pieces into BAM: inflates blocks, checking their CRCs if the
-/// command does, and parses SAM lines.
+/// command does, parses SAM lines and decodes CRAM slices.
 pub(crate) struct DecodeInputs {
     context: Arc<LaneContext>,
     decompressor: Decompressor,
@@ -548,19 +570,34 @@ impl LaneWork for DecodeInputs {
 
     fn run(&mut self, item: LaneItem<Self::In>) -> io::Result<LaneItem<Self::Out>> {
         let source = item.source;
-        item.try_map(|payload| match payload {
+        let mut item = item.try_map(|payload| match payload {
             Payload::Ready(blocks) => Ok(Payload::Ready(blocks)),
             Payload::Convert(encoded) => {
                 let bytes = match encoded {
                     Encoded::Blocks(blocks) => self.inflate(&blocks),
                     Encoded::Bam(bytes) => Ok(bytes),
                     Encoded::Sam(lines) => encode_sam_chunk(&lines, &self.context.header),
+                    #[cfg(feature = "cram")]
+                    // The file may close once its last slice is decoded.
+                    Encoded::Cram { job, open: _open, .. } => {
+                        job.decode().map(|slice| slice.bytes).map_err(|error| {
+                            fgumi_bam_io::cram_input::hint_reference(
+                                error,
+                                fgumi_bam_io::cram_input::cram_reference_configured(),
+                            )
+                        })
+                    }
                 };
                 self.context
                     .name_error(source, bytes)
                     .map(|bytes| Payload::Convert(BamBytes(bytes)))
             }
-        })
+        })?;
+        if let Payload::Convert(BamBytes(bytes)) = &item.payload {
+            // What it was read as is gone; its BAM bytes will be framed once more.
+            item.lease.shrink_to(2 * bytes.capacity() as u64);
+        }
+        Ok(item)
     }
 }
 

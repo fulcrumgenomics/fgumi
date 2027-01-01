@@ -13,6 +13,7 @@ pub mod bam_generator;
 pub mod chain_spec;
 pub mod cli;
 pub mod copy_umi_fixtures;
+pub mod cram;
 pub mod cutover;
 pub mod fastq;
 pub mod merge_fixtures;

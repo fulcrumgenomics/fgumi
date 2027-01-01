@@ -1772,7 +1772,7 @@ impl<'a> ChainBuilder<'a> {
                             );
                         }
                     }
-                    InputSource::SplicedBam { blocks, .. } => {
+                    InputSource::SplicedBam { blocks, has_cram, .. } => {
                         // Validated to start with a sort, whose arena front's
                         // boundary scan checks each input's end by block tag.
                         ensure!(
@@ -1788,7 +1788,7 @@ impl<'a> ChainBuilder<'a> {
                                     self.tuning.per_step_byte_limit,
                                 ),
                             ),
-                            SplicedInput::Lane(lane) => self.append_input_lane(*lane)?,
+                            SplicedInput::Lane(lane) => self.append_input_lane(*lane, has_cram)?,
                         };
                         self.current_tail = Some(tail);
                         self.chain_tail_kind = ChainTailKind::BgzfBlockArena;
@@ -2976,9 +2976,13 @@ impl<'a> ChainBuilder<'a> {
     /// IDs on the pool, up to the tagged blocks its arena front reads. They are sort ingest, so the
     /// parallel ones share the phase-1 cap, and their memory comes out of the
     /// sort's budget ([`Self::input_lane_memory`]).
-    fn append_input_lane(&mut self, lane: InputLane) -> Result<(StepIdx, BranchIdx)> {
+    fn append_input_lane(
+        &mut self,
+        lane: InputLane,
+        has_cram: bool,
+    ) -> Result<(StepIdx, BranchIdx)> {
         let budget = sort_budget_net_of_read_buffer(self.sort_memory()?, self.read_buffer)?;
-        let memory = input_lane::lane_memory(budget);
+        let memory = input_lane::lane_memory(budget, has_cram);
         self.input_lane_memory = memory;
         let cap = self.sort_plan().and_then(|plan| plan.caps.phase1);
         log::info!(
@@ -12750,7 +12754,7 @@ mod tests {
     /// a SAM if its sample is given as `x.sam`.
     fn build_multi_input_sort(
         samples: [&str; 2],
-        sort_threads: Option<usize>,
+        edit: impl FnOnce(&mut crate::commands::sort::SortOptions),
     ) -> (crate::pipeline::chains::finalize::BuiltPipeline, usize) {
         let tmp = tempfile::tempdir().unwrap();
         let paths = samples
@@ -12761,6 +12765,17 @@ mod tests {
                     Some(sample) => (sample, true),
                     None => (*sample, false),
                 };
+                #[cfg(feature = "cram")]
+                if let Some(sample) = sample.strip_suffix(".cram") {
+                    let header = format!("@SQ\tSN:chr1\tLN:1000\n@RG\tID:rg\tSM:{sample}\n");
+                    let path = tmp.path().join(format!("in{i}.cram"));
+                    let options =
+                        fgumi_htslib::CramWriteOptions { no_ref: true, ..Default::default() };
+                    let writer =
+                        fgumi_htslib::CramWriter::create(&path, &header, &options).unwrap();
+                    writer.seal().unwrap().1.finish().unwrap();
+                    return path;
+                }
                 let header = format!("@SQ\tSN:chr1\tLN:1000\n@RG\tID:rg\tSM:{sample}\n");
                 if sam {
                     let path = tmp.path().join(format!("in{i}.sam"));
@@ -12777,7 +12792,7 @@ mod tests {
             .collect();
         let mut spec = sort_chain_spec(tmp.path(), std::path::PathBuf::new(), vec![Stage::Sort]);
         spec.source = SourceSpec::AlignmentFiles { paths };
-        spec.stage_opts.sort.as_mut().unwrap().sort_threads = sort_threads;
+        edit(spec.stage_opts.sort.as_mut().unwrap());
         let (built, settings) = step_settings::capture(|| {
             let mut chain = ChainBuilder::new(&spec).unwrap();
             chain.add_source().unwrap();
@@ -12814,7 +12829,7 @@ mod tests {
         } else {
             (&["ReadBgzfBlocks Serial"], 0)
         };
-        let (built, budget) = build_multi_input_sort(samples, None);
+        let (built, budget) = build_multi_input_sort(samples, |_| {});
         let dag = built.pipeline.dag_at(4);
         let steps: Vec<String> = dag
             .lines()
@@ -12827,11 +12842,24 @@ mod tests {
         assert_eq!(budget, 4 * 64 * 1024 * 1024 - lane_memory);
     }
 
+    /// The share of a large budget that converting takes is capped, higher if an
+    /// input is CRAM.
+    #[cfg(feature = "cram")]
+    #[rstest::rstest]
+    #[case::sam("a.sam", 64)]
+    #[case::cram("a.cram", 512)]
+    fn multi_input_sort_reserves_more_for_cram(#[case] second: &str, #[case] mebibytes: usize) {
+        let (_, budget) = build_multi_input_sort(["a", second], |sort| {
+            sort.max_memory = crate::commands::common::MemoryLimit::Fixed(2 << 30);
+        });
+        assert_eq!(budget, (4 * (2 << 30)) - (mebibytes << 20));
+    }
+
     /// The convert and rename steps are sort ingest: `--sort-threads` caps them together
     /// with the rest of phase 1.
     #[test]
     fn input_lane_shares_the_phase1_cap() {
-        let (built, _) = build_multi_input_sort(["a", "b"], Some(2));
+        let (built, _) = build_multi_input_sort(["a", "b"], |sort| sort.sort_threads = Some(2));
         let caps = built.pipeline.phase_caps();
         let cap = |step: &str| caps.iter().find(|(n, _)| *n == step).expect(step).1;
         for step in ["DecodeInputs", "FrameRecords"] {

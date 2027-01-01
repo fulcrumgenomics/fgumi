@@ -309,6 +309,185 @@ fn gzip_around_bgzf_needs_no_lane() {
     assert_eq!(decode(source).unwrap().1, vec![record(b"twice").to_vec(); 2]);
 }
 
+/// Write `count` reads named `r0`, `r1`, ... to `path` as a reference-free CRAM,
+/// whose slices hold up to 10,000 records.
+#[cfg(feature = "cram")]
+pub(super) fn write_cram(path: &Path, count: usize) {
+    let records = (0..count).map(|i| record(format!("r{i}").as_bytes()));
+    write_cram_records(path, &header(), records);
+}
+
+#[cfg(feature = "cram")]
+fn write_cram_records(path: &Path, header: &Header, records: impl Iterator<Item = RawRecord>) {
+    let text = String::from_utf8(fgumi_bam_io::sam_header_text(header).unwrap()).unwrap();
+    let options = fgumi_htslib::CramWriteOptions { no_ref: true, ..Default::default() };
+    let mut writer = fgumi_htslib::CramWriter::create(path, &text, &options).unwrap();
+    for record in records {
+        writer.write_raw(record.as_ref()).unwrap();
+        for job in writer.drain_jobs() {
+            job.encode().unwrap().write().unwrap();
+        }
+    }
+    let (jobs, finisher) = writer.seal().unwrap();
+    for job in jobs {
+        job.encode().unwrap().write().unwrap();
+    }
+    finisher.finish().unwrap();
+}
+
+/// The reader hands on a CRAM's slices undecoded, and their records come out
+/// whole and in file order, whether the file is read directly, through a prefetch
+/// thread or, for a stream, through a read buffer.
+#[cfg(all(feature = "cram", unix))]
+#[rstest]
+#[case::direct(false, false)]
+#[case::prefetched(false, true)]
+#[case::read_buffer(true, false)]
+fn reader_leaves_cram_slices_to_the_pool(#[case] stream: bool, #[case] async_reader: bool) {
+    const RECORDS: usize = 20_001;
+    let dir = tempfile::tempdir().unwrap();
+    let bam = dir.path().join("a.bam");
+    write_bam(&bam, &header(), &[], &[]);
+    let cram = dir.path().join("b.cram");
+    write_cram(&cram, RECORDS);
+    let source = || {
+        let mut producer = None;
+        let path = if stream {
+            let fifo = dir.path().join("fifo");
+            let _ = std::fs::remove_file(&fifo);
+            assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+            let (from, to) = (cram.clone(), fifo.clone());
+            producer = Some(std::thread::spawn(move || {
+                std::fs::write(to, std::fs::read(from).unwrap()).unwrap();
+            }));
+            fifo
+        } else {
+            cram.clone()
+        };
+        let read_buffer = if stream { 1 << 20 } else { 0 };
+        let prepared = PreparedInputs::new(&[bam.clone(), path], true, read_buffer).unwrap();
+        (prepared.with_async_reader(async_reader).into_source().unwrap(), producer)
+    };
+    let join = |producer: Option<std::thread::JoinHandle<()>>| {
+        if let Some(producer) = producer {
+            producer.join().unwrap();
+        }
+    };
+
+    let (
+        InputSource::SplicedBam { blocks: SplicedInput::Lane(lane), has_cram: true, .. },
+        producer,
+    ) = source()
+    else {
+        panic!("a CRAM needs the lane")
+    };
+    let slices = input_lane::tests::events(*lane)
+        .iter()
+        .filter(|(source, event)| {
+            assert!(*source == 0 || !matches!(event, SplicedEvent::Ready(_)));
+            matches!(event, SplicedEvent::Piece(Encoded::Cram { .. }))
+        })
+        .count();
+    assert_eq!(slices, 3);
+    join(producer);
+
+    let (source, producer) = source();
+    let (_, records) = decode(source).unwrap();
+    let names = records.iter().map(|body| fgumi_raw_bam::read_name(body).to_vec());
+    assert!(names.eq((0..RECORDS).map(|i| format!("r{i}").into_bytes())));
+    join(producer);
+}
+
+/// A CRAM is not read on until the slices of the CRAM before it are decoded, so
+/// that only one file, and one copy of the reference, is in use at a time. Other
+/// inputs do not wait.
+#[cfg(feature = "cram")]
+#[rstest]
+#[case::cram("cram", true)]
+#[case::bam("bam", false)]
+fn a_cram_waits_for_the_one_before_it(#[case] second: &str, #[case] waits: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = [dir.path().join("a.cram"), dir.path().join("b")];
+    write_cram(&paths[0], 10_001);
+    if second == "cram" {
+        write_cram(&paths[1], 1);
+    } else {
+        write_bam(&paths[1], &header(), &[record(b"b")], &[]);
+    }
+    let source = PreparedInputs::new(&paths, true, 0).unwrap().into_source().unwrap();
+    let InputSource::SplicedBam { blocks: SplicedInput::Lane(lane), .. } = source else {
+        panic!("a CRAM needs the lane")
+    };
+    let mut blocks = input_lane::tests::reader(*lane);
+    let mut slices = Vec::new();
+    loop {
+        assert!(!blocks.awaits_cram(), "nothing waits while the first CRAM is read");
+        match blocks.next_event().unwrap().unwrap().1 {
+            SplicedEvent::Piece(slice) => slices.push(slice),
+            SplicedEvent::End => break,
+            SplicedEvent::Ready(_) => {}
+            SplicedEvent::Rename(_) => panic!("nothing is renamed"),
+        }
+    }
+    assert_eq!(slices.len(), 2);
+    assert_eq!(blocks.awaits_cram(), waits);
+    slices.pop();
+    assert_eq!(blocks.awaits_cram(), waits, "one slice is left");
+    slices.pop();
+    assert!(!blocks.awaits_cram());
+    assert_eq!(blocks.next_event().unwrap().unwrap().0, 1);
+}
+
+/// A CRAM is read through the reader it is given when its turn comes, though its
+/// header was read long before.
+#[cfg(feature = "cram")]
+#[test]
+fn cram_is_read_through_a_late_wrapper() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.cram");
+    // Hard to compress, so that far more follows than htslib buffers with the header.
+    let mut state = 1_u32;
+    let mut random = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        state >> 16
+    };
+    let records = (0..30_000).map(|_| {
+        let sequence: Vec<_> = (0..100).map(|_| b"ACGT"[random() as usize % 4]).collect();
+        let qualities: Vec<_> = (0..100).map(|_| (random() % 60) as u8).collect();
+        SamBuilder::new().read_name(b"r").flags(4).sequence(&sequence).qualities(&qualities).build()
+    });
+    write_cram_records(&path, &header(), records);
+    let length = std::fs::metadata(&path).unwrap().len();
+    let body = CramBody::open(Box::new(File::open(&path).unwrap()), &path).unwrap();
+    let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&taken);
+    let mut slices = body
+        .into_slices(|inner| Ok(Box::new(CountingReader { inner, taken: count }) as _))
+        .unwrap();
+    let mut records = 0;
+    while let Some(job) = slices.next_slice().unwrap() {
+        records += job.decode().unwrap().records;
+    }
+    assert_eq!(records, 30_000);
+    let taken = taken.load(std::sync::atomic::Ordering::SeqCst) as u64;
+    assert!(taken > length / 4 && taken < length, "{taken} of {length} bytes");
+}
+
+/// A build without CRAM support says so, naming the input.
+#[cfg(not(feature = "cram"))]
+#[test]
+fn refuses_cram_without_the_feature() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = [dir.path().join("a.bam"), dir.path().join("b.cram")];
+    write_bam(&paths[0], &header(), &[], &[]);
+    let mut bytes = b"CRAM\x03\x00".to_vec();
+    bytes.resize(1 << 10, 0);
+    std::fs::write(&paths[1], bytes).unwrap();
+    let error = format!("{:#}", PreparedInputs::new(&paths, true, 0).err().unwrap());
+    let named = format!("input 2 ({})", paths[1].display());
+    assert!(error.contains(&named) && error.contains("without CRAM support"), "{error}");
+}
+
 /// A reader that returns at most `limit` bytes a call, as a pipe may.
 struct ShortReads(Cursor<Vec<u8>>, usize);
 
@@ -551,20 +730,11 @@ fn spliced_alignment_cram_inputs(#[case] cram_first: bool, #[case] expected_orde
         "pair\t147\tchr1\t31\t42\t4M\t=\t11\t-24\tTGCA\tABCD\tRG:Z:rg\tPG:Z:pg\tRX:Z:AA-TT\tZF:f:1.5\tZZ:Z:keep-mate",
         "unmapped\t4\t*\t0\t42\t4M\t*\t0\t0\tNNNN\t!!!!\tRG:Z:rg\tPG:Z:pg\tRX:Z:unmapped\tZZ:Z:keep-unmapped",
     ];
-    let text = String::from_utf8(fgumi_bam_io::sam_header_text(&header).unwrap()).unwrap();
-    let options = fgumi_htslib::CramWriteOptions { no_ref: true, ..Default::default() };
-    let mut writer = fgumi_htslib::CramWriter::create(&cram, &text, &options).unwrap();
     let mut sam_reader = noodles::sam::io::Reader::new(Cursor::new(cram_lines.join("\n") + "\n"));
-    for record in sam_reader.record_bufs(&header) {
-        writer
-            .write_raw(&fgumi_raw_bam::encode_record_buf_to_raw(&record.unwrap(), &header).unwrap())
-            .unwrap();
-    }
-    let (jobs, finisher) = writer.seal().unwrap();
-    for job in jobs {
-        job.encode().unwrap().write().unwrap();
-    }
-    finisher.finish().unwrap();
+    let cram_records = sam_reader
+        .record_bufs(&header)
+        .map(|record| fgumi_raw_bam::encode_record_buf_to_raw(&record.unwrap(), &header).unwrap());
+    write_cram_records(&cram, &header, cram_records);
     let paths = if cram_first { vec![cram, bam] } else { vec![bam, cram] };
     let (header, records) =
         decode(PreparedInputs::new(&paths, true, 0).unwrap().into_source().unwrap()).unwrap();
@@ -585,12 +755,12 @@ fn spliced_alignment_cram_inputs(#[case] cram_first: bool, #[case] expected_orde
 }
 
 /// Counts the bytes taken from it, to show whether a reader reads ahead.
-struct CountingReader {
-    inner: Cursor<Vec<u8>>,
+struct CountingReader<R> {
+    inner: R,
     taken: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-impl Read for CountingReader {
+impl<R: Read> Read for CountingReader<R> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         let count = self.inner.read(output)?;
         self.taken.fetch_add(count, std::sync::atomic::Ordering::SeqCst);

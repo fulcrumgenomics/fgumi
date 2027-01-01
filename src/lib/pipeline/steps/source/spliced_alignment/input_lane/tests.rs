@@ -35,8 +35,13 @@ pub(in super::super) fn drain(lane: InputLane) -> io::Result<Vec<SourcedBlock>> 
 
 /// What the lane's reader reads, piece by piece.
 pub(in super::super) fn events(lane: InputLane) -> Vec<(u32, SplicedEvent)> {
-    let mut blocks = lane.blocks;
+    let mut blocks = reader(lane);
     std::iter::from_fn(|| blocks.next_event().unwrap()).collect()
+}
+
+/// The lane's reader.
+pub(in super::super) fn reader(lane: InputLane) -> SplicedBlocks {
+    lane.blocks
 }
 
 /// Two inputs; the second renames RG `A` to `A.1`.
@@ -252,11 +257,70 @@ fn parallel_steps_honour_the_phase_cap(#[case] inflate: bool) {
 }
 
 #[rstest]
-#[case::small(1024, 128)]
-#[case::at_the_cap(512 << 20, 64 << 20)]
-#[case::above_the_cap(8 << 30, 64 << 20)]
-fn lane_memory_is_an_eighth_up_to_a_cap(#[case] budget: usize, #[case] expected: usize) {
-    assert_eq!(lane_memory(budget), expected);
+#[case::small(1024, false, 128)]
+#[case::at_the_cap(512 << 20, false, 64 << 20)]
+#[case::above_the_cap(8 << 30, false, 64 << 20)]
+#[case::small_with_cram(1024, true, 128)]
+#[case::cram_below_its_cap(2 << 30, true, 256 << 20)]
+#[case::cram_above_its_cap(8 << 30, true, 512 << 20)]
+fn lane_memory_is_an_eighth_up_to_a_cap(
+    #[case] budget: usize,
+    #[case] has_cram: bool,
+    #[case] expected: usize,
+) {
+    assert_eq!(lane_memory(budget, has_cram), expected);
+}
+
+/// The lane of inputs of which some are CRAM.
+#[cfg(feature = "cram")]
+fn cram_lane(paths: &[std::path::PathBuf]) -> InputLane {
+    use super::super::{InputSource, PreparedInputs, SplicedInput};
+    let source = PreparedInputs::new(paths, true, 0).unwrap().into_source().unwrap();
+    let InputSource::SplicedBam { blocks: SplicedInput::Lane(lane), .. } = source else {
+        panic!("a CRAM needs the lane")
+    };
+    *lane
+}
+
+/// A CRAM slice is charged for its compressed bytes and for decoding it, and a
+/// queue holds only the former.
+#[cfg(feature = "cram")]
+#[test]
+fn cram_chunk_memory_counts_the_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.cram");
+    super::super::tests::write_cram(&path, 1_000);
+    let sam = dir.path().join("b.sam");
+    std::fs::write(&sam, "@SQ\tSN:chr1\tLN:100000\n").unwrap();
+    let piece = events(cram_lane(&[path, sam])).into_iter().find_map(|(_, event)| match event {
+        SplicedEvent::Piece(piece) => Some(piece),
+        _ => None,
+    });
+    let Some(Encoded::Cram { job, decode_memory, .. }) = &piece else { panic!("no slice") };
+    let (compressed, decode_memory) = (job.compressed_bytes(), *decode_memory);
+    assert!(compressed > 0);
+    assert_eq!(decode_memory, job.decoded_size_estimate().unwrap());
+    let piece = piece.unwrap();
+    assert_eq!(piece.heap_size() as u64, compressed);
+    let chunk = Chunk { source: 0, end_of_input: false, payload: Payload::Convert(piece) };
+    assert_eq!(chunk.memory(), compressed + decode_memory);
+}
+
+/// Once decoded, an item is charged only for its BAM bytes and their framed copy.
+#[test]
+fn decoding_returns_the_memory_no_longer_held() {
+    let budget = DecodeBudget::new(1 << 30);
+    let item = LaneItem {
+        serial: 0,
+        source: 1,
+        end_of_input: false,
+        lease: budget.try_acquire(1 << 29).unwrap(),
+        payload: Payload::Convert(Encoded::Bam(vec![7; 5000])),
+    };
+    let item = DecodeInputs::new(context()).run(item).unwrap();
+    assert_eq!(budget.used(), 2 * 5000);
+    drop(item);
+    assert_eq!(budget.used(), 0);
 }
 
 /// A chunk is charged for what was read and the copies made of it: none if it
@@ -306,6 +370,7 @@ fn reader_waits_for_the_allowance() {
         read_buffer: 0,
         async_reader: false,
         watch: None,
+        last_cram: std::sync::Weak::new(),
         failed: false,
     };
     let context = Arc::into_inner(context()).unwrap();
@@ -330,6 +395,34 @@ fn reader_waits_for_the_allowance() {
         serials.push(item.serial);
     }
     assert_eq!(serials, [0, 1, 2]);
+}
+
+/// The reader stops at a second CRAM until the first one's slices are gone, though
+/// the allowance has room, then goes on with it.
+#[cfg(feature = "cram")]
+#[test]
+fn reader_waits_for_an_earlier_cram() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["a.cram", "b.cram"].map(|name| dir.path().join(name));
+    for path in &paths {
+        super::super::tests::write_cram(path, 10_001);
+    }
+    let InputLaneSteps { mut read, .. } =
+        cram_lane(&paths).into_steps(1 << 30, 1 << 20, 1 << 30, None);
+    let mut probe = StepProbe::new(&read);
+    let output = probe.take_output::<LaneItem<Payload<Encoded>>>(0);
+    let mut held = Vec::new();
+    while probe.try_run(&mut read).unwrap() == StepOutcome::Progress {
+        held.extend(output.pop());
+    }
+    assert!(held.iter().all(|item| item.source == 0), "the second CRAM waits");
+    let is_slice =
+        |item: &LaneItem<_>| matches!(item.payload, Payload::Convert(Encoded::Cram { .. }));
+    assert_eq!(held.iter().filter(|item| is_slice(item)).count(), 2);
+    assert_eq!(probe.try_run(&mut read).unwrap(), StepOutcome::Contention);
+    held.clear();
+    assert_eq!(probe.try_run(&mut read).unwrap(), StepOutcome::Progress);
+    assert_eq!(output.pop().unwrap().source, 1);
 }
 
 /// A span's memory is given back only once its last block has been handed on.

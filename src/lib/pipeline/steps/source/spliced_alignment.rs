@@ -2,9 +2,9 @@
 //!
 //! Regular inputs are reopened with identity checks and independent positional
 //! cursors. Streams retain their original decoder/replay state. The reader hands
-//! on an input's compressed blocks or, if it is not BGZF, its SAM lines or BAM
-//! bytes; it inflates only the block holding a BAM's header boundary. (CRAM and
-//! plain gzip are still decoded by the reader.) Inputs that are not BGZF, or whose
+//! on an input's compressed blocks or, if it is not BGZF, its SAM lines, BAM bytes
+//! or CRAM slices; it inflates only the block holding a BAM's header boundary, and
+//! plain gzip, which cannot be split. Inputs that are not BGZF, or whose
 //! RG or PG IDs are renamed, are converted by the steps of [`input_lane`]; the
 //! ordinary sort front still owns parallel inflate and all key state.
 
@@ -14,6 +14,8 @@ use std::io::{self, BufReader, Read};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "cram")]
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -24,6 +26,8 @@ use fgumi_bam_io::header::translate::TagTranslation;
 use fgumi_bam_io::sam_input::{AlignmentStream, classify_stream, read_sam_header};
 use fgumi_bam_io::{ChainedReader, TeeReader, read_prefix};
 use fgumi_bgzf::{Decompressor, RawBgzfBlock};
+#[cfg(feature = "cram")]
+use fgumi_htslib::CramReader;
 use fgumi_pipeline_io::{BgzfBlockSource, SourcedBlock};
 use log::{info, warn};
 use noodles::sam::Header;
@@ -85,13 +89,14 @@ struct PreparedInput {
     path: PathBuf,
     identity: Option<FileIdentity>,
     replay: Option<InputBody>,
-    /// Length of the BAM header its body starts with; `0` for SAM.
+    /// Length of the BAM header its body starts with; `0` for SAM and CRAM.
     header_length: u64,
     /// Some of its RG or PG IDs are renamed.
     rewrite: bool,
     /// Its body is BGZF, so its blocks can go to the sort front as they are. True
     /// of a BGZF BAM compressed again with gzip, which the reader removes.
     pass_through: bool,
+    is_cram: bool,
 }
 
 /// Parsed input metadata and retained stream state, before body consumption.
@@ -226,55 +231,89 @@ enum InputBody {
     Bam(Box<dyn Read + Send>),
     /// SAM text: header first as opened, records only once [`read_header`] has run.
     Sam(Box<dyn Read + Send>),
+    #[cfg(feature = "cram")]
+    Cram(Box<CramBody>),
 }
 
-/// Find out what an already-open input holds, and whether it is CRAM. CRAM uses
-/// the serial decoder here, rather than starting one producer thread and a decode
-/// queue per prepared file.
-fn open_body(reader: Box<dyn Read + Send>, path: &Path) -> Result<(InputBody, bool)> {
-    let reader = Box::new(BufReader::with_capacity(INPUT_BUFFER, reader));
-    Ok(match classify_stream(reader, path)? {
-        AlignmentStream::Bgzf(reader) => (InputBody::Bgzf(reader), false),
-        AlignmentStream::UnframedBam(reader) => (InputBody::Bam(reader), false),
-        AlignmentStream::Text(reader) => (InputBody::Sam(reader), false),
-        AlignmentStream::Cram(reader) => (InputBody::Bam(open_cram(reader, path)?), true),
-    })
+impl InputBody {
+    /// What an already-open input holds. A CRAM's slices are left undecoded, so
+    /// preparing one starts no thread and holds no decoded data.
+    fn open(reader: Box<dyn Read + Send>, path: &Path) -> Result<Self> {
+        let reader = Box::new(BufReader::with_capacity(INPUT_BUFFER, reader));
+        Ok(match classify_stream(reader, path)? {
+            AlignmentStream::Bgzf(reader) => Self::Bgzf(reader),
+            AlignmentStream::UnframedBam(reader) => Self::Bam(reader),
+            AlignmentStream::Text(reader) => Self::Sam(reader),
+            #[cfg(feature = "cram")]
+            AlignmentStream::Cram(reader) => Self::Cram(Box::new(CramBody::open(reader, path)?)),
+            #[cfg(not(feature = "cram"))]
+            AlignmentStream::Cram(_) => return Err(fgumi_bam_io::cram_input_unsupported(path)),
+        })
+    }
+
+    fn is_cram(&self) -> bool {
+        match self {
+            Self::Bgzf(_) | Self::Bam(_) | Self::Sam(_) => false,
+            #[cfg(feature = "cram")]
+            Self::Cram(_) => true,
+        }
+    }
 }
 
-/// CRAM `reader` as BAM bytes, header first.
+/// An open CRAM, whose header is read.
 #[cfg(feature = "cram")]
-fn open_cram(reader: Box<dyn Read + Send>, path: &Path) -> Result<Box<dyn Read + Send>> {
-    let (reader, header) = fgumi_bam_io::cram_input::open_cram_reader(reader, path)?;
-    let mut header_bytes = Vec::new();
-    fgumi_bam_io::write_bam_header(&mut header_bytes, &header)?;
-    Ok(Box::new(SerialCram { reader, bytes: io::Cursor::new(header_bytes) }))
-}
-
-#[cfg(not(feature = "cram"))]
-fn open_cram(_reader: Box<dyn Read + Send>, path: &Path) -> Result<Box<dyn Read + Send>> {
-    Err(fgumi_bam_io::cram_input_unsupported(path))
+struct CramBody {
+    slices: CramReader,
+    header: Header,
+    /// What `slices` reads from.
+    source: SharedReader,
 }
 
 #[cfg(feature = "cram")]
-struct SerialCram {
-    reader: fgumi_htslib::CramReader,
-    bytes: io::Cursor<Vec<u8>>,
+impl CramBody {
+    fn open(reader: Box<dyn Read + Send>, path: &Path) -> Result<Self> {
+        let source = SharedReader(Arc::new(Mutex::new(reader)));
+        let (slices, header) =
+            fgumi_bam_io::cram_input::open_cram_reader(Box::new(source.clone()), path)?;
+        Ok(Self { slices, header, source })
+    }
+
+    /// The slices, with the rest of the file read through `wrap` of its reader.
+    fn into_slices(
+        self,
+        wrap: impl FnOnce(Box<dyn Read + Send>) -> io::Result<Box<dyn Read + Send>>,
+    ) -> io::Result<CramReader> {
+        let mut source = self.source.lock();
+        let reader = std::mem::replace(&mut *source, Box::new(io::empty()));
+        *source = wrap(reader)?;
+        drop(source);
+        Ok(self.slices)
+    }
 }
 
+/// A reader that can be wrapped after another reader has taken it over, as a
+/// [`CramReader`] does to read the header, long before the input's turn comes.
+/// Never contended: only the thread reading the CRAM locks it.
 #[cfg(feature = "cram")]
-impl Read for SerialCram {
+#[derive(Clone)]
+struct SharedReader(Arc<Mutex<Box<dyn Read + Send>>>);
+
+#[cfg(feature = "cram")]
+impl SharedReader {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Box<dyn Read + Send>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Held by a CRAM being read and by each of its slices not yet decoded: either
+/// keeps the file open, with the reference sequences loaded for it.
+#[cfg(feature = "cram")]
+type OpenCram = std::sync::Arc<()>;
+
+#[cfg(feature = "cram")]
+impl Read for SharedReader {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if output.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            let count = self.bytes.read(output)?;
-            if count != 0 {
-                return Ok(count);
-            }
-            let Some(job) = self.reader.next_slice()? else { return Ok(0) };
-            self.bytes = io::Cursor::new(job.decode()?.bytes);
-        }
+        self.lock().read(output)
     }
 }
 
@@ -294,7 +333,7 @@ impl<R: Read> Read for Counted<R> {
 
 /// Read the header `body` starts with. Returns it, the length in BAM bytes it
 /// still takes at the start of the returned body, and that body: a BAM's from its
-/// first byte again, a SAM's from its first record.
+/// first byte again, a SAM's or CRAM's from its first record.
 fn read_header(body: InputBody, path: &Path) -> Result<(Header, u64, InputBody)> {
     Ok(match body {
         InputBody::Bgzf(reader) => {
@@ -314,6 +353,8 @@ fn read_header(body: InputBody, path: &Path) -> Result<(Header, u64, InputBody)>
             let (header, records) = read_sam_header(text, path)?;
             (header, 0, InputBody::Sam(records))
         }
+        #[cfg(feature = "cram")]
+        InputBody::Cram(mut cram) => (std::mem::take(&mut cram.header), 0, InputBody::Cram(cram)),
     })
 }
 
@@ -351,11 +392,10 @@ impl PreparedInputs {
         let mut has_cram = false;
         for (index, path) in paths.iter().enumerate() {
             crate::termination::check()?;
-            let ((mut header, header_length, replay), identity, is_cram) =
+            let ((mut header, header_length, replay), identity) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
                     let (reader, identity) = open_input(index, path, watch.as_ref())?;
-                    let (body, is_cram) = open_body(reader, path)?;
-                    Ok((read_header(body, path)?, identity, is_cram))
+                    Ok((read_header(InputBody::open(reader, path)?, path)?, identity))
                 }))
                 .map_err(|payload| {
                     anyhow::anyhow!(
@@ -373,6 +413,7 @@ impl PreparedInputs {
                 header.comments_mut().clear();
             }
             let stream = identity.is_none();
+            let is_cram = replay.is_cram();
             has_cram |= is_cram;
             let pass_through = matches!(replay, InputBody::Bgzf(_));
             inputs.push(PreparedInput {
@@ -382,6 +423,7 @@ impl PreparedInputs {
                 header_length,
                 rewrite: false,
                 pass_through,
+                is_cram,
             });
             headers.push(header);
         }
@@ -454,6 +496,7 @@ impl PreparedInputs {
             read_buffer: self.read_buffer,
             async_reader: self.async_reader,
             watch: self.watch,
+            last_cram: std::sync::Weak::new(),
             failed: false,
         };
         let blocks = match context {
@@ -532,6 +575,8 @@ enum ActiveBody {
     Blocks(BlockInput),
     Bam(Box<dyn Read + Send>),
     Sam(ReadSamState),
+    #[cfg(feature = "cram")]
+    Cram(CramReader, OpenCram),
 }
 
 impl ActiveInput {
@@ -562,10 +607,20 @@ impl ActiveInput {
                 }
                 None => (None, 0, "SAM records"),
             },
+            #[cfg(feature = "cram")]
+            ActiveBody::Cram(slices, open) => match slices.next_slice()? {
+                Some(job) => {
+                    let size = usize::try_from(job.compressed_bytes()).map_err(io::Error::other)?;
+                    let decode_memory = job.decoded_size_estimate()?;
+                    let open = OpenCram::clone(open);
+                    (Some(Encoded::Cram { job, decode_memory, open }), size, "CRAM slices")
+                }
+                None => (None, 0, "CRAM slices"),
+            },
         };
         self.converted_bytes += size as u64;
         if piece.is_none() {
-            // Not the file's size: it is counted after any gzip or CRAM decoding.
+            // Not the file's size: headers may not count, and gzip is already inflated.
             info!("{}: {} bytes of {kind} read", self.path.display(), self.converted_bytes);
         }
         Ok(piece.map(|piece| vec![SplicedEvent::Piece(piece)]))
@@ -675,6 +730,8 @@ struct SplicedBlocks {
     read_buffer: usize,
     async_reader: bool,
     watch: Option<StreamWatch>,
+    /// The CRAM read last, while it is open.
+    last_cram: std::sync::Weak<()>,
     failed: bool,
 }
 
@@ -686,7 +743,7 @@ impl SplicedBlocks {
         } else {
             let (reader, identity) = open_input(index, &input.path, self.watch.as_ref())?;
             ensure!(identity == input.identity, "input changed since header preparation");
-            match open_body(reader, &input.path)?.0 {
+            match InputBody::open(reader, &input.path)? {
                 // Its header is not part of its body.
                 text @ InputBody::Sam(_) => read_header(text, &input.path)?.2,
                 body => body,
@@ -716,9 +773,26 @@ impl SplicedBlocks {
             }),
             InputBody::Bam(reader) => ActiveBody::Bam(read(reader)?),
             InputBody::Sam(reader) => ActiveBody::Sam(sam_lines(read(reader)?)),
+            #[cfg(feature = "cram")]
+            InputBody::Cram(cram) => {
+                let open = OpenCram::default();
+                self.last_cram = OpenCram::downgrade(&open);
+                ActiveBody::Cram(cram.into_slices(read)?, open)
+            }
         };
         self.active = Some(ActiveInput { index, path: input.path, body, converted_bytes: 0 });
         Ok(())
+    }
+
+    /// Whether the next input is a CRAM that must wait for slices of the one before
+    /// it to be decoded. Only one is open at a time, or many small ones could use
+    /// up the process's file handles, and each would load its own copy of the
+    /// reference.
+    fn awaits_cram(&self) -> bool {
+        self.active.is_none()
+            && self.staged.is_empty()
+            && self.inputs.front().is_some_and(|(_, input)| input.is_cram)
+            && self.last_cram.strong_count() > 0
     }
 
     /// The next event and the input it belongs to, or `None` after the last

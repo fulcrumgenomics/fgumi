@@ -334,9 +334,9 @@ pub struct Sort {
     /// one before it can exceed the budget). The queue budget is separate from
     /// it, as is the final merge's spill read-ahead. For input from a pipe,
     /// --read-buffer is taken out of the record buffer's budget.
-    /// So is an eighth of it (at most 64 MiB) while several inputs are read, if
-    /// any is not BGZF or some of their read-group or program IDs must be
-    /// renamed; a log line then gives the sizes.
+    /// So is an eighth of it (at most 64 MiB, or 512 MiB if an input is CRAM)
+    /// while several inputs are read, if any is not BGZF or some of their
+    /// read-group or program IDs must be renamed; a log line then gives the sizes.
     ///
     /// This bounds two budgets: the in-memory record buffer (the dominant
     /// consumer) and the bytes held in the queues between pipeline stages
@@ -698,8 +698,8 @@ pub struct SortOptions {
     /// one before it can exceed the budget). The queue budget is separate from
     /// it, as is the final merge's spill read-ahead. If any of several
     /// inputs is not BGZF, or some of their read-group or program IDs must be
-    /// renamed, an eighth of the record buffer's budget (at most 64 MiB) goes to
-    /// that while they are read.
+    /// renamed, an eighth of the record buffer's budget (at most 64 MiB, or 512
+    /// MiB if an input is CRAM) goes to that while they are read.
     ///
     /// The two budgets scale by different thread counts: the record buffer by
     /// the effective sort-phase thread count (the sort phase fills it) —

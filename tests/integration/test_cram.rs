@@ -97,6 +97,7 @@ mod with_cram {
     use super::*;
     use crate::helpers::chain_spec::logged_count;
     use crate::helpers::cli::utf8_path;
+    use crate::helpers::cram::normalize_cram_record as normalize_record;
     #[cfg(feature = "simulate")]
     use fgumi_lib::sam::SamTag;
 
@@ -147,28 +148,6 @@ mod with_cram {
             }
         }
         records
-    }
-
-    /// Normalize only the documented record-level differences of a CRAM round trip.
-    fn normalize_record(
-        mut record: sam::alignment::RecordBuf,
-        strip_md_nm: bool,
-    ) -> sam::alignment::RecordBuf {
-        use sam::alignment::record::data::field::Tag;
-        if strip_md_nm {
-            record.data_mut().remove(&Tag::MISMATCHED_POSITIONS);
-            record.data_mut().remove(&Tag::EDIT_DISTANCE);
-        }
-        // CRAM does not preserve MAPQ/CIGAR for unmapped records.
-        if record.flags().is_unmapped() {
-            *record.mapping_quality_mut() = None;
-            record.cigar_mut().as_mut().clear();
-        }
-        // Aux tag order is not content; htslib moves RG/MD/NM to the end.
-        let mut fields: Vec<_> = record.data().iter().map(|(t, v)| (t, v.clone())).collect();
-        fields.sort_by_key(|(t, _)| <[u8; 2]>::from(*t));
-        *record.data_mut() = fields.into_iter().collect();
-        record
     }
 
     /// Whether every mapped record carries `MD` and `NM`.
