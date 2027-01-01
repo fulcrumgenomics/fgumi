@@ -451,6 +451,8 @@ pub enum RejectionReason {
     /// Too many disagreements between the top/bottom strands of a duplex
     /// (codec; fgbio `CodecConsensusCaller.scala:255` `HighDuplexDisagreement`).
     HighDuplexDisagreement,
+    /// Enough reads, but only of one strand where both are required (duplex)
+    SingleStrandOnly,
     /// Potential collision
     PotentialCollision,
     /// Template did not have a single primary FR pair of reads (codec)
@@ -492,6 +494,7 @@ impl RejectionReason {
             Self::IndelErrorBetweenStrands => 'D',
             Self::ClipOverlapFailed => 'L',
             Self::HighDuplexDisagreement => 'H',
+            Self::SingleStrandOnly => 's',
             Self::PotentialCollision => 'C',
             Self::NotPrimaryFrPair => 'R',
             Self::Downsampled => 'd',
@@ -523,6 +526,7 @@ impl RejectionReason {
             Self::IndelErrorBetweenStrands => "Overlap boundary lands in indel between strands",
             Self::ClipOverlapFailed => "Overlap clipping failed (consensus shorter than a strand)",
             Self::HighDuplexDisagreement => "Too many disagreements between top/bottom strands",
+            Self::SingleStrandOnly => "Reads of one strand only where both are required",
             Self::PotentialCollision => {
                 "Potential collisions (reads with the same MI but different strands)"
             }
@@ -564,6 +568,7 @@ impl RejectionReason {
             Self::HighDuplexDisagreement => CentralReason::HighDuplexDisagreement,
             Self::ZeroLengthAfterTrimming => CentralReason::ZeroBasesPostTrimming,
             Self::OrphanConsensus => CentralReason::OrphanConsensus,
+            Self::SingleStrandOnly => CentralReason::SameStrandOnly,
             Self::PotentialCollision => CentralReason::DuplicateUmi,
             Self::NotPrimaryFrPair => CentralReason::NotPrimaryFrPair,
             // fgumi-specific: fgbio has no downsampled rejection metric yet
@@ -1061,6 +1066,7 @@ mod tests {
             RejectionReason::ClipOverlapFailed,
             RejectionReason::HighDuplexDisagreement,
             RejectionReason::NotPrimaryFrPair,
+            RejectionReason::SingleStrandOnly,
             RejectionReason::PotentialCollision,
             RejectionReason::Other,
         ];
@@ -1392,6 +1398,7 @@ mod tests {
     #[case::indel_error_between_strands(RejectionReason::IndelErrorBetweenStrands)]
     #[case::clip_overlap_failed(RejectionReason::ClipOverlapFailed)]
     #[case::high_duplex_disagreement(RejectionReason::HighDuplexDisagreement)]
+    #[case::single_strand_only(RejectionReason::SingleStrandOnly)]
     #[case::potential_collision(RejectionReason::PotentialCollision)]
     #[case::not_primary_fr_pair(RejectionReason::NotPrimaryFrPair)]
     #[case::other(RejectionReason::Other)]
@@ -1407,6 +1414,7 @@ mod tests {
         RejectionReason::InsufficientReads,
         CentralReason::InsufficientSupport
     )]
+    #[case::single_strand_only(RejectionReason::SingleStrandOnly, CentralReason::SameStrandOnly)]
     #[case::quality_too_low(RejectionReason::QualityTooLow, CentralReason::LowBaseQuality)]
     #[case::unmapped(RejectionReason::Unmapped, CentralReason::NoValidAlignment)]
     #[case::mapped(RejectionReason::Mapped, CentralReason::NoValidAlignment)]

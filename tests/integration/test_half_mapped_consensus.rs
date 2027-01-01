@@ -1224,8 +1224,8 @@ fn rescue_leaves_molecules_with_a_mapped_pair_unchanged(
     assert_eq!(call(command, &pairs, &[&args[..], &[RESCUE]].concat()), expected);
 }
 
-/// A simplex molecule seen only as half-mapped pairs is called from its mapped reads: as a pair
-/// where they cover both ends, and as one unpaired read where they cover one end, the other end
+/// With `--rescue-half-mapped`, a simplex molecule made only of half-mapped pairs is called from its
+/// mapped reads alone: as a pair where they cover both ends, and as one unpaired read where they cover one end, the other end
 /// being rejected if it has too few reads.
 #[rstest]
 #[case::lower_end(&[Ends::Lower, Ends::Lower], "1", &[4], &[2])]
@@ -1252,8 +1252,8 @@ fn simplex_rescues_molecules_of_half_mapped_pairs(
     }
 }
 
-/// A duplex molecule seen only as half-mapped pairs is called end by end, each end from both
-/// strands where both have reads there and from one strand otherwise, subject to `--min-reads`.
+/// With `--rescue-half-mapped`, a duplex molecule made only of half-mapped pairs is called from its
+/// mapped reads alone, end by end, each end from both strands where both have reads there and from one strand otherwise, subject to `--min-reads`.
 /// The expected flags and `[aD, bD]` of each consensus read are given: an end called from one
 /// strand, `/A` or `/B`, has its depths in the `a*` tags.
 #[rstest]
@@ -1631,4 +1631,71 @@ fn rescued_reads_carry_methylation_counts(#[values("simplex", "duplex")] command
     for tag in [SamTag::CU, SamTag::CT] {
         assert!(per_base(&records[0], tag).is_some(), "{tag:?}");
     }
+}
+
+/// The output, rejects and statistics of `command` on `pairs`.
+fn outputs(
+    pairs: &[String],
+    command: &str,
+    args: &[&str],
+) -> (Vec<RecordBuf>, Vec<RecordBuf>, String) {
+    call_with_stats(pairs, &[&[command], args].concat(), TempDir::new().unwrap().path())
+}
+
+/// Every mapped read of a duplex molecule called with the flag is either used or rejected, and the
+/// statistics give the true reason: too few reads, reads of one strand alone where `--min-reads`
+/// asks for both, or an alignment that the other reads do not share.
+///
+/// `rejected` names the rejected reads in order, and `reasons` has the counts for insufficient
+/// support, a single strand and a minority alignment.
+#[rstest]
+#[case::too_few("2,1,0", &[("A", Ends::Lower)], &[], &["q0"], [1, 0, 0])]
+#[case::one_strand("1,1,1", &[("A", Ends::Lower); 3], &[], &["q0", "q1", "q2"], [0, 3, 0])]
+#[case::one_strand_b("1,1,1", &[("B", Ends::Lower); 2], &[], &["q0", "q1"], [0, 2, 0])]
+#[case::too_few_of_one_strand("4,3,1", &[("A", Ends::Lower); 3], &[], &["q0", "q1", "q2"], [3, 0, 0])]
+#[case::one_strand_at_each_end(
+    "1,1,1", &[("A", Ends::Lower), ("B", Ends::Upper)], &[], &["q0", "q1"], [0, 2, 0]
+)]
+#[case::each_end_for_its_own_reason(
+    "2,2,1", &[("A", Ends::Upper), ("A", Ends::Lower), ("A", Ends::Lower)], &[],
+    &["q0", "q1", "q2"], [1, 2, 0]
+)]
+#[case::other_strand_too_few(
+    "4,2,2", &[("A", Ends::Lower), ("A", Ends::Lower), ("A", Ends::Lower), ("B", Ends::Lower)], &[],
+    &["q0", "q1", "q2", "q3"], [4, 0, 0]
+)]
+#[case::one_end_called(
+    "2,1,1", &[("A", Ends::Upper), ("A", Ends::Lower), ("B", Ends::Lower), ("A", Ends::Upper)],
+    &[], &["q0", "q3"], [0, 2, 0]
+)]
+#[case::minority_alignment_and_one_strand(
+    "1,1,1", &[("A", Ends::Lower), ("A", Ends::Lower), ("B", Ends::Lower)], &[2],
+    &["q2", "q0", "q1"], [0, 2, 1]
+)]
+fn rescue_rejects_reads_for_the_true_reason(
+    #[case] min_reads: &str,
+    #[case] templates: &[(&str, Ends)],
+    #[case] with_indel: &[usize],
+    #[case] rejected: &[&str],
+    #[case] reasons: [u64; 3],
+    #[values("1", "4")] threads: &str,
+) {
+    let mut pairs = half_mapped_pairs(templates);
+    for &i in with_indel {
+        pairs[i] = pairs[i].replace("10M", "5M1D5M");
+    }
+    let args = ["--min-reads", min_reads, "--threads", threads, RESCUE];
+    let (records, rejects, stats) = outputs(&pairs, "duplex", &args);
+
+    let names: Vec<_> = rejects.iter().map(|read| read.name().unwrap().to_string()).collect();
+    assert_eq!(names, rejected);
+    let observed = ["insufficient_support", "single_strand_only", "minority_alignment"]
+        .map(|reason| stat(&stats, &format!("raw_reads_rejected_for_{reason}")).unwrap());
+    assert_eq!(observed, reasons);
+    let used: i64 = records.iter().map(|r| depth(r, SamTag::AD) + depth(r, SamTag::BD)).sum();
+    let used = u64::try_from(used).unwrap();
+    assert_eq!(stat(&stats, "raw_reads_considered"), Some(templates.len() as u64));
+    assert_eq!(stat(&stats, "raw_reads_rejected"), Some(rejected.len() as u64));
+    assert_eq!(stat(&stats, "raw_reads_used"), Some(used));
+    assert_eq!(used + rejected.len() as u64, templates.len() as u64);
 }

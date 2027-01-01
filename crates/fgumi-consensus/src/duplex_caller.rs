@@ -226,7 +226,8 @@ use std::collections::HashSet;
 /// two paths, so conflating them would double-count every run made without `--rejects`.
 enum DuplexGroupOutcome {
     /// The duplex layer did not reject the group as a whole. Any rejections for this group
-    /// came from the single-strand layer, and are held by the single-strand caller.
+    /// came from the single-strand layer, and are held by the single-strand caller, which is also
+    /// handed the reads of any end of a rescued molecule that could not be called.
     Kept,
     /// The duplex layer rejected the whole group and already counted every one of its raw
     /// records, so the single-strand layer's subset is covered. The payload is every raw
@@ -866,7 +867,6 @@ impl DuplexConsensusCaller {
     ///
     /// Counts only R1 reads (first of pair) for each strand, sorts them so XY >= YX,
     /// then checks: `total >= min_total AND xy >= min_xy AND yx >= min_yx`
-    #[cfg(test)]
     fn has_minimum_number_of_reads(
         a_records: &[RawRecord],
         b_records: &[RawRecord],
@@ -874,38 +874,10 @@ impl DuplexConsensusCaller {
         min_xy_reads: usize,
         min_yx_reads: usize,
     ) -> bool {
-        Self::has_minimum_number_of_reads_counting(
-            a_records,
-            b_records,
-            min_total_reads,
-            min_xy_reads,
-            min_yx_reads,
-            false,
-        )
-    }
-
-    /// As [`Self::has_minimum_number_of_reads`], but with `either_end` a strand's count is that
-    /// of its R1s or its R2s, whichever is larger, as a molecule of half-mapped pairs may have
-    /// reads at the R2 end only.
-    fn has_minimum_number_of_reads_counting(
-        a_records: &[RawRecord],
-        b_records: &[RawRecord],
-        min_total_reads: usize,
-        min_xy_reads: usize,
-        min_yx_reads: usize,
-        either_end: bool,
-    ) -> bool {
         // Count R1s only (first of pair) for each strand
         // Match fgbio: x.count(r => r.paired && r.firstOfPair)
-        let count = |records: &[RawRecord]| {
-            let r1s = records.iter().filter(|r| Self::is_paired_r1(r)).count();
-            if either_end {
-                r1s.max(records.iter().filter(|r| Self::is_paired_r2(r)).count())
-            } else {
-                r1s
-            }
-        };
-        let (num_a, num_b) = (count(a_records), count(b_records));
+        let num_a = a_records.iter().filter(|r| Self::is_paired_r1(r)).count();
+        let num_b = b_records.iter().filter(|r| Self::is_paired_r1(r)).count();
 
         // Sort so xy is the larger count, yx is the smaller
         let (num_xy, num_yx) = if num_a >= num_b { (num_a, num_b) } else { (num_b, num_a) };
@@ -933,6 +905,43 @@ impl DuplexConsensusCaller {
         let total = num_xy + num_yx;
 
         min_total_reads <= total && min_xy_reads <= num_xy && min_yx_reads <= num_yx
+    }
+
+    /// Checks the reads at one end of a rescued molecule (see [`Self::with_half_mapped_rescue`])
+    /// against `--min-reads`: `reads` of one strand, and those of the other unless it has none there.
+    /// Reads of one strand that would be enough if `min_yx_reads` did not ask for the other strand
+    /// too are rejected for that, not as too few.
+    fn check_rescued_end(
+        reads: usize,
+        other_strand: Option<usize>,
+        min_total_reads: usize,
+        min_xy_reads: usize,
+        min_yx_reads: usize,
+    ) -> Result<(), RejectionReason> {
+        let other = other_strand.unwrap_or(0);
+        let (xy, yx) = (reads.max(other), reads.min(other));
+        if xy + yx < min_total_reads || xy < min_xy_reads {
+            Err(RejectionReason::InsufficientReads)
+        } else if yx >= min_yx_reads {
+            Ok(())
+        } else if other_strand.is_none() {
+            Err(RejectionReason::SingleStrandOnly)
+        } else {
+            Err(RejectionReason::InsufficientReads)
+        }
+    }
+
+    /// Calls one end of a molecule from the consensus reads of whichever strands have reads there,
+    /// counting errors against the source reads of both where there are two.
+    fn call_end(
+        ab: Option<&VanillaConsensusRead>,
+        ba: Option<&VanillaConsensusRead>,
+    ) -> Option<DuplexConsensusRead> {
+        let sources: Option<Vec<SourceRead>> = ab.zip(ba).map(|(ab, ba)| {
+            ab.source_reads.iter().chain(&ba.source_reads).flatten().cloned().collect()
+        });
+        let sources = sources.as_deref().filter(|reads| !reads.is_empty());
+        Self::duplex_consensus(ab, ba, sources)
     }
 
     /// Check if all mapped reads in an iterator are on the same strand.
@@ -2169,15 +2178,18 @@ impl DuplexConsensusCaller {
         let rescue = rescue_half_mapped
             && crate::is_rescuable(a_records.iter().chain(&b_records).map(RawRecord::flags));
 
-        // Check if we have enough input reads (matching fgbio's hasMinimumNumberOfReads)
-        if !Self::has_minimum_number_of_reads_counting(
-            &a_records,
-            &b_records,
-            min_total_reads,
-            min_xy_reads,
-            min_yx_reads,
-            rescue,
-        ) {
+        // Check if we have enough input reads (matching fgbio's hasMinimumNumberOfReads). This counts
+        // R1s, which a rescued molecule may not have, so there the reads of each end are counted
+        // below.
+        if !rescue
+            && !Self::has_minimum_number_of_reads(
+                &a_records,
+                &b_records,
+                min_total_reads,
+                min_xy_reads,
+                min_yx_reads,
+            )
+        {
             stats.record_rejection(
                 RejectionReason::InsufficientReads,
                 a_records.len() + b_records.len(),
@@ -2204,6 +2216,32 @@ impl DuplexConsensusCaller {
         let ab_r2s: Vec<&RawRecord> = a_records.iter().filter(|r| Self::is_paired_r2(r)).collect();
         let ba_r1s: Vec<&RawRecord> = b_records.iter().filter(|r| Self::is_paired_r1(r)).collect();
         let ba_r2s: Vec<&RawRecord> = b_records.iter().filter(|r| Self::is_paired_r2(r)).collect();
+
+        // A rescued molecule is rejected here only if neither end has enough reads. If one has, the
+        // other is checked once it has been called.
+        if rescue {
+            let ends = [(&ab_r1s, &ba_r2s), (&ab_r2s, &ba_r1s)].map(|(a, b)| {
+                let (reads, other) = (a.len().max(b.len()), a.len().min(b.len()));
+                let enough = Self::check_rescued_end(
+                    reads,
+                    (other > 0).then_some(other),
+                    min_total_reads,
+                    min_xy_reads,
+                    min_yx_reads,
+                );
+                (reads + other, enough)
+            });
+            if ends.iter().all(|(_, enough)| enough.is_err()) {
+                for (count, enough) in ends {
+                    if let (1.., Err(reason)) = (count, enough) {
+                        stats.record_rejection(reason, count);
+                    }
+                }
+                drop((ab_r1s, ab_r2s, ba_r1s, ba_r2s));
+                let rejected_raw = collect_rejected_raw(track_rejects, a_records, b_records);
+                return Ok((ConsensusOutput::default(), stats, rejected_raw));
+            }
+        }
 
         // Validate strand orientations before processing
         // The expected orientations are:
@@ -2268,7 +2306,8 @@ impl DuplexConsensusCaller {
         // Read-through clipping looks up the mate of a read lacking `MC` across the whole group:
         // its mate always lands in the other R1/R2 partition. It is set up only now, after the
         // whole-group rejections above, so a read whose needed mate is missing fails the run only
-        // in a group that passed its minimum-reads and strand-orientation checks.
+        // in a group that passed its minimum-reads and strand-orientation checks. In a rescued
+        // molecule, where one end with enough reads is enough to get here, no read needs its mate.
         let mut mate_clipper =
             MateClipper::new(a_records.iter().chain(b_records.iter()).map(AsRef::as_ref));
         let x_raws: Vec<&RawRecord> = ab_r1s.iter().chain(ba_r2s.iter()).copied().collect();
@@ -2461,83 +2500,88 @@ impl DuplexConsensusCaller {
             ba_r1_consensus.is_some(),
             ba_r2_consensus.is_some()
         );
-        match (ab_r1_consensus, ab_r2_consensus, ba_r1_consensus, ba_r2_consensus) {
-            // A molecule seen only as half-mapped pairs: each end is called on its own.
-            (ref r1_a, ref r2_a, ref r1_b, ref r2_b) if rescue => {
-                let call = |ab: &Option<VanillaConsensusRead>,
-                            ba: &Option<VanillaConsensusRead>| {
-                    let sources: Option<Vec<SourceRead>> =
-                        ab.as_ref().zip(ba.as_ref()).map(|(ab, ba)| {
-                            let reads = ab.source_reads.iter().chain(&ba.source_reads);
-                            reads.flatten().cloned().collect()
-                        });
-                    let sources = sources.as_deref().filter(|reads| !reads.is_empty());
-                    Self::duplex_consensus(ab.as_ref(), ba.as_ref(), sources).filter(|read| {
-                        Self::duplex_consensus_has_minimum_reads(
-                            read,
-                            min_total_reads,
-                            min_xy_reads,
-                            min_yx_reads,
-                        )
-                    })
-                };
-                let ends: Vec<_> = [
-                    (call(r1_a, r2_b), ReadType::R1, &filtered_ab_r1_raws, &filtered_ba_r2_raws),
-                    (call(r2_a, r1_b), ReadType::R2, &filtered_ab_r2_raws, &filtered_ba_r1_raws),
-                ]
-                .into_iter()
-                .filter_map(|(read, read_type, ab, ba)| read.map(|read| (read, read_type, ab, ba)))
-                .collect();
-                let fragment = ends.len() == 1;
-                for (read, read_type, ab_raws, ba_raws) in &ends {
-                    Self::duplex_read_into(
-                        &mut builder,
-                        &mut read_name_buf,
-                        &mut output,
-                        read,
-                        if fragment { ReadType::Fragment } else { *read_type },
-                        &base_mi,
-                        ab_raws,
-                        ba_raws,
-                        produce_per_base_tags,
-                        read_name_prefix,
-                        read_group_id,
-                        *read_type == ReadType::R1,
-                        methylation_mode,
-                        cell_tag,
-                        cell_barcode.as_deref(),
-                    )?;
-                }
-                if !ends.is_empty() {
-                    if fragment {
-                        let uncalled: Vec<&RawRecord> = if ends[0].1 == ReadType::R1 {
-                            filtered_ab_r2_raws
-                                .iter()
-                                .chain(&filtered_ba_r1_raws)
-                                .copied()
-                                .collect()
-                        } else {
-                            filtered_ab_r1_raws
-                                .iter()
-                                .chain(&filtered_ba_r2_raws)
-                                .copied()
-                                .collect()
-                        };
-                        if !uncalled.is_empty() {
-                            stats.record_rejection(
-                                RejectionReason::InsufficientReads,
-                                uncalled.len(),
-                            );
-                            ss_caller.record_rejected_raw(uncalled);
+        // A molecule made only of half-mapped pairs, without its unmapped reads: each end is called on
+        // its own, and one called alone is written as an unpaired read.
+        if rescue {
+            let (r1_a, r2_a) = (ab_r1_consensus.as_ref(), ab_r2_consensus.as_ref());
+            let (r1_b, r2_b) = (ba_r1_consensus.as_ref(), ba_r2_consensus.as_ref());
+            // As below, R1 is called from the /B R1s in a molecule of /B alone, and from the /A R1s
+            // and the /B R2s in any other.
+            let (b_for_r1, b_for_r2) = if a_records.is_empty() {
+                ((r1_b, &filtered_ba_r1_raws), (r2_b, &filtered_ba_r2_raws))
+            } else {
+                ((r2_b, &filtered_ba_r2_raws), (r1_b, &filtered_ba_r1_raws))
+            };
+            let mut called = Vec::with_capacity(2);
+            let mut rejected: Vec<&RawRecord> = Vec::new();
+            for (read_type, a, a_raws, (b, b_raws)) in [
+                (ReadType::R1, r1_a, &filtered_ab_r1_raws, b_for_r1),
+                (ReadType::R2, r2_a, &filtered_ab_r2_raws, b_for_r2),
+            ] {
+                let consensus = Self::call_end(a, b).ok_or(RejectionReason::InsufficientReads);
+                let consensus = consensus.and_then(|read| {
+                    Self::check_rescued_end(
+                        read.ab_consensus.max_depth() as usize,
+                        read.ba_consensus.as_ref().map(|ba| ba.max_depth() as usize),
+                        min_total_reads,
+                        min_xy_reads,
+                        min_yx_reads,
+                    )
+                    .map(|()| read)
+                });
+                match consensus {
+                    Ok(consensus) => called.push((read_type, consensus, a_raws, b_raws)),
+                    Err(reason) => {
+                        let count = a_raws.len() + b_raws.len();
+                        if count > 0 {
+                            stats.record_rejection(reason, count);
+                            rejected.extend(a_raws.iter().chain(b_raws));
                         }
-                        stats.record_consensus();
-                    } else {
-                        stats.record_consensus_pair();
                     }
-                    stats.record_half_mapped_rescue(fragment);
-                    return Ok((output, stats, DuplexGroupOutcome::Kept));
                 }
             }
+            if track_rejects && !rejected.is_empty() {
+                // In input order among themselves. They follow the reads rejected before the ends
+                // were called: those with no usable base, then those of a minority alignment.
+                let rejected: HashSet<*const RawRecord> =
+                    rejected.into_iter().map(std::ptr::from_ref).collect();
+                let in_order = a_records.iter().chain(&b_records);
+                ss_caller.record_rejected_raw(
+                    in_order.filter(|raw| rejected.contains(&std::ptr::from_ref(*raw))),
+                );
+            }
+            let fragment = called.len() == 1;
+            for (read_type, consensus, a_raws, b_raws) in &called {
+                Self::duplex_read_into(
+                    &mut builder,
+                    &mut read_name_buf,
+                    &mut output,
+                    consensus,
+                    if fragment { ReadType::Fragment } else { *read_type },
+                    &base_mi,
+                    a_raws,
+                    b_raws,
+                    produce_per_base_tags,
+                    read_name_prefix,
+                    read_group_id,
+                    *read_type == ReadType::R1,
+                    methylation_mode,
+                    cell_tag,
+                    cell_barcode.as_deref(),
+                )?;
+            }
+            match called.len() {
+                0 => {}
+                1 => stats.record_consensus(),
+                _ => stats.record_consensus_pair(),
+            }
+            if !called.is_empty() {
+                stats.record_half_mapped_rescue(fragment);
+            }
+            return Ok((output, stats, DuplexGroupOutcome::Kept));
+        }
+
+        match (ab_r1_consensus, ab_r2_consensus, ba_r1_consensus, ba_r2_consensus) {
             (Some(ref r1_a), Some(ref r2_a), Some(ref r1_b), Some(ref r2_b)) => {
                 // Both strands have both R1 and R2 - create full duplex
                 debug!("MI {base_mi}: Calling duplex consensus from SS pairs");
@@ -2733,16 +2777,8 @@ impl DuplexConsensusCaller {
                     && (r1_a.is_some() || r2_b.is_some())
                     && (r2_a.is_some() || r1_b.is_some()) =>
             {
-                let call = |ab: &Option<VanillaConsensusRead>,
-                            ba: &Option<VanillaConsensusRead>| {
-                    let sources: Option<Vec<SourceRead>> =
-                        ab.as_ref().zip(ba.as_ref()).map(|(ab, ba)| {
-                            let reads = ab.source_reads.iter().chain(&ba.source_reads);
-                            reads.flatten().cloned().collect()
-                        });
-                    let sources = sources.as_deref().filter(|reads| !reads.is_empty());
-                    Self::duplex_consensus(ab.as_ref(), ba.as_ref(), sources)
-                };
+                let call =
+                    |ab: &Option<_>, ba: &Option<_>| Self::call_end(ab.as_ref(), ba.as_ref());
                 // `has_minimum_number_of_reads` above ran on the counts before alignment filtering,
                 // which can drop reads, so the depths left are checked too, as in fgbio's
                 // `duplexHasMinimumNumberOfReads`. A molecule that fails is rejected at the end of
