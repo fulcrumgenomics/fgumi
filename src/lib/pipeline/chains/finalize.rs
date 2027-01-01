@@ -234,9 +234,9 @@ fn drain_finalize(
     // reader of a log from a shell pipeline without `pipefail` (#1068).
     if let Err(e) = &run_result {
         if termination::is_cancellation(e) {
-            log::warn!("Run cancelled; its output is incomplete");
+            log::warn!("Run cancelled; any output it wrote may be incomplete");
         } else {
-            log::error!("Run aborted ({e}); its output is incomplete");
+            log::error!("Run aborted ({e}); any output it wrote may be incomplete");
         }
     }
 
@@ -410,7 +410,7 @@ mod tests {
     /// Issue #1068: the always-run hooks still log their "completed" lines
     /// (with partial counts) after a failed run, so a pipeline run without
     /// `pipefail` could read the log as a success. A failed run must end with
-    /// an explicit error saying it was aborted and its output is incomplete —
+    /// an explicit error saying it was aborted and its output may be incomplete —
     /// logged after the hooks, so it is the last word.
     #[test]
     fn drain_finalize_logs_an_abort_after_the_hooks_on_a_failed_run() {

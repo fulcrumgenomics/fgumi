@@ -705,7 +705,8 @@ impl RejectsOptions {
 /// filesystem): a true `dev`+`ino` comparison needs both files to exist, and by
 /// the time they do both `File::create` calls have already truncated; closing
 /// that gap means moving the check into the writer layer — a follow-up to #715
-/// (item 1) tracked separately.
+/// (item 1) tracked separately. `fgumi fastq`, which stages its outputs, refuses
+/// such an alias when it stages them.
 ///
 /// The null device is the one exempt destination: it discards every byte, so two
 /// writers on it cannot corrupt each other and `-o /dev/null --rejects /dev/null`
@@ -795,6 +796,17 @@ pub fn reject_output_collisions(targets: &[(&Path, &str)]) -> anyhow::Result<()>
 /// are not stdout.
 fn names_stdout(path: &Path) -> bool {
     is_stdout_path(path) || fgumi_metrics::writer::kernel_alias_fd(path) == Some(1)
+}
+
+/// Whether `path` names a standard stream or another open descriptor rather
+/// than a file: `-` (via [`fgumi_bam_io::paths::is_stdout_path`]), or a
+/// descriptor alias (`/dev/stdout`, `/dev/stderr`, `/dev/stdin`, `/dev/fd/N`,
+/// `/proc/<pid>/fd/N`) however it is spelled or reached: through `.`, `..`
+/// or doubled separators, a symlink to it, or a symlinked parent directory
+/// (via [`fgumi_metrics::writer::routes_through_kernel_path`], which the
+/// metrics writer uses to the same end). The null device is not one.
+pub(crate) fn names_a_standard_stream(path: &Path) -> bool {
+    is_stdout_path(path) || fgumi_metrics::writer::routes_through_kernel_path(path)
 }
 
 /// Join flag labels into an English list for an error message: `"--output and

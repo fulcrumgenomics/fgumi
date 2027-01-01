@@ -35,7 +35,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use noodles::sam::Header;
 
 use crate::pipeline::chains::{
@@ -52,6 +52,8 @@ use crate::pipeline::steps::source::spliced_alignment::input_lane::{
     self, InputLane, InputLaneSteps,
 };
 use crate::pipeline::steps::tuning::BamPipelineTuning;
+
+use super::staged_output::StagedOutputs;
 
 /// The order of the sort after `Realign` (`runall --realign`'s trailing sort),
 /// whatever order the bag's sort options carry for the raw-read sort.
@@ -999,6 +1001,11 @@ pub struct ChainBuilder<'a> {
     /// alive past the build.
     correct_umi_set: Option<crate::commands::correct::ResolvedUmiSet>,
 
+    /// Outputs written to temps beside their destinations. [`Self::build`]
+    /// registers their publication ahead of every other success-only hook;
+    /// dropping the builder removes them.
+    staged_outputs: StagedOutputs,
+
     /// Every output file this build has created. Removed if the builder is
     /// dropped before [`Self::build`] succeeds, so a failed build leaves no
     /// header-only output behind. Declared last so it drops after `pipeline`,
@@ -1204,6 +1211,7 @@ impl<'a> ChainBuilder<'a> {
             sort_memory: None,
             input_lane_memory: 0,
             sort_spill_stats: None,
+            staged_outputs: StagedOutputs::default(),
             created_outputs: CreatedOutputs::default(),
             fastq_encoding,
             consensus_metrics_captures: None,
@@ -3234,9 +3242,9 @@ impl<'a> ChainBuilder<'a> {
             );
             let process_tail = self.pipeline.append_step(step, tail);
             // Branch 1 = R2 → out2; branch 2 = "other" → out0 (or stdout via `-`).
-            self.wire_fastq_output((process_tail.0, BranchIdx(1)), &out2)?;
+            self.wire_fastq_output((process_tail.0, BranchIdx(1)), &out2, "--out2")?;
             let out0_path = out0.unwrap_or_else(|| std::path::PathBuf::from("-"));
-            self.wire_fastq_output((process_tail.0, BranchIdx(2)), &out0_path)?;
+            self.wire_fastq_output((process_tail.0, BranchIdx(2)), &out0_path, "--out0")?;
             // Branch 0 = R1 → current_tail for add_sink → out1.
             self.current_tail = Some(process_tail);
         } else {
@@ -3474,7 +3482,7 @@ impl<'a> ChainBuilder<'a> {
             // Branches b (R2) and c (other) were wired in add_fastq; branch a
             // (R1) is current_tail here.
             let tail = self.current_tail.expect("add_sink called before add_source");
-            return self.wire_fastq_output(tail, &out1);
+            return self.wire_fastq_output(tail, &out1, "--out1");
         }
 
         // A no-output chain (the metrics stage) terminates at its own
@@ -3939,7 +3947,7 @@ impl<'a> ChainBuilder<'a> {
             Some(UnalignedReadFormat::Sam) => UNALIGNED_SAM_HEADER,
             Some(UnalignedReadFormat::Fastq) | None => b"",
         };
-        self.wire_fastq_output_with_leader(tail, path, leader)?;
+        self.wire_fastq_output_with_leader(tail, path, "--output", leader)?;
         // add_fastq_sink terminates the chain; no downstream tail.
         Ok(())
     }
@@ -3948,12 +3956,14 @@ impl<'a> ChainBuilder<'a> {
     /// `path` is compressed via the shared-pool `BgzfCompress` step first
     /// (appending the BGZF EOF marker so the stream is a complete BGZF file);
     /// otherwise the bytes are written verbatim (file, or stdout via `-`).
+    /// `flag` is the option that gave `path`, for errors.
     fn wire_fastq_output(
         &mut self,
         tail: (StepIdx, BranchIdx),
         path: &std::path::Path,
+        flag: &str,
     ) -> Result<()> {
-        self.wire_fastq_output_with_leader(tail, path, b"")
+        self.wire_fastq_output_with_leader(tail, path, flag, b"")
     }
 
     /// [`Self::wire_fastq_output`], writing `leader` (uncompressed text) to the
@@ -3963,6 +3973,7 @@ impl<'a> ChainBuilder<'a> {
         &mut self,
         tail: (StepIdx, BranchIdx),
         path: &std::path::Path,
+        flag: &str,
         leader: &[u8],
     ) -> Result<()> {
         use crate::commands::fastq::path_is_gzip;
@@ -3970,9 +3981,15 @@ impl<'a> ChainBuilder<'a> {
         use crate::pipeline::steps::sink::write_raw::WriteRawFile;
         use crate::pipeline::steps::types::{BgzfBlock, DecompressedBlock};
 
-        // `WriteRawFile::new` creates (truncates) `path`: each branch checks
-        // for a pending termination request immediately before it, as an
-        // interrupted build must leave existing outputs alone.
+        // `WriteRawFile::new` truncates an output written directly, so an
+        // interrupted build must stop here to leave it alone.
+        crate::termination::check()?;
+        // A file output is written to a temp, which `build` arranges to rename
+        // onto `path` once the run has succeeded. `path` still decides whether
+        // the output is compressed: the temp's name has no such extension.
+        let cannot_write = || format!("cannot write {flag} {}", path.display());
+        let write_path =
+            self.staged_outputs.stage(path, flag, "fastq").with_context(cannot_write)?;
         if path_is_gzip(path) {
             let compressed_leader = if leader.is_empty() {
                 Vec::new()
@@ -3985,19 +4002,16 @@ impl<'a> ChainBuilder<'a> {
                 false,
             );
             let compress_tail = self.pipeline.append_step(compress, tail);
-            crate::termination::check()?;
-            let writer = WriteRawFile::<BgzfBlock>::new(path, &fgumi_bgzf::BGZF_EOF)
+            let writer = WriteRawFile::<BgzfBlock>::new(&write_path, &fgumi_bgzf::BGZF_EOF)
                 .map(|w| w.with_leader(&compressed_leader))
-                .map_err(|e| anyhow!("WriteRawFile: {e}"))?;
+                .with_context(cannot_write)?;
             self.pipeline.append_step(writer, compress_tail);
         } else {
-            crate::termination::check()?;
-            let writer = WriteRawFile::<DecompressedBlock>::new(path, b"")
+            let writer = WriteRawFile::<DecompressedBlock>::new(&write_path, b"")
                 .map(|w| w.with_leader(leader))
-                .map_err(|e| anyhow!("WriteRawFile: {e}"))?;
+                .with_context(cannot_write)?;
             self.pipeline.append_step(writer, tail);
         }
-        self.created_outputs.record(path);
         Ok(())
     }
 
@@ -4215,6 +4229,12 @@ impl<'a> ChainBuilder<'a> {
         crate::termination::check()?;
         Self::open_deferred_outputs(&mut self.deferred_outputs, &mut self.created_outputs)?;
         self.created_outputs.keep();
+        // Ahead of every other success-only hook, so that those run with the
+        // outputs in place. The always-run hooks have all run by then.
+        if !self.staged_outputs.is_empty() {
+            let staged = std::mem::take(&mut self.staged_outputs);
+            self.finalize_on_success.insert(0, Box::new(staged));
+        }
 
         let termination_scope = crate::termination::scope();
         super::finalize::cancel_on_termination(&termination_scope, &pipeline);
@@ -10296,6 +10316,7 @@ mod tests {
             sort_memory: None,
             input_lane_memory: 0,
             sort_spill_stats: None,
+            staged_outputs: StagedOutputs::default(),
             created_outputs: CreatedOutputs::default(),
             fastq_encoding: None,
             consensus_metrics_captures: None,
@@ -10426,6 +10447,25 @@ mod tests {
         fn drop(&mut self) {
             crate::termination::set_test_request_on_this_thread(false);
         }
+    }
+
+    /// An interrupted build stops before it opens a FASTQ output: nothing is
+    /// staged, and an output written directly would not be truncated.
+    #[test]
+    fn a_fastq_output_is_not_opened_once_termination_is_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = empty_spec(vec![]);
+        let mut builder = chain_builder_for_stages(&spec);
+        let _reset = ResetTestRequest;
+        crate::termination::set_test_request_on_this_thread(true);
+        // The request stops the wiring before it uses the tail.
+        let tail = (StepIdx(0), BranchIdx(0));
+        let err = builder
+            .wire_fastq_output(tail, &dir.path().join("out.fq"), "--output")
+            .expect_err("a pending request must stop the build");
+        assert!(crate::termination::is_cancellation(&err), "{err:#}");
+        // Checked while the builder, which owns any staged temp, is alive.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     /// An indexed deferred output (`deferred_from` + `with_bai_index_from_header`)

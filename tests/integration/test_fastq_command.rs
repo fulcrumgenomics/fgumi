@@ -371,8 +371,8 @@ fn test_fastq_hex_flags() {
     assert_eq!(records.len(), 2);
 }
 
-/// `--output` pointing at the same file as `--input` must fail before any
-/// truncation, since `File::create` would otherwise clobber the BAM data.
+/// `--output` pointing at the same file as `--input` must fail before the run,
+/// which would otherwise replace the BAM with FASTQ.
 #[test]
 fn test_fastq_output_same_as_input_rejected() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -1043,7 +1043,7 @@ fn test_fastq_paired_out1_stdout_collides_with_default_other_stdout() {
 /// Two paired outputs naming the same file are rejected before any write —
 /// including when the two spellings differ only by a leading `./` and the file
 /// does not yet exist, the alias case a naive lexical or exists()-gated check
-/// misses (two sink threads would truncate one physical file).
+/// misses (one output would overwrite the other).
 #[test]
 fn test_fastq_paired_duplicate_output_rejected() {
     let dir = TempDir::new().expect("temp dir");
@@ -1421,6 +1421,308 @@ fn test_fastq_survives_a_reader_slower_than_the_deadlock_timeout() {
     let expected: Vec<String> =
         names.iter().flat_map(|n| [format!("@{n}/1"), format!("@{n}/2")]).collect();
     assert_eq!(headers, expected, "every FASTQ record reaches the reader, in order");
+    assert!(is_fifo(&fifo), "the FIFO is written through, not replaced by a file");
+}
+
+// ============================================================================
+// File outputs are staged and published only on success; streams are written
+// directly (issue #1270).
+// ============================================================================
+
+#[cfg(unix)]
+fn is_fifo(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    fs::symlink_metadata(path).expect("stat FIFO").file_type().is_fifo()
+}
+
+fn has_gz_suffix(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "gz")
+}
+
+/// The names in `dir` of outputs still staged.
+fn staged_leftovers(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .expect("read dir")
+        .map(|entry| entry.expect("dir entry").file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".fgumi-"))
+        .collect()
+}
+
+/// The bases and qualities of every R1, then of every R2, in
+/// [`create_many_pairs_bam`].
+fn mates() -> [(String, String); 2] {
+    [("ACGT".repeat(25), "I".repeat(100)), ("TTGCA".repeat(20), "F".repeat(100))]
+}
+
+/// A BAM of `pairs` read pairs, `read0` onwards, whose reads are [`mates`].
+fn create_many_pairs_bam(path: &PathBuf, pairs: usize) {
+    let names: Vec<String> = (0..pairs).map(|i| format!("read{i}")).collect();
+    let [(seq1, qual1), (seq2, qual2)] = mates();
+    create_paired_bam(
+        path,
+        names.iter().map(|n| (n.as_str(), &*seq1, &*qual1, &*seq2, &*qual2, false)).collect(),
+    );
+}
+
+/// The interleaved FASTQ of [`create_many_pairs_bam`]'s BAM.
+fn interleaved_fastq(pairs: usize) -> String {
+    let mates = mates();
+    (0..pairs)
+        .flat_map(|i| [1, 2].map(|mate| (i, mate)))
+        .map(|(i, mate)| {
+            let (seq, qual) = &mates[mate - 1];
+            format!("@read{i}/{mate}\n{seq}\n+\n{qual}\n")
+        })
+        .collect::<Vec<_>>()
+        .concat()
+}
+
+/// The split FASTQ of `mate` (1 or 2) of [`create_many_pairs_bam`]'s BAM.
+fn split_fastq(pairs: usize, mate: usize) -> String {
+    let (seq, qual) = &mates()[mate - 1];
+    (0..pairs).map(|i| format!("@read{i}\n{seq}\n+\n{qual}\n")).collect::<Vec<_>>().concat()
+}
+
+/// A valid BAM cut off inside its records: the header parses (the chain
+/// builds), and the run fails part way through.
+fn create_truncated_bam(path: &PathBuf) {
+    create_many_pairs_bam(path, 10_000);
+    let bytes = fs::read(path).expect("read BAM");
+    fs::write(path, &bytes[..bytes.len() * 3 / 5]).expect("truncate BAM");
+}
+
+/// A way of writing FASTQ to files.
+#[derive(Clone, Copy, Debug)]
+enum FileOutput {
+    Interleaved,
+    InterleavedGz,
+    Sam,
+    Split,
+    SplitGz,
+}
+
+impl FileOutput {
+    /// Each output option with the file name it is given.
+    fn outputs(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Interleaved => &[("-o", "out.fq")],
+            Self::InterleavedGz => &[("-o", "out.fq.gz")],
+            Self::Sam => &[("-o", "out.sam")],
+            Self::Split => &[("-1", "r1.fq"), ("-2", "r2.fq"), ("-0", "r0.fq")],
+            Self::SplitGz => &[("-1", "r1.fq.gz"), ("-2", "r2.fq.gz"), ("-0", "r0.fq.gz")],
+        }
+    }
+
+    /// The command converting `input` into files in `dir`.
+    fn command(self, input: &Path, dir: &Path, threads: usize) -> Fastq {
+        let mut argv: Vec<String> =
+            ["fastq", "-i", input.to_str().unwrap(), "-@", &threads.to_string()]
+                .map(String::from)
+                .to_vec();
+        for (flag, name) in self.outputs() {
+            argv.extend([(*flag).to_string(), dir.join(name).to_str().unwrap().to_string()]);
+        }
+        if matches!(self, Self::Sam) {
+            argv.extend(["--format".to_string(), "sam".to_string()]);
+        }
+        Fastq::try_parse_from(argv).expect("failed to parse fastq args")
+    }
+}
+
+/// A run that fails part way creates no output and leaves an existing one with
+/// its bytes, for every file form. Catches: an output written at its final path.
+#[rstest::rstest]
+fn a_failed_fastq_leaves_the_destination_as_it_was(
+    #[values(
+        FileOutput::Interleaved,
+        FileOutput::InterleavedGz,
+        FileOutput::Sam,
+        FileOutput::Split,
+        FileOutput::SplitGz
+    )]
+    form: FileOutput,
+    #[values(true, false)] existing: bool,
+    #[values(1, 4)] threads: usize,
+) {
+    const PREVIOUS: &[u8] = b"an earlier run's output";
+    let dir = TempDir::new().expect("temp dir");
+    let input = dir.path().join("truncated.bam");
+    create_truncated_bam(&input);
+    let out_dir = dir.path().join("out");
+    fs::create_dir(&out_dir).expect("mkdir");
+    if existing {
+        for (_, name) in form.outputs() {
+            fs::write(out_dir.join(name), PREVIOUS).expect("seed destination");
+        }
+    }
+
+    form.command(&input, &out_dir, threads)
+        .execute("fgumi fastq")
+        .expect_err("a truncated input must fail the run");
+
+    for (_, name) in form.outputs() {
+        let held = fs::read(out_dir.join(name)).ok();
+        assert_eq!(held.as_deref(), existing.then_some(PREVIOUS), "{name} changed");
+    }
+    assert_eq!(staged_leftovers(&out_dir), Vec::<String>::new());
+}
+
+/// A successful run publishes every output, each with its own reads and the
+/// mode `File::create` gives a new file, and leaves nothing staged.
+#[cfg(unix)]
+#[rstest::rstest]
+#[case::interleaved(FileOutput::Interleaved)]
+#[case::split_gz(FileOutput::SplitGz)]
+fn a_successful_fastq_publishes_every_output(#[case] form: FileOutput) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path| fs::metadata(path).expect("stat").permissions().mode() & 0o777;
+    let dir = TempDir::new().expect("temp dir");
+    let input = dir.path().join("in.bam");
+    create_many_pairs_bam(&input, 10);
+    let reference = dir.path().join("reference");
+    fs::File::create(&reference).expect("create reference");
+
+    form.command(&input, dir.path(), 2).execute("fgumi fastq").expect("fastq command failed");
+
+    for (flag, name) in form.outputs() {
+        let path = dir.path().join(name);
+        assert_eq!(mode(&path), mode(&reference), "mode of {name}");
+        let expected = match *flag {
+            "-1" => split_fastq(10, 1),
+            "-2" => split_fastq(10, 2),
+            "-0" => String::new(),
+            _ => interleaved_fastq(10),
+        };
+        if !has_gz_suffix(&path) {
+            assert_eq!(fs::read_to_string(&path).expect("read output"), expected, "{name}");
+        } else if expected.is_empty() {
+            assert_eq!(fs::read(&path).expect("read output"), fgumi_bgzf::BGZF_EOF, "{name}");
+        } else {
+            assert_bgzf_decompresses_to(&path, expected.as_bytes(), name);
+        }
+    }
+    assert_eq!(staged_leftovers(dir.path()), Vec::<String>::new());
+}
+
+/// A symlinked `--output` stays a link, and the file it names holds the FASTQ.
+#[cfg(unix)]
+#[rstest::rstest]
+#[case::existing_target(true)]
+#[case::dangling(false)]
+fn fastq_writes_through_a_symlinked_output(#[case] target_exists: bool) {
+    let dir = TempDir::new().expect("temp dir");
+    let input = dir.path().join("in.bam");
+    create_many_pairs_bam(&input, 10);
+    let (link, target) = (dir.path().join("latest.fq"), dir.path().join("run.fq"));
+    if target_exists {
+        fs::write(&target, b"an earlier run's output").expect("seed target");
+    }
+    std::os::unix::fs::symlink("run.fq", &link).expect("symlink");
+
+    run_fastq(&input, &link, &[]);
+
+    assert!(link.is_symlink(), "the link was replaced");
+    assert_eq!(fs::read_to_string(&target).expect("read target"), interleaved_fastq(10));
+}
+
+/// `-o /dev/fd/N` writes to the descriptor the shell opened, even when that is
+/// a regular file (which cannot be renamed onto).
+#[cfg(unix)]
+#[test]
+fn fastq_writes_to_an_inherited_descriptor() {
+    let dir = TempDir::new().expect("temp dir");
+    let input = dir.path().join("in.bam");
+    create_many_pairs_bam(&input, 10);
+    let output = dir.path().join("out.fq");
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", "exec \"$0\" fastq -i \"$1\" -o /dev/fd/3 3>\"$2\""])
+        .arg(env!("CARGO_BIN_EXE_fgumi"))
+        .args([&input, &output])
+        .status()
+        .expect("run fgumi fastq");
+    assert!(status.success(), "{status}");
+    assert_eq!(fs::read_to_string(&output).expect("read output"), interleaved_fastq(10));
+}
+
+/// Split outputs are staged one by one: with R2 on a FIFO, R2 streams and R1
+/// is still published only on success.
+#[cfg(unix)]
+#[rstest::rstest]
+#[case::success(false)]
+#[case::failure(true)]
+fn split_fastq_stages_the_file_and_streams_the_fifo(#[case] truncated: bool) {
+    let dir = TempDir::new().expect("temp dir");
+    let input = dir.path().join("in.bam");
+    if truncated {
+        create_truncated_bam(&input);
+    } else {
+        create_many_pairs_bam(&input, 1_000);
+    }
+    let (r1, r2) = (dir.path().join("r1.fq"), dir.path().join("r2.fq"));
+    let status = std::process::Command::new("mkfifo").arg(&r2).status().expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+    let reader_path = r2.clone();
+    let reader = std::thread::spawn(move || fs::read(reader_path).expect("read FIFO"));
+
+    // The child closes its write end on exit, so the reader always finishes.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .args(["fastq", "-@", "2", "-i"])
+        .arg(&input)
+        .arg("-1")
+        .arg(&r1)
+        .arg("-2")
+        .arg(&r2)
+        .args(["-0", "/dev/null"])
+        .output()
+        .expect("run fgumi fastq");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.success(), !truncated, "{stderr}");
+    let streamed = reader.join().expect("reader thread");
+
+    assert!(is_fifo(&r2), "the FIFO was replaced");
+    assert_eq!(r1.exists(), !truncated, "R1 is published only on success");
+    if !truncated {
+        assert_eq!(fs::read_to_string(&r1).expect("read R1"), split_fastq(1_000, 1));
+        assert_eq!(String::from_utf8(streamed).expect("UTF-8"), split_fastq(1_000, 2));
+    }
+    assert_eq!(staged_leftovers(dir.path()), Vec::<String>::new());
+}
+
+/// Stdout cannot be staged: a failed run has already written part of the
+/// stream, and only the exit status says so.
+#[test]
+fn a_failed_fastq_to_stdout_reports_failure_by_exit_status() {
+    let dir = TempDir::new().expect("temp dir");
+    let input = dir.path().join("truncated.bam");
+    create_truncated_bam(&input);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .args(["fastq", "-i", input.to_str().unwrap()])
+        .output()
+        .expect("run fgumi fastq");
+    assert!(!output.status.success(), "a truncated input must fail the run");
+    assert!(output.stdout.starts_with(b"@read0/1\n"), "the stream was not written directly");
+}
+
+/// An output that cannot be created fails before the input is converted, not
+/// when it is published.
+#[cfg(unix)]
+#[rstest::rstest]
+#[case::missing_directory("missing/out.fq", "failed to create a fastq temp file in")]
+#[case::directory("existing", "failed to open output")]
+#[case::trailing_slash("new/", "names a directory, not a file")]
+#[case::name_too_long(&"n".repeat(300), "File name too long")]
+fn fastq_rejects_an_unusable_output_before_converting(#[case] output: &str, #[case] cause: &str) {
+    let dir = TempDir::new().expect("temp dir");
+    let input = dir.path().join("truncated.bam");
+    create_truncated_bam(&input);
+    fs::create_dir(dir.path().join("existing")).expect("mkdir");
+    let output = format!("{}/{output}", dir.path().display());
+    let cmd = Fastq::try_parse_from(["fastq", "-i", input.to_str().unwrap(), "-o", &output])
+        .expect("failed to parse fastq args");
+    let err = cmd.execute("fgumi fastq").expect_err("the output cannot be created");
+    // Converting this input fails too, but with neither of these messages.
+    assert_eq!(err.to_string(), format!("cannot write --output {output}"));
+    assert!(format!("{err:#}").contains(cause), "{err:#}");
 }
 
 // ============================================================================
@@ -1570,4 +1872,165 @@ fn test_fastq_format_sam_rejects_unsupported_options(#[case] extra: &[&str], #[c
     let err = cmd.execute("fgumi fastq").expect_err("--format sam combination must be rejected");
     let msg = format!("{err:#}");
     assert!(msg.contains("--format sam") && msg.contains(needle), "got: {msg}");
+}
+
+/// When one split output cannot be created, the others keep their contents:
+/// R2 is wired before R1, whose directory is missing here. Catches: a failed
+/// build removing a file it never wrote.
+#[test]
+fn an_unusable_split_output_leaves_the_others_as_they_were() {
+    let dir = TempDir::new().expect("temp dir");
+    let input = dir.path().join("in.bam");
+    create_many_pairs_bam(&input, 10);
+    let (r1, r2) = (dir.path().join("missing/r1.fq"), dir.path().join("r2.fq"));
+    fs::write(&r2, b"an earlier run's output").expect("seed R2");
+    let cmd = Fastq::try_parse_from([
+        "fastq",
+        "-i",
+        input.to_str().unwrap(),
+        "-1",
+        r1.to_str().unwrap(),
+        "-2",
+        r2.to_str().unwrap(),
+    ])
+    .expect("failed to parse fastq args");
+    let err = cmd.execute("fgumi fastq").expect_err("R1's directory is missing");
+    assert_eq!(err.to_string(), format!("cannot write --out1 {}", r1.display()));
+    assert_eq!(fs::read(&r2).expect("read R2"), b"an earlier run's output");
+    assert_eq!(staged_leftovers(dir.path()), Vec::<String>::new());
+}
+
+/// An existing output that is write-protected is refused, as it is by a direct
+/// open, and no output is written. Catches: a rename replacing it.
+#[cfg(unix)]
+#[rstest::rstest]
+fn fastq_refuses_a_write_protected_output(
+    #[values(FileOutput::Interleaved, FileOutput::Split)] form: FileOutput,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().expect("temp dir");
+    let input = dir.path().join("in.bam");
+    create_many_pairs_bam(&input, 10);
+    let (flag, name) = form.outputs()[0];
+    let protected = dir.path().join(name);
+    fs::write(&protected, b"keep").expect("seed output");
+    fs::set_permissions(&protected, fs::Permissions::from_mode(0o444)).expect("chmod");
+    if fs::OpenOptions::new().write(true).open(&protected).is_ok() {
+        println!("SKIP fastq_refuses_a_write_protected_output: running as root");
+        return;
+    }
+
+    let err = form
+        .command(&input, dir.path(), 1)
+        .execute("fgumi fastq")
+        .expect_err("a write-protected output must be refused");
+
+    let option = if flag == "-1" { "--out1" } else { "--output" };
+    assert_eq!(err.to_string(), format!("cannot write {option} {}", protected.display()));
+    assert!(format!("{err:#}").contains("Permission denied"), "{err:#}");
+    assert_eq!(fs::read(&protected).expect("read output"), b"keep");
+    for (_, other) in &form.outputs()[1..] {
+        assert!(!dir.path().join(other).exists(), "{other} was written");
+    }
+    assert_eq!(staged_leftovers(dir.path()), Vec::<String>::new());
+}
+
+/// Split outputs that are one file which does not exist yet are refused, for
+/// each pair of options. Catches: one mate's file replacing the other's with
+/// exit status 0.
+#[cfg(unix)]
+#[rstest::rstest]
+#[case::r1_and_r2("link.fq", "real.fq", "other.fq", "--out1", "--out2")]
+#[case::r2_and_other("r1.fq", "link.fq", "real.fq", "--out0", "--out2")]
+fn split_outputs_naming_one_new_file_are_refused(
+    #[case] out1: &str,
+    #[case] out2: &str,
+    #[case] out0: &str,
+    #[case] refused: &str,
+    #[case] prior: &str,
+) {
+    let dir = TempDir::new().expect("temp dir");
+    let input = dir.path().join("in.bam");
+    create_many_pairs_bam(&input, 10);
+    std::os::unix::fs::symlink("real.fq", dir.path().join("link.fq")).expect("symlink");
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let cmd = Fastq::try_parse_from([
+        "fastq",
+        "-i",
+        input.to_str().unwrap(),
+        "-1",
+        &at(out1),
+        "-2",
+        &at(out2),
+        "-0",
+        &at(out0),
+    ])
+    .expect("failed to parse fastq args");
+
+    let err = cmd.execute("fgumi fastq").expect_err("two outputs are one file");
+
+    let message = format!("{err:#}");
+    assert!(message.starts_with(&format!("cannot write {refused} ")), "{message}");
+    assert!(message.contains(&format!("same file as {prior} ")), "{message}");
+    for name in ["real.fq", "r1.fq", "other.fq"] {
+        assert!(!dir.path().join(name).exists(), "{name} was written");
+    }
+    assert_eq!(staged_leftovers(dir.path()), Vec::<String>::new());
+}
+
+/// A rename that fails after the conversion fails the command, which says what
+/// was written and leaves nothing staged. R1 is renamed last, and a directory
+/// made at its path during the run stops it.
+#[cfg(unix)]
+#[test]
+fn a_failed_publish_is_reported() {
+    use std::io::Write as _;
+    let dir = TempDir::new().expect("temp dir");
+    let bam = dir.path().join("in.bam");
+    create_many_pairs_bam(&bam, 10);
+    let fifo = dir.path().join("in.fifo");
+    let status = std::process::Command::new("mkfifo").arg(&fifo).status().expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+    let out = dir.path().join("out");
+    fs::create_dir(&out).expect("mkdir");
+    let (r1, r2) = (out.join("r1.fq"), out.join("r2.fq"));
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .arg("fastq")
+        .arg("-i")
+        .arg(&fifo)
+        .arg("-1")
+        .arg(&r1)
+        .arg("-2")
+        .arg(&r2)
+        .args(["-0", "/dev/null"])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn fgumi fastq");
+
+    // Hold back the last byte until both outputs are staged, so that the run
+    // cannot finish first.
+    let bytes = fs::read(&bam).expect("read BAM");
+    let (last, rest) = bytes.split_last().expect("a non-empty BAM");
+    let mut writer = fs::OpenOptions::new().write(true).open(&fifo).expect("open FIFO");
+    writer.write_all(rest).expect("write FIFO");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while staged_leftovers(&out).len() < 2 {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the outputs were not staged");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    fs::create_dir(&r1).expect("mkdir at R1");
+    writer.write_all(&[*last]).expect("write FIFO");
+    drop(writer);
+
+    let output = child.wait_with_output().expect("wait for fgumi");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    let expected =
+        format!("(written: --out2 {}; not written: --out1 {})", r2.display(), r1.display());
+    assert!(stderr.contains(&expected), "{stderr}");
+    assert_eq!(fs::read_to_string(&r2).expect("read R2"), split_fastq(10, 2));
+    assert_eq!(staged_leftovers(&out), Vec::<String>::new());
 }

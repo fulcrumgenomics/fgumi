@@ -26,7 +26,7 @@ use crate::assigner::Strategy;
 use crate::commands::command::Command;
 use crate::commands::common::{
     BamIoOptions, CompressionOptions, QueueMemoryOptions, ReadGroupOptions, RejectsOptions,
-    SchedulerOptions, StatsOptions, ThreadingOptions, append_suffix,
+    SchedulerOptions, StatsOptions, ThreadingOptions, append_suffix, names_a_standard_stream,
 };
 
 pub use explain::{GivenArg, GivenArgs};
@@ -3385,18 +3385,6 @@ impl Command for RunAll {
         log::info!("runall completed successfully");
         Ok(())
     }
-}
-
-/// Whether `path` names a standard stream or another open descriptor rather
-/// than a file: `-` (via [`fgumi_bam_io::paths::is_stdout_path`]), or a
-/// descriptor alias (`/dev/stdout`, `/dev/stderr`, `/dev/stdin`, `/dev/fd/N`,
-/// `/proc/<pid>/fd/N`) however it is spelled or reached: through `.`, `..`
-/// or doubled separators, a symlink to it, or a symlinked parent directory
-/// (via [`fgumi_metrics::writer::routes_through_kernel_path`], which the
-/// metrics writer uses to the same end). The null device is not one.
-fn names_a_standard_stream(path: &std::path::Path) -> bool {
-    fgumi_bam_io::paths::is_stdout_path(path)
-        || fgumi_metrics::writer::routes_through_kernel_path(path)
 }
 
 /// Every file the derived chain reads, each labelled with the flag that named

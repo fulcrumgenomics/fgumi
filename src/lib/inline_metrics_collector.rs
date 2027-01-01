@@ -537,7 +537,7 @@ fn reject_outputs_naming_one_file(outputs: &[&PathBuf]) -> Result<()> {
 /// The names are compared lower-cased, and only when both are UTF-8. The two directories must
 /// be one directory (`dev`+`ino`, since both exist when the run can write there), which
 /// [`directory_ignores_case`] then asks the filesystem about.
-fn names_one_file_ignoring_case(a: &Path, b: &Path) -> bool {
+pub(crate) fn names_one_file_ignoring_case(a: &Path, b: &Path) -> bool {
     use crate::commands::common::paths_refer_to_same_file;
     let (Some(name_a), Some(name_b)) =
         (a.file_name().and_then(|n| n.to_str()), b.file_name().and_then(|n| n.to_str()))
