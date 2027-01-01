@@ -60,8 +60,10 @@ missing `MC` is caught up front; the rest degrade silently:
   the same reference on the opposite strand but is not in the group, the run fails with an
   error naming the read, once that read would reach a consensus (see the
   [fgbio migration guide](migration-from-fgbio.md)). An `MC` tag that is present is trusted as
-  written, so a stale `MC` still mis-places the boundary silently. (`fgumi codec` reads the
-  boundary from the mate record in hand and never consults `MC`.)
+  written, so a stale `MC` still mis-places the boundary silently. The mapped read of a
+  half-mapped pair has no mapped mate, so its boundary is that of the fully mapped pairs at its
+  end of the molecule, from the same mate CIGARs. (`fgumi codec` reads the boundary from the mate
+  record in hand and never consults `MC`.)
 
 Correct mate tags are necessary but not sufficient: `fgumi group` and `fgumi dedup` also
 constrain the sort order, and `fgumi dedup` requires a tag that no mate-fixing tool writes.

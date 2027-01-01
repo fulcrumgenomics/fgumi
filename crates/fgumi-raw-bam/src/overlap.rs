@@ -226,6 +226,22 @@ fn is_fr_pair_with_mate_cigar_raw(bam: &[u8], mate_ref_len: i32) -> bool {
     this_start <= mate_end
 }
 
+/// Whether a read and its mate, whose CIGAR ops (BAM-encoded) are `mate_ops`, are an FR pair.
+///
+/// `false` also where `mate_ops` are not a valid CIGAR for a mapped record. This is the gate of
+/// [`num_bases_extending_past_mate_cigar_raw`]: a read is measured against its mate exactly when it
+/// passes. The mate's position is the read's mate-position field.
+///
+/// Classified from the read plus its mate CIGAR rather than by the per-record `is_fr_pair_raw`,
+/// whose forward-strand TLEN arm misclassifies dovetail FR pairs (#839 / htsjdk/samtools#1771) and
+/// would zero the read-through clip for the forward read, leaking adapter into the simplex/duplex
+/// consensus.
+#[must_use]
+pub fn is_fr_pair_with_mate_ops_raw(bam: &[u8], mate_ops: &[u32]) -> bool {
+    is_valid_mapped_cigar(mate_ops)
+        && is_fr_pair_with_mate_cigar_raw(bam, saturating_reference_length(mate_ops))
+}
+
 /// Number of bases a read extends past its mate for FR pairs, taking the mate's alignment from
 /// the read's own **MC tag** (the mate CIGAR). Returns `0` for non-FR pairs or when the MC tag
 /// is absent/invalid.
@@ -253,8 +269,8 @@ pub fn num_bases_extending_past_mate_raw(bam: &[u8]) -> usize {
 /// `None` when the tag is absent, and otherwise the clip, which is `0` for non-FR pairs or an
 /// invalid MC tag.
 ///
-/// Lets a caller that falls back to another source for the mate CIGAR (the simplex and duplex
-/// callers' backfill from the in-group mate) look the tag up once per read.
+/// Lets a caller that falls back to another source for the mate CIGAR look the tag up once per
+/// read.
 #[must_use]
 pub fn num_bases_extending_past_mate_from_mc_raw(bam: &[u8]) -> Option<usize> {
     // Parsed before the FR gate because the gate classifies orientation from the mate CIGAR (see
@@ -271,7 +287,7 @@ pub fn num_bases_extending_past_mate_from_mc_raw(bam: &[u8]) -> Option<usize> {
     let Some(mate_ops) = parse_cigar_string_ops(mc_cigar) else {
         return Some(0);
     };
-    Some(clip_against_valid_mate_cigar(bam, &mate_ops))
+    Some(num_bases_extending_past_mate_cigar_raw(bam, &mate_ops))
 }
 
 /// Number of bases a read extends past its mate for FR pairs, given the mate's CIGAR ops
@@ -292,20 +308,7 @@ pub fn num_bases_extending_past_mate_from_mc_raw(bam: &[u8]) -> Option<usize> {
 /// keeps the MC path's geometry and gate and swaps in only the CIGAR.
 #[must_use]
 pub fn num_bases_extending_past_mate_cigar_raw(bam: &[u8], mate_ops: &[u32]) -> usize {
-    if !is_valid_mapped_cigar(mate_ops) {
-        return 0;
-    }
-    clip_against_valid_mate_cigar(bam, mate_ops)
-}
-
-/// Shared body of the MC-tag and mate-CIGAR entry points, for mate ops already validated by
-/// [`is_valid_mapped_cigar`].
-fn clip_against_valid_mate_cigar(bam: &[u8], mate_ops: &[u32]) -> usize {
-    // Only applies to FR pairs. Classify per-pair from the read plus its mate CIGAR rather than
-    // the per-record `is_fr_pair_raw`, whose forward-strand TLEN arm misclassifies dovetail FR
-    // pairs (#839 / htsjdk/samtools#1771) and would zero the read-through clip for the forward
-    // read, leaking adapter into the simplex/duplex consensus.
-    if !is_fr_pair_with_mate_cigar_raw(bam, saturating_reference_length(mate_ops)) {
+    if !is_fr_pair_with_mate_ops_raw(bam, mate_ops) {
         return 0;
     }
     bases_extending_past_mate(bam, mate_pos(bam) + 1, mate_ops)
@@ -394,15 +397,19 @@ pub fn num_bases_extending_past_mate_vs_mate_raw(rec: &[u8], mate: &[u8]) -> usi
 /// template rather than read-through, and nothing is clipped. Measuring it against the anchor
 /// like any other read would count every one of its query bases as past the mate and take its
 /// aligned bases — the destructive answer fulcrumgenomics/fgumi#752 exists to remove — on a
-/// geometry this function cannot verify.
+/// geometry this function cannot verify. [`checked_bases_extending_past_mate_ops`] tells this 0 from
+/// a measured one.
 ///
-/// It is reachable two ways, one per strand. `is_fr_pair_raw` mirrors htsjdk's *per-record*
-/// orientation test, whose forward-strand arm reads `TLEN`, so a forward record can be accepted
-/// as one end of an FR pair while the mate CIGAR it carries places the mate to its left.
+/// A read measured against its own mate gets here in two ways, one per strand. `is_fr_pair_raw`
+/// mirrors htsjdk's *per-record* orientation test, whose forward-strand arm reads `TLEN`, so a
+/// forward record can be accepted as one end of an FR pair while the mate CIGAR it carries places
+/// the mate to its left.
 /// (htsjdk 5 prefers the mate CIGAR when the MC tag is present, which is why fgbio does not admit
 /// that one.) The reverse-strand arm is CIGAR-derived, but it reads the mate position recorded
 /// *on this record*, while [`num_bases_extending_past_mate_vs_mate_raw`] measures against the
-/// mate record in hand — so a stale mate-position field admits the mirror image.
+/// mate record in hand — so a stale mate-position field admits the mirror image. A read measured
+/// against the mate of another template, as the consensus callers do for the mapped read of a
+/// half-mapped template, gets here on either strand if it aligns only beyond that mate.
 #[must_use]
 pub fn bases_extending_past_mate_ops(
     is_reverse: bool,
@@ -411,6 +418,26 @@ pub fn bases_extending_past_mate_ops(
     mate_pos_1based: i32,
     mate_ops: &[u32],
 ) -> usize {
+    checked_bases_extending_past_mate_ops(
+        is_reverse,
+        this_pos_1based,
+        this_ops,
+        mate_pos_1based,
+        mate_ops,
+    )
+    .unwrap_or(0)
+}
+
+/// As [`bases_extending_past_mate_ops`], but `None` where the read lies entirely on the far side of
+/// the mate, so that its distance past the mate cannot be measured, rather than being 0.
+#[must_use]
+pub fn checked_bases_extending_past_mate_ops(
+    is_reverse: bool,
+    this_pos_1based: i32,
+    this_ops: &[u32],
+    mate_pos_1based: i32,
+    mate_ops: &[u32],
+) -> Option<usize> {
     let read_end = alignment_end_1based(this_pos_1based, this_ops);
     let mate_end = alignment_end_1based(mate_pos_1based, mate_ops);
 
@@ -425,19 +452,19 @@ pub fn bases_extending_past_mate_ops(
             // a panic in debug, garbage in release.
             let (mate_unclipped_start, _) = mate_soft_unclipped_from_ops(mate_pos_1based, mate_ops);
             let gap = this_pos_1based.saturating_sub(mate_unclipped_start).cast_unsigned() as usize;
-            return leading_soft_clip_from_ops(this_ops).saturating_sub(gap);
+            return Some(leading_soft_clip_from_ops(this_ops).saturating_sub(gap));
         }
         if read_end < mate_pos_1based {
             // The mate lies entirely to the right of a read whose 3' end faces left; see "far
             // side" above.
-            return 0;
+            return None;
         }
         // Equalize the query bases the two reads have *before* the first reference position they
         // share.
         let first_shared = this_pos_1based.max(mate_pos_1based);
         let read_before = query_bases_before_ref_pos(this_ops, this_pos_1based, first_shared);
         let mate_before = query_bases_before_ref_pos(mate_ops, mate_pos_1based, first_shared);
-        read_before.saturating_sub(mate_before)
+        Some(read_before.saturating_sub(mate_before))
     } else {
         // Positive strand: the read's 3' end is its rightmost, so it is measured against the
         // mate's alignment *end*.
@@ -447,18 +474,18 @@ pub fn bases_extending_past_mate_ops(
             // mate_unclipped_end); saturating for symmetry with the reverse branch.
             let (_, mate_unclipped_end) = mate_soft_unclipped_from_ops(mate_pos_1based, mate_ops);
             let gap = mate_unclipped_end.saturating_sub(read_end).cast_unsigned() as usize;
-            return trailing_soft_clip_from_ops(this_ops).saturating_sub(gap);
+            return Some(trailing_soft_clip_from_ops(this_ops).saturating_sub(gap));
         }
         if mate_end < this_pos_1based {
             // The mate lies entirely to the left of a read whose 3' end faces right; see "far
             // side" above.
-            return 0;
+            return None;
         }
         // Equalize the query bases past the last reference position they share.
         let last_shared = read_end.min(mate_end);
         let read_past = query_bases_past_ref_pos(this_ops, this_pos_1based, last_shared);
         let mate_past = query_bases_past_ref_pos(mate_ops, mate_pos_1based, last_shared);
-        read_past.saturating_sub(mate_past)
+        Some(read_past.saturating_sub(mate_past))
     }
 }
 
@@ -973,6 +1000,62 @@ mod tests {
     fn mate_cigar_path_rejects_what_the_mc_path_rejects(#[case] mate_ops: &[u32]) {
         let rec = forward_read_with_mate_at_1051(None);
         assert_eq!(num_bases_extending_past_mate_cigar_raw(&rec, mate_ops), 0);
+    }
+
+    /// The gate of the mate-CIGAR path, for a `100M` read at 1-based 1001 that ends at 1100.
+    #[rstest]
+    #[case::fr(flags::PAIRED | flags::MATE_REVERSE, 1051, &[encode_op(0, 40)], true)]
+    #[case::fr_reverse(flags::PAIRED | flags::REVERSE, 951, &[encode_op(0, 40)], true)]
+    #[case::rf(flags::PAIRED | flags::MATE_REVERSE, 951, &[encode_op(0, 40)], false)]
+    #[case::rf_reverse(flags::PAIRED | flags::REVERSE, 1151, &[encode_op(0, 40)], false)]
+    #[case::same_strand(flags::PAIRED, 1051, &[encode_op(0, 40)], false)]
+    #[case::mate_unmapped(flags::PAIRED | flags::MATE_REVERSE | flags::MATE_UNMAPPED, 1051, &[encode_op(0, 40)], false)]
+    #[case::empty_mate_cigar(flags::PAIRED | flags::MATE_REVERSE, 1051, &[], false)]
+    #[case::soft_clip_only_mate_cigar(flags::PAIRED | flags::MATE_REVERSE, 1051, &[encode_op(4, 40)], false)]
+    fn is_fr_pair_with_mate_ops_raw_needs_an_fr_pair_and_a_valid_mate_cigar(
+        #[case] flag: u16,
+        #[case] mate_pos_1based: i32,
+        #[case] mate_ops: &[u32],
+        #[case] expected: bool,
+    ) {
+        let rec = make_bam_bytes_with_tlen(
+            0,
+            1000,
+            flag,
+            b"rea",
+            &[encode_op(0, 100)],
+            100,
+            0,
+            mate_pos_1based - 1,
+            0,
+            &[],
+        );
+        assert_eq!(is_fr_pair_with_mate_ops_raw(&rec, mate_ops), expected);
+    }
+
+    /// A read that aligns only on the far side of the mate cannot be measured against it, which
+    /// differs from one that is measured and does not extend past it. The read is at 1-based 1001.
+    #[rstest]
+    #[case::extends_past(false, 1001, 90, Some(10))]
+    #[case::stops_at_the_mate_end(false, 1001, 100, Some(0))]
+    #[case::mate_overlaps_by_one_base(false, 902, 100, Some(99))]
+    #[case::mate_ends_before_the_read(false, 901, 100, None)]
+    #[case::reverse_extends_past(true, 1011, 90, Some(10))]
+    #[case::reverse_stops_at_the_mate_start(true, 1001, 100, Some(0))]
+    #[case::reverse_mate_overlaps_by_one_base(true, 1100, 100, Some(99))]
+    #[case::reverse_mate_starts_after_the_read(true, 1101, 100, None)]
+    fn checked_bases_extending_past_mate_ops_is_none_on_the_far_side(
+        #[case] is_reverse: bool,
+        #[case] mate_pos: i32,
+        #[case] mate_len: usize,
+        #[case] expected: Option<usize>,
+    ) {
+        let (this, mate) = ([encode_op(0, 100)], [encode_op(0, mate_len)]);
+        let checked =
+            checked_bases_extending_past_mate_ops(is_reverse, 1001, &this, mate_pos, &mate);
+        assert_eq!(checked, expected);
+        let clip = bases_extending_past_mate_ops(is_reverse, 1001, &this, mate_pos, &mate);
+        assert_eq!(clip, expected.unwrap_or(0));
     }
 
     /// A valid mate CIGAR clips the same whether it comes from the MC tag or is passed in: the

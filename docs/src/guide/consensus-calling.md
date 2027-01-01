@@ -85,6 +85,20 @@ Any consensus base with quality below the minimum threshold is masked to `N`.
 - Each end of a pair is treated independently; overlapping bases within a pair are jointly called by default (disable with `--consensus-call-overlapping-bases false`)
 - Indel errors in the reads are not considered in the consensus model
 - Bases at a read's 3' end that extend past its mate (read-through into adapter) are clipped before consensus calling. `simplex` and `duplex` find the mate's alignment from the read's `MC` (mate CIGAR) tag; a read without `MC` takes the CIGAR of its mate in the same UMI group instead, and a read lacking `MC` whose mate is mapped to the same reference on the opposite strand but is not in the group is an error naming the read. That error is raised only for a read that can still reach a consensus: in `simplex`, a read in an emitted consensus (not one rejected by `--min-reads`, the alignment filter or `--max-reads`, or left in an orphaned single-end consensus); in `duplex`, a read of a group that passes the `--min-reads` and strand-orientation checks. An `MC` tag that is present is used as written, so it must match the mate's alignment (`fgumi zipper` writes it correctly); an in-group mate that is unmapped, or whose CIGAR is not valid for a mapped read, is ignored just as an invalid `MC` tag is. Only primary reads are filled in. `codec` always uses the in-group mate.
+- The mapped read of a half-mapped pair (one read mapped, its mate not) has no mate to be clipped
+  against. Where it shares a molecule and an end with fully mapped pairs, `simplex` and `duplex` clip
+  it where those pairs show that the fragment ends; if they disagree, at the end of the longest
+  fragment. Only FR pairs on one reference with a usable mate CIGAR show an end, so such a read
+  keeps all its bases in a molecule without one, or whose pairs span two contigs. A pair whose mate
+  aligns only short of where the half-mapped read starts to align has no say. fgbio does not clip
+  these reads. `codec` does not use them.
+- Reads at one end whose alignments differ in their indels are not combined: the alignment with the
+  most reads is used. In `simplex` and `duplex`, where alignments have equally many reads, the one
+  with more reads from fully mapped pairs, rather than half-mapped ones, is used, so that half-mapped
+  reads do not decide a tie against the pairs. In `duplex` this comes before the preference for an
+  alignment with reads of both strands. A molecule that would have reads of both strands only because
+  a half-mapped read tipped the tie can therefore lose a strand at that end, and is then not called
+  if `--min-reads` requires both. fgbio does not distinguish half-mapped reads.
 - `simplex` and `codec` do not accept a `--sort-order` flag; consensus reads are emitted as
   unmapped and should be sorted by the downstream pipeline (`fgumi realign` or `fgumi zipper`,
   then `fgumi sort`)

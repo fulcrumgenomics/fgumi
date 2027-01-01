@@ -18,6 +18,7 @@ use crate::helpers::read_bam_output;
 
 const HEADER: &str = "@HD\tVN:1.6\tSO:unsorted\tGO:query\tSS:template-coordinate\n\
                       @SQ\tSN:chr1\tLN:1000000\n\
+                      @SQ\tSN:chr2\tLN:1000000\n\
                       @RG\tID:A\tSM:s\tLB:l1\n";
 
 /// The reads of a pair: both mapped, or only the lower or upper one.
@@ -575,4 +576,300 @@ fn dropped_unmapped_reads_are_not_counted(
     let expected = outputs("false");
     assert!(expected.2.len() > 1, "stats and metrics files: {:?}", expected.2);
     assert_eq!(outputs("true"), expected);
+}
+
+/// The sequence of the molecules of [`fragment`], long enough for any read of them.
+const INSERT: &str = "ACCTCTCCATCTGACCCAAGATTGTGCTTGTTCAATTCTTCTTAACGTGATAACAGAATCAAACCTGCCAGGCGGTCGTC\
+                      TGATGCAACGTAGCTTACGG";
+const ADAPTER: &str = "AGATCGGAAGAGCACACGTCTGAACTCCAGTCACATCACG";
+
+fn reverse_complement(bases: &str) -> String {
+    String::from_utf8(fgumi_dna::dna::reverse_complement(bases.as_bytes())).unwrap()
+}
+
+/// A template of 60-base reads in molecule 0, from a fragment of `length` bases that starts at
+/// chr1:501. Reads longer than the fragment run into adapter, which is soft-clipped. R1 is the
+/// lower read if it is of strand A. A half-mapped template has only the reads of `ends` mapped.
+fn fragment(name: &str, strand: &str, length: usize, ends: Ends) -> String {
+    const READ: usize = 60;
+    let umi = if strand == "A" { "AAAA-CCCC" } else { "CCCC-AAAA" };
+    let sequenced = |bases: String| (bases + ADAPTER)[..READ].to_string();
+    let lower_bases = sequenced(INSERT[..length].to_string());
+    let upper_bases = reverse_complement(&sequenced(reverse_complement(&INSERT[..length])));
+    let aligned = length.min(READ);
+    let clipped = READ - aligned;
+    let (lower_cigar, upper_cigar) = if clipped == 0 {
+        (format!("{READ}M"), format!("{READ}M"))
+    } else {
+        (format!("{aligned}M{clipped}S"), format!("{clipped}S{aligned}M"))
+    };
+    let upper_pos = 501 + length - aligned;
+    let mut sam = String::new();
+    for (segment, is_lower) in [(0x40, strand == "A"), (0x80, strand == "B")] {
+        let (is_mapped, mate_is_mapped) = match ends {
+            Ends::Both => (true, true),
+            Ends::Lower => (is_lower, !is_lower),
+            Ends::Upper => (!is_lower, is_lower),
+        };
+        let place = |lower: bool| if lower { 501 } else { upper_pos };
+        let (pos, mate_pos) = match (is_mapped, mate_is_mapped) {
+            (true, true) => (place(is_lower), place(!is_lower)),
+            (true, false) => (place(is_lower), place(is_lower)),
+            _ => (place(!is_lower), place(!is_lower)),
+        };
+        let mut flags = 0x1 | segment;
+        for (is_set, bit) in [
+            (!is_mapped, 0x4),
+            (!mate_is_mapped, 0x8),
+            (is_mapped && !is_lower, 0x10),
+            (mate_is_mapped && is_lower, 0x20),
+        ] {
+            flags |= if is_set { bit } else { 0 };
+        }
+        let (cigar, mate_cigar, bases) = if is_lower {
+            (&lower_cigar, &upper_cigar, &lower_bases)
+        } else {
+            (&upper_cigar, &lower_cigar, &upper_bases)
+        };
+        let (mapq, cigar) = if is_mapped { (60, cigar.as_str()) } else { (0, "*") };
+        write!(
+            sam,
+            "{name}\t{flags}\tchr1\t{pos}\t{mapq}\t{cigar}\t=\t{mate_pos}\t0\t{bases}\t{}\
+             \tRG:Z:A\tRX:Z:{umi}\tMI:Z:0/{strand}",
+            "I".repeat(READ)
+        )
+        .unwrap();
+        if mate_is_mapped {
+            write!(sam, "\tMC:Z:{mate_cigar}\tMQ:i:60").unwrap();
+        }
+        sam.push('\n');
+    }
+    sam
+}
+
+/// The bases of `records`.
+fn bases(records: &[RecordBuf]) -> Vec<String> {
+    records.iter().map(|r| String::from_utf8(r.sequence().as_ref().to_vec()).unwrap()).collect()
+}
+
+/// The depth at each base of `record`, a consensus of `command`: in all, or for `duplex` that of
+/// each strand.
+fn depths(command: &str, record: &RecordBuf) -> [Vec<i16>; 2] {
+    let tags = if command == "duplex" {
+        [SamTag::AD_BASES, SamTag::BD_BASES]
+    } else {
+        [SamTag::CD_BASES, SamTag::BD_BASES]
+    };
+    tags.map(|tag| per_base(record, tag).unwrap_or_else(|| vec![0; record.sequence().len()]))
+}
+
+/// The read of a half-mapped template that joins full pairs is trimmed where their fragment ends,
+/// so it does not extend the consensus into adapter, and `filter --min-reads 2` keeps the consensus
+/// of the two pairs. It still adds its depth, to every base of the consensus.
+///
+/// (A duplex read is as long as the shorter of its strands, so there a half-mapped read of the
+/// strand without pairs never extended it; it must not shorten it either.)
+///
+/// `expected` is the length and depth of the consensus reads at the lower and upper end. The depth
+/// is `[cD, 0]` in simplex and `[aD, bD]` in duplex.
+#[rstest]
+#[case::short_fragment("simplex", 40, &[("A", Ends::Lower)], [(40, [3, 0]), (40, [2, 0])])]
+#[case::short_fragment_upper_end("simplex", 40, &[("A", Ends::Upper)], [(40, [2, 0]), (40, [3, 0])])]
+#[case::short_fragment_both_ends(
+    "simplex", 40, &[("A", Ends::Lower), ("A", Ends::Upper)], [(40, [3, 0]), (40, [3, 0])]
+)]
+#[case::long_fragment("simplex", 80, &[("A", Ends::Lower)], [(60, [3, 0]), (60, [2, 0])])]
+#[case::duplex_same_strand("duplex", 40, &[("A", Ends::Lower)], [(40, [3, 0]), (40, [2, 0])])]
+#[case::duplex_same_strand_upper_end("duplex", 40, &[("A", Ends::Upper)], [(40, [2, 0]), (40, [3, 0])])]
+#[case::duplex_other_strand("duplex", 40, &[("B", Ends::Lower)], [(40, [2, 1]), (40, [2, 0])])]
+#[case::duplex_other_strand_upper_end("duplex", 40, &[("B", Ends::Upper)], [(40, [2, 0]), (40, [2, 1])])]
+#[case::duplex_long_fragment("duplex", 80, &[("B", Ends::Lower)], [(60, [2, 1]), (60, [2, 0])])]
+fn a_half_mapped_read_does_not_extend_the_consensus_past_the_fragment(
+    #[case] command: &str,
+    #[case] length: usize,
+    #[case] halves: &[(&str, Ends)],
+    #[case] expected: [(usize, [i16; 2]); 2],
+) {
+    let mut pairs: Vec<_> =
+        ["full1", "full2"].iter().map(|n| fragment(n, "A", length, Ends::Both)).collect();
+    for (i, (strand, ends)) in halves.iter().enumerate() {
+        pairs.push(fragment(&format!("half{i}"), strand, length, *ends));
+    }
+    let (min_reads, filter_min_reads) =
+        if command == "duplex" { ("1,1,0", "2,1,0") } else { ("1", "2") };
+
+    let records = call(command, &pairs, &["--min-reads", min_reads]);
+
+    let insert = &INSERT[..length];
+    let [(lower, _), (upper, _)] = expected;
+    let expected_bases =
+        [insert[..lower].to_string(), reverse_complement(insert)[..upper].to_string()];
+    assert_eq!(bases(&records), expected_bases);
+    let depths: Vec<_> = records.iter().map(|r| depths(command, r)).collect();
+    assert_eq!(depths, expected.map(|(len, depth)| depth.map(|d| vec![d; len])));
+    assert_eq!(names_and_flags(&filter(command, &pairs, min_reads, filter_min_reads)).len(), 2);
+}
+
+/// In duplex the pairs of either strand show where the fragment ends. The only full pair is of
+/// strand B and has no usable base at one end, so that end is called from the half-mapped read of
+/// strand A alone, which must still be trimmed.
+#[rstest]
+#[case::lower_end(Ends::Lower)]
+#[case::upper_end(Ends::Upper)]
+fn a_half_mapped_read_is_trimmed_at_the_fragment_end_of_the_other_strands_pair(#[case] end: Ends) {
+    // A pair of strand B has its R1, which is listed first, at the upper end.
+    let low_quality_line = usize::from(end == Ends::Lower);
+    let full: String = fragment("full", "B", 40, Ends::Both)
+        .lines()
+        .enumerate()
+        .map(|(i, line)| {
+            if i == low_quality_line {
+                line.replace(&"I".repeat(60), &"#".repeat(60))
+            } else {
+                line.into()
+            }
+        })
+        .map(|line| line + "\n")
+        .collect();
+    let pairs = [full, fragment("half", "A", 40, end)];
+    // The overlapping bases of the pair's good read would raise the qualities of the other.
+    let args = ["--min-reads", "1,1,0", "--consensus-call-overlapping-bases=false"];
+
+    let records = call("duplex", &pairs, &args);
+
+    let insert = &INSERT[..40];
+    assert_eq!(bases(&records), [insert.to_string(), reverse_complement(insert)]);
+    let depths: Vec<_> = records.iter().map(|r| depths("duplex", r)).collect();
+    let one_strand = [vec![1; 40], vec![0; 40]];
+    assert_eq!(depths, [one_strand.clone(), one_strand]);
+}
+
+/// Calls `command` on `pairs` and returns what `filter --min-reads` keeps of it.
+fn filter(command: &str, pairs: &[String], min_reads: &str, filter: &str) -> Vec<RecordBuf> {
+    let dir = TempDir::new().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let (input, consensus, output) = (file("in.sam"), file("cons.bam"), file("out.bam"));
+    fs::write(&input, HEADER.to_string() + &pairs.concat()).unwrap();
+    let run = |args: &[&str]| {
+        run_args_and_capture_logs(&args.iter().map(OsStr::new).collect::<Vec<_>>());
+    };
+    run(&[command, "--min-reads", min_reads, "-i", p(&input), "-o", p(&consensus)]);
+    run(&["filter", "--min-reads", filter, "-i", p(&consensus), "-o", p(&output)]);
+    read_bam_output(&output).1
+}
+
+/// With no fragment end to go by, a half-mapped read keeps all its bases, as before.
+///
+/// `lower_depth` is the depth of every base at the lower end, which has the half-mapped read and,
+/// beside a full pair, that pair's read.
+#[rstest]
+#[case::no_full_pair(|| fragment("half2", "A", 40, Ends::Upper), 1)]
+#[case::mate_on_another_contig(|| {
+    fragment("full", "A", 40, Ends::Both).replace("\t=\t", "\tchr2\t")
+}, 2)]
+#[case::malformed_mc(|| fragment("full", "A", 40, Ends::Both).replace("MC:Z:", "MC:Z:Q"), 2)]
+fn a_half_mapped_read_is_not_trimmed_without_a_fragment_end(
+    #[case] other: fn() -> String,
+    #[case] lower_depth: i16,
+    #[values("simplex", "duplex")] command: &str,
+) {
+    let pairs = [fragment("half", "A", 40, Ends::Lower), other()];
+    let min_reads = if command == "duplex" { "1,1,0" } else { "1" };
+    let records = call(command, &pairs, &["--min-reads", min_reads]);
+    let depths: Vec<_> = records.iter().map(|r| depths(command, r)[0].clone()).collect();
+    assert_eq!(depths, [vec![lower_depth; 60], vec![1; 60]]);
+}
+
+/// Where one pair and one half-mapped template disagree about an indel, the pair's read is used.
+/// Two half-mapped templates still outvote it.
+#[rstest]
+#[case::tie(1, "ACGTACGTAC")]
+#[case::outvoted(2, "ACGTTCGTAC")]
+fn a_full_pair_wins_an_alignment_tie(
+    #[case] halves: usize,
+    #[case] expected: &str,
+    // In simplex the strands are separate molecules.
+    #[values(("simplex", "A"), ("duplex", "A"), ("duplex", "B"))] (command, half_strand): (
+        &str,
+        &str,
+    ),
+) {
+    let umi = if half_strand == "A" { "AAAA-CCCC" } else { "CCCC-AAAA" };
+    let mut pairs = vec![pair("full", "A", "AAAA-CCCC", Ends::Both)];
+    // A smaller CIGAR, which would win a tie between two pairs.
+    pairs.extend((0..halves).map(|i| {
+        pair(&format!("half{i}"), half_strand, umi, Ends::Lower)
+            .replace("10M", "5M1D5M")
+            .replace("ACGTACGTAC", "ACGTTCGTAC")
+    }));
+    let min_reads = if command == "duplex" { "1,1,0" } else { "1" };
+    let records = call(command, &pairs, &["--min-reads", min_reads]);
+    assert_eq!(bases(&records), [expected, "GTACGTACGT"]);
+}
+
+/// A template of molecule 0: its strand, its mapped ends, and whether its lower read has a deletion.
+type Template = (&'static str, Ends, bool);
+
+/// Where two alignments tie in duplex, a molecule is called as it would be without its half-mapped
+/// templates: the same bases, or no call where the pairs alone give none. That holds even if the
+/// alignment that loses has reads of both strands, which a half-mapped read gave it.
+///
+/// `called` tells whether the molecule is called with `--min-reads 1`, which needs both strands at
+/// both ends. With `1,1,0` it always is. `lower` is the lower consensus read; the one with the
+/// deletion, which is the smaller CIGAR, has a T at its fifth base.
+#[rstest]
+#[case::half_mapped_adds_the_second_strand_to_the_other_alignment(
+    &[("A", Ends::Both, true), ("A", Ends::Both, true), ("B", Ends::Both, false)],
+    &[("A", Ends::Lower, false)],
+    false, "ACGTTCGTAC"
+)]
+#[case::half_mapped_of_the_strand_without_pairs(
+    &[("A", Ends::Both, false), ("A", Ends::Both, false), ("A", Ends::Both, true)],
+    &[("B", Ends::Lower, true), ("B", Ends::Upper, false)],
+    false, "ACGTACGTAC"
+)]
+#[case::both_alignments_on_both_strands(
+    &[("A", Ends::Both, false), ("B", Ends::Both, false)],
+    &[("A", Ends::Lower, true), ("B", Ends::Lower, true)],
+    true, "ACGTACGTAC"
+)]
+#[case::pairs_on_both_strands_win(
+    &[("A", Ends::Both, false), ("B", Ends::Both, false), ("A", Ends::Both, true)],
+    &[("B", Ends::Lower, true)],
+    true, "ACGTACGTAC"
+)]
+fn a_duplex_alignment_tie_is_decided_as_by_the_pairs_alone(
+    #[case] full: &[Template],
+    #[case] half: &[Template],
+    #[case] called: bool,
+    #[case] lower: &str,
+    #[values("1", "1,1,0")] min_reads: &str,
+) {
+    let templates: Vec<_> = full
+        .iter()
+        .chain(half)
+        .enumerate()
+        .map(|(i, &(strand, ends, deletion))| {
+            let umi = if strand == "A" { "AAAA-CCCC" } else { "CCCC-AAAA" };
+            let place = |line: &str| {
+                if deletion && line.contains("\tchr1\t501\t60\t") {
+                    line.replace("\t10M\t", "\t5M1D5M\t").replace("ACGTACGTAC", "ACGTTCGTAC")
+                } else if deletion {
+                    line.replace("MC:Z:10M", "MC:Z:5M1D5M")
+                } else {
+                    line.to_string()
+                }
+            };
+            let lines = pair(&format!("q{i}"), strand, umi, ends);
+            lines.lines().map(|line| place(line) + "\n").collect::<String>()
+        })
+        .collect();
+    let args = ["--min-reads", min_reads];
+
+    let with_half_mapped = bases(&call("duplex", &templates, &args));
+
+    let expected: &[&str] =
+        if called || min_reads == "1,1,0" { &[lower, "GTACGTACGT"] } else { &[] };
+    assert_eq!(with_half_mapped, expected);
+    assert_eq!(bases(&call("duplex", &templates[..full.len()], &args)), expected, "pairs alone");
 }

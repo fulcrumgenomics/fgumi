@@ -51,6 +51,11 @@ calling. The mate's alignment comes from the read's MC tag or, when MC is absent
 a read lacking MC whose mate is mapped to the same reference on the opposite strand but is not in the group is an
 error when the read is in a group that passes the --min-reads and strand-orientation checks.
 
+Where a molecule has both fully mapped pairs and half-mapped ones (one read mapped, its mate not), the mapped read
+of a half-mapped pair is trimmed where the fully mapped pairs at its end show that the fragment ends. Where
+alignments that differ in their indels have equally many reads at an end, the one with fewer half-mapped reads is
+used, before the one with more support from both strands.
+
 The consensus reads produced are unaligned, due to the difficulty and error-prone nature of inferring the consensus
 alignment. Consensus reads should therefore be aligned after, which should not be too expensive as likely there
 are far fewer consensus reads than input raw reads. `fgumi realign` aligns them, preferring the region each

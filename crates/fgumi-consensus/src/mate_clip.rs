@@ -1,10 +1,18 @@
 //! Read-through clipping for the simplex and duplex callers: the bases at a read's 3' end that
 //! extend past its mate, with the mate CIGAR taken from the read's `MC` tag or, when that tag is
-//! absent, from the mate record in the same group.
+//! absent, from the mate record in the same group. The mapped read of a half-mapped template has no
+//! mapped mate, so it is clipped against the mates of the full pairs at its end ([`FragmentEnds`]).
 
 use ahash::AHashMap;
 use anyhow::anyhow;
 use fgumi_raw_bam::{RawRecordView, flags};
+
+/// Whether `flags` are those of the mapped read of a half-mapped template: a paired read that is
+/// mapped and whose mate is not. (Cf. [`crate::is_mapped_pair`].)
+pub(crate) fn is_half_mapped(flags: u16) -> bool {
+    flags & (flags::PAIRED | flags::UNMAPPED | flags::MATE_UNMAPPED)
+        == flags::PAIRED | flags::MATE_UNMAPPED
+}
 
 /// Computes the read-through clip — the bases a read extends past its mate — for the reads of
 /// one group, taking the mate CIGAR from the read's `MC` tag or, when that tag is absent, from
@@ -28,7 +36,9 @@ use fgumi_raw_bam::{RawRecordView, flags};
 ///   group before any filtering (`UmiConsensusCaller.scala:356`), so it also fails on groups it
 ///   then rejects;
 /// - an in-group mate that is unmapped, or whose CIGAR is not a valid CIGAR for a mapped
-///   record, gives a clip of 0, as an invalid `MC` tag does.
+///   record, gives a clip of 0, as an invalid `MC` tag does;
+/// - [`Self::clip_at_end`] clips the mapped read of a half-mapped template at the fragment end that
+///   the full pairs at its end show, where fgbio leaves such a read as it is.
 ///
 /// Only primary reads are backfilled or indexed as mates; a secondary or supplementary read
 /// keeps its own `MC` tag (or no clip). fgbio never backfills them either: its
@@ -36,13 +46,14 @@ use fgumi_raw_bam::{RawRecordView, flags};
 /// the group (`ConsensusCallingIterator.scala:57`).
 ///
 /// The mate index is built on the first read that needs it, so input that carries `MC` — the
-/// norm — pays only the one `MC` lookup per read that clipping always needed.
+/// norm — pays only the one `MC` lookup per read that clipping always needed. (At an end with a
+/// half-mapped read, [`Self::fragment_ends`] looks up the `MC` of each pair's read once more.)
 pub(crate) struct MateClipper<'a, I> {
     /// Every read of the group: where `mates` is built from.
     records: I,
     /// Primary paired reads keyed by `(read name, is first segment)`; built on first use.
     mates: Option<MatesByName<'a>>,
-    /// Reused buffer for the decoded CIGAR of the mate being clipped against.
+    /// The decoded CIGAR of the mate last looked up by [`Self::load_mate_ops`]; reused.
     mate_ops: Vec<u32>,
 }
 
@@ -60,22 +71,132 @@ where
 
     /// Returns the number of bases `rec` extends past its mate (0 unless an FR pair), or `None`
     /// when `rec` has no `MC` tag, needs its mate's CIGAR, and that mate is not in the group.
-    pub(crate) fn clip(&mut self, rec: &[u8]) -> Option<usize> {
-        if let Some(clip) = fgumi_raw_bam::num_bases_extending_past_mate_from_mc_raw(rec) {
-            return Some(clip);
+    fn clip(&mut self, rec: &[u8]) -> Option<usize> {
+        self.load_mate_ops(rec)?;
+        Some(fgumi_raw_bam::num_bases_extending_past_mate_cigar_raw(rec, &self.mate_ops))
+    }
+
+    /// Fills `mate_ops` with the CIGAR that the mate of `rec` is measured by: that of the `MC` tag
+    /// or, when `rec` has none, of its mate in the group. It is left empty, which is not a valid
+    /// CIGAR to measure against, where the tag is malformed, the mate is unmapped, or `rec` does not
+    /// need its mate. Returns `None` when `rec` needs its mate and that mate is not in the group.
+    fn load_mate_ops(&mut self, rec: &[u8]) -> Option<()> {
+        self.mate_ops.clear();
+        if let Some(mc) = RawRecordView::new(rec).tags().find_mc() {
+            let ops = std::str::from_utf8(mc).ok().and_then(fgumi_raw_bam::parse_cigar_string_ops);
+            self.mate_ops.extend(ops.into_iter().flatten());
+        } else if needs_mate(rec) {
+            let mate = self.in_group_mate(rec)?;
+            if mate.flags() & flags::UNMAPPED == 0 {
+                self.mate_ops.extend(mate.cigar_ops_iter());
+            }
         }
+        Some(())
+    }
+
+    /// As [`Self::clip`], but a half-mapped template's read, which has no mapped mate to measure
+    /// against, is clipped at the fragment end that `ends`, from the reads at its own end, shows.
+    pub(crate) fn clip_at_end(&mut self, rec: &[u8], ends: &FragmentEnds) -> Option<usize> {
+        if is_half_mapped(RawRecordView::new(rec).flags()) {
+            Some(ends.clip(rec))
+        } else {
+            self.clip(rec)
+        }
+    }
+
+    /// Collects the fragment ends shown by the full pairs among `reads`, the reads at one end of
+    /// the molecule. Empty, and costs only a look at the flags, when no read is half-mapped.
+    pub(crate) fn fragment_ends<'r>(
+        &mut self,
+        reads: impl Iterator<Item = &'r [u8]> + Clone,
+    ) -> FragmentEnds {
+        if !reads.clone().any(|rec| is_half_mapped(RawRecordView::new(rec).flags())) {
+            return FragmentEnds::default();
+        }
+        let mut mates: Vec<PairMate> = reads.filter_map(|rec| self.pair_mate(rec)).collect();
+        // The pairs of a molecule nearly always share one mate alignment.
+        mates.sort_unstable();
+        mates.dedup();
+        FragmentEnds { mates }
+    }
+
+    /// The mate of `rec` where `rec` is a primary read that [`Self::clip`] measures against it:
+    /// one of an FR pair whose mate CIGAR is valid.
+    fn pair_mate(&mut self, rec: &[u8]) -> Option<PairMate> {
         if !needs_mate(rec) {
-            return Some(0);
+            return None;
         }
+        self.load_mate_ops(rec)?;
+        let view = RawRecordView::new(rec);
+        fgumi_raw_bam::is_fr_pair_with_mate_ops_raw(rec, &self.mate_ops).then(|| PairMate {
+            ref_id: view.ref_id(),
+            read_is_reverse: view.flags() & flags::REVERSE != 0,
+            pos_1based: fgumi_raw_bam::mate_pos(rec) + 1,
+            ops: self.mate_ops.clone(),
+        })
+    }
+
+    /// The primary mate of `rec` in the group, if it is there.
+    fn in_group_mate(&mut self, rec: &[u8]) -> Option<RawRecordView<'a>> {
         let records = &self.records;
         let mates = self.mates.get_or_insert_with(|| index_mates(records.clone()));
-        let mate = RawRecordView::new(mates.get(&mate_key(rec))?);
-        if mate.flags() & flags::UNMAPPED != 0 {
-            return Some(0);
+        mates.get(&mate_key(rec)).map(|mate| RawRecordView::new(mate))
+    }
+}
+
+/// Where the fragment ends for the reads at one end of a molecule, as the mates of its full pairs
+/// show it. Built by [`MateClipper::fragment_ends`].
+///
+/// A half-mapped template's read is clipped as if it were the read of one of these pairs, so
+/// indels and soft clips in either read count as they do for a pair, and a pair whose own read is
+/// too short to reach the fragment end still shows where it is.
+///
+/// Where the pairs disagree, the longest fragment is used: the read then never loses a base that
+/// some pair places inside the fragment, and never reaches past what every pair calls adapter.
+/// `fgumi group` puts pairs in one molecule only if both of their unclipped 5' ends agree, so they
+/// can disagree only through an indel. A pair that shows no fragment end (its reads are not FR on
+/// one reference, or its mate CIGAR is missing or malformed) has no say. Nor has one whose mate
+/// aligns only short of where the half-mapped read starts to align: how far the read runs past that
+/// mate cannot be measured, which is not the same as not running past it.
+#[derive(Debug, Default)]
+pub(crate) struct FragmentEnds {
+    /// The distinct mates; empty where nothing shows the fragment end, or nothing needs it.
+    mates: Vec<PairMate>,
+}
+
+/// The alignment of the mate of a full pair's read, and the reference and strand of that read.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PairMate {
+    ref_id: i32,
+    read_is_reverse: bool,
+    pos_1based: i32,
+    ops: Vec<u32>,
+}
+
+impl FragmentEnds {
+    /// Returns the number of bases `rec` extends past the fragment end, or 0 if it can be measured
+    /// against no pair on its reference and strand.
+    fn clip(&self, rec: &[u8]) -> usize {
+        if self.mates.is_empty() {
+            return 0;
         }
-        self.mate_ops.clear();
-        self.mate_ops.extend(mate.cigar_ops_iter());
-        Some(fgumi_raw_bam::num_bases_extending_past_mate_cigar_raw(rec, &self.mate_ops))
+        let view = RawRecordView::new(rec);
+        let is_reverse = view.flags() & flags::REVERSE != 0;
+        let ops = fgumi_raw_bam::get_cigar_ops(rec);
+        self.mates
+            .iter()
+            .filter(|mate| mate.ref_id == view.ref_id() && mate.read_is_reverse == is_reverse)
+            .filter_map(|mate| {
+                fgumi_raw_bam::checked_bases_extending_past_mate_ops(
+                    is_reverse,
+                    view.pos() + 1,
+                    &ops,
+                    mate.pos_1based,
+                    &mate.ops,
+                )
+            })
+            .min()
+            .unwrap_or(0)
     }
 }
 
@@ -468,6 +589,174 @@ mod tests {
             records.push(clipper_read(b"needy", false, true, 1100, r1_pos, &FULL, None, flags));
         }
         assert_eq!(clips(&records)[0], None);
+    }
+
+    /// One read of a full pair, as `(1-based position, CIGAR)`, and its mate.
+    type Pair = [(i32, &'static str); 2];
+
+    /// Where a [`Pair`] gives its mate's CIGAR, and what kind of pair it is.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum PairKind {
+        /// FR, with the mate CIGAR in `MC`.
+        Mc,
+        /// FR, with an `MC` that is not a CIGAR, and with the mate in the group.
+        MalformedMc,
+        /// FR, without `MC`, and with the mate in the group.
+        MateInGroup,
+        /// FR, without `MC`, and with the mate in the group, flagged unmapped but with its CIGAR.
+        UnmappedMateInGroup,
+        /// FR, without `MC`, and without the mate.
+        NoMate,
+        /// Both reads on the same strand.
+        Tandem,
+        /// The mate on another reference.
+        OtherReference,
+        /// The pair, not the half-mapped read, on another reference.
+        AllOnOtherReference,
+        /// The pair's read, but not the half-mapped one, on the other strand.
+        OtherStrand,
+        /// A supplementary alignment of the read.
+        Supplementary,
+    }
+
+    fn mapped_read(name: &[u8], (pos, cigar): (i32, &str), flag: u16) -> SamBuilder {
+        let ops = fgumi_raw_bam::parse_cigar_string_ops(cigar).expect("valid CIGAR");
+        let len = fgumi_raw_bam::query_length_from_cigar(&ops);
+        let mut b = SamBuilder::new();
+        b.read_name(name)
+            .ref_id(0)
+            .pos(pos - 1)
+            .flags(flags::PAIRED | flag)
+            .mate_ref_id(0)
+            .mate_pos(pos - 1)
+            .sequence(&vec![b'A'; len])
+            .qualities(&vec![40; len])
+            .cigar_ops(&ops);
+        b
+    }
+
+    /// The half-mapped read `copy` is clipped at the fragment end of the full pairs that share its
+    /// end, by the same measure as the read of a pair. The fragment is 100 bp from position 501 to
+    /// 600, except where stated; `reverse` puts `copy` and the pairs' reads on the reverse strand.
+    #[rstest]
+    #[case::no_pair(&[], false, (501, "100M50S"), 0)]
+    #[case::adapter(&[([(501, "100M50S"), (501, "50S100M")], PairKind::Mc)], false, (501, "100M50S"), 50)]
+    #[case::adapter_reverse(&[([(501, "50S100M"), (501, "100M50S")], PairKind::Mc)], true, (501, "50S100M"), 50)]
+    #[case::adapter_aligned(&[([(501, "100M50S"), (501, "50S100M")], PairKind::Mc)], false, (501, "110M40S"), 50)]
+    #[case::pair_reads_shorter_than_the_fragment(&[([(501, "80M"), (521, "80M")], PairKind::Mc)], false, (501, "100M50S"), 50)]
+    #[case::pair_reads_that_do_not_overlap(&[([(501, "30M"), (571, "30M")], PairKind::Mc)], false, (501, "100M50S"), 50)]
+    #[case::copy_shorter_than_the_fragment(&[([(501, "100M50S"), (501, "50S100M")], PairKind::Mc)], false, (501, "80M"), 0)]
+    #[case::copy_ends_at_the_fragment_end(&[([(501, "100M50S"), (501, "50S100M")], PairKind::Mc)], false, (501, "100M"), 0)]
+    #[case::copy_soft_clipped_early(&[([(501, "100M50S"), (501, "50S100M")], PairKind::Mc)], false, (501, "60M90S"), 50)]
+    #[case::copy_ends_before_the_mate_starts(&[([(501, "30M"), (571, "30M")], PairKind::Mc)], false, (501, "40M110S"), 50)]
+    #[case::copy_soft_clipped_at_its_start(&[([(501, "100M50S"), (501, "50S100M")], PairKind::Mc)], false, (511, "10S90M50S"), 50)]
+    #[case::mate_soft_clipped_at_the_fragment_end(&[([(501, "95M55S"), (501, "50S95M5S")], PairKind::Mc)], false, (501, "100M50S"), 50)]
+    #[case::copy_with_deletion(&[([(501, "100M50S"), (501, "50S100M")], PairKind::Mc)], false, (501, "90M2D8M52S"), 52)]
+    #[case::copy_with_insertion(&[([(501, "100M50S"), (501, "50S100M")], PairKind::Mc)], false, (501, "90M2I10M48S"), 48)]
+    #[case::deletion_reverse(&[([(501, "50S100M"), (501, "100M50S")], PairKind::Mc)], true, (501, "52S8M2D90M"), 52)]
+    #[case::copy_hard_clipped_at_its_end(&[([(501, "100M50S"), (501, "50S100M")], PairKind::Mc)], false, (501, "100M30S20H"), 30)]
+    #[case::copy_hard_clipped_at_its_start(&[([(501, "100M50S"), (501, "50S100M")], PairKind::Mc)], false, (506, "5H95M50S"), 50)]
+    #[case::pairs_agree(&[([(501, "100M50S"), (501, "50S100M")], PairKind::Mc), ([(501, "80M"), (521, "80M")], PairKind::Mc)], false, (501, "100M50S"), 50)]
+    #[case::pairs_disagree_longest_fragment_wins(&[([(501, "120M30S"), (501, "30S120M")], PairKind::Mc), ([(501, "100M50S"), (501, "50S100M")], PairKind::Mc)], false, (501, "100M50S"), 30)]
+    // The first mate ends at 550, before the read's alignment starts at 571.
+    #[case::pair_out_of_reach_beside_another(&[([(501, "50M100S"), (501, "50S50M50S")], PairKind::Mc), ([(501, "100M50S"), (501, "50S100M")], PairKind::Mc)], false, (571, "70S30M50S"), 50)]
+    #[case::pair_out_of_reach_beside_another_reverse(&[([(551, "100S50M"), (551, "50S50M50S")], PairKind::Mc), ([(501, "50S100M"), (501, "100M50S")], PairKind::Mc)], true, (501, "50S30M70S"), 50)]
+    #[case::pair_out_of_reach_alone(&[([(501, "50M100S"), (501, "50S50M50S")], PairKind::Mc)], false, (571, "70S30M50S"), 0)]
+    // The read does not extend past the first mate, which does have a say.
+    #[case::pair_without_read_through_beside_another(&[([(501, "150M"), (501, "150M")], PairKind::Mc), ([(501, "100M50S"), (501, "50S100M")], PairKind::Mc)], false, (501, "100M50S"), 0)]
+    #[case::mc_malformed(&[([(501, "100M50S"), (501, "50S100M")], PairKind::MalformedMc)], false, (501, "100M50S"), 0)]
+    #[case::mc_malformed_on_one_pair(&[([(501, "100M50S"), (501, "50S100M")], PairKind::MalformedMc), ([(501, "100M50S"), (501, "50S100M")], PairKind::Mc)], false, (501, "100M50S"), 50)]
+    #[case::mc_missing_mate_in_group(&[([(501, "100M50S"), (501, "50S100M")], PairKind::MateInGroup)], false, (501, "100M50S"), 50)]
+    #[case::mc_missing_unmapped_mate_in_group(&[([(501, "100M50S"), (501, "50S100M")], PairKind::UnmappedMateInGroup)], false, (501, "100M50S"), 0)]
+    #[case::mc_missing_no_mate(&[([(501, "100M50S"), (501, "50S100M")], PairKind::NoMate)], false, (501, "100M50S"), 0)]
+    #[case::ff(&[([(501, "100M50S"), (501, "50S100M")], PairKind::Tandem)], false, (501, "100M50S"), 0)]
+    // Measured against the RF mate, which ends at 550, the read would run past it.
+    #[case::rf(&[([(601, "100M50S"), (451, "50S100M")], PairKind::Mc)], false, (501, "100M50S"), 0)]
+    // ... and against this one it would not, so the RF pair would cancel the FR pair's clip.
+    #[case::rf_beside_fr(&[([(601, "100M50S"), (451, "50S100M100S")], PairKind::Mc), ([(501, "100M50S"), (501, "50S100M")], PairKind::Mc)], false, (501, "100M50S"), 50)]
+    #[case::mate_on_other_reference(&[([(501, "100M50S"), (501, "50S100M")], PairKind::OtherReference)], false, (501, "100M50S"), 0)]
+    #[case::pair_on_other_reference(&[([(501, "100M50S"), (501, "50S100M")], PairKind::AllOnOtherReference)], false, (501, "100M50S"), 0)]
+    #[case::pair_on_other_strand(&[([(501, "50S100M"), (501, "100M")], PairKind::OtherStrand)], false, (501, "100M50S"), 0)]
+    #[case::supplementary(&[([(501, "100M50S"), (501, "50S100M")], PairKind::Supplementary)], false, (501, "100M50S"), 0)]
+    fn test_half_mapped_read_is_clipped_at_the_fragment_end_of_the_pairs(
+        #[case] pairs: &[(Pair, PairKind)],
+        #[case] reverse: bool,
+        #[case] copy: (i32, &str),
+        #[case] expected: usize,
+    ) {
+        let strands = |own: bool, mate: bool| {
+            (if own { flags::REVERSE } else { 0 }) | (if mate { flags::MATE_REVERSE } else { 0 })
+        };
+        let copy_flags = flags::FIRST_SEGMENT | flags::MATE_UNMAPPED | strands(reverse, false);
+        let mut end = vec![mapped_read(b"copy", copy, copy_flags).build()];
+        let mut mates = Vec::new();
+        for (i, &([read, mate], kind)) in pairs.iter().enumerate() {
+            let name = format!("pair{i}");
+            let read_reverse = reverse != (kind == PairKind::OtherStrand);
+            let mate_reverse = read_reverse != (kind != PairKind::Tandem);
+            let extra = if kind == PairKind::Supplementary { flags::SUPPLEMENTARY } else { 0 };
+            let read_flags = flags::FIRST_SEGMENT | extra | strands(read_reverse, mate_reverse);
+            let mut b = mapped_read(name.as_bytes(), read, read_flags);
+            b.mate_pos(mate.0 - 1);
+            match kind {
+                PairKind::MalformedMc => _ = b.add_string_tag(SamTag::MC, b"100Q"),
+                PairKind::MateInGroup | PairKind::UnmappedMateInGroup | PairKind::NoMate => {}
+                _ => _ = b.add_string_tag(SamTag::MC, mate.1.as_bytes()),
+            }
+            match kind {
+                PairKind::OtherReference => _ = b.mate_ref_id(1),
+                PairKind::AllOnOtherReference => _ = b.ref_id(1).mate_ref_id(1),
+                _ => {}
+            }
+            end.push(b.build());
+            let unmapped = match kind {
+                PairKind::MateInGroup | PairKind::MalformedMc => Some(0),
+                PairKind::UnmappedMateInGroup => Some(flags::UNMAPPED),
+                _ => None,
+            };
+            if let Some(unmapped) = unmapped {
+                let mate_flags =
+                    flags::LAST_SEGMENT | unmapped | strands(mate_reverse, read_reverse);
+                mates.push(mapped_read(name.as_bytes(), mate, mate_flags).build());
+            }
+        }
+
+        let mut clipper = MateClipper::new(end.iter().chain(&mates).map(AsRef::as_ref));
+        let ends = clipper.fragment_ends(end.iter().map(AsRef::as_ref));
+
+        assert_eq!(clipper.clip_at_end(end[0].as_ref(), &ends), Some(expected));
+    }
+
+    /// The reads of full pairs and fragments are clipped as [`MateClipper::clip`] does, beside a
+    /// half-mapped read or not. The two pairs' reads run 10 and 20 bases past their mates, so the
+    /// fragment end shown by the pairs, 10 bases back, is wrong for the second read and the fragment.
+    #[rstest]
+    fn test_other_reads_are_not_clipped_at_the_fragment_end_of_the_pairs(
+        #[values(true, false)] with_half_mapped: bool,
+    ) {
+        let pair_read = |name: &[u8], mc: &[u8]| {
+            let pair_flags = flags::FIRST_SEGMENT | flags::MATE_REVERSE;
+            let mut b = mapped_read(name, (1001, "80M20S"), pair_flags);
+            b.add_string_tag(SamTag::MC, mc);
+            b.build()
+        };
+        let mut end = vec![
+            pair_read(b"p", b"20S80M10S"),
+            pair_read(b"q", b"20S80M"),
+            mapped_read(b"f", (1001, "80M20S"), 0).build(),
+        ];
+        end[2].set_flags(0);
+        if with_half_mapped {
+            let half_flags = flags::FIRST_SEGMENT | flags::MATE_UNMAPPED;
+            end.push(mapped_read(b"h", (1001, "80M20S"), half_flags).build());
+        }
+
+        let mut clipper = MateClipper::new(end.iter().map(AsRef::as_ref));
+        let ends = clipper.fragment_ends(end.iter().map(AsRef::as_ref));
+
+        let clips: Vec<_> =
+            end[..3].iter().map(|r| clipper.clip_at_end(r.as_ref(), &ends)).collect();
+        assert_eq!(clips, [Some(10), Some(20), Some(0)]);
     }
 
     /// The missing-mate error names the read and says how to fix the input.

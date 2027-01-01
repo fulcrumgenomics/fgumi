@@ -9,7 +9,7 @@ use crate::caller::{
     ConsensusCaller, ConsensusCallingStats, ConsensusOutput, RejectionReason,
     consensus_read_name_too_long_context, select_lowest_ranking, write_consensus_read_name,
 };
-use crate::mate_clip::{MateClipper, missing_mate_error};
+use crate::mate_clip::{MateClipper, is_half_mapped, missing_mate_error};
 use crate::phred::{
     MIN_PHRED, NO_CALL_BASE, NO_CALL_BASE_LOWER, PhredScore, ln_error_prob_two_trials,
     ln_prob_to_phred, phred_to_ln_error_prob,
@@ -53,15 +53,25 @@ type ConsensusResult = (Vec<u8>, Vec<PhredScore>, Vec<u16>, Vec<u16>);
 /// # Returns
 /// Vector of indices belonging to the most common alignment group.
 pub(crate) fn select_most_common_alignment_group(indexed: &[IndexedSourceRead]) -> Vec<usize> {
-    select_most_common_alignment_group_by_strand(indexed, |_| true)
+    select_most_common_alignment_group_by_strand(indexed, |_| false, |_| true)
 }
 
 /// Like [`select_most_common_alignment_group`], but on a tie between group sizes prefers the
-/// group with the most reads on its weaker strand, before falling back to the smaller CIGAR.
+/// group with the fewest reads of half-mapped templates, then the group with the most reads on its
+/// weaker strand, before falling back to the smaller CIGAR.
 ///
-/// `strand` maps an `original_index` to its source strand.
+/// Reads of half-mapped templates are more often noisy than those of full pairs, so in a tie the
+/// alignment of the full pairs is the better evidence. Of the tied groups the one with the fewest
+/// half-mapped reads has the most reads of full pairs, so a half-mapped read cannot turn a tie
+/// against the alignment that more full pairs support. The rule comes before strand support for
+/// that reason. The cost is that a duplex molecule is not called where it had reads of both strands
+/// only because a half-mapped read tipped the tie.
+///
+/// `half_mapped` tells whether the read at an `original_index` is one of a half-mapped template,
+/// and `strand` maps that index to the read's source strand.
 pub(crate) fn select_most_common_alignment_group_by_strand(
     indexed: &[IndexedSourceRead],
+    half_mapped: impl Fn(usize) -> bool,
     strand: impl Fn(usize) -> bool,
 ) -> Vec<usize> {
     if indexed.len() < 2 {
@@ -131,14 +141,18 @@ pub(crate) fn select_most_common_alignment_group_by_strand(
         n.min(indices.len() - n)
     };
 
-    // Deterministic tie-breaking: by size (larger wins), then by weaker-strand support (larger
-    // wins), then by CIGAR (smaller wins)
+    let half_mapped_size =
+        |indices: &[usize]| -> usize { indices.iter().filter(|&&i| half_mapped(i)).count() };
+
+    // Deterministic tie-breaking: by size (larger wins), then by reads of half-mapped templates
+    // (fewer wins), then by weaker-strand support (larger wins), then by CIGAR (smaller wins)
     groups
         .into_iter()
         .max_by(|(cigar_a, indices_a), (cigar_b, indices_b)| {
             indices_a
                 .len()
                 .cmp(&indices_b.len())
+                .then_with(|| half_mapped_size(indices_b).cmp(&half_mapped_size(indices_a)))
                 .then_with(|| weaker_strand_size(indices_a).cmp(&weaker_strand_size(indices_b)))
                 .then_with(|| cmp_cigar(cigar_b, cigar_a))
         })
@@ -727,7 +741,8 @@ impl VanillaUmiConsensusCaller {
 
     /// Filters `SourceReads` by common alignment pattern.
     /// This is the public wrapper for use by `DuplexConsensusCaller`, whose pools mix AB and BA
-    /// reads that the first-of-pair flag tells apart, so ties are broken by strand support.
+    /// reads that the first-of-pair flag tells apart, so ties are broken by fewer reads of
+    /// half-mapped templates and then by strand support.
     ///
     /// Returns the filtered `SourceReads` and a set of rejected original indices.
     pub(crate) fn filter_by_alignment(
@@ -1282,7 +1297,8 @@ impl VanillaUmiConsensusCaller {
     }
 
     /// Filters `SourceReads` to only include those with the most common alignment pattern.
-    /// This matches fgbio's filterToMostCommonAlignment behavior.
+    /// This matches fgbio's filterToMostCommonAlignment behavior, except that where alignments tie,
+    /// the reads of full pairs win over those of half-mapped templates.
     ///
     /// Unmapped reads are dropped first whenever any mapped read is present: fgumi always
     /// prefers to build a consensus from mapped reads. A wholly unmapped set is left intact so
@@ -1320,10 +1336,13 @@ impl VanillaUmiConsensusCaller {
         indexed.sort_by_key(|&(_, len, _)| std::cmp::Reverse(len));
 
         // Group indices are positions in `source_reads`, not in the length-sorted `indexed`. The
-        // strand is looked up lazily, so it is only tallied when two groups tie on size (never
+        // flags are looked up lazily, so they are only tallied when two groups tie on size (never
         // when there is a single group).
-        let keep_indices =
-            select_most_common_alignment_group_by_strand(&indexed, |i| strand(&source_reads[i]));
+        let keep_indices = select_most_common_alignment_group_by_strand(
+            &indexed,
+            |i| is_half_mapped(source_reads[i].flags),
+            |i| strand(&source_reads[i]),
+        );
 
         // For small sets, a boolean vec is more efficient than HashSet
         // due to cache locality and no hashing overhead
@@ -1573,11 +1592,14 @@ impl VanillaUmiConsensusCaller {
         // Reads whose mate CIGAR is needed but unavailable; see the return value.
         let mut missing_mate_indices: HashSet<usize> = HashSet::new();
 
+        let fragment_ends = clipper.fragment_ends(group_reads.iter().map(|(_, raw)| raw.as_ref()));
+
         for (idx, (_, raw)) in group_reads.iter().enumerate() {
-            let mate_clip = clipper.clip(raw.as_ref()).unwrap_or_else(|| {
-                missing_mate_indices.insert(idx);
-                0
-            });
+            let mate_clip =
+                clipper.clip_at_end(raw.as_ref(), &fragment_ends).unwrap_or_else(|| {
+                    missing_mate_indices.insert(idx);
+                    0
+                });
             if let Some(sr) = self.create_source_read(raw.as_ref(), idx, mate_clip)? {
                 source_reads.push(sr);
             } else {
@@ -4177,6 +4199,68 @@ mod tests {
     #[test]
     fn test_filter_tied_prefix_groups_prefer_fewer_elements() {
         assert_eq!(filter_kept_cigars(&["25M", "25M1D"]), vec!["25M".to_string()]);
+    }
+
+    /// Where alignment groups tie on size, the one with fewer reads of half-mapped templates wins,
+    /// before the strand and the CIGAR are looked at. A larger group still wins, whoever it holds,
+    /// and between groups with as many half-mapped reads the other rules decide as before.
+    ///
+    /// Each read is `(CIGAR, half-mapped, first of pair)`; `10M5D15M` is the smaller CIGAR.
+    #[rstest]
+    #[case::pair_beats_half_mapped(&[("25M", false, true), ("10M5D15M", true, true)], &[0])]
+    #[case::pair_beats_half_mapped_reversed(&[("10M5D15M", true, true), ("25M", false, true)], &[1])]
+    #[case::fewer_half_mapped_win(
+        &[("25M", false, true), ("25M", true, true), ("10M5D15M", true, true), ("10M5D15M", true, true)],
+        &[0, 1]
+    )]
+    #[case::before_both_strands(
+        &[("25M", false, true), ("25M", false, true), ("10M5D15M", false, true), ("10M5D15M", true, false)],
+        &[0, 1]
+    )]
+    #[case::larger_group_of_half_mapped_wins(
+        &[("25M", false, true), ("10M5D15M", true, true), ("10M5D15M", true, true)],
+        &[1, 2]
+    )]
+    #[case::larger_group_of_a_pair_and_a_half_mapped_wins(
+        &[("25M", false, true), ("10M5D15M", false, true), ("25M", true, true)],
+        &[0, 2]
+    )]
+    #[case::three_way_tie(
+        &[
+            ("10M5D15M", false, true), ("10M5D15M", true, true),
+            ("25M", false, true), ("25M", false, true),
+            ("10M1D15M", true, true), ("10M1D15M", true, false),
+        ],
+        &[2, 3]
+    )]
+    #[case::only_half_mapped(&[("25M", true, true), ("10M5D15M", true, true)], &[1])]
+    #[case::only_pairs(&[("25M", false, true), ("10M5D15M", false, true)], &[1])]
+    fn test_filter_tied_alignment_groups_prefer_full_pairs(
+        #[case] reads: &[(&str, bool, bool)],
+        #[case] expected_kept: &[usize],
+        #[values(false, true)] duplex: bool,
+    ) {
+        let source_reads = reads
+            .iter()
+            .enumerate()
+            .map(|(original_idx, &(cigar, half_mapped, first))| {
+                let segment = if first { flags::FIRST_SEGMENT } else { flags::LAST_SEGMENT };
+                let mate = if half_mapped { flags::MATE_UNMAPPED } else { 0 };
+                let read = create_source_read_with_cigar(cigar);
+                SourceRead { original_idx, flags: flags::PAIRED | segment | mate, ..read }
+            })
+            .collect();
+        let options = VanillaUmiConsensusOptions::default();
+        let mut caller = VanillaUmiConsensusCaller::new("c".to_string(), "A".to_string(), options);
+
+        let (kept, _rejected) = if duplex {
+            caller.filter_by_alignment(source_reads)
+        } else {
+            caller.filter_source_reads_by_alignment(source_reads)
+        };
+
+        let kept: Vec<usize> = kept.iter().map(|read| read.original_idx).collect();
+        assert_eq!(kept, expected_kept);
     }
 
     /// A read with no CIGAR would match every alignment group, so it is dropped when
