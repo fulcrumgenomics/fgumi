@@ -1605,13 +1605,13 @@ mod proptests {
 /// Soak-iteration count, collapsed to a minimal pass under coverage
 /// instrumentation.
 ///
-/// `cargo llvm-cov` (the coverage CI job) sets `cfg(coverage)`. Under it these
+/// `cargo llvm-cov` (the `coverage-shard` CI job) sets `cfg(coverage)`. Under it these
 /// soak tests run only to exercise the ~200 lines nothing else reaches, and a
 /// couple of iterations covers every one of them — so we drop to `min` there and
 /// skip the sustained repetition whose sole purpose is hunting rare races. The
 /// FULL soak (its actual race-hunting value) still runs on the nightly
 /// `cargo ci-test-stress` job, which does NOT set `cfg(coverage)`, so nothing is
-/// lost on the path where the soak matters; only the coverage job — which repeats
+/// lost on the path where the soak matters; only `coverage-shard` — which repeats
 /// the same covered lines dozens of times for no extra coverage — gets faster.
 #[cfg(feature = "stress-tests")]
 fn soak_iterations(full: usize, min: usize) -> usize {
