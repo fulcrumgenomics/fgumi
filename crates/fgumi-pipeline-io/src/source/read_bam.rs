@@ -216,20 +216,15 @@ impl Step for ReadBgzfBlocks {
         }
 
         for (raw, source) in raw_blocks {
+            // Checked, since the sort reserves arena space from it before inflating.
+            let uncompressed_size = u32::try_from(fgumi_bgzf::uncompressed_size(&raw.data)?)
+                .expect("a checked BGZF ISIZE is at most 64 KiB");
             let serial = self.next_serial;
             self.next_serial += 1;
             self.pending.push_back(BgzfBlock {
                 source,
                 batch_serial: serial,
-                uncompressed_size: u32::try_from(raw.uncompressed_size()).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "ReadBgzfBlocks: BGZF uncompressed_size out of range: {}",
-                            raw.uncompressed_size()
-                        ),
-                    )
-                })?,
+                uncompressed_size,
                 bytes: raw.data.into(),
                 index: None,
             });

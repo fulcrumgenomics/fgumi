@@ -1391,6 +1391,41 @@ fn an_impossible_block_size_names_its_input(#[case] clash: bool, #[case] bad: us
     assert!(!output.exists());
 }
 
+/// The same impossible size is an error, not a panic, when one BAM is sorted,
+/// however it is read. The step that reads the block reports it, before the sort
+/// reserves memory for it.
+#[rstest]
+#[case::file(false, &[], "FrameBgzfBlocks")]
+#[case::one_read_stream(false, &["--read-streams", "1"], "ReadBgzfBlocks")]
+#[case::stdin(true, &[], "ReadBgzfBlocks")]
+fn an_impossible_block_size_in_one_input_is_an_error(
+    #[case] from_stdin: bool,
+    #[case] extra: &[&str],
+    #[case] step: &str,
+    #[values(65_537, u32::MAX)] claimed: u32,
+) {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("in.bam");
+    write_cut_bam(&input, &clash_header(0, false), &framed(&[raw_mapped("r", 10)]), &[]);
+    let mut bytes = fs::read(&input).unwrap();
+    let end = bytes.len() - fgumi_bgzf::BGZF_EOF.len();
+    bytes[end - 4..end].copy_from_slice(&claimed.to_le_bytes());
+    fs::write(&input, bytes).unwrap();
+    let output = dir.path().join("out.bam");
+    let path = if from_stdin { Path::new("/dev/stdin") } else { &input };
+    let stdin = if from_stdin { fs::File::open(&input).unwrap().into() } else { Stdio::null() };
+    let mut args = sort_args(&[path], &output, "coordinate");
+    args.extend(extra.iter().map(OsString::from));
+    let run = run_cli(&args, stdin);
+    assert!(!run.success, "{}", run.stderr);
+    let message = format!(
+        "step \"{step}\" failed: BGZF block claims an uncompressed size of {claimed} bytes"
+    );
+    assert!(run.stderr.contains(&message), "{message}\n{}", run.stderr);
+    assert!(!run.stderr.contains("panicked"), "{}", run.stderr);
+    assert!(!output.exists());
+}
+
 /// Renaming refuses no record the sort would take: one longer than a run's
 /// budget and than the sort carries between runs, but not than both together.
 #[rstest]
