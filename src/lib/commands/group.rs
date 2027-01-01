@@ -284,10 +284,9 @@ template-coordinate order, sorted by:
    4. The assigned UMI tag
    5. Read Name
 
-The reads of one molecule are always written consecutively. If its reads differ in library or
-cell barcode (LB:unknown and a missing LB, or CB on only one read of a pair) and another read
-sorts between them, the molecule is written whole where its first read belongs, and
-`fgumi sort --verify` can report the output as unsorted there.
+The reads of one molecule are always written consecutively. If its reads differ in library
+(LB:unknown and a missing LB) and another read sorts between them, the molecule is written whole
+where its first read belongs, and `fgumi sort --verify` can report the output as unsorted there.
 
 During grouping, reads and templates are filtered out as follows:
 
@@ -353,6 +352,11 @@ genomic position are partitioned by cell barcode before UMI grouping. This ensur
 different cells are never grouped together, even if they share a UMI sequence and mapping position.
 The cell barcode is read from the standard `CB` tag. No correction or
 error-handling is performed on cell barcodes; they must be corrected upstream.
+
+The two reads of a pair must have the same `CB` value, or both have none. Otherwise the command
+stops with an error that names the pair. Not checked are secondary and supplementary reads, fully
+unmapped pairs (unless --allow-unmapped), and a pair that sorts to two positions because one read
+is unmapped and has no `MC` tag, which `fgumi zipper` adds.
 
 Multi-threaded operation is supported via --threads N, which sizes the pipeline's worker pool.
 Note this differs from fgbio, where --threads sizes only the pool of UMI-comparison worker

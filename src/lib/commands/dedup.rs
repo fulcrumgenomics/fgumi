@@ -1649,6 +1649,12 @@ different cells are never marked as duplicates of each other, even if they share
 mapping position. The cell barcode is read from the standard `CB` tag. No
 correction or error-handling is performed on cell barcodes; they must be corrected upstream.
 
+The two reads of a pair must have the same `CB` value, or both have none. Otherwise the command
+stops with an error that names the pair. Not checked is a pair that sorts to two positions because
+one read is unmapped and has no `MC` tag, which `fgumi zipper` adds. Secondary and supplementary
+reads are not checked either: one whose `CB` differs from its primary read's can be left out of the
+output.
+
 # Threads
 
 With --strategy edit, adjacency or paired at --edits 1 or more and --threads greater than 1, a
@@ -1683,8 +1689,8 @@ is identical at every --threads value.
 
 The output is in template-coordinate order, and the reads of one molecule (one MI, or both
 strands of a duplex molecule) are always written consecutively. The two can conflict when a
-molecule's reads differ in library or cell barcode (LB:unknown and a missing LB, or CB on only
-one read of a pair) and another read sorts between them. The molecule is then written whole,
+molecule's reads differ in library (LB:unknown and a missing LB), or one is unmapped with a mapped
+mate and has no MC tag, and another read sorts between them. The molecule is then written whole,
 where its first read belongs, and `fgumi sort --verify` can report the output as unsorted there.
 
 # Memory

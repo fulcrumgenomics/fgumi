@@ -1830,16 +1830,47 @@ fn sort_key_pair(
     })
 }
 
-/// Two pairs in template-coordinate order whose position group holds more than
-/// one sort key: `one-mate-cell` has a cell barcode on R1 only, so its R2 sorts
-/// first.
-pub(crate) fn write_one_mate_cell_bam(path: &std::path::Path) -> Vec<RawRecord> {
-    let cell = Some("ACGTACGT");
-    let [left, right] = sort_key_pair("one-mate-cell", true, [cell, None], None, "AAAA");
-    let later = sort_key_pair("later", true, [cell, cell], None, "AAAA");
-    let records = [vec![right, left], later.to_vec()].concat();
-    write_bam(path, &create_minimal_header("chr1", 10_000), &records);
-    records
+/// The two reads of a pair must have one cell barcode, or none: otherwise the command stops and
+/// names the pair, whether or not the sort keeps its reads adjacent.
+#[rstest]
+#[case::r1_only([Some("AAAACCCC"), None], "only the first read has one")]
+#[case::r2_only([None, Some("AAAACCCC")], "only the second read has one")]
+#[case::different([Some("AAAACCCC"), Some("GGGGTTTT")], "their barcodes differ")]
+fn test_mates_with_different_cell_barcodes_are_an_error(
+    #[case] cells: [Option<&str>; 2],
+    #[case] problem: &str,
+    #[values(1, 3)] pairs: usize,
+    #[values("group", "dedup", "runall")] command: &str,
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let (unsorted, sorted) = (path("unsorted.bam"), path("sorted.bam"));
+    let records: Vec<_> = (0..pairs)
+        .flat_map(|i| sort_key_pair(&format!("pair{i}"), true, cells, None, "ACGT"))
+        .collect();
+    write_bam(&unsorted, &create_minimal_header("chr1", 10_000), &records);
+    let sort_args = ["--order", "template-coordinate", "--key-types", "cb"];
+    run_and_capture_logs("sort", &unsorted, &sorted, &sort_args);
+
+    let output = path("out.bam");
+    let (input, output) = (sorted.to_str().unwrap(), output.to_str().unwrap());
+    let args: &[&str] = match command {
+        "runall" => {
+            &["--start-from", "group", "--stop-after", "group", "--group::strategy", "identity"]
+        }
+        _ => &["--strategy", "identity"],
+    };
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .args([command, "-i", input, "-o", output, "--threads", threads])
+        .args(args)
+        .output()
+        .unwrap();
+
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "{error}");
+    assert!(error.contains("the two reads of 'pair"), "{error}");
+    assert!(error.contains(&format!("cell barcode (CB): {problem}")), "{error}");
 }
 
 /// A header with read group `named` in `LB:unknown` and `absent` with no `LB`:
@@ -1866,10 +1897,10 @@ pub(crate) fn write_library_named_unknown_bam(path: &std::path::Path) -> Vec<Raw
 
 /// A reverse-strand read and its unmapped mate, which has no `MC` and so sorts
 /// at the read's alignment start, before its unclipped 5' end.
-fn write_unmapped_mate_bam(path: &std::path::Path) -> Vec<RawRecord> {
+pub(crate) fn unmapped_mate_pair() -> [RawRecord; 2] {
     let mapped = flags::FIRST_SEGMENT | flags::REVERSE | flags::MATE_UNMAPPED;
     let unmapped = flags::LAST_SEGMENT | flags::MATE_REVERSE | flags::UNMAPPED;
-    let records = [(unmapped, &[][..]), (mapped, &[20 << 4][..])].map(|(flag, cigar)| {
+    [(unmapped, &[][..]), (mapped, &[20 << 4][..])].map(|(flag, cigar)| {
         let mut builder = SamBuilder::new();
         builder
             .read_name(b"half-mapped")
@@ -1884,7 +1915,12 @@ fn write_unmapped_mate_bam(path: &std::path::Path) -> Vec<RawRecord> {
             .mate_pos(99)
             .add_string_tag(SamTag::RX, b"AAAA");
         builder.build()
-    });
+    })
+}
+
+/// [`unmapped_mate_pair`] as a BAM file.
+pub(crate) fn write_unmapped_mate_bam(path: &std::path::Path) -> Vec<RawRecord> {
+    let records = unmapped_mate_pair();
     write_bam(path, &create_minimal_header("chr1", 10_000), &records);
     records.to_vec()
 }
@@ -1901,18 +1937,6 @@ fn write_molecules_across_libraries_bam(path: &std::path::Path) -> Vec<RawRecord
     .map(|(name, read_group, umi)| sort_key_pair(name, true, [None; 2], Some(read_group), umi))
     .concat();
     write_bam(path, &library_named_unknown_header(), &records);
-    records
-}
-
-/// Two molecules in one position group, one of them a pair with a cell barcode
-/// on R1 only. The sort puts the other molecule between that pair's reads.
-fn write_one_mate_cell_around_molecule_bam(path: &std::path::Path) -> Vec<RawRecord> {
-    let [left, right] = sort_key_pair("split", true, [Some("ACGTACGT"), None], None, "AAAA");
-    let other = sort_key_pair("other", true, [None; 2], None, "CCCC");
-    let unsorted = path.with_extension("unsorted.bam");
-    let records = [vec![left, right], other.to_vec()].concat();
-    write_bam(&unsorted, &create_minimal_header("chr1", 10_000), &records);
-    run_and_capture_logs("sort", &unsorted, path, &["--order", "template-coordinate"]);
     records
 }
 
@@ -1935,7 +1959,6 @@ fn with_molecule_ids(
 /// Records with different sort keys can share a position group; the output must
 /// still be in template-coordinate order, with every record's `MI` unchanged.
 #[rstest]
-#[case::one_mate_cell_barcode(write_one_mate_cell_bam, &[(0, "0"), (1, "0"), (2, "1"), (3, "1")])]
 #[case::library_named_unknown(
     write_library_named_unknown_bam,
     &[(0, "1"), (1, "1"), (3, "0"), (2, "0")]
@@ -1964,10 +1987,6 @@ fn test_group_output_is_template_coordinate_sorted(
     write_molecules_across_libraries_bam,
     &[(0, "0"), (1, "0"), (4, "0"), (5, "0"), (2, "1"), (3, "1"), (6, "1"), (7, "1")]
 )]
-#[case::one_mate_cell_barcode(
-    write_one_mate_cell_around_molecule_bam,
-    &[(1, "0"), (0, "0"), (2, "1"), (3, "1")]
-)]
 fn test_group_output_keeps_molecules_whole(
     #[case] write_input: fn(&std::path::Path) -> Vec<RawRecord>,
     #[case] expected: &[(usize, &str)],
@@ -1983,13 +2002,14 @@ fn test_group_output_keeps_molecules_whole(
     assert_eq!(output, with_molecule_ids(&records, expected));
 }
 
-/// Query-grouped input has no template-coordinate order to keep, so a pair with
-/// a cell barcode on one read stays in its input order.
+/// Query-grouped input has no template-coordinate order to keep, so a pair whose
+/// reads sort the other way round stays in its input order.
 #[rstest]
 fn test_group_keeps_query_grouped_order(#[values("1", "4")] threads: &str) {
     let dir = TempDir::new().unwrap();
     let input = dir.path().join("input.bam");
-    let records = sort_key_pair("pair", true, [Some("ACGTACGT"), None], None, "AAAA");
+    let mut records = write_unmapped_mate_bam(&input);
+    records.reverse();
     let header: noodles::sam::Header =
         "@HD\tVN:1.6\tSO:queryname\n@SQ\tSN:chr1\tLN:10000\n".parse().unwrap();
     write_bam(&input, &header, &records);

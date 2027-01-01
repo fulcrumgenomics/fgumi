@@ -121,6 +121,12 @@ strand, as `fgumi sort` and `samtools sort` do. fgbio places a reverse-strand on
 both reads of a pair are mapped and either has no CIGAR, the pair cannot be placed and both commands
 stop with an error.
 
+### Pairs With Different Cell Barcodes
+
+`fgumi group` and `fgumi dedup` stop with an error when the two reads of a pair do not have the same
+cell barcode (`CB`), or only one has any. fgbio accepts such a pair and groups it by the barcode of
+R1. See [Cell Barcode Support](umi-grouping.md#cell-barcode-support).
+
 ### MI Tag Values
 
 `fgumi group` and fgbio's `GroupReadsByUmi` produce **identical UMI groupings** — the same reads are
