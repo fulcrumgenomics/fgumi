@@ -1,0 +1,32 @@
+# Cargo settings for the CI `test` job only, passed with `--config`.
+#
+# Tests spend most of their time sorting, compressing and grouping, so the crates
+# that do that work, and all third-party code, are lightly optimized. The rest
+# stay at opt-level 0, where compiling costs more than it saves. Overflow checks
+# and debug assertions stay on.
+#
+# This is not in Cargo.toml because it slows compiling, and a new checkout has to
+# compile the workspace crates again even with a shared compilation cache.
+[profile.test.package."*"]
+opt-level = 1
+
+[profile.test.package.fgumi-bam-io]
+opt-level = 1
+
+[profile.test.package.fgumi-bgzf]
+opt-level = 1
+
+[profile.test.package.fgumi-pipeline-core]
+opt-level = 1
+
+[profile.test.package.fgumi-pipeline-io]
+opt-level = 1
+
+[profile.test.package.fgumi-raw-bam]
+opt-level = 1
+
+[profile.test.package.fgumi-sort]
+opt-level = 1
+
+[profile.test.package.fgumi-umi]
+opt-level = 1

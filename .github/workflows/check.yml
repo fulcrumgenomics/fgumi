@@ -44,10 +44,11 @@ jobs:
         uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: nextest
+      # Both steps take the same profile, so the doctests reuse the test build.
       - name: Unit tests
-        run: cargo ci-test
+        run: cargo ci-test --config .github/cargo/ci-test-profile.toml
       - name: Doctests
-        run: cargo ci-doctest
+        run: cargo ci-doctest --config .github/cargo/ci-test-profile.toml
 
   # The full suite on a real (not emulated) arm64 runner, with `cram`: htscodecs
   # has separate NEON code. Each shard builds the suite and runs a third of it.
