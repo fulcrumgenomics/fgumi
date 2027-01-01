@@ -42,7 +42,7 @@ use noodles_bgzf::io::MultithreadedReader;
 use crate::read_structure::{ReadStructure, SegmentType};
 #[cfg(test)]
 use fgumi_bam_io::create_bam_reader;
-use fgumi_bam_io::{ChainedReader, InputFormat, TeeReader, is_stdin_path};
+use fgumi_bam_io::{ChainedReader, InputFormat, is_stdin_path, is_stream_input};
 use fgumi_simd_fastq::SimdFastqReader;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
@@ -51,6 +51,12 @@ use std::str::FromStr;
 
 const BUFFER_SIZE: usize = 1024 * 1024;
 const QUALITY_DETECTION_SAMPLE_SIZE: usize = 400;
+
+/// Memory for reading ahead on each streamed FASTQ of a multi-input run. The
+/// lead it allows a writer on a stream nobody is reading is less, about 56 MiB:
+/// the buffer keeps two of its chunks out of the queue. The user documentation
+/// says "about 50 MiB".
+const FASTQ_STREAM_BUFFER: usize = 64 * 1024 * 1024;
 
 /// Compression format detected from file header
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -75,7 +81,191 @@ fn detect_compression_format(path: &Path) -> Result<CompressionFormat> {
     Ok(classify_compression_header(&header[..bytes_read]))
 }
 
-/// Whether `path` is a **regular, non-stdin, BGZF-compressed** FASTQ file — the
+/// Whether the FASTQ at `path` can be read only once, so it must be opened once
+/// and never sniffed or sampled through a second open: stdin, a stream (a FIFO,
+/// a pipe from process substitution), or, except on Linux, any other alias of a
+/// descriptor.
+///
+/// Opening `/dev/fd/N` duplicates descriptor N on macOS, so every open shares
+/// one offset even when N is a regular file. Linux opens such a file afresh at
+/// its start. A path that cannot be stat'ed is not read-once; opening it reports
+/// the problem.
+fn reads_once(path: &Path) -> bool {
+    is_stdin_path(path)
+        || is_stream_input(path)
+        || (cfg!(not(target_os = "linux"))
+            && fgumi_metrics::writer::kernel_alias_fd(path).is_some())
+}
+
+/// Reject stdin beside another input. `flag` is the caller's name for the
+/// inputs option.
+///
+/// # Errors
+///
+/// Returns an error if `inputs` names stdin and has more than one entry.
+pub(crate) fn ensure_sole_stdin(inputs: &[PathBuf], flag: &str) -> Result<()> {
+    ensure!(
+        inputs.len() == 1 || !inputs.iter().any(is_stdin_path),
+        "stdin (`-`) can only be used as the input when there is exactly one input ({flag}); \
+         got {} inputs. Read the other FASTQs from paths, or interleave them first.",
+        inputs.len()
+    );
+    Ok(())
+}
+
+/// Reject a stream listed twice, by any name: two readers would split its bytes
+/// between them.
+///
+/// A regular file may be listed twice, as each reader has its own position in it
+/// (see [`open_once`]), and so may a character device (`/dev/null` twice is two
+/// empty inputs).
+fn reject_repeated_streams(inputs: &[PathBuf]) -> Result<()> {
+    use crate::pipeline::steps::source::spliced_alignment::input_metadata;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let mut seen: Vec<(&PathBuf, (u64, u64))> = Vec::new();
+    for input in inputs.iter().filter(|input| is_stream_input(input)) {
+        let metadata =
+            input_metadata(input).with_context(|| format!("inspect input {}", input.display()))?;
+        if metadata.file_type().is_char_device() {
+            continue;
+        }
+        let identity = (metadata.dev(), metadata.ino());
+        if let Some((first, _)) = seen.iter().find(|(_, other)| *other == identity) {
+            bail!(
+                "input FASTQs {} and {} are the same stream, which can be read only once; give \
+                 each input its own pipe, or a regular file",
+                first.display(),
+                input.display()
+            );
+        }
+        seen.push((input, identity));
+    }
+    Ok(())
+}
+
+/// Opens `path` at the first read, on whichever thread makes it, because opening
+/// a FIFO waits for its writer.
+struct LazyFile {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl io::Read for LazyFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => self.file.insert(File::open(&self.path).map_err(|e| {
+                io::Error::new(e.kind(), format!("open FASTQ {}: {e}", self.path.display()))
+            })?),
+        };
+        file.read(buf)
+    }
+}
+
+/// Open the raw bytes of a read-once input (see [`reads_once`]).
+///
+/// With `shared` (the run has other inputs) a stream is opened and read by its
+/// own thread into a [`ReadBuffer`](fgumi_bam_io::read_buffer::ReadBuffer). One
+/// program may be writing several of the streams, and it blocks, starving the
+/// others, if any one of them is left unopened or unread. The buffer already
+/// reads ahead, so `async_reader` adds nothing to it.
+///
+/// A regular file behind a descriptor is read from the descriptor's position
+/// without moving it, so other aliases of the descriptor can be read too.
+fn open_once(
+    path: &Path,
+    async_reader: bool,
+    shared: bool,
+) -> Result<Box<dyn std::io::Read + Send>> {
+    use crate::pipeline::steps::source::{spliced_alignment::PositionalReader, stream_reader};
+
+    let open = || File::open(path).with_context(|| format!("open FASTQ {}", path.display()));
+    let is_stream = is_stream_input(path);
+    let raw: Box<dyn std::io::Read + Send> = if is_stdin_path(path) {
+        Box::new(io::stdin())
+    } else if !is_stream {
+        Box::new(PositionalReader::from_current_position(open()?)?)
+    } else if shared {
+        Box::new(LazyFile { path: path.to_path_buf(), file: None })
+    } else {
+        Box::new(open()?)
+    };
+    let budget = if shared && is_stream { FASTQ_STREAM_BUFFER } else { 0 };
+    if budget > 0 {
+        info!("Reading FASTQ stream {} through a {} MiB buffer", path.display(), budget >> 20);
+    } else if async_reader {
+        info!(
+            "async FASTQ reader enabled: spawning fgumi-prefetch thread for {}",
+            read_once_label(path)
+        );
+    }
+    Ok(stream_reader(raw, budget, async_reader)?)
+}
+
+/// Passes BGZF bytes through, and fails if they end inside a block header.
+///
+/// noodles' `MultithreadedReader` takes an `UnexpectedEof` while it reads a
+/// header as the end of the input, so a file cut there would read as complete.
+/// Its other checks (a cut block body, an invalid header) do report errors. The
+/// error here is `InvalidData`, which noodles passes on.
+struct RejectPartialHeader<R> {
+    inner: R,
+    /// The current block's header, of which `filled` bytes have been read.
+    header: [u8; fgumi_bgzf::BGZF_HEADER_SIZE],
+    filled: usize,
+    /// Bytes of the current block still to come after its header.
+    body: usize,
+}
+
+impl<R> RejectPartialHeader<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, header: [0; fgumi_bgzf::BGZF_HEADER_SIZE], filled: 0, body: 0 }
+    }
+
+    /// Follow the block framing through `bytes`.
+    fn track(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.body > 0 {
+                let n = self.body.min(bytes.len());
+                self.body -= n;
+                bytes = &bytes[n..];
+                continue;
+            }
+            let n = (self.header.len() - self.filled).min(bytes.len());
+            self.header[self.filled..self.filled + n].copy_from_slice(&bytes[..n]);
+            self.filled += n;
+            bytes = &bytes[n..];
+            if self.filled == self.header.len() {
+                // An invalid size is noodles' to report.
+                let size = fgumi_bgzf::header::block_size(&self.header).unwrap_or(0);
+                self.body = size.saturating_sub(self.header.len());
+                self.filled = 0;
+            }
+        }
+    }
+}
+
+impl<R: io::Read> io::Read for RejectPartialHeader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 && !buf.is_empty() && self.filled > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated BGZF input: it ends inside a block header",
+            ));
+        }
+        self.track(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// A read-once input's name in messages.
+fn read_once_label(path: &Path) -> String {
+    if is_stdin_path(path) { "stdin".to_string() } else { path.display().to_string() }
+}
+
+/// Whether `path` is a **reopenable, BGZF-compressed** FASTQ file — the
 /// only shape the chain's parallel block-decode front
 /// ([`ReadFastqBlocks`](crate::pipeline::steps::source::fastq_bgzf::ReadFastqBlocks)
 /// → [`FastqDecompress`](crate::pipeline::steps::source::fastq_bgzf::FastqDecompress)
@@ -83,7 +273,7 @@ fn detect_compression_format(path: &Path) -> Result<CompressionFormat> {
 /// can consume.
 ///
 /// The split path re-opens the raw file and frames it into BGZF blocks, so it
-/// needs (a) a reopenable path (not stdin) and (b) actual BGZF block framing
+/// needs (a) a reopenable path (see [`reads_once`]) and (b) actual BGZF block framing
 /// (plain gzip is a single DEFLATE stream with no blocks to parallelize). Any
 /// I/O or classification failure returns `false` — the caller falls back to the
 /// fused [`ReadFastqInputs`](crate::pipeline::steps::source::read_fastq::ReadFastqInputs)
@@ -91,7 +281,7 @@ fn detect_compression_format(path: &Path) -> Result<CompressionFormat> {
 /// once for the fused path's own format sniff.
 #[must_use]
 pub(crate) fn is_bgzf_fastq_file(path: &Path) -> bool {
-    if is_stdin_path(path) {
+    if reads_once(path) {
         return false;
     }
     matches!(detect_compression_format(path), Ok(CompressionFormat::Bgzf))
@@ -112,11 +302,11 @@ fn classify_compression_header(header: &[u8]) -> CompressionFormat {
     }
 }
 
-/// Open a FASTQ file with automatic detection of compression format.
+/// Open a reopenable FASTQ file with automatic detection of compression format.
 ///
-/// For BGZF-compressed files, uses noodles `MultithreadedReader` when threads > 1.
-/// For regular gzip files, uses `flate2::read::MultiGzDecoder` single-threaded.
-/// For uncompressed files, opens directly.
+/// The file is opened twice, to classify it and to read it, so an input that
+/// [`reads_once`] goes through [`open_once`] instead. See [`decode_fastq`] for
+/// how each format is decoded.
 ///
 /// # Arguments
 /// * `path` - Path to the FASTQ file
@@ -125,13 +315,45 @@ fn classify_compression_header(header: &[u8]) -> CompressionFormat {
 ///
 /// # Returns
 /// A boxed reader that implements `BufRead` + `Send`
-pub(crate) fn open_fastq_reader(
+fn open_fastq_reader(
     path: &Path,
     threads: usize,
     async_reader: bool,
     check_crc: bool,
     no_check_crc: bool,
 ) -> Result<Box<dyn BufRead + Send>> {
+    debug_assert!(!reads_once(path), "{} can be read only once", path.display());
+    let format = detect_compression_format(path)?;
+    let file = File::open(path)?;
+    // Only a real `File` can carry the kernel hints `PrefetchReader` issues,
+    // so the async wrap happens here rather than around the format decode.
+    let reader: Box<dyn std::io::Read + Send> = if async_reader {
+        fgumi_bam_io::os_hints::advise_sequential(&file);
+        log::info!(
+            "async FASTQ reader enabled: spawning fgumi-prefetch thread for {}",
+            path.display()
+        );
+        Box::new(fgumi_bam_io::prefetch_reader::PrefetchReader::from_file(file))
+    } else {
+        Box::new(file)
+    };
+    Ok(decode_fastq(format, reader, path, threads, check_crc, no_check_crc))
+}
+
+/// Decompress `reader`, the raw bytes of the FASTQ at `path`, whose compression
+/// is `format`.
+///
+/// BGZF uses noodles' `MultithreadedReader` when `threads` > 1 and CRCs are
+/// verified, and fgumi-bgzf otherwise; plain gzip uses a single-threaded
+/// `flate2::read::MultiGzDecoder`; uncompressed FASTQ is only buffered.
+fn decode_fastq(
+    format: CompressionFormat,
+    reader: Box<dyn std::io::Read + Send>,
+    path: &Path,
+    threads: usize,
+    check_crc: bool,
+    no_check_crc: bool,
+) -> Box<dyn BufRead + Send> {
     use flate2::read::MultiGzDecoder;
 
     // CRC-verification policy, resolved per input path: an explicit flag wins,
@@ -145,39 +367,6 @@ pub(crate) fn open_fastq_reader(
     // per-block CRC32 to verify or skip.
     let crc_reason = crate::commands::common::check_crc_reason(check_crc, no_check_crc, path);
 
-    // stdin cannot be sniffed by path and then re-opened — the bytes read to
-    // classify it are gone. Peek them off the stream and chain them back in
-    // front of it instead, so the input is consumed exactly once.
-    let (format, reader) = if is_stdin_path(path) {
-        // Honor --async-reader for stdin too (parity with the file path below):
-        // a pipe benefits from prefetch overlapping upstream production with us.
-        let raw: Box<dyn std::io::Read + Send> = if async_reader {
-            log::info!("async FASTQ reader enabled: spawning fgumi-prefetch thread for stdin");
-            Box::new(fgumi_bam_io::prefetch_reader::PrefetchReader::new(io::stdin()))
-        } else {
-            Box::new(io::stdin())
-        };
-        let (format, restored) = detect_compression_format_from_stream(raw)?;
-        debug!("Detected {format:?} FASTQ on stdin");
-        (format, restored)
-    } else {
-        let format = detect_compression_format(path)?;
-        let file = File::open(path)?;
-        // Only a real `File` can carry the kernel hints `PrefetchReader` issues,
-        // so the async wrap happens here rather than around the format decode.
-        let reader: Box<dyn std::io::Read + Send> = if async_reader {
-            fgumi_bam_io::os_hints::advise_sequential(&file);
-            log::info!(
-                "async FASTQ reader enabled: spawning fgumi-prefetch thread for {}",
-                path.display()
-            );
-            Box::new(fgumi_bam_io::prefetch_reader::PrefetchReader::from_file(file))
-        } else {
-            Box::new(file)
-        };
-        (format, reader)
-    };
-
     match format {
         CompressionFormat::Bgzf if threads > 1 && verify_crc => {
             // Verifying + multi-threaded: use noodles' parallel decoder. It always
@@ -189,8 +378,9 @@ pub(crate) fn open_fastq_reader(
             info!("CRC verify: on{crc_reason}");
             info!("Detected BGZF-compressed FASTQ, using {threads} decompression threads");
             let worker_count = std::num::NonZero::new(threads).expect("threads > 1 checked above");
+            let reader = RejectPartialHeader::new(reader);
             let reader = MultithreadedReader::with_worker_count(worker_count, reader);
-            Ok(Box::new(BufReader::with_capacity(BUFFER_SIZE, reader)))
+            Box::new(BufReader::with_capacity(BUFFER_SIZE, reader))
         }
         CompressionFormat::Bgzf => {
             // BGZF decode through fgumi-bgzf, which honors `verify_crc` (noodles /
@@ -204,21 +394,26 @@ pub(crate) fn open_fastq_reader(
             );
             let buffered: Box<dyn std::io::Read + Send> =
                 Box::new(BufReader::with_capacity(BUFFER_SIZE, reader));
-            let decoder = fgumi_bam_io::FgumiBgzfReader::new(buffered, verify_crc);
-            Ok(Box::new(BufReader::with_capacity(BUFFER_SIZE, decoder)))
+            let mut decoder = fgumi_bam_io::FgumiBgzfReader::new(buffered, verify_crc);
+            if reads_once(path) {
+                // Ask a writer for no more than the next record needs: it may be
+                // blocked on another input.
+                decoder = decoder.with_frame_batch(1);
+            }
+            Box::new(BufReader::with_capacity(BUFFER_SIZE, decoder))
         }
         CompressionFormat::Gzip => {
             // Plain gzip is not block-structured; there is no per-block CRC to
             // skip, so it stays on flate2 and ignores the flag.
             debug!("Detected gzip-compressed FASTQ, using single-threaded decompression");
-            Ok(Box::new(BufReader::with_capacity(
+            Box::new(BufReader::with_capacity(
                 BUFFER_SIZE,
                 MultiGzDecoder::new(BufReader::with_capacity(BUFFER_SIZE, reader)),
-            )))
+            ))
         }
         CompressionFormat::Plain => {
             debug!("Detected uncompressed FASTQ");
-            Ok(Box::new(BufReader::with_capacity(BUFFER_SIZE, reader)))
+            Box::new(BufReader::with_capacity(BUFFER_SIZE, reader))
         }
     }
 }
@@ -229,21 +424,24 @@ pub(crate) fn open_fastq_reader(
 /// The path-based [`detect_compression_format`] opens the file, reads its
 /// header, and drops the handle, relying on the caller to re-open. That is fine
 /// for a regular file and impossible for a pipe, so this variant peeks from the
-/// stream and chains the peeked bytes back on.
+/// stream and chains the peeked bytes back on. `path` only names the stream in
+/// an error.
 ///
 /// # Errors
 ///
 /// Returns an error if the stream cannot be read.
 fn detect_compression_format_from_stream(
     mut reader: Box<dyn std::io::Read + Send>,
+    path: &Path,
 ) -> Result<(CompressionFormat, Box<dyn std::io::Read + Send>)> {
     // Same window the shared classifier needs: gzip magic, deflate method and
     // flag bytes, and the BGZF extra field.
     let mut header = [0u8; fgumi_bam_io::FORMAT_PREFIX_LEN];
-    let filled =
-        fgumi_bam_io::read_prefix(&mut reader, &mut header).context("Failed to read from stdin")?;
+    let filled = fgumi_bam_io::read_prefix(&mut reader, &mut header)
+        .with_context(|| format!("Failed to read from {}", read_once_label(path)))?;
 
     let format = classify_compression_header(&header[..filled]);
+    debug!("Detected {format:?} FASTQ on {}", read_once_label(path));
     let restored: Box<dyn std::io::Read + Send> =
         Box::new(ChainedReader::new(header[..filled].to_vec(), reader));
     Ok((format, restored))
@@ -493,6 +691,19 @@ All input FASTQs must contain the same number of records, in the same order. A p
 streams disagree on record count is rejected with a non-zero exit status naming which input
 ended first — surplus records are neither discarded nor emitted as unpaired reads, since a
 short input almost always means a truncated transfer or an interrupted upstream tool.
+
+## Reading From Pipes
+
+An input may be a named pipe or process substitution, such as `<(zcat r1.fq.gz)`, and a single
+input may be stdin (`-`). With two or more inputs, each pipe is read ahead through a buffer of up
+to 64 MiB. A BGZF pipe that is one of several inputs is decompressed on a single thread.
+
+Give each pipe its own program where possible. One program can write several of the pipes, but it
+and fgumi wait on each other for ever in two cases:
+
+- it gets more than about 50 MiB ahead on one pipe, for example by writing all of R1 before R2;
+- one input's records are much longer than another's and `--threads` is less than the number of
+  inputs (the default is one thread), even if it writes the reads of each pair together.
 
 ## Read Structures
 
@@ -850,13 +1061,7 @@ impl Extract {
         // Validate input files exist. `-` names stdin, which is a stream rather
         // than a path — but one stdin cannot supply two FASTQs, so it is only
         // accepted when it is the sole input.
-        let stdin_inputs = self.inputs.iter().filter(|p| is_stdin_path(p)).count();
-        ensure!(
-            stdin_inputs == 0 || self.inputs.len() == 1,
-            "stdin (`-`) can only be used as the input when there is exactly one input (--inputs); \
-             got {} inputs. Read the other FASTQs from paths, or interleave them first.",
-            self.inputs.len()
-        );
+        ensure_sole_stdin(&self.inputs, "--inputs")?;
         for input in &self.inputs {
             validate_input_exists(input, "Input FASTQ")?;
         }
@@ -1031,9 +1236,11 @@ impl Extract {
 /// were Phred+33.
 ///
 /// A fresh reader is opened per input purely for sampling, so the caller's main
-/// readers are not consumed. Sampling is always synchronous — a bounded head-scan
-/// of at most [`QUALITY_DETECTION_SAMPLE_SIZE`] records gains nothing from the
-/// async reader (which the main extraction still uses per `--async-reader`).
+/// readers are not consumed; an input that [`reads_once`] is sampled with
+/// [`sample_detection_quals_from_stream`] instead. Sampling is always
+/// synchronous — a bounded head-scan of at most
+/// [`QUALITY_DETECTION_SAMPLE_SIZE`] records gains nothing from the async reader
+/// (which the main extraction still uses per `--async-reader`).
 fn sample_detection_quals(
     inputs: &[PathBuf],
     check_crc: bool,
@@ -1073,44 +1280,54 @@ fn sample_into<R: BufRead>(
     Ok(())
 }
 
-/// Sample quality stats from a stream, returning a reader that replays every
-/// byte the sampling consumed.
+/// Fold a stream's sampled qualities into `stats`, returning a reader that
+/// replays every byte the sampling consumed. `path` only names the stream in an
+/// error.
 ///
 /// [`sample_detection_quals`] re-opens each input by path so the main pass gets
-/// a fresh reader. stdin has no second open: whatever the sample reads is gone,
-/// and the main pass would silently see an empty FASTQ. Capturing the sampled
-/// bytes through a [`TeeReader`] and chaining them back makes the stream
-/// re-readable from byte zero without buffering the whole input.
+/// a fresh reader. A stream has no second open, so the sampled bytes are kept
+/// and chained back in front of the rest.
 ///
-/// The tee captures what was pulled from the *source*, not what the FASTQ
-/// parser yielded, so the replay stays complete no matter how far the parser
-/// read ahead internally.
+/// Only the sampled records are taken from `reader`. Waiting for more could
+/// deadlock with a program that writes several inputs: it may have to fill
+/// another input's pipe before it writes more of this one.
 ///
 /// # Errors
 ///
 /// Returns an error if the stream cannot be read or contains malformed FASTQ.
 fn sample_detection_quals_from_stream(
-    reader: Box<dyn BufRead + Send>,
-) -> Result<(QualDetectionStats, Box<dyn BufRead + Send>)> {
-    let mut stats = QualDetectionStats::new();
-
-    let tee = TeeReader::new(reader);
-    let mut sampler =
-        SimdFastqReader::with_capacity(BufReader::with_capacity(BUFFER_SIZE, tee), BUFFER_SIZE);
-    sample_into(&mut sampler, &mut stats)
-        .context("Failed to read stdin while detecting its quality encoding")?;
-
-    let (consumed, source) = sampler.into_inner().into_inner().into_parts();
-    let replayed: Box<dyn BufRead + Send> =
-        Box::new(BufReader::with_capacity(BUFFER_SIZE, ChainedReader::new(consumed, source)));
-
-    Ok((stats, replayed))
+    mut reader: Box<dyn BufRead + Send>,
+    stats: &mut QualDetectionStats,
+    path: &Path,
+) -> Result<Box<dyn BufRead + Send>> {
+    let mut sampled = Vec::new();
+    let mut sample_record = || -> Result<bool> {
+        let start = sampled.len();
+        for _ in 0..4 {
+            if reader.read_until(b'\n', &mut sampled)? == 0 {
+                break;
+            }
+        }
+        let record = &sampled[start..];
+        sample_into(&mut SimdFastqReader::with_capacity(record, record.len() + 1), stats)?;
+        Ok(!record.is_empty())
+    };
+    for _ in 0..QUALITY_DETECTION_SAMPLE_SIZE {
+        let more = sample_record().with_context(|| {
+            format!("Failed to read {} while detecting its quality encoding", read_once_label(path))
+        })?;
+        if !more {
+            break;
+        }
+    }
+    Ok(Box::new(BufReader::with_capacity(BUFFER_SIZE, ChainedReader::new(sampled, reader))))
 }
 
 /// Open the decompressed FASTQ input readers for a run.
 ///
-/// De-interleaves a single interleaved stream into an R1/R2 pair and consumes a
-/// pre-sampled stdin reader when present. Reached through
+/// `opened` has one entry per input: the already sampled reader of an input that
+/// [`reads_once`], or `None` for a file to open here. De-interleaves a single
+/// interleaved stream into an R1/R2 pair. Reached through
 /// [`detect_encoding_and_open_fastq_readers`] from the chain FASTQ source
 /// (`ChainBuilder::open_source`), the only execution path for extract.
 fn open_fastq_input_readers(
@@ -1120,16 +1337,15 @@ fn open_fastq_input_readers(
     async_reader: bool,
     check_crc: bool,
     no_check_crc: bool,
-    stdin_reader: Option<Box<dyn BufRead + Send>>,
+    opened: Vec<Option<Box<dyn BufRead + Send>>>,
 ) -> Result<Vec<Box<dyn BufRead + Send>>> {
-    // Interleaved: one physical source (stdin or the sole file), split into an R1
-    // and an R2 reader. Validation guarantees exactly one input, so the stdin
-    // reader — when present — is that whole source. A single physical stream gets
+    // Interleaved: one physical source, split into an R1 and an R2 reader.
+    // Validation guarantees exactly one input. A single physical stream gets
     // the full `decomp_threads` BGZF-decode budget: the pipeline reads it on one
     // worker and the de-interleaver splits one shared decoder, so per-stream
     // decode threads are the only decode parallelism available here.
     if interleaved {
-        let source = match stdin_reader {
+        let source = match opened.into_iter().next().flatten() {
             Some(reader) => reader,
             None => open_fastq_reader(
                 &inputs[0],
@@ -1142,11 +1358,6 @@ fn open_fastq_input_readers(
         let (r1, r2) = deinterleave(source);
         return Ok(vec![r1, r2]);
     }
-    // stdin is a single stream, already opened with `decomp_threads` by the caller
-    // (the replay reader wraps that decoder), so its decode budget is fixed.
-    if let Some(reader) = stdin_reader {
-        return Ok(vec![reader]);
-    }
     // Multiple file inputs: on the chain path the pipeline reads (and BGZF-decodes)
     // the streams concurrently, one reader per typed-step worker, so each reader
     // decodes single-threaded. Handing each file its own `decomp_threads` BGZF
@@ -1158,7 +1369,11 @@ fn open_fastq_input_readers(
     // parallelism, if wanted, is a separate benchmarked change.
     inputs
         .iter()
-        .map(|path| open_fastq_reader(path, 1, async_reader, check_crc, no_check_crc))
+        .zip(opened)
+        .map(|(path, opened)| match opened {
+            Some(reader) => Ok(reader),
+            None => open_fastq_reader(path, 1, async_reader, check_crc, no_check_crc),
+        })
         .collect()
 }
 
@@ -1166,11 +1381,16 @@ fn open_fastq_input_readers(
 /// readers in one pass. Called by the chain FASTQ source
 /// (`ChainBuilder::open_source`), the only execution path for extract.
 ///
-/// stdin is sampled once and its bytes replayed into the returned reader (there
-/// is no second open); file inputs are sampled through separate readers so the
-/// returned readers are fresh. The stdin sampling reader is opened with the run's
-/// decompression thread count (not a sampling one) because that same reader
-/// decompresses every record that follows.
+/// An input that [`reads_once`] (stdin, a pipe) is sampled once and its bytes
+/// replayed into the returned reader (there is no second open); files are sampled
+/// through separate readers so the returned readers are fresh. The reader of a
+/// sole read-once input is opened with the run's decompression thread count (not
+/// a sampling one) because that same reader decompresses every record that
+/// follows; one of several decodes single-threaded, as each file does.
+///
+/// Every read-once input is started before any input is read, so a program that
+/// writes several of them is never blocked on one that nobody reads (see
+/// [`open_once`]).
 ///
 /// When nothing is sampled (every input empty, or only empty reads) the encoding
 /// defaults to [`QualityEncoding::Standard`]; there is nothing to convert, so an
@@ -1178,8 +1398,9 @@ fn open_fastq_input_readers(
 ///
 /// # Errors
 ///
-/// Returns an error if a reader cannot be opened, the FASTQ is malformed, or a
-/// sampled quality falls outside the printable ASCII range (33-126).
+/// Returns an error if a reader cannot be opened, a read-once input is listed
+/// twice, the FASTQ is malformed, or a sampled quality falls outside the
+/// printable ASCII range (33-126).
 pub(crate) fn detect_encoding_and_open_fastq_readers(
     inputs: &[PathBuf],
     interleaved: bool,
@@ -1189,16 +1410,40 @@ pub(crate) fn detect_encoding_and_open_fastq_readers(
     no_check_crc: bool,
 ) -> Result<(Vec<Box<dyn BufRead + Send>>, QualityEncoding)> {
     let decomp_threads = num_threads.max(1);
-    let mut stdin_reader: Option<Box<dyn BufRead + Send>> = None;
-    let detection_stats = if let Some(stdin_input) = inputs.iter().find(|p| is_stdin_path(p)) {
-        let opened =
-            open_fastq_reader(stdin_input, decomp_threads, async_reader, check_crc, no_check_crc)?;
-        let (stats, replayed) = sample_detection_quals_from_stream(opened)?;
-        stdin_reader = Some(replayed);
-        stats
-    } else {
-        sample_detection_quals(inputs, check_crc, no_check_crc)?
-    };
+    let shared = inputs.len() > 1;
+    let stream_threads = if shared { 1 } else { decomp_threads };
+    reject_repeated_streams(inputs)?;
+
+    // `Some` for each read-once input. All of them start here, before the first
+    // read below.
+    let started = inputs
+        .iter()
+        .map(|input| reads_once(input).then(|| open_once(input, async_reader, shared)).transpose())
+        .collect::<Result<Vec<_>>>()?;
+
+    // Files first, so that a bad one fails the run without waiting for a writer.
+    let files: Vec<PathBuf> = inputs
+        .iter()
+        .zip(&started)
+        .filter(|(_, raw)| raw.is_none())
+        .map(|(input, _)| input.clone())
+        .collect();
+    let mut detection_stats = sample_detection_quals(&files, check_crc, no_check_crc)?;
+
+    let mut opened = Vec::with_capacity(inputs.len());
+    for (input, raw) in inputs.iter().zip(started) {
+        let Some(raw) = raw else {
+            opened.push(None);
+            continue;
+        };
+        let (format, raw) = detect_compression_format_from_stream(raw, input)?;
+        let decoded = decode_fastq(format, raw, input, stream_threads, check_crc, no_check_crc);
+        opened.push(Some(sample_detection_quals_from_stream(
+            decoded,
+            &mut detection_stats,
+            input,
+        )?));
+    }
     let encoding = QualityEncoding::from_stats(&detection_stats)?;
     let readers = open_fastq_input_readers(
         inputs,
@@ -1207,7 +1452,7 @@ pub(crate) fn detect_encoding_and_open_fastq_readers(
         async_reader,
         check_crc,
         no_check_crc,
-        stdin_reader,
+        opened,
     )?;
     Ok((readers, encoding))
 }
@@ -5194,6 +5439,329 @@ mod tests {
         let format = detect_compression_format(&bgzf_path)
             .expect("compression format detection should succeed");
         assert_eq!(format, CompressionFormat::Bgzf);
+    }
+
+    /// Run `f` on its own thread and return its result, panicking if it takes
+    /// over 30 s: a wrong open of a FIFO waits for ever.
+    fn within_deadline<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(f()));
+        rx.recv_timeout(std::time::Duration::from_secs(30)).expect("no result (hung or panicked)")
+    }
+
+    /// Create a named pipe in `dir`.
+    fn create_fifo(dir: &TempDir, name: &str) -> PathBuf {
+        let path = dir.path().join(name);
+        let status = std::process::Command::new("mkfifo").arg(&path).status().expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        path
+    }
+
+    /// Write `bytes` to `fifo` on a new thread, then close it.
+    fn feed_fifo(fifo: &Path, bytes: Vec<u8>) {
+        let fifo = fifo.to_path_buf();
+        std::thread::spawn(move || {
+            let mut writer = File::options().write(true).open(fifo).expect("open FIFO");
+            let _ = writer.write_all(&bytes);
+        });
+    }
+
+    /// Which inputs are treated as readable only once.
+    #[rstest]
+    #[case::stdin_dash("-", true)]
+    #[case::dev_stdin("/dev/stdin", true)]
+    #[case::regular_file("{dir}/file", false)]
+    #[case::missing_path("{dir}/missing", false)]
+    #[case::fifo("{dir}/fifo", true)]
+    #[case::dev_fd_of_a_regular_file("/dev/fd/{file_fd}", cfg!(not(target_os = "linux")))]
+    #[case::dev_fd_of_a_pipe("/dev/fd/{pipe_fd}", true)]
+    fn reads_once_covers_streams_and_descriptor_aliases(#[case] path: &str, #[case] once: bool) {
+        use std::os::fd::AsRawFd;
+        let tmp = TempDir::new().expect("temp dir");
+        std::fs::write(tmp.path().join("file"), "x").expect("write file");
+        create_fifo(&tmp, "fifo");
+        let file = File::open(tmp.path().join("file")).expect("open file");
+        let (pipe, _writer) = io::pipe().expect("pipe");
+        let path = path
+            .replace("{dir}", tmp.path().to_str().expect("UTF-8"))
+            .replace("{file_fd}", &file.as_raw_fd().to_string())
+            .replace("{pipe_fd}", &pipe.as_raw_fd().to_string());
+        assert_eq!(reads_once(Path::new(&path)), once, "{path}");
+    }
+
+    /// Only a second name for the same stream is refused.
+    #[rstest]
+    #[case::fifo_twice(&["{dir}/a", "{dir}/a"], true)]
+    #[case::fifo_and_its_symlink(&["{dir}/a", "{dir}/link"], true)]
+    #[case::two_fifos(&["{dir}/a", "{dir}/b"], false)]
+    #[case::file_twice(&["{dir}/file", "{dir}/file"], false)]
+    #[case::dev_null_twice(&["/dev/null", "/dev/null"], false)]
+    #[case::descriptor_twice(&["/dev/fd/{pipe_fd}", "/dev/fd/{pipe_fd}"], true)]
+    #[case::duplicated_descriptor(&["/dev/fd/{pipe_fd}", "/dev/fd/{dup_fd}"], true)]
+    #[case::two_descriptors_of_one_file(&["/dev/fd/{file_fd}", "/dev/fd/{file_fd_2}"], false)]
+    #[case::one_descriptor_of_a_file_twice(&["/dev/fd/{file_fd}", "/dev/fd/{file_fd}"], false)]
+    fn repeated_streams_are_refused(#[case] inputs: &[&str], #[case] refused: bool) {
+        use std::os::fd::AsRawFd;
+        let tmp = TempDir::new().expect("temp dir");
+        std::fs::write(tmp.path().join("file"), "x").expect("write file");
+        create_fifo(&tmp, "a");
+        create_fifo(&tmp, "b");
+        std::os::unix::fs::symlink("a", tmp.path().join("link")).expect("symlink");
+        let open = || File::open(tmp.path().join("file")).expect("open file");
+        let (file, file_2) = (open(), open());
+        let (pipe, _writer) = io::pipe().expect("pipe");
+        let dup = pipe.try_clone().expect("duplicate the pipe");
+        let inputs: Vec<PathBuf> = inputs
+            .iter()
+            .map(|input| {
+                input
+                    .replace("{dir}", tmp.path().to_str().expect("UTF-8"))
+                    .replace("{file_fd}", &file.as_raw_fd().to_string())
+                    .replace("{file_fd_2}", &file_2.as_raw_fd().to_string())
+                    .replace("{pipe_fd}", &pipe.as_raw_fd().to_string())
+                    .replace("{dup_fd}", &dup.as_raw_fd().to_string())
+                    .into()
+            })
+            .collect();
+        let result = within_deadline(move || reject_repeated_streams(&inputs));
+        assert_eq!(result.is_err(), refused, "{result:?}");
+        if let Err(error) = result {
+            assert!(error.to_string().contains("same stream"), "{error:#}");
+        }
+    }
+
+    /// The file is opened by the first read, so creating the reader for a FIFO
+    /// does not wait for its writer, and a failed open names the path.
+    #[test]
+    fn lazy_file_opens_at_the_first_read() {
+        use std::io::Read;
+        let tmp = TempDir::new().expect("temp dir");
+        let path = tmp.path().join("late.fq");
+        let mut reader = LazyFile { path: path.clone(), file: None };
+        let mut out = String::new();
+        let error = reader.read_to_string(&mut out).expect_err("the file does not exist");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("late.fq"), "{error}");
+        std::fs::write(&path, "@q\nA\n+\nI\n").expect("write FASTQ");
+        reader.read_to_string(&mut out).expect("read the file");
+        assert_eq!(out, "@q\nA\n+\nI\n");
+    }
+
+    /// The split-route gate must not open a FIFO: with no writer this would
+    /// block, and with one it would lose the first bytes.
+    #[test]
+    fn is_bgzf_fastq_file_does_not_open_a_fifo() {
+        let tmp = TempDir::new().expect("temp dir");
+        let fifo = create_fifo(&tmp, "r1.fifo");
+        assert!(!within_deadline(move || is_bgzf_fastq_file(&fifo)));
+    }
+
+    /// Sniffing and sampling a FIFO lose nothing: the returned readers yield
+    /// every byte from the first, whichever inputs are FIFOs. The text is longer
+    /// than what the sampler takes.
+    #[rstest]
+    #[case::one_fifo(&[true])]
+    #[case::two_fifos(&[true, true])]
+    #[case::file_then_fifo(&[false, true])]
+    #[case::fifo_then_file(&[true, false])]
+    fn detection_replays_every_byte_of_a_fifo(
+        #[case] inputs_are_fifos: &[bool],
+        #[values(CompressionFormat::Plain, CompressionFormat::Gzip, CompressionFormat::Bgzf)]
+        format: CompressionFormat,
+    ) {
+        use std::io::Read;
+        let tmp = TempDir::new().expect("temp dir");
+        let text = fastq_bytes(60_000);
+        assert!(text.len() > BUFFER_SIZE);
+        let bytes = match format {
+            CompressionFormat::Plain => text.clone(),
+            CompressionFormat::Gzip => {
+                let level = flate2::Compression::default();
+                let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
+                encoder.write_all(&text).expect("write gzip");
+                encoder.finish().expect("finish gzip")
+            }
+            CompressionFormat::Bgzf => {
+                let mut writer = noodles_bgzf::io::Writer::new(Vec::new());
+                writer.write_all(&text).expect("write bgzf");
+                writer.finish().expect("finish bgzf")
+            }
+        };
+        let mut inputs = Vec::new();
+        for (i, &is_fifo) in inputs_are_fifos.iter().enumerate() {
+            if is_fifo {
+                let fifo = create_fifo(&tmp, &format!("{i}.fifo"));
+                feed_fifo(&fifo, bytes.clone());
+                inputs.push(fifo);
+            } else {
+                let path = tmp.path().join(format!("{i}.fq"));
+                std::fs::write(&path, &bytes).expect("write FASTQ");
+                inputs.push(path);
+            }
+        }
+
+        let (decoded, encoding) = within_deadline(move || {
+            let (readers, encoding) =
+                detect_encoding_and_open_fastq_readers(&inputs, false, 1, false, false, false)
+                    .expect("open the inputs");
+            let decoded: Vec<Vec<u8>> = readers
+                .into_iter()
+                .map(|mut reader| {
+                    let mut out = Vec::new();
+                    reader.read_to_end(&mut out).expect("read the input");
+                    out
+                })
+                .collect();
+            (decoded, encoding)
+        });
+        assert_eq!(encoding, QualityEncoding::Standard);
+        assert_eq!(decoded.len(), inputs_are_fifos.len());
+        for (i, out) in decoded.iter().enumerate() {
+            assert!(*out == text, "input {i}: {} of {} bytes", out.len(), text.len());
+        }
+    }
+
+    /// Serves some bytes, then fails every read: a pipe whose writer has gone
+    /// on to another pipe, without the wait.
+    struct ThenFail(io::Cursor<Vec<u8>>);
+
+    impl io::Read for ThenFail {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.read(buf)? {
+                0 => Err(io::Error::other("read past the sampled records")),
+                n => Ok(n),
+            }
+        }
+    }
+
+    /// Sampling a stream reads the records it samples and no further, however
+    /// little text they hold. One program may be writing this stream and a mate
+    /// with much longer records, and it cannot write more here until the mate's
+    /// pipe drains.
+    #[rstest]
+    #[case::plain(CompressionFormat::Plain)]
+    #[case::bgzf_block_by_block(CompressionFormat::Bgzf)]
+    fn sampling_a_stream_reads_only_the_sampled_records(#[case] format: CompressionFormat) {
+        let text = fastq_bytes(QUALITY_DETECTION_SAMPLE_SIZE);
+        let bytes = if format == CompressionFormat::Bgzf {
+            let mut writer = noodles_bgzf::io::Writer::new(Vec::new());
+            for part in text.chunks(text.len().div_ceil(3)) {
+                writer.write_all(part).expect("write bgzf");
+                writer.flush().expect("end the block");
+            }
+            writer.into_inner()
+        } else {
+            text
+        };
+        let stdin = Path::new("-");
+        let stream = Box::new(ThenFail(io::Cursor::new(bytes)));
+        let reader = decode_fastq(format, stream, stdin, 1, false, false);
+        let mut stats = QualDetectionStats::new();
+        sample_detection_quals_from_stream(reader, &mut stats, stdin)
+            .map(drop)
+            .expect("no read past the sampled records");
+    }
+
+    /// The qualities sampled from a pipe decide the encoding, alone or beside a
+    /// file that would give the other answer.
+    #[rstest]
+    #[case::fifo_phred64(&[(true, 'h')], QualityEncoding::Illumina)]
+    #[case::fifo_phred33(&[(true, '(')], QualityEncoding::Standard)]
+    #[case::phred64_file_and_phred33_fifo(
+        &[(false, 'h'), (true, '(')],
+        QualityEncoding::Standard
+    )]
+    #[case::phred33_fifo_and_phred64_file(
+        &[(true, '('), (false, 'h')],
+        QualityEncoding::Standard
+    )]
+    fn qualities_from_a_fifo_decide_the_encoding(
+        #[case] inputs: &[(bool, char)],
+        #[case] expected: QualityEncoding,
+    ) {
+        let tmp = TempDir::new().expect("temp dir");
+        let mut paths = Vec::new();
+        for (i, &(is_fifo, qual)) in inputs.iter().enumerate() {
+            let quals = qual.to_string().repeat(10);
+            let bytes = format!("@q\nACGTACGTAC\n+\n{quals}\n").repeat(1_000).into_bytes();
+            if is_fifo {
+                let fifo = create_fifo(&tmp, &format!("{i}.fifo"));
+                feed_fifo(&fifo, bytes);
+                paths.push(fifo);
+            } else {
+                let path = tmp.path().join(format!("{i}.fq"));
+                std::fs::write(&path, bytes).expect("write FASTQ");
+                paths.push(path);
+            }
+        }
+        let encoding = within_deadline(move || {
+            detect_encoding_and_open_fastq_readers(&paths, false, 1, false, false, false)
+                .map(|(_, encoding)| encoding)
+                .expect("open the inputs")
+        });
+        assert_eq!(encoding, expected);
+    }
+
+    /// Unlike stdin, a BGZF FIFO has its CRCs checked unless told not to.
+    #[rstest]
+    #[case::default_verifies(false, false, false)]
+    #[case::check_crc(true, false, false)]
+    #[case::no_check_crc(false, true, true)]
+    fn crc_policy_applies_to_a_bgzf_fifo(
+        #[case] check_crc: bool,
+        #[case] no_check_crc: bool,
+        #[case] reads_all: bool,
+        #[values(ThreadingOptions::none(), ThreadingOptions::new(4))] threading: ThreadingOptions,
+    ) {
+        const RECORDS: usize = 20_000;
+        let tmp = TempDir::new().expect("temp dir");
+        let bgzf = create_bgzf_fastq(&tmp, "r.fq.gz", RECORDS);
+        corrupt_last_block_crc(&bgzf);
+        let fifo = create_fifo(&tmp, "r.fifo");
+        feed_fifo(&fifo, std::fs::read(&bgzf).expect("read BGZF"));
+        let output = tmp.path().join("out.bam");
+        let extract = bgzf_crc_extract(fifo, output.clone(), threading, check_crc, no_check_crc);
+        let result = within_deadline(move || extract.execute("test"));
+        if reads_all {
+            result.expect("the CRC is not checked");
+            assert_eq!(read_bam_records(&output).len(), RECORDS);
+        } else {
+            assert_crc_error_msg(&format!("{:#}", result.expect_err("the CRC is wrong")));
+        }
+    }
+
+    /// Only input that ends inside a block header is refused here; the bytes of
+    /// any other pass through, for noodles to judge. `cut` counts from the start
+    /// of the third block.
+    #[rstest]
+    #[case::at_a_block_boundary(0, false)]
+    #[case::after_one_header_byte(1, true)]
+    #[case::before_the_last_header_byte(17, true)]
+    #[case::after_the_header(18, false)]
+    #[case::inside_the_body(40, false)]
+    fn a_partial_bgzf_header_is_an_error(
+        #[case] cut: usize,
+        #[case] refused: bool,
+        #[values(1, 7, 64 * 1024)] read_size: usize,
+    ) {
+        use std::io::Read;
+        let tmp = TempDir::new().expect("temp dir");
+        let mut bytes = std::fs::read(create_bgzf_fastq(&tmp, "r.fq.gz", 10_000)).expect("read");
+        let blocks = fgumi_bgzf::read_raw_blocks(&mut bytes.as_slice(), 3).expect("read blocks");
+        assert_eq!(blocks.len(), 3);
+        bytes.truncate(blocks[0].len() + blocks[1].len() + cut);
+
+        let mut reader = RejectPartialHeader::new(bytes.as_slice());
+        let (mut passed, mut buf) = (Vec::new(), vec![0; read_size]);
+        let error = loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break None,
+                Ok(n) => passed.extend_from_slice(&buf[..n]),
+                Err(e) => break Some(e.kind()),
+            }
+        };
+        assert!(passed == bytes, "{} of {} bytes", passed.len(), bytes.len());
+        assert_eq!(error, refused.then_some(io::ErrorKind::InvalidData));
     }
 
     /// Test that extraction works correctly across all worker-count modes.

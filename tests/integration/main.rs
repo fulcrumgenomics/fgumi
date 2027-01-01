@@ -48,6 +48,8 @@ mod test_e2e_regression;
 mod test_error_paths;
 mod test_extract_command;
 mod test_extract_cutover_parity;
+#[cfg(unix)]
+mod test_extract_pipe_input;
 mod test_fastq_command;
 mod test_filter_command;
 mod test_filter_cutover_parity;

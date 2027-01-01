@@ -119,9 +119,11 @@ pub struct FgumiBgzfReader {
     decompressor: fgumi_bgzf::Decompressor,
     /// Whether to verify each block's CRC32 against its footer.
     verify_crc: bool,
-    /// Framed-but-not-yet-decoded blocks, filled a [`FGUMI_FRAME_BATCH`] at a
+    /// Framed-but-not-yet-decoded blocks, filled `frame_batch` at a
     /// time and drained front to back.
     frames: std::collections::VecDeque<fgumi_bgzf::RawBgzfBlock>,
+    /// Blocks framed per refill of `frames`.
+    frame_batch: usize,
     /// Set once the source yields no further blocks, so framing stops.
     frames_done: bool,
     /// Decoded bytes of the current block not yet served to the caller.
@@ -147,11 +149,25 @@ impl FgumiBgzfReader {
             decompressor: fgumi_bgzf::Decompressor::new(),
             verify_crc,
             frames: std::collections::VecDeque::new(),
+            frame_batch: FGUMI_FRAME_BATCH,
             frames_done: false,
             buffer: Vec::new(),
             pos: 0,
             failed: false,
         }
+    }
+
+    /// Frame `blocks` blocks at a time instead of the default 16. With 1, a read
+    /// waits for no more of a pipe than the block it needs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `blocks` is zero.
+    #[must_use]
+    pub fn with_frame_batch(mut self, blocks: usize) -> Self {
+        assert!(blocks > 0, "the frame batch must be at least one block");
+        self.frame_batch = blocks;
+        self
     }
 
     /// Ensure `self.buffer[self.pos..]` holds at least one byte, framing and
@@ -171,7 +187,7 @@ impl FgumiBgzfReader {
                 if self.frames_done {
                     return Ok(false);
                 }
-                let batch = fgumi_bgzf::read_raw_blocks(&mut self.inner, FGUMI_FRAME_BATCH)?;
+                let batch = fgumi_bgzf::read_raw_blocks(&mut self.inner, self.frame_batch)?;
                 if batch.is_empty() {
                     // No real block in the batch => true end of input (EOF
                     // markers are skipped inside `read_raw_blocks`).

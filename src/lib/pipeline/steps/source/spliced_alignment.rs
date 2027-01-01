@@ -70,9 +70,18 @@ impl FileIdentity {
 }
 
 /// Never seek a descriptor shared with stdin or another `/dev/fd/N` input.
-struct PositionalReader {
+pub(crate) struct PositionalReader {
     file: File,
     offset: u64,
+}
+
+impl PositionalReader {
+    /// Read `file` from where its descriptor stands, which is the start unless
+    /// the descriptor is shared with something that has read from it.
+    pub(crate) fn from_current_position(mut file: File) -> io::Result<Self> {
+        let offset = std::io::Seek::stream_position(&mut file)?;
+        Ok(Self { file, offset })
+    }
 }
 
 impl Read for PositionalReader {
@@ -151,7 +160,7 @@ pub(crate) fn stream_handle_reservation(paths: &[PathBuf]) -> u64 {
 }
 
 /// Use handle identity for descriptor aliases, without opening ordinary FIFOs.
-fn input_metadata(path: &Path) -> io::Result<Metadata> {
+pub(crate) fn input_metadata(path: &Path) -> io::Result<Metadata> {
     if fgumi_bam_io::is_stdin_path(path) {
         let file = File::from(io::stdin().as_fd().try_clone_to_owned()?);
         return file.metadata();
