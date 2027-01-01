@@ -384,8 +384,8 @@ impl HeapSize for FuseState {}
 /// pre-group filter the non-fused `GroupByMi::with_record_filter` path and the
 /// standalone consensus commands apply — dropping secondary/supplementary
 /// always, and (unless `--allow-unmapped`) dropping unmapped primary records
-/// even when their mate is mapped (fgbio#1168). Keeping the two orchestrations
-/// on the one shared predicate is what stops them drifting.
+/// that have no mapped mate. Keeping the two orchestrations on the one shared
+/// predicate is what stops them drifting.
 #[cfg(feature = "consensus")]
 fn templates_to_mi_step(
     limit_bytes: u64,
@@ -7181,10 +7181,10 @@ impl<'a> ChainBuilder<'a> {
         let library_index_arc = Arc::new(fgumi_bam_io::LibraryIndex::from_header(&self.header)?);
 
         // DecodedRecordBatch → GroupByMi → BatchedMiGroups. The metrics R1/R2
-        // filter (paired + both mapped + primary) matches
-        // `consensus_pregroup_keep_raw(_, false)`, and `pair_records_by_read_name`
-        // re-applies it, so pre-filtering here only trims work — it cannot change
-        // the counted set. Duplex strips the `/A` `/B` MI suffix so both strands
+        // filter (paired + both mapped + primary) is applied by
+        // `pair_records_by_read_name` and is stricter than
+        // `consensus_pregroup_keep_raw(_, false)`, so pre-filtering here only trims
+        // work — it cannot change the counted set. Duplex strips the `/A` `/B` MI suffix so both strands
         // of a molecule land in the same MI group (matching `add_duplex`); the
         // grouping key the metrics recorder ultimately uses is the coordinate
         // `ReadInfoKey`, which is identical across both strands regardless.
@@ -7523,7 +7523,7 @@ impl<'a> ChainBuilder<'a> {
         // on BOTH the fused and non-fused paths so the chain matches standalone
         // `fgumi simplex` (`consensus_pregroup_keep_raw`): drop
         // secondary/supplementary always, and (unless `--allow-unmapped`) drop
-        // unmapped primary records even when the mate is mapped (fgbio#1168).
+        // unmapped primary records that have no mapped mate.
         let allow_unmapped = simplex.allow_unmapped.enabled;
         let tail = if self.chain_tail_kind == ChainTailKind::BatchedProcessedPositionGroups {
             // simplex: no `/A` `/B` strand stripping; apply the canonical filter.
@@ -7899,7 +7899,7 @@ impl<'a> ChainBuilder<'a> {
         // on BOTH the fused and non-fused paths so the chain matches standalone
         // `fgumi duplex` (`consensus_pregroup_keep_raw`): drop
         // secondary/supplementary always, and (unless `--allow-unmapped`) drop
-        // unmapped primary records even when the mate is mapped (fgbio#1168).
+        // unmapped primary records that have no mapped mate.
         let allow_unmapped = duplex.allow_unmapped.enabled;
         let tail = if self.chain_tail_kind == ChainTailKind::BatchedProcessedPositionGroups {
             // duplex: strip `/A` `/B` so both strands group together, and apply
@@ -8174,7 +8174,7 @@ impl<'a> ChainBuilder<'a> {
         // on BOTH the fused and non-fused paths so the chain matches standalone
         // `fgumi codec` (`consensus_pregroup_keep_raw`): drop
         // secondary/supplementary always, and (unless `--allow-unmapped`) drop
-        // unmapped primary records even when the mate is mapped (fgbio#1168).
+        // unmapped primary records that have no mapped mate.
         // (codec's caller further requires a mapped primary FR pair, but that is
         // a downstream decision — the pre-group admission filter still matches.)
         let allow_unmapped = codec.allow_unmapped.enabled;

@@ -1,11 +1,13 @@
-//! Consensus calling of molecules that have both fully mapped and half-mapped pairs, or in which a
-//! strand has reads left at one end only.
+//! Consensus calling of molecules that have half-mapped pairs, with or without fully mapped ones, or
+//! in which a strand has reads left at one end only.
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
 
+use fgoxide::io::DelimFile;
 use fgumi_lib::sam::SamTag;
+use fgumi_metrics::consensus::ConsensusKvMetric;
 use noodles::sam::alignment::RecordBuf;
 use noodles::sam::alignment::record_buf::data::field::Value;
 use noodles::sam::alignment::record_buf::data::field::value::Array;
@@ -376,30 +378,295 @@ fn an_end_left_with_one_strand_by_low_quality_is_called(
     assert_eq!(bases, [b"ACGTACGTAC".to_vec(), b"GTACGTACGT".to_vec()]);
 }
 
-/// A molecule made only of half-mapped pairs is called from the strand that has reads at both
-/// ends where alignment filtering removes the other, whichever strand that is, as in fgbio.
+/// The bases of every unmapped read of [`half_mapped`], which no mapped read has.
+const UNMAPPED_BASES: &str = "GGGGGTTTTT";
+
+/// A half-mapped pair of molecule 0 with the `mapped` end mapped. Its unmapped read has its own
+/// bases, so that a consensus shows which of the reads it was built from.
+fn half_mapped(name: &str, strand: &str, mapped: Ends) -> String {
+    let umi = if strand == "A" { "AAAA-CCCC" } else { "CCCC-AAAA" };
+    let unmapped_bases = |line: &str| {
+        let is_unmapped = line.contains("\t0\t*\t");
+        line.replace("ACGTACGTAC", if is_unmapped { UNMAPPED_BASES } else { "ACGTACGTAC" }) + "\n"
+    };
+    pair(name, strand, umi, mapped).lines().map(unmapped_bases).collect()
+}
+
+/// [`half_mapped`] pairs named `q0`, `q1`, ... in order.
+fn half_mapped_pairs(templates: &[(&str, Ends)]) -> Vec<String> {
+    let pairs = templates.iter().enumerate();
+    pairs.map(|(i, (strand, ends))| half_mapped(&format!("q{i}"), strand, *ends)).collect()
+}
+
+/// The bases and depths of each consensus read: `[cD, 0]` in simplex and `[aD, bD]` in duplex.
+fn bases_and_depths(command: &str, records: &[RecordBuf]) -> Vec<(String, [i64; 2])> {
+    let depths = records.iter().map(|record| {
+        if command == "duplex" {
+            [depth(record, SamTag::AD), depth(record, SamTag::BD)]
+        } else {
+            [depth(record, SamTag::CD), 0]
+        }
+    });
+    bases(records).into_iter().zip(depths).collect()
+}
+
+/// The consensus of the lower and upper end where it is built from mapped reads.
+const LOWER: &str = "ACGTACGTAC";
+const UPPER: &str = "GTACGTACGT";
+
+/// A molecule made only of half-mapped pairs is called as a pair, with or without
+/// `--allow-unmapped`. Unmapped reads are combined only with each other: at each end the larger of
+/// the mapped and unmapped reads is used, and the mapped reads where they are equally many.
+///
+/// `expected` is the bases and depths of R1 and R2. R1 is the lower end, except in a molecule of
+/// strand B alone. An end called from one strand has that strand's depth in `aD`.
 #[rstest]
+#[case::r1_mapped(
+    "simplex", "2", &[("A", Ends::Lower); 2], [(LOWER, [2, 0]), (UNMAPPED_BASES, [2, 0])]
+)]
+#[case::r2_mapped(
+    "simplex", "2", &[("A", Ends::Upper); 2], [(UNMAPPED_BASES, [2, 0]), (UPPER, [2, 0])]
+)]
+#[case::single_pair(
+    "simplex", "1", &[("A", Ends::Lower)], [(LOWER, [1, 0]), (UNMAPPED_BASES, [1, 0])]
+)]
+#[case::opposite_ends_tie(
+    "simplex", "1", &[("A", Ends::Lower), ("A", Ends::Upper)], [(LOWER, [1, 0]), (UPPER, [1, 0])]
+)]
+#[case::opposite_ends_r1_majority(
+    "simplex", "1", &[("A", Ends::Lower), ("A", Ends::Upper), ("A", Ends::Lower)],
+    [(LOWER, [2, 0]), (UNMAPPED_BASES, [2, 0])]
+)]
+#[case::opposite_ends_r2_majority(
+    "simplex", "1", &[("A", Ends::Upper), ("A", Ends::Lower), ("A", Ends::Upper)],
+    [(UNMAPPED_BASES, [2, 0]), (UPPER, [2, 0])]
+)]
+#[case::max_reads(
+    "simplex --max-reads 2", "1", &[("A", Ends::Lower); 3],
+    [(LOWER, [2, 0]), (UNMAPPED_BASES, [2, 0])]
+)]
+#[case::strand_a_r1_mapped(
+    "duplex", "1,1,0", &[("A", Ends::Lower); 2], [(LOWER, [2, 0]), (UNMAPPED_BASES, [2, 0])]
+)]
+#[case::strand_a_r2_mapped(
+    "duplex", "1,1,0", &[("A", Ends::Upper); 2], [(UNMAPPED_BASES, [2, 0]), (UPPER, [2, 0])]
+)]
+#[case::strand_b_r1_mapped(
+    "duplex", "1,1,0", &[("B", Ends::Upper); 2], [(UPPER, [2, 0]), (UNMAPPED_BASES, [2, 0])]
+)]
+#[case::strand_b_r2_mapped(
+    "duplex", "1,1,0", &[("B", Ends::Lower); 2], [(UNMAPPED_BASES, [2, 0]), (LOWER, [2, 0])]
+)]
+#[case::both_strands_lower_mapped(
+    "duplex", "3,2,1", &[("A", Ends::Lower), ("A", Ends::Lower), ("B", Ends::Lower)],
+    [(LOWER, [2, 1]), (UNMAPPED_BASES, [2, 1])]
+)]
+#[case::both_strands_upper_mapped(
+    "duplex", "3,2,1", &[("A", Ends::Upper), ("B", Ends::Upper), ("B", Ends::Upper)],
+    [(UNMAPPED_BASES, [1, 2]), (UPPER, [1, 2])]
+)]
+#[case::strands_with_opposite_ends_tie(
+    "duplex", "1,1,0", &[("A", Ends::Lower), ("B", Ends::Upper)],
+    [(LOWER, [1, 0]), (UPPER, [1, 0])]
+)]
+#[case::strands_with_opposite_ends_majority(
+    "duplex", "1,1,0", &[("A", Ends::Lower), ("A", Ends::Lower), ("B", Ends::Upper)],
+    [(LOWER, [2, 0]), (UNMAPPED_BASES, [2, 0])]
+)]
+#[case::one_strand_with_both_ends(
+    "duplex", "2,1,1", &[("A", Ends::Lower), ("A", Ends::Upper), ("B", Ends::Lower)],
+    [(LOWER, [1, 1]), (UNMAPPED_BASES, [1, 1])]
+)]
+#[case::the_other_strand_with_both_ends(
+    "duplex", "2,1,1", &[("A", Ends::Lower), ("B", Ends::Lower), ("B", Ends::Upper)],
+    [(LOWER, [1, 1]), (UNMAPPED_BASES, [1, 1])]
+)]
+#[case::duplex_max_reads(
+    "duplex --max-reads-per-strand 1", "1,1,1",
+    &[("A", Ends::Lower), ("A", Ends::Lower), ("B", Ends::Lower)],
+    [(LOWER, [1, 1]), (UNMAPPED_BASES, [1, 1])]
+)]
+fn a_molecule_of_half_mapped_pairs_is_called_as_a_pair(
+    #[case] command: &str,
+    #[case] min_reads: &str,
+    #[case] templates: &[(&str, Ends)],
+    #[case] expected: [(&str, [i64; 2]); 2],
+    #[values("true", "false")] allow_unmapped: &str,
+) {
+    let (command, max_reads) = command.split_once(' ').unwrap_or((command, ""));
+    let unmapped = format!("--allow-unmapped={allow_unmapped}");
+    let mut args = vec!["--min-reads", min_reads];
+    args.extend(max_reads.split_whitespace());
+    args.push(&unmapped);
+
+    let records = call(command, &half_mapped_pairs(templates), &args);
+
+    let expected = expected.map(|(bases, depths)| (bases.to_string(), depths));
+    assert_eq!(bases_and_depths(command, &records), expected);
+    let flags: Vec<_> = records.iter().map(|r| r.flags().bits()).collect();
+    assert_eq!(flags, [77, 141]);
+}
+
+/// A molecule with too few half-mapped pairs for `--min-reads` is still not called.
+#[rstest]
+#[case::simplex("simplex", "2", &[("A", Ends::Lower)])]
+#[case::simplex_opposite_ends("simplex", "2", &[("A", Ends::Lower), ("A", Ends::Upper)])]
+#[case::duplex_one_strand("duplex", "1", &[("A", Ends::Lower); 2])]
+#[case::duplex_opposite_ends("duplex", "1", &[("A", Ends::Lower), ("B", Ends::Upper)])]
+fn a_molecule_of_too_few_half_mapped_pairs_is_not_called(
+    #[case] command: &str,
+    #[case] min_reads: &str,
+    #[case] templates: &[(&str, Ends)],
+) {
+    assert!(call(command, &half_mapped_pairs(templates), &["--min-reads", min_reads]).is_empty());
+}
+
+/// The strand flag of an unmapped read says nothing about how the molecule aligns, so strands that
+/// disagree in it alone are not taken for a UMI collision.
+#[rstest]
+#[case::lower_mapped(Ends::Lower, [LOWER, UNMAPPED_BASES])]
+#[case::upper_mapped(Ends::Upper, [UNMAPPED_BASES, UPPER])]
+fn the_strand_of_an_unmapped_read_is_ignored(#[case] ends: Ends, #[case] expected: [&str; 2]) {
+    // Flagging the unmapped read of strand B as reversed reverses its bases.
+    let flag_reversed = |line: &str| {
+        let mut fields: Vec<_> = line.split('\t').map(str::to_string).collect();
+        let flags: u16 = fields[1].parse().unwrap();
+        if flags & 0x4 == 0 {
+            fields[1] = (flags | 0x20).to_string();
+        } else {
+            fields[1] = (flags | 0x10).to_string();
+            fields[9] = reverse_complement(&fields[9]);
+        }
+        fields.join("\t") + "\n"
+    };
+    let reversed = half_mapped("q1", "B", ends).lines().map(flag_reversed).collect();
+    let pairs = [half_mapped("q0", "A", ends), reversed];
+    let records = call("duplex", &pairs, &["--min-reads", "2,1,1"]);
+    assert_eq!(
+        bases_and_depths("duplex", &records),
+        expected.map(|bases| (bases.to_string(), [1, 1]))
+    );
+}
+
+/// A pair in molecule 0 with neither read mapped.
+fn unmapped_pair(name: &str, strand: &str) -> String {
+    let reads = [(77, "CCCCCCCCCC"), (141, "CCCCCCCCCC")];
+    let line = |(flags, bases)| {
+        format!(
+            "{name}\t{flags}\t*\t0\t0\t*\t*\t0\t0\t{bases}\tIIIIIIIIII\tRG:Z:A\tRX:Z:AAAA-CCCC\tMI:Z:0/{strand}\n"
+        )
+    };
+    reads.map(line).concat()
+}
+
+/// Fully unmapped pairs still need `--allow-unmapped`, alone or beside half-mapped pairs. They
+/// never displace a mapped read, however many they are, but are combined with the unmapped reads of
+/// an end at which no read mapped.
+#[rstest]
+#[case::alone(0, "false", &[])]
+#[case::alone_allowed(0, "true", &[("CCCCCCCCCC", [2, 0]), ("CCCCCCCCCC", [2, 0])])]
+#[case::beside_a_half_mapped_pair(1, "false", &[(LOWER, [1, 0]), (UNMAPPED_BASES, [1, 0])])]
+#[case::beside_a_half_mapped_pair_allowed(
+    1, "true", &[(LOWER, [1, 0]), ("CCCCCCCCCC", [3, 0])]
+)]
+fn fully_unmapped_pairs_need_allow_unmapped(
+    #[case] halves: usize,
+    #[case] allow_unmapped: &str,
+    #[case] expected: &[(&str, [i64; 2])],
+    #[values("simplex", "duplex")] command: &str,
+) {
+    let mut pairs = half_mapped_pairs(&vec![("A", Ends::Lower); halves]);
+    pairs.extend(["u0", "u1"].map(|name| unmapped_pair(name, "A")));
+    let min_reads = if command == "duplex" { "1,1,0" } else { "1" };
+    let unmapped = format!("--allow-unmapped={allow_unmapped}");
+    let records = call(command, &pairs, &["--min-reads", min_reads, &unmapped]);
+    let expected: Vec<_> = expected.iter().map(|(b, d)| ((*b).to_string(), *d)).collect();
+    assert_eq!(bases_and_depths(command, &records), expected);
+}
+
+/// Both reads of a half-mapped pair are counted, and written to `--rejects` where they are not
+/// used. The bases and depths of the consensus are the same with and without `--metrics`.
+///
+/// `codec` needs pairs with both reads mapped, so it calls nothing and rejects both reads, as fgbio
+/// does.
+#[rstest]
+#[case::simplex(
+    "simplex", "1", &[("A", Ends::Lower); 2], &[(LOWER, [2, 0]), (UNMAPPED_BASES, [2, 0])], &[]
+)]
+#[case::simplex_minority(
+    "simplex", "1", &[("A", Ends::Lower), ("A", Ends::Lower), ("A", Ends::Upper)],
+    &[(LOWER, [2, 0]), (UNMAPPED_BASES, [2, 0])],
+    &[("q2", 101), ("q2", 153)]
+)]
+#[case::duplex(
+    "duplex", "2,1,1", &[("A", Ends::Lower), ("B", Ends::Lower)],
+    &[(LOWER, [1, 1]), (UNMAPPED_BASES, [1, 1])], &[]
+)]
+#[case::duplex_minority(
+    "duplex", "2,1,1", &[("A", Ends::Lower), ("B", Ends::Lower), ("A", Ends::Upper)],
+    &[(LOWER, [1, 1]), (UNMAPPED_BASES, [1, 1])],
+    &[("q2", 101), ("q2", 153)]
+)]
+#[case::codec(
+    "codec", "1", &[("A", Ends::Lower); 2], &[],
+    &[("q0", 73), ("q0", 133), ("q1", 73), ("q1", 133)]
+)]
+fn the_reads_of_half_mapped_pairs_are_accounted_for(
+    #[case] command: &str,
+    #[case] min_reads: &str,
+    #[case] templates: &[(&str, Ends)],
+    #[case] called: &[(&str, [i64; 2])],
+    #[case] rejected: &[(&str, u16)],
+    #[values(None, Some("4"))] threads: Option<&str>,
+    #[values(true, false)] metrics: bool,
+) {
+    let dir = TempDir::new().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let (input, output) = (file("in.sam"), file("out.bam"));
+    let (rejects, stats, metrics_prefix) = (file("rejects.bam"), file("stats.tsv"), file("qc"));
+    let pairs: String = half_mapped_pairs(templates).concat();
+    fs::write(&input, HEADER.to_string() + &pairs).unwrap();
+    let mut args = vec![command, "-i", p(&input), "-o", p(&output), "--min-reads", min_reads];
+    args.extend(["--rejects", p(&rejects), "--stats", p(&stats)]);
+    if metrics {
+        args.extend(["--metrics", p(&metrics_prefix)]);
+    }
+    args.extend(threads.iter().flat_map(|threads| ["--threads", threads]));
+
+    run_args_and_capture_logs(&args.iter().map(OsStr::new).collect::<Vec<_>>());
+
+    let called: Vec<_> = called.iter().map(|(b, d)| ((*b).to_string(), *d)).collect();
+    assert_eq!(bases_and_depths(command, &read_bam_output(&output).1), called);
+    let rejected: Vec<_> = rejected.iter().map(|(n, f)| ((*n).to_string(), *f)).collect();
+    assert_eq!(names_and_flags(&read_bam_output(&rejects).1), rejected);
+    let stats: Vec<ConsensusKvMetric> = DelimFile::default().read_tsv(&stats).unwrap();
+    let stat = |key: &str| {
+        let row = stats.iter().find(|row| row.key == key);
+        row.unwrap_or_else(|| panic!("no {key}")).value.clone()
+    };
+    assert_eq!(stat("raw_reads_considered"), (2 * templates.len()).to_string());
+    assert_eq!(stat("raw_reads_rejected"), rejected.len().to_string());
+}
+
+/// Where an indel removes one strand's mapped reads from a molecule made only of half-mapped pairs,
+/// that end is called from the other strand, and the unmapped end from both, as in fgbio.
+#[rstest]
+#[case::strand_b_lost("A", [[2, 0], [2, 1]])]
+#[case::strand_a_lost("B", [[2, 0], [1, 2]])]
 fn half_mapped_pairs_alone_are_called_where_an_indel_removes_a_strand(
-    #[values("A", "B")] kept_strand: &str,
+    #[case] kept_strand: &str,
+    #[case] expected: [[i64; 2]; 2],
 ) {
     let lost_strand = if kept_strand == "A" { "B" } else { "A" };
-    let umi = |strand: &str| if strand == "A" { "AAAA-CCCC" } else { "CCCC-AAAA" };
-    let kept = |name: &str, ends| pair(name, kept_strand, umi(kept_strand), ends);
-    let lost =
-        |name: &str, ends| pair(name, lost_strand, umi(lost_strand), ends).replace("10M", "5M1D5M");
     let pairs = [
-        kept("kept1", Ends::Lower),
-        kept("kept2", Ends::Lower),
-        kept("kept3", Ends::Upper),
-        kept("kept4", Ends::Upper),
-        lost("lost1", Ends::Lower),
-        lost("lost2", Ends::Upper),
+        half_mapped("kept1", kept_strand, Ends::Lower),
+        half_mapped("kept2", kept_strand, Ends::Lower),
+        half_mapped("lost", lost_strand, Ends::Lower).replace("10M", "5M1D5M"),
     ];
     let records = call("duplex", &pairs, &["--min-reads", "1,1,0"]);
-    let [r1, r2] = &records[..] else { panic!("{} records", records.len()) };
-    for (record, bases) in [(r1, b"ACGTACGTAC"), (r2, b"GTACGTACGT")] {
-        assert_eq!(record.sequence().as_ref(), bases);
-        assert_eq!([depth(record, SamTag::AD), depth(record, SamTag::BD)], [2, 0]);
+    let expected = [(LOWER.to_string(), expected[0]), (UNMAPPED_BASES.to_string(), expected[1])];
+    assert_eq!(bases_and_depths("duplex", &records), expected);
+    for record in &records {
         assert_rx_tag(record, "AAAA-CCCC");
     }
 }
@@ -427,22 +694,6 @@ fn a_one_end_read_name_that_does_not_fit_fails() {
     assert!(stderr.contains("could not write the consensus record for read 'pppp"), "{stderr}");
 }
 
-/// A molecule made only of half-mapped pairs is not called from one end of a strand, even where
-/// its strands together cover both ends.
-#[rstest]
-fn half_mapped_pairs_alone_give_no_one_end_duplex_support(
-    #[values("A", "B")] two_end_strand: &str,
-) {
-    let one_end_strand = if two_end_strand == "A" { "B" } else { "A" };
-    let umi = |strand: &str| if strand == "A" { "AAAA-CCCC" } else { "CCCC-AAAA" };
-    let pairs = [
-        pair("half1", two_end_strand, umi(two_end_strand), Ends::Lower),
-        pair("half2", two_end_strand, umi(two_end_strand), Ends::Upper),
-        pair("half3", one_end_strand, umi(one_end_strand), Ends::Lower),
-    ];
-    assert!(call("duplex", &pairs, &["--min-reads", "1,1,0"]).is_empty());
-}
-
 /// R1 and R2 of a codec pair in molecule 0, overlapping at 501, or only R1 mapped if `half`.
 fn codec_pair(name: &str, umi: &str, half: bool) -> String {
     let tail = format!("IIIIIIIIII\tRG:Z:A\tRX:Z:{umi}\tMI:Z:0");
@@ -459,8 +710,9 @@ fn codec_pair(name: &str, umi: &str, half: bool) -> String {
     }
 }
 
-/// As in simplex and duplex, `--allow-unmapped` does not let the unmapped read of a half-mapped
-/// pair into the codec call of a molecule with fully mapped pairs, or into its rejects.
+/// As in simplex and duplex, the unmapped read of a half-mapped pair is used neither in the codec
+/// call of a molecule with fully mapped pairs nor in its rejects, with or without
+/// `--allow-unmapped`.
 #[test]
 fn codec_drops_unmapped_reads_of_a_molecule_with_pairs() {
     let dir = TempDir::new().unwrap();
@@ -519,8 +771,8 @@ fn a_one_end_call_below_the_minimum_is_rejected(
     }
 }
 
-/// The unmapped reads `--allow-unmapped` admits and then drops from a molecule with a mapped pair
-/// are left out of the statistics, metrics and rejects, as without the flag.
+/// The unmapped reads dropped from a molecule with a fully mapped pair are left out of the
+/// statistics, metrics and rejects, with or without `--allow-unmapped`.
 #[rstest]
 fn dropped_unmapped_reads_are_not_counted(
     #[values("simplex", "duplex", "codec")] command: &str,
@@ -875,31 +1127,35 @@ fn a_duplex_alignment_tie_is_decided_as_by_the_pairs_alone(
 }
 
 /// Two templates with one UMI at one position, one with only R1 mapped and one with only R2, are
-/// not the two ends of a molecule: `group` keeps them apart, so `simplex` has no pair to call and
-/// rejects both mapped reads as orphans. The unmapped reads are dropped and not counted.
+/// not the two ends of a molecule: `group` keeps them apart, so `simplex` calls each as a pair of
+/// its own, one read from its mapped read and the other from its unmapped one. It writes no pair
+/// whose reads are both from the mapped end.
+///
+/// `mapped` and `unmapped` are the bases of those reads in sequencing order.
 #[rstest]
-#[case::forward([[73, 133], [69, 137]])]
-#[case::reverse_with_bwa_mate_strand([[121, 181], [117, 185]])]
+#[case::forward([[73, 133], [69, 137]], "ACGTACGTAC", "GGGGGTTTTT")]
+#[case::reverse_with_bwa_mate_strand([[121, 181], [117, 185]], "GTACGTACGT", "AAAAACCCCC")]
 fn mapped_r1_and_mapped_r2_at_one_end_give_no_false_pair(
     #[case] flags: [[u16; 2]; 2],
+    #[case] mapped: &str,
+    #[case] unmapped: &str,
     #[values(&["--strategy", "adjacency"], &["--no-umi", "--strategy", "identity"])]
     group_args: &[&str],
 ) {
     let dir = TempDir::new().unwrap();
-    let [input, grouped, output, rejects, stats] =
-        ["in.sam", "grouped.bam", "out.bam", "rejects.bam", "stats.txt"]
-            .map(|name| dir.path().join(name));
+    let [input, grouped, output, rejects] =
+        ["in.sam", "grouped.bam", "out.bam", "rejects.bam"].map(|name| dir.path().join(name));
     let mut sam = HEADER.to_string();
     for (name, flags) in ["r1_mapped", "r2_mapped"].iter().zip(flags) {
         for flags in flags {
-            let (mapq, cigar, mate) = if flags & 0x4 == 0 {
-                (60, "10M", "MQ:i:0")
+            let (mapq, cigar, bases, mate) = if flags & 0x4 == 0 {
+                (60, "10M", "ACGTACGTAC", "MQ:i:0")
             } else {
-                (0, "*", "MC:Z:10M\tMQ:i:60")
+                (0, "*", "GGGGGTTTTT", "MC:Z:10M\tMQ:i:60")
             };
             writeln!(
                 sam,
-                "{name}\t{flags}\tchr1\t501\t{mapq}\t{cigar}\t=\t501\t0\tACGTACGTAC\tIIIIIIIIII\
+                "{name}\t{flags}\tchr1\t501\t{mapq}\t{cigar}\t=\t501\t0\t{bases}\tIIIIIIIIII\
                  \tRG:Z:A\tRX:Z:ACGTACGT\t{mate}"
             )
             .unwrap();
@@ -920,13 +1176,12 @@ fn mapped_r1_and_mapped_r2_at_one_end_give_no_false_pair(
         "1",
         "--rejects",
         p(&rejects),
-        "--stats",
-        p(&stats),
     ]);
 
-    assert_eq!(names_and_flags(&read_bam_output(&output).1), []);
-    let mapped = [("r1_mapped".to_string(), flags[0][0]), ("r2_mapped".to_string(), flags[1][1])];
-    assert_eq!(names_and_flags(&read_bam_output(&rejects).1), mapped);
-    let stats = fs::read_to_string(&stats).unwrap();
-    assert!(stats.contains("raw_reads_rejected_for_orphan_consensus\t2\t"), "{stats}");
+    // `group` numbers the template with R2 mapped first.
+    let consensus = read_bam_output(&output).1;
+    let expected = [("l1:0", 77), ("l1:0", 141), ("l1:1", 77), ("l1:1", 141)];
+    assert_eq!(names_and_flags(&consensus), expected.map(|(name, f)| (name.to_string(), f)));
+    assert_eq!(bases(&consensus), [unmapped, mapped, mapped, unmapped]);
+    assert_eq!(names_and_flags(&read_bam_output(&rejects).1), []);
 }

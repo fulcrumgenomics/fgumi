@@ -56,6 +56,10 @@ of a half-mapped pair is trimmed where the fully mapped pairs at its end show th
 alignments that differ in their indels have equally many reads at an end, the one with fewer half-mapped reads is
 used, before the one with more support from both strands.
 
+A molecule made only of half-mapped pairs is called as a pair, as in fgbio. At each end, unmapped reads are combined
+only with each other, and are used if they outnumber the mapped ones that share an alignment. In a molecule with a
+fully mapped pair, unmapped reads are not used.
+
 The consensus reads produced are unaligned, due to the difficulty and error-prone nature of inferring the consensus
 alignment. Consensus reads should therefore be aligned after, which should not be too expensive as likely there
 are far fewer consensus reads than input raw reads. `fgumi realign` aligns them, preferring the region each
@@ -137,9 +141,9 @@ pub struct Duplex {
     /// must be given high to low — no value may exceed the one before it — so `7,3,1` is
     /// accepted and `1,2` is rejected. Values may be 0: `1,1,0` emits a consensus for a
     /// molecule observed on only one strand, so a molecule is collapsed whether or not it
-    /// makes duplex. With a third value of 0, a molecule that has a mapped pair and in which a
-    /// strand has usable reads left at one end only, for example because of half-mapped pairs or
-    /// alignment filtering, is also called: each end from the strands that have reads there.
+    /// makes duplex. With a third value of 0, a molecule in which a strand has usable reads left
+    /// at one end only, for example because of half-mapped pairs or alignment filtering, is also
+    /// called: each end from the strands that have reads there.
     #[arg(short = 'M', long = "min-reads", value_delimiter = ',', default_value = "1")]
     pub min_reads: Vec<usize>,
 

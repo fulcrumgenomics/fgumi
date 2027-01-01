@@ -74,6 +74,10 @@ of a half-mapped pair is trimmed where the fully mapped pairs at its end show th
 alignments that differ in their indels have equally many reads at an end, the one with fewer half-mapped reads is
 used.
 
+A molecule made only of half-mapped pairs is called as a pair, as in fgbio. At each end, unmapped reads are combined
+only with each other, and are used if they outnumber the mapped ones that share an alignment. In a molecule with a
+fully mapped pair, unmapped reads are not used.
+
 The consensus reads produced are unaligned, due to the difficulty and error-prone nature of inferring the consensus
 alignment. Consensus reads should therefore be aligned after, which should not be too expensive as likely there
 are far fewer consensus reads than input raw reads. `fgumi realign` aligns them, preferring the region each
@@ -1095,7 +1099,7 @@ mod tests {
     }
 
     /// `--allow-unmapped` gates the fgbio `ConsensusCallingIterator` pre-group
-    /// filter. By default (fgbio parity) unmapped, unpaired reads are dropped
+    /// filter. By default (as in fgbio) unmapped, unpaired reads are dropped
     /// before consensus calling, so no consensus is produced; with
     /// `--allow-unmapped` they are consensus-called. Runs both the
     /// single-worker chain (absent `--threads`) and the multi-worker chain,

@@ -91,6 +91,8 @@ Duplex calls are **molecule-based**: the molecule's two strands, not the referen
 
 If `--min-reads` allows a strand with no reads, `duplex` also writes molecules where only one strand was sequenced. These records are marked `bD` = 0. With no second strand to confirm the molecule, they find their cytosines from the reference, as simplex does, but they are still written as duplex records: the sequence shows C (or G) at each call, and `MM`/`ML` carry the calls. At a C>T mutation the sequence therefore shows a C that the molecule does not have, so leave `bD` = 0 records out of variant calling. `duplex` warns at startup when its settings allow these records.
 
+In a molecule made only of half-mapped pairs (one read mapped, its mate not), an end can be built only from unmapped reads, which have no reference position. If only one strand has reads at such an end, its cytosines cannot be found: the sequence and `ac` keep the converted bases, `cu`/`ct` are zero, and there is no `MM`/`ML`. If both strands have reads there, the two strands decide as they do for any duplex read, so the sequence, `ac`/`bc` and calls are those of the molecule.
+
 ## Hemimethylation
 
 A CpG site has a cytosine on each strand, so it has four possible states:

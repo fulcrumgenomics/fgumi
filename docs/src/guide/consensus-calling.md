@@ -102,8 +102,8 @@ Any consensus base with quality below the minimum threshold is masked to `N`.
 - `simplex` and `codec` do not accept a `--sort-order` flag; consensus reads are emitted as
   unmapped and should be sorted by the downstream pipeline (`fgumi realign` or `fgumi zipper`,
   then `fgumi sort`)
-- By default, all unmapped reads are dropped before consensus calling, along with all secondary and
-  supplementary alignments. This includes an unmapped read whose mate is mapped, which fgbio keeps.
+- By default, reads that are unmapped and have no mapped mate are dropped before consensus calling,
+  along with all secondary and supplementary alignments, as in fgbio.
   Pass `--allow-unmapped` to `simplex`, `duplex`, or `codec` to call
   consensus on fully-unmapped input (e.g. ribosome/protein display, or cell-free DNA fragments
   that fall outside the target region but still share UMIs with mapped molecules). This mirrors
@@ -114,16 +114,22 @@ Any consensus base with quality below the minimum threshold is masked to `N`.
   source reads, or from all its source reads when none is from a fully mapped pair, in `simplex`,
   `duplex` and `codec`. As in fgbio, the source reads are those left at that end after alignment
   filtering, except in `codec`, which uses every read of the molecule. fgbio builds the UMI from all
-  of them, half-mapped pairs included, so `RX` can differ for such a molecule. With `--allow-unmapped`,
-  all unmapped reads of such a molecule, including those of fully unmapped pairs that share its
-  MI, are dropped before consensus calling and are neither counted in the statistics nor written
-  to `--rejects`. A molecule with no fully mapped pair keeps all its reads.
-- In `duplex`, a third `--min-reads` value of 0 also calls a molecule that has a fully mapped pair
-  and in which a strand has reads left at one end only. A strand can lose an end to half-mapped
-  pairs, to alignment filtering when the strands disagree about an indel, or because every base of
-  its reads there is below `--min-input-base-quality`. Each end is called from the strands that have
-  reads there, and an end called from one strand has that strand's depths and errors in the `a*`
-  tags, as in fgbio, so `a*` can describe a different strand on R1 than on R2. Without a fully
-  mapped pair, such a molecule is rejected; fgbio calls it. fgbio also keeps the unmapped reads of
-  half-mapped pairs if they are in its input, and then either counts their bases or rejects the
-  molecule because its reads disagree in orientation.
+  of them, half-mapped pairs included, so `RX` can differ for such a molecule. All unmapped reads of
+  such a molecule, including those of fully unmapped pairs that share its MI, are dropped before
+  consensus calling and are neither counted in the statistics nor written to `--rejects`.
+- `simplex` and `duplex` call a molecule made only of half-mapped pairs as a pair, so the consensus
+  of an end at which no read mapped is built from unmapped reads. An unmapped read is never combined
+  with mapped ones. Where an end has both, because some pairs have only R1 mapped and others only
+  R2, the larger group is used: the unmapped reads, or the mapped reads that share an alignment. The
+  mapped reads are used in a tie. The others are rejected as a minority alignment. With
+  `--allow-unmapped`, reads of fully unmapped pairs are not used at an end that has a mapped read,
+  but are combined with the unmapped reads of an end that has none. `codec` needs
+  pairs with both reads mapped, so it rejects every read of such a molecule.
+- In a library with many noisy reads, molecules made only of half-mapped pairs can add many
+  consensus reads that `fgumi filter` then removes, because the reads that did not map often
+  disagree with each other.
+- In `duplex`, a third `--min-reads` value of 0 also calls a molecule in which a strand has reads
+  left at one end only. A strand can lose an end to half-mapped pairs, to alignment filtering when
+  the strands disagree about an indel, or because every base of its reads there is below
+  `--min-input-base-quality`. Each end is called from the strands that have reads there, and an end
+  called from one strand has that strand's depths and errors in the `a*` tags, as in fgbio, so `a*` can describe a different strand on R1 than on R2.

@@ -14,6 +14,13 @@ pub(crate) fn is_half_mapped(flags: u16) -> bool {
         == flags::PAIRED | flags::MATE_UNMAPPED
 }
 
+/// Whether `flags` are those of the unmapped read of a half-mapped template: a paired read that is
+/// not mapped and whose mate is.
+pub(crate) fn is_unmapped_mate(flags: u16) -> bool {
+    flags & (flags::PAIRED | flags::UNMAPPED | flags::MATE_UNMAPPED)
+        == flags::PAIRED | flags::UNMAPPED
+}
+
 /// Computes the read-through clip — the bases a read extends past its mate — for the reads of
 /// one group, taking the mate CIGAR from the read's `MC` tag or, when that tag is absent, from
 /// the mate record in the group.
