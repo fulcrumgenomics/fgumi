@@ -142,7 +142,7 @@ pub fn log_consensus_summary(metrics: &ConsensusMetrics) {
 
     if metrics.half_mapped_molecules_rescued > 0 {
         log::info!(
-            "  Half-mapped molecules rescued: {} ({} as unpaired reads)",
+            "  Half-mapped molecules called from mapped reads alone: {} ({} as unpaired reads)",
             format_count(metrics.half_mapped_molecules_rescued),
             format_count(metrics.half_mapped_fragments_emitted)
         );

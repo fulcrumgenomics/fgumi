@@ -273,16 +273,16 @@ Four edge cases differ:
 
 ### Half-Mapped Pairs in Consensus Calling
 
-Like fgbio, `simplex` and `duplex` call a molecule made only of half-mapped pairs (one read mapped,
-its mate not) as a pair. Results can differ from those of fgbio 4.1.1 and earlier as follows:
+Like fgbio, `simplex` and `duplex` by default call a molecule made only of half-mapped pairs (one read
+mapped, its mate not) as a pair. Results can differ from those of fgbio 4.1.1 and earlier as follows:
 
 - `simplex`, `duplex` and `codec` drop the unmapped reads of a molecule that also has a fully mapped
   pair, without counting them in their statistics or writing them to `--rejects`. In simplex and
   duplex calling, fgbio can count their bases in the consensus, or call an end from them alone. In
   codec calling, it rejects them.
-- In a molecule made only of half-mapped pairs, unmapped reads are combined only with each other,
-  and the larger of the mapped and unmapped groups at each end is used, the mapped one in a tie.
-  fgbio can add unmapped reads to the consensus of mapped ones.
+- By default, in a molecule made only of half-mapped pairs, unmapped reads are combined only with each
+  other, and the larger of the mapped and unmapped groups at each end is used, the mapped one in a
+  tie. fgbio can add unmapped reads to the consensus of mapped ones.
 - `duplex` ignores the strand flag of unmapped reads when it checks that the two strands align in
   the same orientation. fgbio does not, so it can reject such a molecule as a potential collision.
 - The consensus `RX` is built only from fully mapped pairs, where the consensus read has any.
@@ -294,7 +294,10 @@ its mate not) as a pair. Results can differ from those of fgbio 4.1.1 and earlie
   CIGAR. `duplex` may then not call a molecule in which a half-mapped read would have decided the tie
   for an alignment with reads of both strands.
 
-See [Caveats](consensus-calling.md#caveats).
+With `--rescue-half-mapped`, which fgbio does not have, `simplex` and `duplex` call such a molecule from
+its mapped reads alone. See
+[Calling Half-Mapped Molecules from Their Mapped Reads](consensus-calling.md#calling-half-mapped-molecules-from-their-mapped-reads)
+and [Caveats](consensus-calling.md#caveats).
 
 ### Duplex UMI Orientation
 

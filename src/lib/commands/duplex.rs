@@ -45,7 +45,7 @@ from the two single strand consensus reads.
 
 Because of the nature of duplex sequencing, this tool does not support fragment reads - if found in the
 input they are ignored. Similarly, read pairs for which consensus reads cannot be generated for one or
-other read (R1 or R2) are omitted from the output.
+other read (R1 or R2) are omitted from the output, except with `--rescue-half-mapped` (see below).
 
 Bases at a read's 3' end that extend past its mate (read-through into adapter) are trimmed before consensus
 calling. The mate's alignment comes from the read's MC tag or, when MC is absent, from its mate in the same group;
@@ -59,7 +59,8 @@ used, before the one with more support from both strands.
 
 A molecule made only of half-mapped pairs is called as a pair, as in fgbio. At each end, unmapped reads are combined
 only with each other, and are used if they outnumber the mapped ones that share an alignment. In a molecule with a
-fully mapped pair, unmapped reads are not used.
+fully mapped pair, unmapped reads are not used. `--rescue-half-mapped` calls a molecule made only of half-mapped
+pairs from its mapped reads alone, and writes a single unpaired read if only one end can be called.
 
 The consensus reads produced are unaligned, due to the difficulty and error-prone nature of inferring the consensus
 alignment. Consensus reads should therefore be aligned after, which should not be too expensive as likely there
@@ -191,8 +192,8 @@ pub struct Duplex {
     #[command(flatten)]
     pub allow_unmapped: AllowUnmappedOptions,
 
-    /// Whether to rescue molecules seen only as half-mapped pairs (the shared
-    /// `--rescue-half-mapped` flag).
+    /// Whether to call molecules made only of half-mapped pairs from their mapped reads alone (the
+    /// shared `--rescue-half-mapped` flag).
     #[command(flatten)]
     pub rescue_half_mapped: RescueHalfMappedOptions,
 
@@ -305,8 +306,9 @@ pub struct DuplexOptions {
     /// `read_group`, rather than as a bare `bool`.
     #[arg(skip = AllowUnmappedOptions { enabled: false })]
     pub allow_unmapped: AllowUnmappedOptions,
-    /// Call molecules seen only as half-mapped pairs from their mapped reads, writing an unpaired
-    /// read for one covering one end. See `RescueHalfMappedOptions`.
+    /// Call molecules made only of half-mapped pairs from their mapped reads alone, writing an
+    /// unpaired read where one end is called, instead of as a pair in which an end can be built from
+    /// unmapped reads. See the option of the standalone command for details.
     #[arg(long = "rescue-half-mapped", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub rescue_half_mapped: bool,
     /// Input/output paths and reader mode.
@@ -482,7 +484,8 @@ impl Command for Duplex {
     /// # use fgumi_lib::commands::common::{
     /// #     AllowUnmappedOptions, BamIoOptions, CompressionOptions, ConsensusCallingOptions,
     /// #     OverlappingConsensusOptions, QualityTrimOptions, QueueMemoryOptions, ReadGroupOptions,
-    /// #     RejectsOptions, SchedulerOptions, StatsOptions, ThreadingOptions,
+    /// #     RejectsOptions, RescueHalfMappedOptions, SchedulerOptions, StatsOptions,
+    /// #     ThreadingOptions,
     /// # };
     /// # use std::path::{Path, PathBuf};
     /// let duplex = Duplex {
@@ -510,6 +513,7 @@ impl Command for Duplex {
     ///     min_reads: vec![1],
     ///     max_reads_per_strand: None,
     ///     allow_unmapped: AllowUnmappedOptions { enabled: false },
+    ///     rescue_half_mapped: RescueHalfMappedOptions::default(),
     ///     scheduler_opts: SchedulerOptions::default(),
     ///     queue_memory: QueueMemoryOptions::default(),
     ///     methylation_mode: None,

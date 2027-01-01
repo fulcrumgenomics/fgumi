@@ -176,13 +176,13 @@ pub struct ConsensusMetrics {
     /// `duplex_disagreement_base_count`; codec)
     pub duplex_disagreement_base_count: u64,
 
-    /// Molecules with no fully mapped pair called from the mapped reads of their half-mapped
-    /// pairs (`--rescue-half-mapped`; simplex and duplex). fgumi-specific, so this row is
-    /// emitted only when non-zero.
+    /// Molecules made only of half-mapped pairs that were called from their mapped reads alone
+    /// (`--rescue-half-mapped`; simplex and duplex). fgumi-specific, so this row is emitted only
+    /// when non-zero.
     pub half_mapped_molecules_rescued: u64,
 
-    /// Unpaired consensus reads written for rescued molecules with reads at one end only, also
-    /// counted in `consensus_reads` (`--rescue-half-mapped`). Emitted only when non-zero.
+    /// Unpaired consensus reads written for those of them called at one end only, also counted in
+    /// `consensus_reads` (`--rescue-half-mapped`). Emitted only with the row above.
     pub half_mapped_fragments_emitted: u64,
 }
 
@@ -510,13 +510,13 @@ impl ConsensusMetrics {
             metrics.push(ConsensusKvMetric::new(
                 "half_mapped_molecules_rescued",
                 self.half_mapped_molecules_rescued.to_string(),
-                "Molecules with no fully mapped pair called from the mapped reads of their \
-                 half-mapped pairs",
+                "Molecules made only of half-mapped pairs that were called from their mapped \
+                 reads alone",
             ));
             metrics.push(ConsensusKvMetric::new(
                 "half_mapped_fragments_emitted",
                 self.half_mapped_fragments_emitted.to_string(),
-                "Unpaired consensus reads emitted for rescued molecules with reads at one end only",
+                "Unpaired consensus reads emitted for half-mapped molecules called at one end only",
             ));
         }
 

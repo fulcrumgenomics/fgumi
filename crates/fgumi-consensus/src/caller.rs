@@ -261,11 +261,11 @@ pub struct ConsensusCallingStats {
     pub filtered_reads: usize,
     /// Breakdown of rejection reasons
     pub rejection_reasons: HashMap<RejectionReason, usize>,
-    /// Molecules with no fully mapped pair called from the mapped reads of their half-mapped
-    /// pairs (see [`ConsensusCallingStats::record_half_mapped_rescue`]).
+    /// Molecules made only of half-mapped pairs that were called from their mapped reads alone
+    /// (see [`ConsensusCallingStats::record_half_mapped_rescue`]).
     pub half_mapped_molecules_rescued: usize,
-    /// Unpaired consensus reads written for rescued molecules with reads at one end only; each is
-    /// also counted in `consensus_reads`.
+    /// Unpaired consensus reads written for those of them called at one end only; each is also
+    /// counted in `consensus_reads`.
     pub half_mapped_fragments: usize,
 }
 
@@ -302,8 +302,8 @@ impl ConsensusCallingStats {
         self.consensus_reads += 2;
     }
 
-    /// Records a molecule with no fully mapped pair that was called from the mapped reads of its
-    /// half-mapped pairs: as one unpaired consensus read if `fragment`, else as a pair. The
+    /// Records a molecule made only of half-mapped pairs that was called from its mapped reads
+    /// alone: as one unpaired consensus read if `fragment`, else as a pair. The
     /// consensus reads themselves are recorded separately.
     pub fn record_half_mapped_rescue(&mut self, fragment: bool) {
         self.half_mapped_molecules_rescued += 1;

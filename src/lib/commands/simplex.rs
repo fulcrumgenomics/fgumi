@@ -76,7 +76,8 @@ used.
 
 A molecule made only of half-mapped pairs is called as a pair, as in fgbio. At each end, unmapped reads are combined
 only with each other, and are used if they outnumber the mapped ones that share an alignment. In a molecule with a
-fully mapped pair, unmapped reads are not used.
+fully mapped pair, unmapped reads are not used. `--rescue-half-mapped` calls a molecule made only of half-mapped
+pairs from its mapped reads alone, and writes a single unpaired read if only one end can be called.
 
 The consensus reads produced are unaligned, due to the difficulty and error-prone nature of inferring the consensus
 alignment. Consensus reads should therefore be aligned after, which should not be too expensive as likely there
@@ -192,8 +193,8 @@ pub struct Simplex {
     #[command(flatten)]
     pub allow_unmapped: AllowUnmappedOptions,
 
-    /// Whether to rescue molecules seen only as half-mapped pairs (the shared
-    /// `--rescue-half-mapped` flag).
+    /// Whether to call molecules made only of half-mapped pairs from their mapped reads alone (the
+    /// shared `--rescue-half-mapped` flag).
     #[command(flatten)]
     pub rescue_half_mapped: RescueHalfMappedOptions,
 
@@ -315,8 +316,9 @@ pub struct SimplexOptions {
     /// `read_group`, rather than as a bare `bool`.
     #[arg(skip = AllowUnmappedOptions { enabled: false })]
     pub allow_unmapped: AllowUnmappedOptions,
-    /// Call molecules seen only as half-mapped pairs from their mapped reads, writing an unpaired
-    /// read for one covering one end. See `RescueHalfMappedOptions`.
+    /// Call molecules made only of half-mapped pairs from their mapped reads alone, writing an
+    /// unpaired read where one end is called, instead of as a pair in which an end can be built from
+    /// unmapped reads. See the option of the standalone command for details.
     #[arg(long = "rescue-half-mapped", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub rescue_half_mapped: bool,
     /// Input/output paths and reader mode.
