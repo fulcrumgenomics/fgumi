@@ -880,56 +880,41 @@ impl DuplexConsensusCaller {
         let num_a = a_records.iter().filter(|r| Self::is_paired_r1(r)).count();
         let num_b = b_records.iter().filter(|r| Self::is_paired_r1(r)).count();
 
-        // Sort so xy is the larger count, yx is the smaller
-        let (num_xy, num_yx) = if num_a >= num_b { (num_a, num_b) } else { (num_b, num_a) };
-
-        let total = num_xy + num_yx;
-
-        min_total_reads <= total && min_xy_reads <= num_xy && min_yx_reads <= num_yx
+        Self::check_end(num_a, num_b, min_total_reads, min_xy_reads, min_yx_reads).is_ok()
     }
 
-    /// Check if a `DuplexConsensusRead` has the minimum number of reads required.
-    /// Uses the max depth from AB and BA consensuses to determine if we have enough reads.
-    fn duplex_consensus_has_minimum_reads(
-        consensus: &DuplexConsensusRead,
-        min_total_reads: usize,
-        min_xy_reads: usize,
-        min_yx_reads: usize,
-    ) -> bool {
-        // Get max depth from AB and BA consensuses
-        let num_a = consensus.ab_consensus.max_depth() as usize;
-        let num_b = consensus.ba_consensus.as_ref().map_or(0, |b| b.max_depth() as usize);
-
-        // Sort so xy is the larger count, yx is the smaller
-        let (num_xy, num_yx) = if num_a >= num_b { (num_a, num_b) } else { (num_b, num_a) };
-
-        let total = num_xy + num_yx;
-
-        min_total_reads <= total && min_xy_reads <= num_xy && min_yx_reads <= num_yx
-    }
-
-    /// Checks the reads at one end of a rescued molecule (see [`Self::with_half_mapped_rescue`])
-    /// against `--min-reads`: `reads` of one strand, and those of the other unless it has none there.
-    /// Reads of one strand that would be enough if `min_yx_reads` did not ask for the other strand
-    /// too are rejected for that, not as too few.
-    fn check_rescued_end(
-        reads: usize,
-        other_strand: Option<usize>,
+    /// Checks the number of reads that each strand has at one end of a molecule against `--min-reads`.
+    /// Reads of one strand alone that would be enough if `min_yx_reads` did not ask for both strands
+    /// are rejected for that, not as too few.
+    fn check_end(
+        num_ab: usize,
+        num_ba: usize,
         min_total_reads: usize,
         min_xy_reads: usize,
         min_yx_reads: usize,
     ) -> Result<(), RejectionReason> {
-        let other = other_strand.unwrap_or(0);
-        let (xy, yx) = (reads.max(other), reads.min(other));
+        let (xy, yx) = (num_ab.max(num_ba), num_ab.min(num_ba));
         if xy + yx < min_total_reads || xy < min_xy_reads {
             Err(RejectionReason::InsufficientReads)
         } else if yx >= min_yx_reads {
             Ok(())
-        } else if other_strand.is_none() {
+        } else if yx == 0 {
             Err(RejectionReason::SingleStrandOnly)
         } else {
             Err(RejectionReason::InsufficientReads)
         }
+    }
+
+    /// Checks the maximum depths of a consensus read against `--min-reads` (see [`Self::check_end`]).
+    fn check_depths(
+        read: &DuplexConsensusRead,
+        min_total_reads: usize,
+        min_xy_reads: usize,
+        min_yx_reads: usize,
+    ) -> Result<(), RejectionReason> {
+        let num_ab = read.ab_consensus.max_depth() as usize;
+        let num_ba = read.ba_consensus.as_ref().map_or(0, |ba| ba.max_depth() as usize);
+        Self::check_end(num_ab, num_ba, min_total_reads, min_xy_reads, min_yx_reads)
     }
 
     /// Calls one end of a molecule from the consensus reads of whichever strands have reads there,
@@ -2219,15 +2204,8 @@ impl DuplexConsensusCaller {
         // other is checked once it has been called.
         if rescue {
             let ends = [(&ab_r1s, &ba_r2s), (&ab_r2s, &ba_r1s)].map(|(a, b)| {
-                let (reads, other) = (a.len().max(b.len()), a.len().min(b.len()));
-                let enough = Self::check_rescued_end(
-                    reads,
-                    (other > 0).then_some(other),
-                    min_total_reads,
-                    min_xy_reads,
-                    min_yx_reads,
-                );
-                (reads + other, enough)
+                let (a, b) = (a.len(), b.len());
+                (a + b, Self::check_end(a, b, min_total_reads, min_xy_reads, min_yx_reads))
             });
             if ends.iter().all(|(_, enough)| enough.is_err()) {
                 for (count, enough) in ends {
@@ -2498,343 +2476,106 @@ impl DuplexConsensusCaller {
             ba_r1_consensus.is_some(),
             ba_r2_consensus.is_some()
         );
-        // A molecule made only of half-mapped pairs, without its unmapped reads: each end is called on
-        // its own, and one called alone is written as an unpaired read.
-        if rescue {
-            let (r1_a, r2_a) = (ab_r1_consensus.as_ref(), ab_r2_consensus.as_ref());
-            let (r1_b, r2_b) = (ba_r1_consensus.as_ref(), ba_r2_consensus.as_ref());
-            // As below, R1 is called from the /B R1s in a molecule of /B alone, and from the /A R1s
-            // and the /B R2s in any other.
-            let (b_for_r1, b_for_r2) = if a_records.is_empty() {
-                ((r1_b, &filtered_ba_r1_raws), (r2_b, &filtered_ba_r2_raws))
-            } else {
-                ((r2_b, &filtered_ba_r2_raws), (r1_b, &filtered_ba_r1_raws))
-            };
-            let mut called = Vec::with_capacity(2);
-            let mut rejected: Vec<&RawRecord> = Vec::new();
-            for (read_type, a, a_raws, (b, b_raws)) in [
-                (ReadType::R1, r1_a, &filtered_ab_r1_raws, b_for_r1),
-                (ReadType::R2, r2_a, &filtered_ab_r2_raws, b_for_r2),
-            ] {
-                let consensus = Self::call_end(a, b).ok_or(RejectionReason::InsufficientReads);
-                let consensus = consensus.and_then(|read| {
-                    Self::check_rescued_end(
-                        read.ab_consensus.max_depth() as usize,
-                        read.ba_consensus.as_ref().map(|ba| ba.max_depth() as usize),
-                        min_total_reads,
-                        min_xy_reads,
-                        min_yx_reads,
-                    )
-                    .map(|()| read)
+        // R1 is called from the /A R1s and the /B R2s, and R2 from the /A R2s and the /B R1s. Each end
+        // is called from whichever strands still have reads there, as fgbio does. A strand can lose an
+        // end to an unmapped mate, to alignment filtering, or to reads with no usable base.
+        //
+        // In a molecule of /B alone, each consensus read is built from the input reads of the same
+        // end, as for a molecule with only /A and as fgbio does: with one strand group present it
+        // treats that group as "AB", so output R1 comes from its R1s and output R2 from its R2s.
+        // Mapping output R1 from BA-R2 instead -- to keep output R1 on the physical strand that AB-R1
+        // would have sequenced -- would be the more strand-consistent choice, but it puts the opposite
+        // end of the molecule in R1 for `/B`-only molecules than for every other molecule class, and
+        // it does not reproduce fgbio. BA is still passed in the BA slot so is_ba_only=true is
+        // preserved and the per-strand methylation tags are emitted as bm/bu/bt: that flag records
+        // which strand *group* the bases came from, which is unaffected by the end.
+        let mut ba_ends =
+            [(ba_r2_consensus, &filtered_ba_r2_raws), (ba_r1_consensus, &filtered_ba_r1_raws)];
+        if a_records.is_empty() {
+            ba_ends.reverse();
+        }
+        let ab_ends =
+            [(ab_r1_consensus, &filtered_ab_r1_raws), (ab_r2_consensus, &filtered_ab_r2_raws)];
+        let mut called = Vec::with_capacity(2);
+        let mut rejected = Vec::new();
+        for (read_type, ((ab, ab_raws), (ba, ba_raws))) in
+            [ReadType::R1, ReadType::R2].into_iter().zip(ab_ends.into_iter().zip(ba_ends))
+        {
+            // The counts checked above are those before alignment filtering, which can drop reads, so
+            // the depths left are checked too, as in fgbio's `duplexHasMinimumNumberOfReads`.
+            let read = Self::call_end(ab.as_ref(), ba.as_ref())
+                .ok_or(RejectionReason::InsufficientReads)
+                .and_then(|read| {
+                    Self::check_depths(&read, min_total_reads, min_xy_reads, min_yx_reads)
+                        .map(|()| read)
                 });
-                match consensus {
-                    Ok(consensus) => called.push((read_type, consensus, a_raws, b_raws)),
-                    Err(reason) => {
-                        let count = a_raws.len() + b_raws.len();
-                        if count > 0 {
-                            stats.record_rejection(reason, count);
-                            rejected.extend(a_raws.iter().chain(b_raws));
-                        }
-                    }
-                }
+            match read {
+                Ok(read) => called.push((read_type, read, ab_raws, ba_raws)),
+                Err(reason) => rejected.push((reason, ab_raws, ba_raws)),
             }
-            if track_rejects && !rejected.is_empty() {
-                // In input order among themselves. They follow the reads rejected before the ends
-                // were called: those with no usable base, then those of a minority alignment.
-                let rejected: HashSet<*const RawRecord> =
-                    rejected.into_iter().map(std::ptr::from_ref).collect();
-                let in_order = a_records.iter().chain(&b_records);
-                ss_caller.record_rejected_raw(
-                    in_order.filter(|raw| rejected.contains(&std::ptr::from_ref(*raw))),
-                );
-            }
-            let fragment = called.len() == 1;
-            for (read_type, consensus, a_raws, b_raws) in &called {
-                Self::duplex_read_into(
-                    &mut builder,
-                    &mut read_name_buf,
-                    &mut output,
-                    consensus,
-                    if fragment { ReadType::Fragment } else { *read_type },
-                    &base_mi,
-                    a_raws,
-                    b_raws,
-                    produce_per_base_tags,
-                    read_name_prefix,
-                    read_group_id,
-                    *read_type == ReadType::R1,
-                    methylation_mode,
-                    cell_tag,
-                    cell_barcode.as_deref(),
-                )?;
-            }
-            match called.len() {
-                0 => {}
-                1 => stats.record_consensus(),
-                _ => stats.record_consensus_pair(),
-            }
+        }
+        debug!("MI {base_mi}: Called {} of 2 ends", called.len());
+
+        // Only a rescued molecule may have one end, which is then written as an unpaired read.
+        if called.len() < 2 && !rescue {
+            stats.record_rejection(
+                RejectionReason::InsufficientReads,
+                a_records.len() + b_records.len(),
+            );
+            let rejected_raw = collect_rejected_raw(track_rejects, a_records, b_records);
+            return Ok((ConsensusOutput::default(), stats, rejected_raw));
+        }
+
+        let fragment = called.len() == 1;
+        for (read_type, read, ab_raws, ba_raws) in &called {
+            Self::duplex_read_into(
+                &mut builder,
+                &mut read_name_buf,
+                &mut output,
+                read,
+                if fragment { ReadType::Fragment } else { *read_type },
+                &base_mi,
+                ab_raws,
+                ba_raws,
+                produce_per_base_tags,
+                read_name_prefix,
+                read_group_id,
+                *read_type == ReadType::R1,
+                methylation_mode,
+                cell_tag,
+                cell_barcode.as_deref(),
+            )?;
+        }
+        match called.len() {
+            0 => {}
+            1 => stats.record_consensus(),
+            _ => stats.record_consensus_pair(),
+        }
+
+        if rescue {
             if !called.is_empty() {
                 stats.record_half_mapped_rescue(fragment);
             }
-            return Ok((output, stats, DuplexGroupOutcome::Kept));
-        }
-
-        match (ab_r1_consensus, ab_r2_consensus, ba_r1_consensus, ba_r2_consensus) {
-            (Some(ref r1_a), Some(ref r2_a), Some(ref r1_b), Some(ref r2_b)) => {
-                // Both strands have both R1 and R2 - create full duplex
-                debug!("MI {base_mi}: Calling duplex consensus from SS pairs");
-
-                // Collect source reads for error calculation
-                let r1_source_reads: Vec<SourceRead> = r1_a
-                    .source_reads
-                    .iter()
-                    .flatten()
-                    .chain(r2_b.source_reads.iter().flatten())
-                    .cloned()
-                    .collect();
-                let r2_source_reads: Vec<SourceRead> = r2_a
-                    .source_reads
-                    .iter()
-                    .flatten()
-                    .chain(r1_b.source_reads.iter().flatten())
-                    .cloned()
-                    .collect();
-
-                // For R1 duplex: combine AB-R1 with BA-R2
-                // This matches fgbio: duplexR1 = duplexConsensus(abR1Consensus, baR2Consensus, ...)
-                let duplex_r1_consensus = Self::duplex_consensus(
-                    Some(r1_a),
-                    Some(r2_b),
-                    if r1_source_reads.is_empty() { None } else { Some(&r1_source_reads) },
-                );
-                debug!("MI {}: duplex_r1 result: {}", base_mi, duplex_r1_consensus.is_some());
-
-                // For R2 duplex: combine AB-R2 with BA-R1
-                // This matches fgbio: duplexR2 = duplexConsensus(abR2Consensus, baR1Consensus, ...)
-                let duplex_r2_consensus = Self::duplex_consensus(
-                    Some(r2_a),
-                    Some(r1_b),
-                    if r2_source_reads.is_empty() { None } else { Some(&r2_source_reads) },
-                );
-                debug!("MI {}: duplex_r2 result: {}", base_mi, duplex_r2_consensus.is_some());
-
-                debug!(
-                    "MI {}: Duplex results (R1={}, R2={})",
-                    base_mi,
-                    duplex_r1_consensus.is_some(),
-                    duplex_r2_consensus.is_some()
-                );
-
-                if let (Some(dr1), Some(dr2)) = (&duplex_r1_consensus, &duplex_r2_consensus) {
-                    debug!(
-                        "MI {}: Duplex consensus lengths (R1={}, R2={})",
-                        base_mi,
-                        dr1.len(),
-                        dr2.len()
-                    );
-                }
-
-                if let (Some(dr1), Some(dr2)) = (duplex_r1_consensus, duplex_r2_consensus) {
-                    // Check if consensus has enough reads after filtering
-                    if Self::duplex_consensus_has_minimum_reads(
-                        &dr1,
-                        min_total_reads,
-                        min_xy_reads,
-                        min_yx_reads,
-                    ) && Self::duplex_consensus_has_minimum_reads(
-                        &dr2,
-                        min_total_reads,
-                        min_xy_reads,
-                        min_yx_reads,
-                    ) {
-                        // Write DuplexConsensusReads as raw bytes
-                        Self::duplex_read_into(
-                            &mut builder,
-                            &mut read_name_buf,
-                            &mut output,
-                            &dr1,
-                            ReadType::R1,
-                            &base_mi,
-                            &filtered_ab_r1_raws,
-                            &filtered_ba_r2_raws,
-                            produce_per_base_tags,
-                            read_name_prefix,
-                            read_group_id,
-                            true, // first of pair
-                            methylation_mode,
-                            cell_tag,
-                            cell_barcode.as_deref(),
-                        )?;
-                        Self::duplex_read_into(
-                            &mut builder,
-                            &mut read_name_buf,
-                            &mut output,
-                            &dr2,
-                            ReadType::R2,
-                            &base_mi,
-                            &filtered_ab_r2_raws,
-                            &filtered_ba_r1_raws,
-                            produce_per_base_tags,
-                            read_name_prefix,
-                            read_group_id,
-                            false, // second of pair
-                            methylation_mode,
-                            cell_tag,
-                            cell_barcode.as_deref(),
-                        )?;
-                        stats.record_consensus_pair();
-                        return Ok((output, stats, DuplexGroupOutcome::Kept));
-                    }
-                    stats.record_rejection(
-                        RejectionReason::InsufficientReads,
-                        a_records.len() + b_records.len(),
-                    );
-                    let rejected_raw = collect_rejected_raw(track_rejects, a_records, b_records);
-                    return Ok((ConsensusOutput::default(), stats, rejected_raw));
+            let mut rejected_raws: Vec<&RawRecord> = Vec::new();
+            for (reason, ab_raws, ba_raws) in rejected {
+                let count = ab_raws.len() + ba_raws.len();
+                if count > 0 {
+                    stats.record_rejection(reason, count);
+                    rejected_raws.extend(ab_raws.iter().chain(ba_raws));
                 }
             }
-            (None, None, Some(ref r1_b), Some(ref r2_b)) if a_records.is_empty() => {
-                // Only BA strand - check if single-strand consensus is allowed.
-                //
-                // Each consensus read is built from the input reads of the same end, as for a
-                // molecule with only AB and as fgbio does: with one strand group present it
-                // treats that group as "AB", so output R1 comes from its R1s and output R2
-                // from its R2s. Mapping output R1 from BA-R2 instead -- to keep output R1 on
-                // the physical strand that AB-R1 would have sequenced -- would be the more
-                // strand-consistent choice, but it puts the opposite end of the molecule in
-                // R1 for `/B`-only molecules than for every other molecule class, and it
-                // does not reproduce fgbio.
-                //
-                // BA is still passed in the BA slot so is_ba_only=true is preserved and the
-                // per-strand methylation tags are emitted as bm/bu/bt: that flag records
-                // which strand *group* the bases came from, which is unaffected by the end.
-                if min_yx_reads == 0 {
-                    let duplex_r1 = Self::duplex_consensus(None, Some(r1_b), None);
-                    let duplex_r2 = Self::duplex_consensus(None, Some(r2_b), None);
-
-                    // Re-check the thresholds against the post-filter depths, as the last arm does.
-                    if let (Some(dr1), Some(dr2)) = (duplex_r1, duplex_r2)
-                        && Self::duplex_consensus_has_minimum_reads(
-                            &dr1,
-                            min_total_reads,
-                            min_xy_reads,
-                            min_yx_reads,
-                        )
-                        && Self::duplex_consensus_has_minimum_reads(
-                            &dr2,
-                            min_total_reads,
-                            min_xy_reads,
-                            min_yx_reads,
-                        )
-                    {
-                        let empty: &[&RawRecord] = &[];
-                        Self::duplex_read_into(
-                            &mut builder,
-                            &mut read_name_buf,
-                            &mut output,
-                            &dr1,
-                            ReadType::R1,
-                            &base_mi,
-                            empty,
-                            &filtered_ba_r1_raws,
-                            produce_per_base_tags,
-                            read_name_prefix,
-                            read_group_id,
-                            true,
-                            methylation_mode,
-                            cell_tag,
-                            cell_barcode.as_deref(),
-                        )?;
-                        Self::duplex_read_into(
-                            &mut builder,
-                            &mut read_name_buf,
-                            &mut output,
-                            &dr2,
-                            ReadType::R2,
-                            &base_mi,
-                            empty,
-                            &filtered_ba_r2_raws,
-                            produce_per_base_tags,
-                            read_name_prefix,
-                            read_group_id,
-                            false,
-                            methylation_mode,
-                            cell_tag,
-                            cell_barcode.as_deref(),
-                        )?;
-                        stats.record_consensus_pair();
-                        return Ok((output, stats, DuplexGroupOutcome::Kept));
-                    }
-                }
-            }
-            // Each end is called from whichever strands still have reads there, as fgbio does. A
-            // strand can lose an end to an unmapped mate, to alignment filtering, or to reads with
-            // no usable base.
-            (ref r1_a, ref r2_a, ref r1_b, ref r2_b)
-                if min_yx_reads == 0
-                    && (r1_a.is_some() || r2_b.is_some())
-                    && (r2_a.is_some() || r1_b.is_some()) =>
-            {
-                let call =
-                    |ab: &Option<_>, ba: &Option<_>| Self::call_end(ab.as_ref(), ba.as_ref());
-                // `has_minimum_number_of_reads` above ran on the counts before alignment filtering,
-                // which can drop reads, so the depths left are checked too, as in fgbio's
-                // `duplexHasMinimumNumberOfReads`. A molecule that fails is rejected at the end of
-                // the function.
-                let enough = |read: &DuplexConsensusRead| {
-                    Self::duplex_consensus_has_minimum_reads(
-                        read,
-                        min_total_reads,
-                        min_xy_reads,
-                        min_yx_reads,
-                    )
-                };
-                if let (Some(dr1), Some(dr2)) = (call(r1_a, r2_b), call(r2_a, r1_b))
-                    && enough(&dr1)
-                    && enough(&dr2)
-                {
-                    for (read, read_type, ab_raws, ba_raws) in [
-                        (&dr1, ReadType::R1, &filtered_ab_r1_raws, &filtered_ba_r2_raws),
-                        (&dr2, ReadType::R2, &filtered_ab_r2_raws, &filtered_ba_r1_raws),
-                    ] {
-                        Self::duplex_read_into(
-                            &mut builder,
-                            &mut read_name_buf,
-                            &mut output,
-                            read,
-                            read_type,
-                            &base_mi,
-                            ab_raws,
-                            ba_raws,
-                            produce_per_base_tags,
-                            read_name_prefix,
-                            read_group_id,
-                            read_type == ReadType::R1,
-                            methylation_mode,
-                            cell_tag,
-                            cell_barcode.as_deref(),
-                        )?;
-                    }
-                    stats.record_consensus_pair();
-                    return Ok((output, stats, DuplexGroupOutcome::Kept));
-                }
-            }
-            _ => {
-                // Partial consensus (e.g., only R1 from one strand) - reject
-                debug!("MI {base_mi}: Falling through to default match arm (partial consensus)");
+            if track_rejects && !rejected_raws.is_empty() {
+                // In input order among themselves. They follow the reads rejected before the ends
+                // were called: those with no usable base, then those of a minority alignment.
+                let rejected_raws: HashSet<*const RawRecord> =
+                    rejected_raws.into_iter().map(std::ptr::from_ref).collect();
+                let in_order = a_records.iter().chain(&b_records);
+                ss_caller.record_rejected_raw(
+                    in_order.filter(|raw| rejected_raws.contains(&std::ptr::from_ref(*raw))),
+                );
             }
         }
-
-        // Filter out (insufficient reads or conversion failed)
-        debug!(
-            "MI {base_mi}: No duplex consensus created - insufficient reads or conversion failed"
-        );
-        stats.record_rejection(
-            RejectionReason::InsufficientReads,
-            a_records.len() + b_records.len(),
-        );
-        let rejected_raw = collect_rejected_raw(track_rejects, a_records, b_records);
-        Ok((ConsensusOutput::default(), stats, rejected_raw))
+        Ok((output, stats, DuplexGroupOutcome::Kept))
     }
 }
 
@@ -6275,8 +6016,30 @@ mod tests {
         assert!(!DuplexConsensusCaller::are_all_same_strand([&fwd_raw, &rev_raw].into_iter()));
     }
 
+    /// `reads` of one strand and `other` of the other are checked against the three `--min-reads`.
+    #[rstest]
+    #[case::enough(6, 4, [8, 5, 3], Ok(()))]
+    #[case::enough_whichever_strand_is_larger(4, 6, [8, 5, 3], Ok(()))]
+    #[case::too_few_in_total(6, 4, [11, 5, 3], Err(RejectionReason::InsufficientReads))]
+    #[case::too_few_of_the_larger(6, 4, [8, 7, 3], Err(RejectionReason::InsufficientReads))]
+    #[case::too_few_of_the_smaller(6, 4, [8, 5, 5], Err(RejectionReason::InsufficientReads))]
+    #[case::one_strand(6, 0, [5, 5, 0], Ok(()))]
+    #[case::one_strand_where_two_are_needed(
+        6, 0, [5, 5, 1], Err(RejectionReason::SingleStrandOnly)
+    )]
+    #[case::too_few_of_one_strand(6, 0, [7, 5, 1], Err(RejectionReason::InsufficientReads))]
+    fn test_check_end(
+        #[case] reads: usize,
+        #[case] other: usize,
+        #[case] min_reads: [usize; 3],
+        #[case] expected: Result<(), RejectionReason>,
+    ) {
+        let [total, xy, yx] = min_reads;
+        assert_eq!(DuplexConsensusCaller::check_end(reads, other, total, xy, yx), expected);
+    }
+
     #[test]
-    fn test_duplex_consensus_has_minimum_reads() {
+    fn test_check_depths() {
         let ab_consensus = VanillaConsensusRead {
             id: "test".to_string(),
             bases: vec![b'A', b'C', b'G', b'T'],
@@ -6309,10 +6072,10 @@ mod tests {
 
         // num_a=6, num_b=4, xy=6, yx=4, total=10
         // min_total=8, min_xy=5, min_yx=3 should pass
-        assert!(DuplexConsensusCaller::duplex_consensus_has_minimum_reads(&duplex, 8, 5, 3));
+        assert!(DuplexConsensusCaller::check_depths(&duplex, 8, 5, 3).is_ok());
 
         // min_total=11 should fail (total=10)
-        assert!(!DuplexConsensusCaller::duplex_consensus_has_minimum_reads(&duplex, 11, 5, 3));
+        assert!(DuplexConsensusCaller::check_depths(&duplex, 11, 5, 3).is_err());
 
         // Test with BA=None
         let duplex_ab_only = DuplexConsensusRead {
@@ -6326,18 +6089,8 @@ mod tests {
         };
 
         // num_a=6, num_b=0, xy=6, yx=0, total=6
-        assert!(DuplexConsensusCaller::duplex_consensus_has_minimum_reads(
-            &duplex_ab_only,
-            5,
-            5,
-            0
-        ));
-        assert!(!DuplexConsensusCaller::duplex_consensus_has_minimum_reads(
-            &duplex_ab_only,
-            5,
-            5,
-            1
-        )); // yx=0 < 1
+        assert!(DuplexConsensusCaller::check_depths(&duplex_ab_only, 5, 5, 0).is_ok());
+        assert!(DuplexConsensusCaller::check_depths(&duplex_ab_only, 5, 5, 1).is_err()); // yx=0 < 1
     }
 
     #[test]
@@ -7246,7 +6999,7 @@ mod tests {
     }
 
     #[test]
-    fn test_duplex_consensus_has_minimum_reads_basic() {
+    fn test_check_depths_basic() {
         let ab = VanillaConsensusRead {
             id: "test".to_string(),
             bases: vec![b'A', b'C', b'G'],
@@ -7278,22 +7031,28 @@ mod tests {
         };
 
         // max_a = 5, max_b = 3, xy = 5, yx = 3, total = 8
-        assert!(DuplexConsensusCaller::duplex_consensus_has_minimum_reads(
-            &duplex, 8, // min_total (8 >= 8)
-            5, // min_xy (5 >= 5)
-            3, // min_yx (3 >= 3)
-        ));
+        assert!(
+            DuplexConsensusCaller::check_depths(
+                &duplex, 8, // min_total (8 >= 8)
+                5, // min_xy (5 >= 5)
+                3, // min_yx (3 >= 3)
+            )
+            .is_ok()
+        );
 
         // Should fail if min_yx too high
-        assert!(!DuplexConsensusCaller::duplex_consensus_has_minimum_reads(
-            &duplex, 8, // min_total
-            5, // min_xy
-            4, // min_yx (3 < 4)
-        ));
+        assert!(
+            DuplexConsensusCaller::check_depths(
+                &duplex, 8, // min_total
+                5, // min_xy
+                4, // min_yx (3 < 4)
+            )
+            .is_err()
+        );
     }
 
     #[test]
-    fn test_duplex_consensus_has_minimum_reads_ba_only() {
+    fn test_check_depths_ba_only() {
         // Test with AB-only (BA = None)
         let ab = VanillaConsensusRead {
             id: "test".to_string(),
@@ -7316,18 +7075,24 @@ mod tests {
         };
 
         // max_a = 5, max_b = 0, xy = 5, yx = 0, total = 5
-        assert!(DuplexConsensusCaller::duplex_consensus_has_minimum_reads(
-            &duplex, 1, // min_total
-            1, // min_xy
-            0, // min_yx - allow zero
-        ));
+        assert!(
+            DuplexConsensusCaller::check_depths(
+                &duplex, 1, // min_total
+                1, // min_xy
+                0, // min_yx - allow zero
+            )
+            .is_ok()
+        );
 
         // Should fail if min_yx > 0
-        assert!(!DuplexConsensusCaller::duplex_consensus_has_minimum_reads(
-            &duplex, 1, // min_total
-            1, // min_xy
-            1, // min_yx (0 < 1)
-        ));
+        assert!(
+            DuplexConsensusCaller::check_depths(
+                &duplex, 1, // min_total
+                1, // min_xy
+                1, // min_yx (0 < 1)
+            )
+            .is_err()
+        );
     }
 
     // ========================================================================
