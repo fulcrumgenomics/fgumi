@@ -124,9 +124,9 @@ stop with an error.
 ### Half-Mapped Pairs in Grouping
 
 In fgbio 3.0.0 to 4.1.1, `GroupReadsByUmi` separates the strands of a molecule by the strand
-flags of both reads of a pair, even if one is unmapped. `fgumi group` uses only the mapped reads.
-With the `identity`, `edit` and `adjacency` strategies, this changes two results for half-mapped
-pairs at the same position with the same UMI:
+flags of both reads of a pair, even if one is unmapped. `fgumi group` and `fgumi dedup` use only the
+mapped reads. With the `identity`, `edit` and `adjacency` strategies, this changes two results for
+half-mapped pairs at the same position with the same UMI:
 
 - If the mapped read is R1 in one pair and R2 in the other, fgumi gives them different `MI` values.
   Those fgbio versions give them the same one if all four strand flags are the same. `fgumi simplex`
@@ -142,6 +142,9 @@ R1-mapped one.
 With the same strategies, if a read's mate is flagged as mapped but the mate's record is missing from
 the BAM, fgumi keeps the read apart from full pairs. Those fgbio versions do the same for a lone R1,
 and stop with an error on a lone R2.
+
+The same holds for which of these templates `dedup` marks as duplicates of each other, except with
+`--no-umi`, which does not separate strands.
 
 fgumi 0.9.0 and earlier grouped half-mapped pairs as those fgbio versions do, and could group a lone
 read whose mate record is missing with full pairs; see

@@ -139,7 +139,8 @@ the strands of the mapped reads:
 This does not separate the two strands of a molecule whose reads both map to the same strand (FF or
 RR pairs): they get one `MI` if their UMIs match.
 
-`paired` does not split templates this way: it tells the strands apart by their UMIs.
+`paired` does not split templates this way: it tells the strands apart by their UMIs. `dedup` splits
+templates as `group` does, except with `--no-umi`.
 
 ## Cell Barcode Support
 
@@ -288,6 +289,9 @@ read pair from them. They could also give separate `MI` values to two templates 
 mapped (see [Strand of origin](#strand-of-origin)). They took a read whose record is missing from the
 BAM as forward, so a reverse-strand read whose mate record is missing could join the full pairs at
 its position; it is now kept apart from them. If the input has half-mapped templates, or paired reads
-whose mate record is missing, run `group` again, and call consensus again from its output.
+whose mate record is missing, run `group` again, and call consensus again from its output. `dedup`
+made the same mistakes when marking duplicates, so run it again too, on its original input (a file
+written with `--remove-duplicates` no longer holds the templates it dropped), unless it was run with
+`--no-umi`.
 
 See also: [Consensus Calling](consensus-calling.md), [Duplex Consensus Calling](duplex-consensus-calling.md), [Best Practices](best-practices.md)
