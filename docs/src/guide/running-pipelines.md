@@ -35,6 +35,8 @@ A chain ends at either `dedup` or the group → consensus → filter branch, nev
 | `filter` | Filter/mask consensus reads | consensus BAM (`--input`) |
 | `dedup` | Mark (or remove) duplicates by UMI, instead of group → consensus → filter | template-coordinate-sorted BAM (`--input`) |
 
+The `align` and `zipper` stages need complete pairs in the unmapped BAM: a read flagged as paired must be next to its mate, or the run stops with an error ([details](migration-from-fgbio.md#incomplete-pairs-in-zipper)).
+
 The `align` stage writes the reads to the aligner's stdin as interleaved FASTQ (R1 then R2, with no `/1` `/2` suffix). For a custom STAR command using `--readFilesType SAM PE`, select `--aligner::input-format sam`: an `@HD` line, then one record per read with FLAG 77 (R1), 141 (R2) or 4 (an unpaired read), `*` for `RNAME`, `RNEXT` and `CIGAR`, `0` for `POS` and `PNEXT`, and no tags. Other custom aligners that read paired SAM input can use it too. The bwa presets read FASTQ and reject `--aligner::input-format sam`; the `star` preset reads this SAM.
 
 For a standalone pipe into STAR, `fgumi fastq --format sam` writes the same format without needing `samtools`. This is read export for alignment: reads are restored to their original orientation, marked unmapped, and written without alignment fields or tags, with only a minimal header. Unlike `samtools view -h`, it does not preserve the input's alignments, tags or header. `runall` writes this stream internally; it does not invoke `fgumi fastq`.

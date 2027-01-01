@@ -50,10 +50,12 @@ fgumi differs from fgbio in three cases:
 fgumi supports Unix pipe-based streaming for the alignment workflow:
 
 ```bash
+set -o pipefail  # the pipeline fails if any step fails, not only the last
 fgumi fastq --input unaligned.bam \
   | bwa mem -p -K 150000000 -Y ref.fa - \
   | fgumi zipper --unmapped unaligned.bam \
-  | fgumi sort --output sorted.bam --order template-coordinate
+  | fgumi sort --output sorted.bam --order template-coordinate \
+  || { rm -f sorted.bam; false; }  # remove the partial output
 ```
 
 This replaces multiple separate fgbio/picard steps (SortBam, ZipperBams/MergeBamAlignment) with a single streaming pass. `fgumi zipper` accepts SAM or BAM on stdin or via `--input`; for best performance, pipe uncompressed BAM from the aligner (e.g. `bwa-mem3 mem --bam=0`).
@@ -327,6 +329,29 @@ A record can carry no bases (`SEQ` `*`), as `bwa mem -a` writes secondary alignm
   unchanged; fgbio fails. A mapped primary record with no bases is an error in both tools.
 
 With `--max-no-call-fraction` below 1.0, both tools reject a read with no bases.
+
+### Incomplete Pairs in zipper
+
+`fgumi zipper` stops with an error on two kinds of input that fgbio `ZipperBams` accepts:
+
+- **A read flagged as paired that is not next to its mate in the unmapped BAM.** Either the mate
+  is absent, or the BAM is not grouped by read name.
+- **A mapped read with no matching read in the unmapped BAM**, such as an aligned R2 whose
+  unmapped template holds a single unpaired read.
+
+fgbio can write such input without the unmapped reads' tags (such as `RX`), or write a read twice,
+once aligned without tags and once unmapped. For example, an R2 without its R1 loses its tags when
+the aligner writes it as an unpaired read. Some of this input does come through fgbio intact, such
+as an R1 without its R2, but fgumi requires complete pairs.
+
+The align and zipper stages of `fgumi runall` apply the same rules. `fgumi realign` accepts paired
+consensus reads whose mates were filtered out, and keeps their tags, if the reads were grouped with
+`fgumi group --realign-window`. It can still stop with an error if the input also holds unpaired
+reads.
+
+Two limits are the same in both tools when the unmapped pair is complete but only one of its reads
+is in the mapped BAM. The other read is not written. And if the aligner wrote the read as unpaired,
+it is given R1's tags, even if it was R2.
 
 ### Program Records (@PG)
 

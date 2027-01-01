@@ -170,7 +170,11 @@ pub struct Filter {
     #[command(flatten)]
     pub threading: ThreadingOptions,
 
-    /// Filter templates together (all primary reads must pass)
+    /// Filter templates together (all primary reads must pass). With `false`, one read of a
+    /// pair can be written without its mate. `fgumi zipper` and the align and zipper stages
+    /// of `fgumi runall` stop with an error on such output. `fgumi realign` accepts it, if
+    /// the reads were grouped with `fgumi group --realign-window`, but can still stop with an
+    /// error if the input also holds unpaired reads
     #[arg(long = "filter-by-template", value_name = "true|false", default_value = "true", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub filter_by_template: bool,
 
@@ -301,7 +305,8 @@ pub struct FilterOptions {
     /// Reverse per-base tags on negative-strand reads.
     #[arg(short = 'R', long = "reverse-per-base-tags", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub reverse_per_base_tags: bool,
-    /// Filter whole templates rather than individual reads.
+    /// Filter whole templates rather than individual reads (see `fgumi filter --help` for
+    /// which commands accept the output of `false`).
     #[arg(long = "filter-by-template", value_name = "true|false", default_value = "true", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub filter_by_template: bool,
     /// Optional path for rejected records (see `fgumi filter --help` for how each is written).

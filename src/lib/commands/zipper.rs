@@ -90,6 +90,9 @@ Takes an unmapped BAM (typically from FASTQ) and a mapped BAM (after alignment) 
 them, copying tags from the unmapped to mapped reads. Both BAMs must be queryname sorted or
 grouped, and have the same read name ordering.
 
+Every pair in the unmapped BAM must be complete: a read flagged as paired whose mate is not next
+to it is an error, as is a mapped read with no matching unmapped read to copy tags from.
+
 The tool transfers tags from the unmapped reads to their corresponding mapped reads. For reads
 mapped to the negative strand, tags can be optionally reversed or reverse-complemented. All
 QC pass/fail flags are also transferred from the unmapped to mapped reads, overwriting the
@@ -118,7 +121,8 @@ skipped rather than raising an error.
 ## Default Behavior
 
 By default, input is read from stdin and output is written to stdout, allowing for streaming
-workflows like:
+workflows like these. Run them with `set -o pipefail`: if zipper stops with an error, the next
+command can still exit 0 on partial output. Discard the output if the pipeline fails.
 
   # Recommended when the aligner can emit uncompressed BAM:
   bwa-mem3 mem --bam=0 -t 16 -p -K 150000000 -Y ref.fa reads.fq | fgumi zipper -u unmapped.bam -r ref.fa | fgumi sort -i /dev/stdin -o output.bam --order template-coordinate
@@ -590,6 +594,24 @@ fn collect_mapped_indices(mapped: &Template, is_first_segment: bool) -> Vec<usiz
     indices
 }
 
+/// Requires that every record in `mapped` belongs to an end that `unmapped` holds, so that
+/// the merge has a read to copy its tags from.
+///
+/// # Errors
+///
+/// Returns an error naming the read if an aligned end has no unmapped read.
+fn require_unmapped_reads(unmapped: &Template, mapped: &Template) -> Result<()> {
+    for (unmapped_end, is_first, end) in [(unmapped.r1, true, "R1"), (unmapped.r2, false, "R2")] {
+        ensure!(
+            unmapped_end.is_some() || collect_mapped_indices(mapped, is_first).is_empty(),
+            "Mapped read '{}' {end} has no matching read in the unmapped input to copy tags from. \
+             Please ensure the unmapped and mapped inputs hold the same reads.",
+            String::from_utf8_lossy(mapped.name()),
+        );
+    }
+    Ok(())
+}
+
 /// Precomputed tag lookups for `merge_raw`, built once per zipper run from the
 /// user's `TagInfo` and reused for every template. Building the bitsets once
 /// rather than per template is the entire reason this type exists.
@@ -650,14 +672,14 @@ impl ZipperTags {
 
 /// Merges tags from unmapped template into mapped template using raw bytes.
 ///
-/// Performs 6 operations:
+/// Performs 5 operations:
 ///
 /// 1. Fix mate info
 /// 2. Remove tags from mapped records
-/// 3. Copy tags from unmapped to mapped (with reverse/revcomp for neg strand)
+/// 3. Copy tags from unmapped to mapped (with reverse/revcomp for neg strand),
+///    normalizing AS/XS
 /// 4. Transfer QC flags
-/// 5. Normalize AS/XS tags
-/// 6. Add PA tags
+/// 5. Add tc tags
 ///
 /// This is a thin wrapper that builds the per-run `ZipperTags` lookups and
 /// delegates to `merge_raw_with`. On the hot per-template path in `process_raw`
@@ -671,6 +693,12 @@ impl ZipperTags {
 /// Step 4 always uses the default QC-flag transfer: the unmapped read's flag replaces
 /// the mapped record's, matching fgbio's `ZipperBams`. This wrapper has no option to
 /// keep a QC-fail flag the aligner set.
+///
+/// # Errors
+///
+/// Returns an error, before changing `mapped`, if `unmapped` holds one end of a pair
+/// without its mate, or if `mapped` holds an end that `unmapped` does not. Also returns an
+/// error if the mate information cannot be fixed.
 pub fn merge_raw(
     unmapped: &Template,
     mapped: &mut Template,
@@ -710,6 +738,9 @@ pub(crate) fn merge_raw_with(
     keep_aligner_qc_fail: bool,
     aux_scratch: &mut Vec<u8>,
 ) -> Result<()> {
+    unmapped.require_mate()?;
+    require_unmapped_reads(unmapped, mapped)?;
+
     // Step 1: Fix mate info
     mapped.fix_mate_info()?;
 
@@ -735,20 +766,9 @@ pub(crate) fn merge_raw_with(
     // AS/XS are normalized to the smallest signed width. For records that go
     // through the Step-3 copy rebuild, this rides along on that single walk (no
     // extra scan/memmove); records with no tags to copy are normalized in the
-    // `adds_all.is_empty()` branch below, and any mapped record that no unmapped
-    // primary selects is normalized by the Step-5 fallback. This replaces the old
-    // dedicated Step-5 pass over every record, which cost 4 aux scans + 2 memmoves
-    // per record.
+    // `adds_all.is_empty()` branch below.
     let normalize_tags: [[u8; 2]; 2] = [SamTag::AS.into(), SamTag::XS.into()];
 
-    // Tracks, in all builds, which mapped records have already had AS/XS
-    // normalized (via the fused copy or the empty-copy-set branch). Any record
-    // left `false` is normalized by the Step-5 fallback, so a mapped record that
-    // `primary_reads() × collect_mapped_indices` does not reach — e.g. a
-    // supplementary/secondary whose segment has no primary, which
-    // `Template::from_records_inner` accepts — is never written with an
-    // un-normalized AS/XS in release builds.
-    let mut normalized = vec![false; mapped.records().len()];
     for u in unmapped.primary_reads() {
         let u_flags = RawRecordView::new(u).flags();
         let is_unpaired = (u_flags & fgumi_raw_bam::flags::PAIRED) == 0;
@@ -794,11 +814,8 @@ pub(crate) fn merge_raw_with(
                 transfer_qc_flag(&mut rr[i], is_qc_fail, keep_aligner_qc_fail);
                 // No copyable tags, so the Step-3 rebuild (which folds AS/XS
                 // normalization) is skipped for these records — normalize them
-                // standalone here via the same single-pass helper the Step-5
-                // fallback uses, so both no-copy paths share identical duplicate
-                // and malformed-aux handling.
+                // standalone here.
                 normalize_as_xs_single_pass(rr[i].as_mut_vec(), aux_scratch);
-                normalized[i] = true;
             }
             continue;
         }
@@ -824,7 +841,6 @@ pub(crate) fn merge_raw_with(
                 &normalize_tags,
                 aux_scratch,
             );
-            normalized[i] = true;
 
             if is_reverse && has_transforms {
                 // Aux offset is stable across the transforms below: they only
@@ -875,23 +891,7 @@ pub(crate) fn merge_raw_with(
         }
     }
 
-    // Step 5: AS/XS normalization happens inline above — folded into the Step-3
-    // copy rebuild for records with copyable tags, and done standalone in the
-    // `adds_all.is_empty()` branch for records without. Any mapped record neither
-    // branch reached is normalized here in a final pass, in all builds, so its
-    // AS/XS never ships un-normalized. That gap is real, not hypothetical:
-    // `Template::from_records_inner` accepts a supplementary/secondary record
-    // whose segment has no primary, and `primary_reads() × collect_mapped_indices`
-    // only visits segments an unmapped primary selects, so such a record is
-    // reached by neither branch above. In the common case every record is already
-    // `normalized`, so this is a cheap flag scan with no rebuilds.
-    for (i, record) in mapped.records_mut().iter_mut().enumerate() {
-        if !normalized[i] {
-            normalize_as_xs_single_pass(record.as_mut_vec(), aux_scratch);
-        }
-    }
-
-    // Step 6: Add tc (template coordinate) tags
+    // Step 5: Add tc (template coordinate) tags
     if !skip_tc_tags {
         mapped.add_template_coordinate_tags();
     }
@@ -934,7 +934,7 @@ fn push_aux_entry(buf: &mut Vec<u8>, tag: [u8; 2], type_byte: u8, value_bytes: &
 }
 
 /// Single-walk replacement for the two `normalize_int_tag_to_smallest_signed`
-/// calls (AS then XS) in Step 5. Walks the record's aux once, dropping `AS`/`XS`
+/// calls (AS then XS), for a record with no tags to copy. Walks the record's aux once, dropping `AS`/`XS`
 /// only when they are integer tags whose value fits `i32` (the case
 /// `normalize_int_tag_to_smallest_signed` rewrites), then re-appends them at the
 /// end in smallest-signed encoding, `AS` before `XS`. A non-integer or
@@ -1271,6 +1271,8 @@ impl Zipper {
 
         for unmapped_result in unmapped_iter {
             let unmapped_template = unmapped_result?;
+            // Checked here too, not only in the merge: a lone mate may have no mapped read.
+            unmapped_template.require_mate()?;
 
             if mapped_peek.is_none() {
                 mapped_peek = mapped_iter.next().transpose()?;
@@ -1401,7 +1403,8 @@ impl Command for Zipper {
     ///
     /// Returns an error if:
     /// - Input files cannot be opened
-    /// - Files are not properly queryname sorted/grouped
+    /// - A read flagged as paired in the unmapped file is not next to its mate
+    /// - A mapped read has no matching read in the unmapped file
     /// - Reference dictionary is missing or invalid
     /// - Input files have different sets of read names
     /// - I/O errors occur during reading or writing
@@ -1757,6 +1760,9 @@ pub(crate) mod merge_step {
             unmapped: Template,
             ctx: &mut StepCtx2<'_, Self>,
         ) -> io::Result<Option<StepOutcome>> {
+            unmapped
+                .require_mate()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:#}")))?;
             if self.cfg.exclude_missing_reads {
                 self.cfg.missing_count.fetch_add(1, Ordering::Relaxed);
                 Ok(None)
@@ -2124,17 +2130,21 @@ pub(crate) mod merge_step {
         }
 
         /// Handle an unmapped template with no mapped mate: drop it (counting it)
-        /// when `exclude_missing_reads`, else record it for downstream emit.
+        /// when `exclude_missing_reads`, else record it for downstream emit. Errs if
+        /// it is a lone mate, which the merge would otherwise never see.
         fn emit_unmapped_only(
             &mut self,
             unmapped: Template,
             ctx: &mut StepCtx2<'_, Self>,
-        ) -> Option<StepOutcome> {
+        ) -> io::Result<Option<StepOutcome>> {
+            unmapped
+                .require_mate()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:#}")))?;
             if self.cfg.exclude_missing_reads {
                 self.cfg.missing_count.fetch_add(1, Ordering::Relaxed);
-                None
+                Ok(None)
             } else {
-                self.push_item(ZipItem::UnmappedOnly { unmapped }, ctx)
+                Ok(self.push_item(ZipItem::UnmappedOnly { unmapped }, ctx))
             }
         }
     }
@@ -2265,12 +2275,12 @@ pub(crate) mod merge_step {
                         // read is missing from it — emit unmapped-only, advance
                         // only A (name-equality only, no sort-order compare).
                         let unmapped = self.pending_a.as_mut().unwrap().take_current().unwrap();
-                        self.emit_unmapped_only(unmapped, ctx)
+                        self.emit_unmapped_only(unmapped, ctx)?
                     }
                     None if mapped_drained => {
                         // No more mapped will ever arrive.
                         let unmapped = self.pending_a.as_mut().unwrap().take_current().unwrap();
-                        self.emit_unmapped_only(unmapped, ctx)
+                        self.emit_unmapped_only(unmapped, ctx)?
                     }
                     None => {
                         // No mapped right now, but ctx.b not drained — wait.
@@ -5551,14 +5561,15 @@ mod tests {
         let mut template = Template::from_records(vec![primary_r1, supplementary_r1])?;
 
         // Create unmapped template
-        let unmapped_record = {
+        let unmapped_record = |segment: u16| {
             let mut b = RawSamBuilder::new();
-            b.read_name(b"q1").flags(FLAG_PAIRED | FLAG_READ1 | FLAG_UNMAPPED);
+            b.read_name(b"q1").flags(FLAG_PAIRED | segment | FLAG_UNMAPPED);
             b.add_string_tag(SamTag::RX, b"AAAA");
             b.sequence(b"ACGT").qualities(&[30u8; 4]);
             b.build()
         };
-        let unmapped = Template::from_records(vec![unmapped_record])?;
+        let unmapped =
+            Template::from_records(vec![unmapped_record(FLAG_READ1), unmapped_record(FLAG_READ2)])?;
 
         let tag_info = TagInfo::new(vec![], vec![], vec![]);
 
@@ -5612,14 +5623,15 @@ mod tests {
         let mut template = Template::from_records(vec![primary_r1, supplementary_r1])?;
 
         // Create unmapped template
-        let unmapped_record = {
+        let unmapped_record = |segment: u16| {
             let mut b = RawSamBuilder::new();
-            b.read_name(b"q1").flags(FLAG_PAIRED | FLAG_READ1 | FLAG_UNMAPPED);
+            b.read_name(b"q1").flags(FLAG_PAIRED | segment | FLAG_UNMAPPED);
             b.add_string_tag(SamTag::RX, b"AAAA");
             b.sequence(b"ACGT").qualities(&[30u8; 4]);
             b.build()
         };
-        let unmapped = Template::from_records(vec![unmapped_record])?;
+        let unmapped =
+            Template::from_records(vec![unmapped_record(FLAG_READ1), unmapped_record(FLAG_READ2)])?;
 
         let tag_info = TagInfo::new(vec![], vec![], vec![]);
 
@@ -5732,105 +5744,33 @@ mod tests {
         Ok(())
     }
 
-    /// Regression for the coverage gap: a mapped record whose segment no unmapped
-    /// primary selects — here a supplementary R2 in a template whose unmapped side
-    /// carries only an R1 primary — is reached by neither the fused-copy path nor
-    /// the empty-adds branch, so `primary_reads() × collect_mapped_indices` never
-    /// visits it. Its AS/XS must still be normalized to smallest-signed by the
-    /// Step-5 fallback, in all builds. Before the fallback, such a record shipped
-    /// with an un-normalized (wider) AS/XS in release and tripped a `debug_assert!`
-    /// in debug. AS=200 encodes `C` (u8) and XS=300 encodes `S` (u16) on input; the
-    /// fallback re-encodes both to signed `s` (i16), which stays wider than `c`
-    /// only because the values exceed i8 — the point is that the type is rewritten
-    /// at all, which cannot happen unless the fallback ran.
-    #[test]
-    fn as_xs_normalized_for_mapped_record_no_unmapped_primary_selects() -> Result<()> {
-        use crate::template::Template;
-
+    /// A mapped record whose segment no unmapped primary selects gets no tags, so the
+    /// merge rejects the template, whether the record is a primary or a supplementary.
+    #[rstest::rstest]
+    #[case::primary(0)]
+    #[case::supplementary(FLAG_SUPPLEMENTARY)]
+    fn merge_rejects_a_mapped_record_no_unmapped_read_matches(#[case] r2_flags: u16) {
         const FLAG_UNMAPPED: u16 = 0x4;
-
-        // Covered path: R1 primary, reached via the unmapped R1 primary below.
-        let primary_r1 = {
+        let record = |flags: u16| {
             let mut b = RawSamBuilder::new();
-            b.read_name(b"q1")
-                .flags(FLAG_PAIRED | FLAG_READ1)
-                .ref_id(0)
-                .pos(99)
-                .mapq(60)
-                .cigar_ops(&[encode_op(0, 4)])
-                .sequence(b"ACGT")
-                .qualities(&[30u8; 4]);
-            b.add_int_tag(SamTag::AS, 200);
-            b.add_int_tag(SamTag::XS, 300);
+            b.read_name(b"q1").flags(flags).sequence(b"ACGT").qualities(&[30u8; 4]);
+            if flags & FLAG_UNMAPPED == 0 {
+                b.ref_id(0).pos(99).mapq(60).cigar_ops(&[encode_op(0, 4)]);
+            }
             b.build()
         };
-
-        // Uncovered path: a supplementary R2 with no R2 primary in the template.
-        // The unmapped side has only an R1 primary, so the R2 segment is never
-        // selected — this record depends entirely on the Step-5 fallback.
-        let supplementary_r2 = {
-            let mut b = RawSamBuilder::new();
-            b.read_name(b"q1")
-                .flags(FLAG_PAIRED | FLAG_READ2 | FLAG_SUPPLEMENTARY)
-                .ref_id(5)
-                .pos(4999)
-                .mapq(60)
-                .cigar_ops(&[encode_op(0, 4)])
-                .sequence(b"ACGT")
-                .qualities(&[30u8; 4]);
-            b.add_int_tag(SamTag::AS, 200);
-            b.add_int_tag(SamTag::XS, 300);
-            b.build()
-        };
-
-        let mut template = Template::from_records(vec![primary_r1, supplementary_r2])?;
-
-        let unmapped_record = {
-            let mut b = RawSamBuilder::new();
-            b.read_name(b"q1").flags(FLAG_PAIRED | FLAG_READ1 | FLAG_UNMAPPED);
-            b.add_string_tag(SamTag::RX, b"AAAA");
-            b.sequence(b"ACGT").qualities(&[30u8; 4]);
-            b.build()
-        };
-        let unmapped = Template::from_records(vec![unmapped_record])?;
+        let unmapped = Template::from_records(vec![record(FLAG_UNMAPPED)]).expect("unmapped");
+        let mut mapped = Template::from_records(vec![
+            record(FLAG_PAIRED | FLAG_READ1),
+            record(FLAG_PAIRED | FLAG_READ2 | r2_flags),
+        ])
+        .expect("mapped");
 
         let tag_info = TagInfo::new(vec![], vec![], vec![]);
-        merge_raw(&unmapped, &mut template, &tag_info, true)?;
-
-        // Every mapped record — including the supplementary R2 no unmapped primary
-        // selected — has AS/XS re-encoded to signed `s` with its value preserved.
-        for record in template.records() {
-            let aux = fgumi_raw_bam::aux_data_slice(record);
-            assert_eq!(
-                fgumi_raw_bam::find_int_tag(aux, SamTag::AS),
-                Some(200),
-                "AS value preserved on every mapped record"
-            );
-            assert_eq!(
-                fgumi_raw_bam::find_int_tag(aux, SamTag::XS),
-                Some(300),
-                "XS value preserved on every mapped record"
-            );
-            assert_eq!(
-                fgumi_raw_bam::find_tag_type(aux, SamTag::AS),
-                Some(b's'),
-                "AS re-encoded to smallest-signed on every mapped record"
-            );
-            assert_eq!(
-                fgumi_raw_bam::find_tag_type(aux, SamTag::XS),
-                Some(b's'),
-                "XS re-encoded to smallest-signed on every mapped record"
-            );
-        }
-
-        // Guard the premise: the supplementary R2 really is present (and really is
-        // the record no unmapped primary would have selected).
-        assert!(
-            template.records().iter().any(|r| r.is_supplementary()),
-            "template must retain the supplementary R2"
-        );
-
-        Ok(())
+        let error = merge_raw(&unmapped, &mut mapped, &tag_info, true)
+            .expect_err("the R2 has nothing to copy tags from")
+            .to_string();
+        assert!(error.contains("Mapped read 'q1' R2 has no matching read"), "{error}");
     }
 
     /// Tests AS/XS normalization with values that exceed Int8 range

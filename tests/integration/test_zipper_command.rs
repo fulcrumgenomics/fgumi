@@ -16,13 +16,18 @@ use noodles::sam;
 use noodles::sam::alignment::io::Write as AlignmentWrite;
 use noodles::sam::alignment::record::data::field::Tag;
 use noodles::sam::alignment::record_buf::RecordBuf;
+use noodles::sam::alignment::record_buf::data::field::Value;
+use rstest::rstest;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
 
-use crate::helpers::bam_generator::{create_minimal_header, create_test_reference, to_record_buf};
+use crate::helpers::bam_generator::{
+    create_minimal_header, create_test_reference, to_record_buf, write_bam,
+};
+use crate::helpers::read_bam_output;
 
 /// Create a queryname-sorted unmapped BAM with UMI tags (RX/QX).
 fn create_unmapped_bam(path: &Path, records: &[RawRecord]) {
@@ -61,6 +66,238 @@ fn create_mapped_bam(path: &Path, header: &sam::Header, records: &[RawRecord]) {
             .expect("Failed to write record");
     }
     writer.finish(header).expect("Failed to finish BAM");
+}
+
+/// An unmapped record with the given `RX` tag, for the mate-completeness tests.
+fn unmapped_read(name: &str, segment_flags: u16, umi: &str) -> RawRecord {
+    let mut b = SamBuilder::new();
+    b.read_name(name.as_bytes())
+        .sequence(b"ACGTACGT")
+        .qualities(&[30; 8])
+        .flags(flags::UNMAPPED | segment_flags)
+        .add_string_tag(SamTag::RX, umi.as_bytes());
+    b.build()
+}
+
+/// An aligned 8 bp record on chr1, without tags.
+fn aligned_read(name: &str, segment_flags: u16) -> RawRecord {
+    let mut b = SamBuilder::new();
+    b.read_name(name.as_bytes())
+        .sequence(b"ACGTACGT")
+        .qualities(&[30; 8])
+        .flags(segment_flags)
+        .ref_id(0)
+        .pos(99)
+        .mapq(60)
+        .cigar_ops(&[8 << 4]); // 8M
+    b.build()
+}
+
+const R1: u16 = flags::PAIRED | flags::FIRST_SEGMENT;
+const R2: u16 = flags::PAIRED | flags::LAST_SEGMENT;
+
+/// Input whose tags `zipper` cannot copy to every aligned read is an error, not
+/// output with untagged reads. `ungrouped_pairs` is the unmapped file that lists all
+/// R1s before all R2s: it used to exit 0 with each R2 written twice, once aligned
+/// without tags and once unmapped.
+#[rstest]
+#[case::ungrouped_pairs(
+    &[("q1", R1), ("q2", R1), ("q1", R2), ("q2", R2)],
+    &[("q1", R1), ("q1", R2), ("q2", R1), ("q2", R2)],
+    &["Unmapped read 'q1' R", "is flagged as paired, but its mate"]
+)]
+#[case::lone_r1(&[("q1", R1)], &[("q1", 0)], &["Unmapped read 'q1' R1 is flagged as paired"])]
+#[case::lone_r2(&[("q1", R2)], &[("q1", 0)], &["Unmapped read 'q1' R2 is flagged as paired"])]
+#[case::lone_r2_not_aligned(
+    &[("q1", R2), ("q2", R1), ("q2", R2)],
+    &[("q2", R1), ("q2", R2)],
+    &["Unmapped read 'q1' R2 is flagged as paired"]
+)]
+#[case::aligned_r2_of_a_fragment(
+    &[("q1", 0)],
+    &[("q1", R1), ("q1", R2)],
+    &["Mapped read 'q1' R2 has no matching read in the unmapped input"]
+)]
+fn test_zipper_rejects_reads_it_cannot_tag(
+    #[case] unmapped: &[(&str, u16)],
+    #[case] mapped: &[(&str, u16)],
+    #[case] expected: &[&str],
+    #[values("1", "2", "4")] threads: &str,
+    #[values(false, true)] exclude_missing_reads: bool,
+) {
+    let temp_dir = TempDir::new().unwrap();
+    let unmapped_bam = temp_dir.path().join("unmapped.bam");
+    let mapped_bam = temp_dir.path().join("mapped.bam");
+    let output_bam = temp_dir.path().join("output.bam");
+    let ref_path = create_test_reference(temp_dir.path());
+    let unmapped: Vec<_> = unmapped.iter().map(|&(n, f)| unmapped_read(n, f, "AACCGGTT")).collect();
+    let mapped: Vec<_> = mapped.iter().map(|&(n, f)| aligned_read(n, f)).collect();
+    write_bam(&unmapped_bam, &sam::Header::default(), &unmapped);
+    write_bam(&mapped_bam, &create_minimal_header("chr1", 10_000), &mapped);
+
+    let mut args = vec![
+        "zipper",
+        "--input",
+        mapped_bam.to_str().unwrap(),
+        "--unmapped",
+        unmapped_bam.to_str().unwrap(),
+        "--reference",
+        ref_path.to_str().unwrap(),
+        "--output",
+        output_bam.to_str().unwrap(),
+        "--threads",
+        threads,
+    ];
+    if exclude_missing_reads {
+        args.push("--exclude-missing-reads");
+    }
+    let error = Zipper::try_parse_from(args)
+        .expect("failed to parse zipper args")
+        .execute("fgumi zipper")
+        .expect_err("zipper must reject this input");
+    let error = format!("{error:#}");
+    for needle in expected {
+        assert!(error.contains(needle), "missing {needle:?} in: {error}");
+    }
+}
+
+/// Input with complete pairs is accepted, and each aligned read gets its own read's tags:
+/// a pair with a supplementary, a pair the aligner did not report, an unpaired read, and
+/// a pair with only its R2 aligned (its R1 is not written, as in fgbio `ZipperBams`).
+#[rstest]
+fn test_zipper_accepts_complete_pairs_and_fragments(#[values("1", "2", "4")] threads: &str) {
+    let temp_dir = TempDir::new().unwrap();
+    let unmapped_bam = temp_dir.path().join("unmapped.bam");
+    let mapped_bam = temp_dir.path().join("mapped.bam");
+    let output_bam = temp_dir.path().join("output.bam");
+    let ref_path = create_test_reference(temp_dir.path());
+    let unmapped: Vec<_> = [
+        ("q1", R1, "AAAA"),
+        ("q1", R2, "CCCC"),
+        ("q2", R1, "GGGG"),
+        ("q2", R2, "TTTT"),
+        ("q3", 0, "ACAC"),
+        ("q4", R1, "GTGT"),
+        ("q4", R2, "CACA"),
+    ]
+    .map(|(name, flags, umi)| unmapped_read(name, flags, umi))
+    .into();
+    let mapped: Vec<_> =
+        [("q1", R1), ("q1", R2), ("q1", R2 | flags::SUPPLEMENTARY), ("q3", 0), ("q4", R2)]
+            .map(|(n, f)| aligned_read(n, f))
+            .into();
+    write_bam(&unmapped_bam, &sam::Header::default(), &unmapped);
+    write_bam(&mapped_bam, &create_minimal_header("chr1", 10_000), &mapped);
+
+    Zipper::try_parse_from([
+        "zipper",
+        "--input",
+        mapped_bam.to_str().unwrap(),
+        "--unmapped",
+        unmapped_bam.to_str().unwrap(),
+        "--reference",
+        ref_path.to_str().unwrap(),
+        "--output",
+        output_bam.to_str().unwrap(),
+        "--threads",
+        threads,
+    ])
+    .expect("failed to parse zipper args")
+    .execute("fgumi zipper")
+    .expect("zipper must accept complete input");
+
+    let (_, records) = read_bam_output(&output_bam);
+    let written: Vec<_> = records
+        .iter()
+        .map(|r| {
+            let flags = r.flags();
+            let umi = match r.data().get(&Tag::from(SamTag::RX)) {
+                Some(Value::String(umi)) => umi.to_string(),
+                other => panic!("RX should be a string, got {other:?}"),
+            };
+            let name = r.name().expect("read name").to_string();
+            (name, flags.is_unmapped(), flags.is_last_segment(), flags.is_supplementary(), umi)
+        })
+        .collect();
+    let expected = [
+        ("q1", false, false, false, "AAAA"),
+        ("q1", false, true, false, "CCCC"),
+        ("q1", false, true, true, "CCCC"),
+        ("q2", true, false, false, "GGGG"),
+        ("q2", true, true, false, "TTTT"),
+        ("q3", false, false, false, "ACAC"),
+        ("q4", false, true, false, "CACA"),
+    ]
+    .map(|(name, unmapped, last, supplementary, umi)| {
+        (name.to_string(), unmapped, last, supplementary, umi.to_string())
+    });
+    assert_eq!(written, expected);
+}
+
+/// `runall --start-from align` rejects a lone mate before it reaches the aligner.
+#[rstest]
+#[case::lone_r1(R1, "R1")]
+#[case::lone_r2(R2, "R2")]
+fn test_runall_align_rejects_a_lone_mate(#[case] segment_flags: u16, #[case] segment: &str) {
+    let temp_dir = TempDir::new().unwrap();
+    let unmapped_bam = temp_dir.path().join("unmapped.bam");
+    let output_bam = temp_dir.path().join("output.bam");
+    let ref_path = create_test_reference(temp_dir.path());
+    write_bam(
+        &unmapped_bam,
+        &sam::Header::default(),
+        &[unmapped_read("q1", segment_flags, "AACCGGTT")],
+    );
+
+    let aligner = r"cat > /dev/null; printf '@SQ\tSN:chr1\tLN:10000\nq1\t0\tchr1\t100\t60\t8M\t*\t0\t0\tACGTACGT\t????????\n' # {ref}";
+    let output = Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .args(["runall", "--start-from", "align", "--stop-after", "zipper"])
+        .arg("-i")
+        .arg(&unmapped_bam)
+        .arg("--ref")
+        .arg(&ref_path)
+        .arg("-o")
+        .arg(&output_bam)
+        .args(["--aligner::command", aligner])
+        .output()
+        .expect("failed to run fgumi runall");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "runall must reject a lone mate:\n{stderr}");
+    // The writer that feeds the aligner reports it, not the merge that follows.
+    let expected =
+        format!("align-and-merge writer: Unmapped read 'q1' {segment} is flagged as paired");
+    assert!(stderr.contains(&expected), "missing {expected:?} in:\n{stderr}");
+}
+
+/// `runall --start-from zipper` rejects a lone mate, as `fgumi zipper` does.
+#[rstest]
+#[case::lone_r1(R1, "R1")]
+#[case::lone_r2(R2, "R2")]
+fn test_runall_zipper_rejects_a_lone_mate(#[case] segment_flags: u16, #[case] segment: &str) {
+    let temp_dir = TempDir::new().unwrap();
+    let unmapped_bam = temp_dir.path().join("unmapped.bam");
+    let mapped_bam = temp_dir.path().join("mapped.bam");
+    let ref_path = create_test_reference(temp_dir.path());
+    let unmapped = unmapped_read("q1", segment_flags, "AACCGGTT");
+    write_bam(&unmapped_bam, &sam::Header::default(), &[unmapped]);
+    write_bam(&mapped_bam, &create_minimal_header("chr1", 10_000), &[aligned_read("q1", 0)]);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .args(["runall", "--start-from", "zipper", "--stop-after", "zipper"])
+        .arg("-i")
+        .arg(&mapped_bam)
+        .arg("--unmapped")
+        .arg(&unmapped_bam)
+        .arg("--ref")
+        .arg(&ref_path)
+        .arg("-o")
+        .arg(temp_dir.path().join("output.bam"))
+        .output()
+        .expect("failed to run fgumi runall");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "runall must reject a lone mate:\n{stderr}");
+    let expected = format!("Unmapped read 'q1' {segment} is flagged as paired");
+    assert!(stderr.contains(&expected), "missing {expected:?} in:\n{stderr}");
 }
 
 /// Test basic zipper merge — unmapped tags are transferred to mapped reads.

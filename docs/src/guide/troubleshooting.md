@@ -100,7 +100,7 @@ realign: none of the first 1000 consensus templates carries an rw tag (the molec
 
 **Cause.** `fgumi realign` judges each consensus read's alignment against the `rw` window that `fgumi group --realign-window` records and the consensus callers copy onto the consensus reads. The input was grouped without that flag, by an older fgumi, or by fgbio. A few consensus reads without `rw` are expected (an end whose raw reads never mapped has no window) and are aligned as usual; the error means none of the first 1000 templates (or of a shorter input) has one. `fgumi runall --realign` with `--start-from consensus` or `--start-from filter` fails the same way. The check runs before any read is aligned, so nothing is written.
 
-**Fix.** Re-run `fgumi group` with `--realign-window`, then the consensus caller (and filter). To align consensus reads that were grouped without it, use the `fgumi fastq | bwa-mem3 | fgumi zipper` pipe instead ([Best Practices](best-practices.md#step-2a2-re-alignment)). An error naming a read with an `invalid rw tag` means its `rw` value was damaged or written by another tool.
+**Fix.** Re-run `fgumi group` with `--realign-window`, then the consensus caller (and filter). To align consensus reads that were grouped without it, use the `fgumi fastq | bwa-mem3 | fgumi zipper` pipe instead ([Best Practices](best-practices.md#step-2a2-re-alignment)). That pipe needs complete pairs, so filter with `--filter-by-template true` (the default) first, or filter after aligning. An error naming a read with an `invalid rw tag` means its `rw` value was damaged or written by another tool.
 
 ## Per-base tags misaligned after `fgumi realign`
 
