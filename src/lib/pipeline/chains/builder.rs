@@ -1479,11 +1479,12 @@ impl<'a> ChainBuilder<'a> {
             })?;
         // Parallel block-decode eligibility: only when NOT interleaved (the two
         // halves share one physical stream, so there are no separate files to
-        // block-read) and EVERY input is a reopenable, non-stdin BGZF file.
+        // block-read) and EVERY input is a reopenable BGZF file (not stdin, a
+        // pipe or a `/dev/fd/N`, which can be read only once).
         // Plain gzip is a single DEFLATE stream — no blocks to parallelize — so a
         // mixed or all-gzip set falls back to the fused readers, which handle
         // every format. `readers` and `bgzf_paths` line up 1:1 by stream index.
-        // Decided before the readers open (it only sniffs the files) so the
+        // Decided before the readers open (it sniffs only such files) so the
         // split case can skip their prefetch wrap below.
         let bgzf_paths = if !interleaved
             && !inputs.is_empty()
@@ -1511,7 +1512,7 @@ impl<'a> ChainBuilder<'a> {
         // readers above used — NOT `spec.verify_crc`, which is the BAM/SAM
         // source's knob (a command that left it hardcoded, as runall did, made
         // the split ignore `--no-check-crc`). The eligibility gate guarantees
-        // every split path is a non-stdin BGZF file, so the first input's
+        // every split path is a reopenable BGZF file, so the first input's
         // resolution (flag, else verify-a-file) holds for every stream; the
         // value is unused when `bgzf_paths` is `None`.
         let split_verify_crc = inputs.first().is_some_and(|first| {
@@ -1535,8 +1536,8 @@ impl<'a> ChainBuilder<'a> {
         ))
     }
 
-    /// Build the parallel BGZF FASTQ decode front for `paths` (one reopenable,
-    /// non-stdin BGZF file per stream) and return the chain tail
+    /// Build the parallel BGZF FASTQ decode front for `paths` (one reopenable
+    /// BGZF file per stream) and return the chain tail
     /// (`FastqTemplateBatch`), matching the fused path's output contract.
     ///
     /// Per stream: `ReadFastqBlocks` (Serial, raw block read, pinned to a
@@ -1547,7 +1548,7 @@ impl<'a> ChainBuilder<'a> {
     /// `K >= 2`, or `WrapRawFastq1 → ParseAndZipFastqN` for `K == 1`.
     ///
     /// Reached for ANY-K all-BGZF source (the eligibility gate in
-    /// `open_fastq_source` rejects only interleaved / non-BGZF / stdin inputs).
+    /// `open_fastq_source` rejects only interleaved / non-BGZF / read-once inputs).
     /// The raw files are opened fresh: the decoder-wrapped `readers` were
     /// consumed only for encoding detection.
     ///

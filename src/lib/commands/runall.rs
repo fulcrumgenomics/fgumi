@@ -1683,6 +1683,7 @@ impl RunAll {
                     !opts.inputs.is_empty(),
                     "--extract::inputs is required when --start-from extract"
                 );
+                crate::commands::extract::ensure_sole_stdin(&opts.inputs, "--extract::inputs")?;
                 anyhow::ensure!(
                     !opts.read_structures.is_empty(),
                     "--extract::read-structures is required when --start-from extract"

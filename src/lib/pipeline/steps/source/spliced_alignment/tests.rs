@@ -21,6 +21,23 @@ fn record(name: &[u8]) -> RawRecord {
         .build()
 }
 
+/// Two readers of one descriptor each start where it stands, and neither moves
+/// it or the other.
+#[test]
+fn positional_readers_of_one_descriptor_are_independent() {
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(b"skipped rest").unwrap();
+    file.seek(SeekFrom::Start(8)).unwrap();
+    let reader = || PositionalReader::from_current_position(file.try_clone().unwrap()).unwrap();
+    let mut readers = [reader(), reader()];
+    for reader in &mut readers {
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "rest");
+    }
+    assert_eq!(file.stream_position().unwrap(), 8);
+}
+
 /// Make explicit block boundaries, independent of the splice implementation.
 fn write_bam(path: &Path, header: &Header, records: &[RawRecord], cuts: &[usize]) {
     let mut bytes = Vec::new();

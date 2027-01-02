@@ -25,7 +25,7 @@ use anyhow::{Context as _, Result, bail};
 use clap::CommandFactory;
 
 use super::{FileChecks, RunAll, RunPlan};
-use crate::pipeline::chains::{SideBoundary, Stage};
+use crate::pipeline::chains::{SideBoundary, SourceSpec, Stage};
 
 /// The script `runall --explain` prints for `run`.
 ///
@@ -840,6 +840,42 @@ impl Context<'_> {
     }
 }
 
+/// Whether `path` is stdin by any name, `/dev/fd/0` included.
+fn names_stdin(path: &Path) -> bool {
+    fgumi_bam_io::is_stdin_path(path) || fgumi_metrics::writer::kernel_alias_fd(path) == Some(0)
+}
+
+/// Whether `path` names a descriptor this process was given, other than stdin.
+/// The shell that runs the script has no such descriptor.
+fn names_other_descriptor(path: &Path) -> bool {
+    fgumi_metrics::writer::kernel_alias_fd(path).is_some_and(|fd| fd != 0)
+}
+
+/// Rejects FASTQ inputs the script's `fgumi extract` could not read: a
+/// descriptor of this process, and stdin under two names.
+fn check_fastq_inputs(source: &SourceSpec) -> Result<()> {
+    let inputs = match source {
+        SourceSpec::Fastqs { paths, .. } => paths.as_slice(),
+        SourceSpec::InterleavedFastq { path, .. } => std::slice::from_ref(path),
+        _ => return Ok(()),
+    };
+    if let Some(input) = inputs.iter().find(|input| names_other_descriptor(input)) {
+        bail!(
+            "--explain cannot print the extract stage for --extract::inputs {}: it names a \
+             descriptor of this process, which the script cannot read; give the input as a file \
+             or a FIFO",
+            input.display()
+        );
+    }
+    if inputs.iter().filter(|input| names_stdin(input)).count() > 1 {
+        bail!(
+            "--explain cannot print the extract stage: --extract::inputs names stdin more than \
+             once, and the script can read it only once"
+        );
+    }
+    Ok(())
+}
+
 /// Builds the explanation of `run` from its validated `plan`.
 ///
 /// # Errors
@@ -847,6 +883,7 @@ impl Context<'_> {
 /// Returns an error if a stage has no standalone command (an internal error),
 /// the aligner's arguments are invalid, or a side output cannot be reproduced.
 fn explain(run: &RunAll, plan: &RunPlan) -> Result<Explanation> {
+    check_fastq_inputs(&plan.spec.source)?;
     let mut cx = Context { run, plan, typed: Typed::new(&run.given)?, async_reader_placed: false };
     let mut blocks = Vec::new();
     let mut stage_labels = Vec::new();
@@ -1276,11 +1313,8 @@ fn align_block(
         run.aligner_bin.as_deref(),
     )?;
 
-    // A descriptor alias other than stdin names a descriptor this process was
-    // given; the shell that runs the script has no such descriptor.
-    let descriptor = fgumi_metrics::writer::kernel_alias_fd(input);
-    let reads_stdin = fgumi_bam_io::is_stdin_path(input) || descriptor == Some(0);
-    if descriptor.is_some() && !reads_stdin {
+    let reads_stdin = names_stdin(input);
+    if names_other_descriptor(input) {
         bail!(
             "--explain cannot print the align stage for --input {}: it names a descriptor of \
              this process, which the script cannot read; give the input as a file, a FIFO \
@@ -3436,6 +3470,46 @@ fgumi group \\
                 )
             ),
         }
+    }
+
+    /// An extract input must be one the script's shell can read.
+    #[rstest]
+    #[case::descriptor(&["/dev/fd/3", "b.fq"], "give the input as a file or a FIFO")]
+    #[case::proc_descriptor(&["a.fq", "/proc/self/fd/4"], "give the input as a file or a FIFO")]
+    #[case::stdin_twice(&["/dev/fd/0", "/dev/fd/0"], "names stdin more than once")]
+    fn extract_inputs_the_script_cannot_read(#[case] inputs: &[&str], #[case] expected: &str) {
+        let mut args =
+            vec!["--start-from", "extract", "--stop-after", "extract", "--extract::inputs"];
+        args.extend(inputs);
+        args.extend(["--extract::read-structures", "8M+T", "+T", "--extract::sample", "s"]);
+        args.extend(["--extract::library", "l", "-o", "out.bam"]);
+        let error = explained_in(Path::new("."), &args).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains("--extract::inputs"), "{error}");
+    }
+
+    /// A sole extract input may be stdin by any name.
+    #[rstest]
+    #[case::dash("-")]
+    #[case::dev_fd_0("/dev/fd/0")]
+    fn extract_from_stdin_is_explained(#[case] input: &str) {
+        let explanation = explained(&[
+            "--start-from",
+            "extract",
+            "--stop-after",
+            "extract",
+            "--extract::inputs",
+            input,
+            "--extract::read-structures",
+            "8M+T",
+            "--extract::sample",
+            "s",
+            "--extract::library",
+            "l",
+            "-o",
+            "out.bam",
+        ]);
+        assert!(words(&explanation)[0].1[0].iter().any(|word| word == input));
     }
 
     #[test]

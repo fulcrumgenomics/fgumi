@@ -8,6 +8,19 @@ Common errors and unexpected results, with their causes and fixes.
 
 **Fix.** Supply exactly one read structure per FASTQ, in the same order as `--inputs`, and use `+` for the final segment so it absorbs whatever bases remain (e.g. `8M+T` rather than `8M142T` when read length varies). See [Read Structures](read-structures.md) for the syntax and worked examples.
 
+## `fgumi extract` hangs reading two or more pipes
+
+**Cause.** One program is writing several of the input pipes, and it is waiting for fgumi to read one pipe while fgumi waits for data on another. fgumi needs the inputs in step and reads each pipe ahead by a limited amount. This happens in two cases:
+
+- The program gets more than about 50 MiB ahead on one pipe, for example by writing all of R1 before any of R2. The amount is counted as written to the pipe, so in compressed bytes for a compressed FASTQ.
+- The records of one input are much longer than those of another (for example, an 8 bp index read beside a read of several kilobases), and `--threads` is less than the number of inputs. The default is one thread. This can hang even if the program writes the reads of each pair together.
+
+Pipes written by separate programs, such as `--inputs <(zcat r1.fq.gz) <(zcat r2.fq.gz)`, do not hang.
+
+**Fix.** Use a separate program for each input, write regular files first, or have the program write one interleaved stream and pass `--interleaved`. For inputs with very different record lengths, setting `--threads` to at least the number of inputs also helps. The same applies to `fgumi runall --start-from extract`.
+
+With several inputs, each pipe can use up to 64 MiB of memory for its buffer, outside `--max-memory`. A BGZF FASTQ read from one of several pipes is decompressed on a single thread; regular BGZF files are decompressed in parallel when every input is one.
+
 ## "Input BAM must be template-coordinate sorted"
 
 ```text

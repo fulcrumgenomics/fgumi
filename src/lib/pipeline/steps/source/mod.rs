@@ -493,7 +493,7 @@ fn open_stream_by_content(reader: Box<dyn Read + Send>, subject: &str) -> io::Re
 /// # Errors
 ///
 /// Returns the error from starting the read buffer's thread.
-fn stream_reader(
+pub(crate) fn stream_reader(
     reader: Box<dyn Read + Send>,
     budget: usize,
     async_reader: bool,
