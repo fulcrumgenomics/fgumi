@@ -1,8 +1,25 @@
-//! A sort chain's output staged beside its destination, published only when
-//! the run succeeded and wrote every record it read.
+//! Outputs staged beside their destinations and published only when the run
+//! succeeded: a sort's ([`StagedSortOutput`]) and a chain's text outputs
+//! ([`StagedOutputs`], used by `fgumi fastq`).
+//!
+//! # Text outputs
+//!
+//! [`StagedOutputs::stage`] gives the chain's sink a temp to write in place of
+//! a regular-file destination. Run as a success-only hook, [`StagedOutputs`]
+//! then renames every temp into place, so a run that fails earlier leaves each
+//! destination as it was. Stdout, descriptor aliases, FIFOs and devices cannot
+//! be renamed onto and are written directly ([`writes_in_place`]).
+//!
+//! Each rename is atomic, but several outputs are not replaced as a set: if one
+//! rename fails, those before it stay in place, and the error says which
+//! outputs were written and which were not.
+//!
+//! # Sort outputs
+//!
+//! A sort also publishes only when it wrote every record it read.
 //!
 //! `fgumi sort`, `fgumi_lib::sort::sort_bam` and `fgumi simulate` all write
-//! through it: the chain's sink writes a temp
+//! through [`StagedSortOutput`]: the chain's sink writes a temp
 //! ([`fgumi_sort::MergeOutputTarget`]: stdout streamed directly, a symlinked
 //! destination followed, a non-regular destination refused, the file's mode
 //! re-stamped on publish), and the BAI the sink derives beside it. A failed
@@ -24,10 +41,13 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 
 use super::SinkSpec;
+use super::finalize::FinalizeHook;
 use super::sink_spec::IndexKind;
+use crate::commands::common::{names_a_standard_stream, paths_refer_to_same_file};
+use crate::inline_metrics_collector::names_one_file_ignoring_case;
 
 /// A staged sort output (see the module docs).
 pub(crate) struct StagedSortOutput {
@@ -210,10 +230,380 @@ fn ensure_all_written(stats: &fgumi_sort::SortStats, output: &Path) -> Result<()
     Ok(())
 }
 
+/// Whether `path` is written directly rather than staged: stdout, a descriptor
+/// alias (`/dev/fd/N`, even one open on a regular file, which the process that
+/// opened it owns), or an existing path that is not a regular file.
+fn writes_in_place(path: &Path) -> bool {
+    names_a_standard_stream(path) || std::fs::metadata(path).is_ok_and(|m| !m.file_type().is_file())
+}
+
+/// One output written to a temp.
+struct StagedOutput {
+    /// The option and path that asked for it, such as `--out1 r1.fq`.
+    requested: String,
+    target: fgumi_sort::MergeOutputTarget,
+}
+
+/// Outputs a chain writes to temps beside their destinations. As a success-only
+/// hook it renames each onto its destination; dropped unrun, it removes them.
+///
+/// Stage only while a termination scope is open (`build_for` opens one), or a
+/// signal leaves the temps behind.
+#[derive(Default)]
+pub(crate) struct StagedOutputs {
+    outputs: Vec<StagedOutput>,
+}
+
+impl StagedOutputs {
+    /// The path the sink for `dest`, given by option `flag`, must open: a new
+    /// temp for a regular-file destination, `dest` itself for one written
+    /// directly ([`writes_in_place`]). `command` names the temp.
+    ///
+    /// The destination itself is not opened again until the run has succeeded,
+    /// so whatever can be foreseen to stop it being written is an error here.
+    ///
+    /// # Errors
+    ///
+    /// A temp that cannot be created in the destination's directory; a
+    /// destination that names a directory, exists but cannot be opened for
+    /// writing, or is the same file as one already staged.
+    pub(crate) fn stage(&mut self, dest: &Path, flag: &str, command: &str) -> Result<PathBuf> {
+        if writes_in_place(dest) {
+            return Ok(dest.to_path_buf());
+        }
+        let target = fgumi_sort::MergeOutputTarget::create_for(dest, command)?;
+        if let Some(resolved) = resolved_destination(&target) {
+            ensure_writable_file(resolved)?;
+            if let Some(prior) = self.outputs.iter().find(|prior| {
+                resolved_destination(&prior.target).is_some_and(|prior| same_file(prior, resolved))
+            }) {
+                bail!(
+                    "it is the same file as {}; give one of them a different path",
+                    prior.requested
+                );
+            }
+        }
+        let path = target.path().to_path_buf();
+        self.outputs.push(StagedOutput { requested: format!("{flag} {}", dest.display()), target });
+        Ok(path)
+    }
+
+    /// Whether nothing was staged.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.outputs.is_empty()
+    }
+}
+
+impl FinalizeHook for StagedOutputs {
+    fn finalize(self: Box<Self>) -> Result<()> {
+        // A termination request that landed after the run finished: leave every
+        // destination alone.
+        crate::termination::check()?;
+        let mut written = Vec::new();
+        let mut outputs = self.outputs.into_iter();
+        while let Some(StagedOutput { requested, target }) = outputs.next() {
+            if let Err(e) = target.persist() {
+                // Consuming the remaining outputs removes their temps.
+                let not_written: Vec<String> =
+                    std::iter::once(requested).chain(outputs.map(|o| o.requested)).collect();
+                let written = if written.is_empty() { "none".into() } else { written.join(", ") };
+                return Err(e.context(format!(
+                    "could not put every output in place (written: {written}; not written: {})",
+                    not_written.join(", ")
+                )));
+            }
+            written.push(requested);
+        }
+        Ok(())
+    }
+}
+
+/// Where `target` will be renamed to, with symlinks followed.
+fn resolved_destination(target: &fgumi_sort::MergeOutputTarget) -> Option<&Path> {
+    match target {
+        fgumi_sort::MergeOutputTarget::Temp { dest, .. } => Some(dest),
+        fgumi_sort::MergeOutputTarget::Stdout(_) => None,
+    }
+}
+
+/// Refuse a destination that writing it directly would have refused: a rename
+/// ignores a file's own write permission, and fails only after the run for a
+/// path that cannot name a file.
+fn ensure_writable_file(dest: &Path) -> Result<()> {
+    let name = dest.as_os_str().as_encoded_bytes();
+    ensure!(
+        !name.ends_with(b"/") && !name.ends_with(b"/."),
+        "{} names a directory, not a file",
+        dest.display()
+    );
+    // Opened without truncating, so an existing file keeps its contents.
+    match std::fs::OpenOptions::new().write(true).open(dest) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("failed to open output {}", dest.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether two resolved destinations are one file, which need not exist yet.
+fn same_file(a: &Path, b: &Path) -> bool {
+    paths_refer_to_same_file(a, b) || names_one_file_ignoring_case(a, b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    /// The names in `dir` of outputs still staged.
+    fn staged_leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".fgumi-"))
+            .collect()
+    }
+
+    /// Regular files, present or not and through links, are staged; anything a
+    /// rename would replace or cannot reach is written directly. Relative
+    /// paths are resolved in a directory holding one entry of each kind.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::new_file("new.fq", false)]
+    #[case::existing_file("file", false)]
+    #[case::symlink_to_file("link_to_file", false)]
+    #[case::dangling_symlink("dangling", false)]
+    #[case::symlink_to_fifo("link_to_fifo", true)]
+    #[case::symlink_to_descriptor("link_to_fd", true)]
+    #[case::fifo("fifo", true)]
+    #[case::directory("dir", true)]
+    #[case::dev_stdout("/dev/stdout", true)]
+    #[case::dev_stderr("/dev/stderr", true)]
+    #[case::dev_fd("/dev/fd/1", true)]
+    #[case::dev_null("/dev/null", true)]
+    fn only_regular_files_are_staged(#[case] name: &str, #[case] in_place: bool) {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("file"), b"previous").unwrap();
+        std::fs::create_dir(at("dir")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(at("fifo")).status().unwrap().success());
+        symlink("file", at("link_to_file")).unwrap();
+        symlink("missing", at("dangling")).unwrap();
+        symlink("fifo", at("link_to_fifo")).unwrap();
+        symlink("/dev/fd/1", at("link_to_fd")).unwrap();
+
+        // `join` keeps an absolute `name` as it is.
+        let dest = at(name);
+        assert_eq!(writes_in_place(&dest), in_place);
+
+        let mut outputs = StagedOutputs::default();
+        let path = outputs.stage(&dest, "--output", "fastq").unwrap();
+        assert_eq!(path == dest, in_place, "{}", path.display());
+        assert_eq!(staged_leftovers(dir.path()).len(), usize::from(!in_place));
+        assert_eq!(outputs.is_empty(), in_place);
+    }
+
+    /// `-` is stdout, not a file of that name.
+    #[test]
+    fn a_dash_is_written_directly() {
+        assert!(writes_in_place(Path::new("-")));
+    }
+
+    /// A destination that cannot be written is refused before the run, and left
+    /// as it was. Catches: a write-protected file replaced, as a rename allows,
+    /// and a path that only the final rename would reject.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::write_protected("protected", "Permission denied")]
+    #[case::link_to_write_protected("link_to_protected", "Permission denied")]
+    #[case::new_directory("new/", "names a directory")]
+    #[case::new_directory_dot("new/.", "names a directory")]
+    #[case::link_to_new_directory("link_to_new_dir", "names a directory")]
+    #[case::file_as_directory("protected/.", "names a directory")]
+    #[case::name_too_long(&"n".repeat(300), "File name too long")]
+    #[case::missing_directory("missing/new", "failed to create a fastq temp file")]
+    fn an_unwritable_destination_is_refused(#[case] name: &str, #[case] expected: &str) {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let protected = dir.path().join("protected");
+        std::fs::write(&protected, b"previous").unwrap();
+        std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o444)).unwrap();
+        symlink("protected", dir.path().join("link_to_protected")).unwrap();
+        symlink("new/", dir.path().join("link_to_new_dir")).unwrap();
+        if expected == "Permission denied"
+            && std::fs::OpenOptions::new().write(true).open(&protected).is_ok()
+        {
+            println!("SKIP an_unwritable_destination_is_refused: running as root");
+            return;
+        }
+
+        let mut outputs = StagedOutputs::default();
+        // Joined as text: `Path::join` would keep the spelling too, but this
+        // makes plain that a trailing `/` or `/.` reaches `stage`.
+        let dest = PathBuf::from(format!("{}/{name}", dir.path().display()));
+        let err = outputs.stage(&dest, "--output", "fastq").unwrap_err();
+
+        assert!(format!("{err:#}").contains(expected), "{err:#}");
+        assert!(outputs.is_empty());
+        assert_eq!(staged_leftovers(dir.path()), Vec::<String>::new());
+        assert_eq!(std::fs::read(&protected).unwrap(), b"previous");
+    }
+
+    /// Whether two names are one file.
+    #[derive(Clone, Copy, Debug)]
+    enum Alias {
+        Yes,
+        No,
+        /// Only where the filesystem ignores case.
+        IfCaseIgnored,
+    }
+
+    /// Two outputs that are one file which does not exist yet are refused:
+    /// otherwise the second rename would replace the first output. Outputs that
+    /// only look alike are not. Links are relative unless named `abs`.
+    #[cfg(unix)]
+    #[rstest]
+    #[case::links_to_one_target("rel_x", "rel_x2", Alias::Yes)]
+    #[case::link_and_its_target("rel_x", "x", Alias::Yes)]
+    #[case::absolute_and_relative_links("abs_x", "rel_x", Alias::Yes)]
+    #[case::link_in_a_subdirectory("sub/up_x", "x", Alias::Yes)]
+    #[case::names_differing_in_case("x", "X", Alias::IfCaseIgnored)]
+    #[case::link_to_a_name_differing_in_case("rel_x", "X", Alias::IfCaseIgnored)]
+    #[case::distinct_names("x", "y", Alias::No)]
+    #[case::links_to_distinct_targets("rel_x", "rel_y", Alias::No)]
+    #[case::one_name_in_two_directories("x", "sub/x", Alias::No)]
+    fn outputs_naming_one_new_file_are_refused(
+        #[case] first: &str,
+        #[case] second: &str,
+        #[case] alias: Alias,
+    ) {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir(at("sub")).unwrap();
+        symlink("x", at("rel_x")).unwrap();
+        symlink("x", at("rel_x2")).unwrap();
+        symlink("y", at("rel_y")).unwrap();
+        symlink(at("x"), at("abs_x")).unwrap();
+        symlink("../x", at("sub/up_x")).unwrap();
+        std::fs::write(at("case"), b"").unwrap();
+        let refused = match alias {
+            Alias::Yes => true,
+            Alias::No => false,
+            Alias::IfCaseIgnored => at("CASE").exists(),
+        };
+
+        let mut outputs = StagedOutputs::default();
+        outputs.stage(&at(first), "--out2", "fastq").unwrap();
+        let result = outputs.stage(&at(second), "--out1", "fastq");
+
+        assert_eq!(result.is_err(), refused, "{result:?}");
+        if let Err(e) = result {
+            let prior = format!("same file as --out2 {}", at(first).display());
+            assert!(e.to_string().contains(&prior), "{e:#}");
+        }
+    }
+
+    /// When one rename fails, the outputs before it stay in place, the rest are
+    /// left as they were, and the error says which is which.
+    #[test]
+    fn a_failed_rename_reports_what_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("c"), b"previous").unwrap();
+        let mut outputs = StagedOutputs::default();
+        for (flag, name) in [("--out2", "a"), ("--out0", "b"), ("--out1", "c")] {
+            let staged = outputs.stage(&at(name), flag, "fastq").unwrap();
+            std::fs::write(staged, name).unwrap();
+        }
+        // A file cannot be renamed onto a directory.
+        std::fs::create_dir(at("b")).unwrap();
+
+        let err = Box::new(outputs).finalize().unwrap_err();
+
+        let expected = format!(
+            "(written: --out2 {}; not written: --out0 {}, --out1 {})",
+            at("a").display(),
+            at("b").display(),
+            at("c").display()
+        );
+        assert!(err.to_string().contains(&expected), "{err:#}");
+        assert_eq!(std::fs::read(at("a")).unwrap(), b"a");
+        assert_eq!(std::fs::read(at("c")).unwrap(), b"previous");
+        assert_eq!(staged_leftovers(dir.path()), Vec::<String>::new());
+    }
+
+    /// Publishing renames every temp onto its destination, with the mode
+    /// `File::create` would leave, and follows a symlink to its target.
+    #[cfg(unix)]
+    #[test]
+    fn publishing_renames_every_staged_output() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let mode = |name: &str| std::fs::metadata(at(name)).unwrap().permissions().mode() & 0o777;
+        std::fs::write(at("existing"), b"previous").unwrap();
+        std::fs::set_permissions(at("existing"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::write(at("target"), b"previous").unwrap();
+        std::os::unix::fs::symlink("target", at("link")).unwrap();
+        std::fs::File::create(at("reference")).unwrap();
+
+        let mut outputs = StagedOutputs::default();
+        for name in ["new", "existing", "link"] {
+            let staged = outputs.stage(&at(name), "--output", "fastq").unwrap();
+            std::fs::write(staged, name).unwrap();
+        }
+        Box::new(outputs).finalize().unwrap();
+
+        assert_eq!(std::fs::read(at("new")).unwrap(), b"new");
+        assert_eq!(std::fs::read(at("existing")).unwrap(), b"existing");
+        assert_eq!(std::fs::read(at("target")).unwrap(), b"link");
+        assert!(at("link").is_symlink());
+        assert_eq!(mode("new"), mode("reference"));
+        assert_eq!(mode("existing"), 0o640);
+        assert_eq!(staged_leftovers(dir.path()), Vec::<String>::new());
+    }
+
+    /// How staged outputs end without being published.
+    #[derive(Clone, Copy, Debug)]
+    enum Unpublished {
+        /// The build or the run failed, was cancelled or panicked, so the hook
+        /// never ran.
+        NotRun,
+        /// A termination request arrived between the end of the run and the hook.
+        TerminationRequested,
+    }
+
+    /// Outputs that are not published are removed, and the destination keeps
+    /// its bytes.
+    #[rstest]
+    fn unpublished_outputs_are_removed(
+        #[values(Unpublished::NotRun, Unpublished::TerminationRequested)] ending: Unpublished,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (existing, new) = (dir.path().join("existing"), dir.path().join("new"));
+        std::fs::write(&existing, b"previous").unwrap();
+        let mut outputs = StagedOutputs::default();
+        for dest in [&existing, &new] {
+            std::fs::write(outputs.stage(dest, "--output", "fastq").unwrap(), b"partial").unwrap();
+        }
+        assert_eq!(staged_leftovers(dir.path()).len(), 2);
+
+        match ending {
+            Unpublished::NotRun => drop(outputs),
+            Unpublished::TerminationRequested => {
+                crate::termination::set_test_request_on_this_thread(true);
+                let result = Box::new(outputs).finalize();
+                crate::termination::set_test_request_on_this_thread(false);
+                assert!(crate::termination::is_cancellation(&result.unwrap_err()));
+            }
+        }
+
+        assert_eq!(std::fs::read(&existing).unwrap(), b"previous");
+        assert!(!new.exists());
+        assert_eq!(staged_leftovers(dir.path()), Vec::<String>::new());
+    }
 
     /// The sink's format, index and CRAM file ID follow the destination name
     /// and `--write-index`, while it writes to the staged path. Catches: the

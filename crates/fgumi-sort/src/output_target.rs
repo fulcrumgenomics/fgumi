@@ -1,27 +1,27 @@
-//! The atomic output of a merge: stage in a same-directory temp, persist only
-//! on success.
+//! A command's atomic file output: stage in a same-directory temp, persist only
+//! on success. Used by `merge`, `sort`, `simulate` and `fastq`.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use fgumi_bam_io::is_stdout_path;
 
-/// Where a merge writes its output.
+/// Where a command writes one of its outputs.
 ///
-/// For a regular file, the merge writes to an exclusive, uniquely-named
+/// For a regular file, the command writes to an exclusive, uniquely-named
 /// [`tempfile::NamedTempFile`] in the output's directory and atomically
 /// [`persist`](MergeOutputTarget::persist)s it into place on success. Because the
 /// temp is RAII-owned, *any* error path (a sort-order violation, a write failure,
-/// `finish` failing) drops it and removes the file — a rejected or failed merge
+/// `finish` failing) drops it and removes the file — a rejected or failed run
 /// never leaves a partial/corrupt output or a stray temp behind. The
 /// same-directory temp keeps the rename atomic (same filesystem), and exclusive
 /// creation avoids clobbering a concurrent run or a stale leftover.
 ///
-/// Stdout can't be renamed, so it is written directly (a mid-merge failure there
+/// Stdout can't be renamed, so it is written directly (a mid-run failure there
 /// leaves whatever was already streamed, which is unavoidable for a pipe).
 ///
 /// A `NamedTempFile` is created `0600`, so persisting it verbatim would silently
-/// make merged output owner-only. To preserve the semantics of the pre-atomic-temp
+/// make the output owner-only. To preserve the semantics of the pre-atomic-temp
 /// direct write (`File::create`), [`persist`](MergeOutputTarget::persist) re-stamps
 /// the temp to the mode the final file must carry — via the shared
 /// [`fgumi_bam_io::restamp_for_persist`] — before the rename.
@@ -96,7 +96,7 @@ impl MergeOutputTarget {
         Ok(Self::Temp { temp, dest })
     }
 
-    /// The path the merged BAM is written to.
+    /// The path the output is written to.
     #[must_use]
     pub fn path(&self) -> &Path {
         match self {
@@ -109,7 +109,7 @@ impl MergeOutputTarget {
     /// stdout), first stamping the resolved mode so the output is not left
     /// temp-private (`0600`). Consumes `self`, disarming the RAII auto-remove.
     ///
-    /// The merge wrote the temp through its own descriptor, which its writer
+    /// The command wrote the temp through its own descriptor, which its writer
     /// already closed with the result checked (`OutputFile`); the temp's own
     /// handle is closed here, also checked, before the rename. The rename is
     /// atomic against a failure of this process, not a host crash: the data is
@@ -132,17 +132,16 @@ impl MergeOutputTarget {
         if let Self::Temp { temp, dest } = self {
             // Re-stamp the temp to the mode `File::create(dest)` would produce
             // before the rename: `NamedTempFile` is `0600`, and `persist` keeps
-            // that mode, so merged output would otherwise be owner-only. The
+            // that mode, so the output would otherwise be owner-only. The
             // shared helper derives that mode by probing `File::create` once per
             // process (cached) rather than mutating the process-wide umask, so it
             // is safe under concurrent output creation regardless of when it
             // first runs.
             fgumi_bam_io::restamp_for_persist(temp.as_file(), &dest).with_context(|| {
-                format!("failed to set mode on merge temp for {}", dest.display())
+                format!("failed to set the mode of the staged output for {}", dest.display())
             })?;
-            fgumi_bam_io::persist_after_close(temp, &dest, close).with_context(|| {
-                format!("failed to finalize merged output at {}", dest.display())
-            })?;
+            fgumi_bam_io::persist_after_close(temp, &dest, close)
+                .with_context(|| format!("failed to publish the output at {}", dest.display()))?;
         }
         Ok(())
     }

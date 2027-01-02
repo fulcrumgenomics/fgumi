@@ -256,7 +256,7 @@ fn signal_stops_the_aligner_group_and_kills_fgumi_by_that_signal(
 /// stderr of a pipeline command stopped by a signal: the run is reported as
 /// cancelled, not as a failure.
 fn assert_reported_as_cancellation(stderr: &str) {
-    assert!(stderr.contains("Run cancelled; its output is incomplete"), "{stderr}");
+    assert!(stderr.contains("Run cancelled; any output it wrote may be incomplete"), "{stderr}");
     assert!(!stderr.contains("Run aborted"), "{stderr}");
     assert!(!stderr.contains("Error:"), "a cancellation is not an error:\n{stderr}");
     assert!(!stderr.contains("panicked"), "{stderr}");
@@ -502,6 +502,47 @@ fn interrupted_sort_cleans_up_and_keeps_the_destination(
     if write_index {
         assert_eq!(std::fs::read(out_dir.join("dest.bam.bai")).expect("read bai"), SENTINEL);
     }
+    assert_reported_as_cancellation(&fgumi.stderr());
+}
+
+/// An interrupted `fastq` removes its staged output and leaves the existing
+/// destination untouched.
+#[rstest]
+fn interrupted_fastq_cleans_up_and_keeps_the_destination(
+    #[values(Sig::Int, Sig::Term, Sig::Hup)] sig: Sig,
+) {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = tmp.path();
+    let bam = std::fs::read(unsorted_bam(dir, 20_000)).expect("read fixture");
+    let fifo_path = dir.join("input.fifo");
+    make_fifo(&fifo_path);
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).expect("mkdir");
+    let output = out_dir.join("dest.fq");
+    std::fs::write(&output, SENTINEL).expect("write sentinel");
+
+    let mut command = fgumi();
+    command.args(["fastq", "-i", p(&fifo_path), "-o", p(&output), "--threads", "2"]);
+    let mut fgumi = Fgumi::spawn(command, dir);
+    // The input is opened inside the chain build's termination scope.
+    let mut fifo = HeldFifo::feed_open(open_fifo_once_read(&mut fgumi, &fifo_path), bam);
+    // Records have been written, somewhere other than the destination.
+    fgumi.wait_until(Duration::from_secs(30), "staged records", |_| {
+        files_under(&out_dir)
+            .iter()
+            .any(|f| *f != output && std::fs::metadata(f).is_ok_and(|m| m.len() > 0))
+    });
+
+    fgumi.send(sig, Target::Group);
+    fgumi.wait_for_notice();
+    // End the input, as an interrupted upstream would, without joining the
+    // writer: a join inside the deadline window could absorb a slow exit.
+    fifo.release();
+    fgumi.assert_dies_by(sig, Duration::from_secs(7));
+    fifo.close();
+
+    assert_eq!(entries_in(&out_dir), ["dest.fq"], "staged output left behind");
+    assert_eq!(std::fs::read(&output).expect("read dest"), SENTINEL);
     assert_reported_as_cancellation(&fgumi.stderr());
 }
 

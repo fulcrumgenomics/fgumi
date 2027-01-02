@@ -69,6 +69,14 @@ to aligners. Input should be queryname-sorted or template-coordinate sorted. Any
 stdout is always plain text. The conversion runs on the typed-step pipeline, so
 `--threads` parallelizes both BAM decompression and BGZF output compression.
 
+A file output is written to a temporary file in the same directory, then renamed
+into place at the end of a successful run. The directory must be writable, with
+room for the old and new files together. If the run fails before then, existing
+files are left unchanged. --out1, --out2 and --out0 are renamed one after
+another: if a rename fails, the error lists which files were written and which
+were not. Stdout, FIFOs and /dev/fd/N are written directly, so after a failure
+they hold partial output: check the exit status.
+
 For STAR's paired SAM input (`--readFilesType SAM PE`), use `--format sam`
 instead of FASTQ. This exports reads for alignment, not a SAM copy of the input:
 reads are restored to their original orientation, marked unmapped, and written
@@ -153,7 +161,8 @@ pub struct Fastq {
     /// Output FASTQ file, or `-` / `/dev/stdout` for stdout. If omitted, the
     /// FASTQ stream is written to stdout (the default, intended for piping
     /// straight to an aligner). A `.gz`/`.bgz` path is BGZF-compressed; stdout
-    /// is always plain text.
+    /// is always plain text. A file appears (or is replaced) only when the run
+    /// succeeds.
     #[arg(short = 'o', long = "output")]
     pub output: Option<PathBuf>,
 
@@ -421,7 +430,7 @@ impl Command for Fastq {
         }
 
         // Refuse to clobber the input BAM or route two streams to the same file
-        // before opening anything (a sink truncates its path on create). Only
+        // before opening anything (a sink truncates its path, or a rename replaces it). Only
         // user-specified outputs are checked; the default interleaved stdout
         // (`self.output == None`) names no file and is skipped. `reject_output_collisions`
         // handles output-vs-output (including stdout multiplexing and `./`/symlink
