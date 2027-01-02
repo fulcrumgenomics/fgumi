@@ -751,7 +751,7 @@ impl DuplexConsensusCaller {
     /// which adds these suffixes to indicate the strand of the source duplex molecule.
     ///
     /// NOTE: This function is used only in tests. Production code uses
-    /// [`partition_reads_by_strand_simple`] which is more efficient.
+    /// [`Self::partition_records_by_strand`] which is more efficient.
     #[cfg(test)]
     #[expect(
         clippy::type_complexity,
@@ -2398,347 +2398,99 @@ impl DuplexConsensusCaller {
             debug!("MI {}: BA-R2 consensus len={}", base_mi, cons.len());
         }
 
-        // Create duplex consensus from AB and BA single-strand consensuses
-        // Duplex R1 = combine(AB-R1, BA-R1), Duplex R2 = combine(AB-R2, BA-R2)
-        debug!(
-            "MI {}: Match pattern: AB-R1={}, AB-R2={}, BA-R1={}, BA-R2={}",
-            base_mi,
-            ab_r1_consensus.is_some(),
-            ab_r2_consensus.is_some(),
-            ba_r1_consensus.is_some(),
-            ba_r2_consensus.is_some()
-        );
+        // Output R1 is called from AB-R1 and BA-R2, and output R2 from AB-R2 and BA-R1, as in
+        // fgbio: each pair holds the reads of one physical end of the molecule.
+        //
+        // The exception is a molecule with /B reads only. With one strand group present fgbio
+        // treats that group as "AB", so output R1 comes from its R1s and output R2 from its R2s.
+        // Taking output R1 from BA-R2 there too would keep it on the physical strand that AB-R1
+        // would have sequenced, but would not reproduce fgbio. BA still goes in the BA slot, so
+        // that is_ba_only is set and the per-strand methylation tags are bm/bu/bt: they record
+        // which strand *group* the bases came from, which the end does not affect.
+        let ba_r1 = (&ba_r1_consensus, &filtered_ba_r1_raws);
+        let ba_r2 = (&ba_r2_consensus, &filtered_ba_r2_raws);
+        let ((r1_ba, r1_ba_raws), (r2_ba, r2_ba_raws)) =
+            if a_records.is_empty() { (ba_r1, ba_r2) } else { (ba_r2, ba_r1) };
+        let (r1_ab, r2_ab) = (&ab_r1_consensus, &ab_r2_consensus);
+
+        // Each end is called from whichever strands still have reads there, as fgbio does. A
+        // strand can lose an end to an unmapped mate, to alignment filtering, or to reads with
+        // no usable base. Unlike in fgbio, a molecule with no fully mapped pair is not called if a
+        // strand has one end only.
+        let a_strand_has_one_end =
+            r1_ab.is_some() != r2_ab.is_some() || r1_ba.is_some() != r2_ba.is_some();
         let has_mapped_pair =
-            a_records.iter().chain(&b_records).any(|r| crate::is_mapped_pair(r.flags()));
-        match (ab_r1_consensus, ab_r2_consensus, ba_r1_consensus, ba_r2_consensus) {
-            (Some(ref r1_a), Some(ref r2_a), Some(ref r1_b), Some(ref r2_b)) => {
-                // Both strands have both R1 and R2 - create full duplex
-                debug!("MI {base_mi}: Calling duplex consensus from SS pairs");
+            || a_records.iter().chain(&b_records).any(|r| crate::is_mapped_pair(r.flags()));
+        // An early exit only: `enough` below would reject the same molecules, but after building
+        // their consensuses.
+        let can_meet_min_yx =
+            min_yx_reads == 0 || [r1_ab, r2_ab, r1_ba, r2_ba].iter().all(|c| c.is_some());
 
-                // Collect source reads for error calculation
-                let r1_source_reads: Vec<SourceRead> = r1_a
-                    .source_reads
-                    .iter()
-                    .flatten()
-                    .chain(r2_b.source_reads.iter().flatten())
-                    .cloned()
-                    .collect();
-                let r2_source_reads: Vec<SourceRead> = r2_a
-                    .source_reads
-                    .iter()
-                    .flatten()
-                    .chain(r1_b.source_reads.iter().flatten())
-                    .cloned()
-                    .collect();
+        if can_meet_min_yx && (!a_strand_has_one_end || has_mapped_pair()) {
+            let call = |ab: &Option<VanillaConsensusRead>, ba: &Option<VanillaConsensusRead>| {
+                // Only a two-strand consensus counts errors from the source reads.
+                let sources: Option<Vec<SourceRead>> =
+                    ab.as_ref().zip(ba.as_ref()).map(|(ab, ba)| {
+                        let reads = ab.source_reads.iter().chain(&ba.source_reads);
+                        reads.flatten().cloned().collect()
+                    });
+                Self::duplex_consensus(ab.as_ref(), ba.as_ref(), sources.as_deref())
+            };
+            // Re-check the thresholds against the post-filter depths: `has_minimum_number_of_reads`
+            // above ran on the raw pre-filter counts, and `filter_by_alignment` can drop reads
+            // after it passed. Without this a group whose surviving depth falls below
+            // `--min-reads` still emits a consensus. fgbio applies its equivalent
+            // (`duplexHasMinimumNumberOfReads`) to every emitted consensus, single-strand included
+            // (`DuplexConsensusCaller.scala:221`), for exactly this reason.
+            let enough = |read: &DuplexConsensusRead| {
+                Self::duplex_consensus_has_minimum_reads(
+                    read,
+                    min_total_reads,
+                    min_xy_reads,
+                    min_yx_reads,
+                )
+            };
+            let (duplex_r1, duplex_r2) = (call(r1_ab, r1_ba), call(r2_ab, r2_ba));
+            debug!(
+                "MI {}: Duplex consensus lengths (R1={:?}, R2={:?})",
+                base_mi,
+                duplex_r1.as_ref().map(DuplexConsensusRead::len),
+                duplex_r2.as_ref().map(DuplexConsensusRead::len)
+            );
 
-                // For R1 duplex: combine AB-R1 with BA-R2
-                // This matches fgbio: duplexR1 = duplexConsensus(abR1Consensus, baR2Consensus, ...)
-                let duplex_r1_consensus = Self::duplex_consensus(
-                    Some(r1_a),
-                    Some(r2_b),
-                    if r1_source_reads.is_empty() { None } else { Some(&r1_source_reads) },
-                );
-                debug!("MI {}: duplex_r1 result: {}", base_mi, duplex_r1_consensus.is_some());
-
-                // For R2 duplex: combine AB-R2 with BA-R1
-                // This matches fgbio: duplexR2 = duplexConsensus(abR2Consensus, baR1Consensus, ...)
-                let duplex_r2_consensus = Self::duplex_consensus(
-                    Some(r2_a),
-                    Some(r1_b),
-                    if r2_source_reads.is_empty() { None } else { Some(&r2_source_reads) },
-                );
-                debug!("MI {}: duplex_r2 result: {}", base_mi, duplex_r2_consensus.is_some());
-
-                debug!(
-                    "MI {}: Duplex results (R1={}, R2={})",
-                    base_mi,
-                    duplex_r1_consensus.is_some(),
-                    duplex_r2_consensus.is_some()
-                );
-
-                if let (Some(dr1), Some(dr2)) = (&duplex_r1_consensus, &duplex_r2_consensus) {
-                    debug!(
-                        "MI {}: Duplex consensus lengths (R1={}, R2={})",
-                        base_mi,
-                        dr1.len(),
-                        dr2.len()
-                    );
-                }
-
-                if let (Some(dr1), Some(dr2)) = (duplex_r1_consensus, duplex_r2_consensus) {
-                    // Check if consensus has enough reads after filtering
-                    if Self::duplex_consensus_has_minimum_reads(
-                        &dr1,
-                        min_total_reads,
-                        min_xy_reads,
-                        min_yx_reads,
-                    ) && Self::duplex_consensus_has_minimum_reads(
-                        &dr2,
-                        min_total_reads,
-                        min_xy_reads,
-                        min_yx_reads,
-                    ) {
-                        // Write DuplexConsensusReads as raw bytes
-                        Self::duplex_read_into(
-                            &mut builder,
-                            &mut read_name_buf,
-                            &mut output,
-                            &dr1,
-                            ReadType::R1,
-                            &base_mi,
-                            &filtered_ab_r1_raws,
-                            &filtered_ba_r2_raws,
-                            produce_per_base_tags,
-                            read_name_prefix,
-                            read_group_id,
-                            true, // first of pair
-                            methylation_mode,
-                            cell_tag,
-                            cell_barcode.as_deref(),
-                        )?;
-                        Self::duplex_read_into(
-                            &mut builder,
-                            &mut read_name_buf,
-                            &mut output,
-                            &dr2,
-                            ReadType::R2,
-                            &base_mi,
-                            &filtered_ab_r2_raws,
-                            &filtered_ba_r1_raws,
-                            produce_per_base_tags,
-                            read_name_prefix,
-                            read_group_id,
-                            false, // second of pair
-                            methylation_mode,
-                            cell_tag,
-                            cell_barcode.as_deref(),
-                        )?;
-                        stats.record_consensus_pair();
-                        return Ok((output, stats, DuplexGroupOutcome::Kept));
-                    }
-                    stats.record_rejection(
-                        RejectionReason::InsufficientReads,
-                        a_records.len() + b_records.len(),
-                    );
-                    let rejected_raw = collect_rejected_raw(track_rejects, a_records, b_records);
-                    return Ok((ConsensusOutput::default(), stats, rejected_raw));
-                }
-            }
-            (Some(ref r1_a), Some(ref r2_a), None, None) => {
-                // Only AB strand - check if single-strand consensus is allowed (min_yx_reads == 0)
-                if min_yx_reads == 0 {
-                    // Use duplex_consensus with only AB (no BA)
-                    let duplex_r1 = Self::duplex_consensus(Some(r1_a), None, None);
-                    let duplex_r2 = Self::duplex_consensus(Some(r2_a), None, None);
-
-                    // Re-check the thresholds against the post-filter depths, as the
-                    // both-strand arm does: `has_minimum_number_of_reads` above ran on the
-                    // raw pre-filter counts, and `filter_by_alignment` can drop reads after
-                    // it passed. Without this a group whose surviving depth falls below
-                    // `--min-reads` still emits a consensus. Falls through to the rejection
-                    // at the end of the function, which records `InsufficientReads`.
-                    //
-                    // fgbio applies its equivalent (`duplexHasMinimumNumberOfReads`) to
-                    // every emitted consensus, single-strand included
-                    // (`DuplexConsensusCaller.scala:221`), for exactly this reason; before
-                    // this PR `min_yx_reads == 0` was unreachable, so the gap was dormant.
-                    if let (Some(dr1), Some(dr2)) = (duplex_r1, duplex_r2)
-                        && Self::duplex_consensus_has_minimum_reads(
-                            &dr1,
-                            min_total_reads,
-                            min_xy_reads,
-                            min_yx_reads,
-                        )
-                        && Self::duplex_consensus_has_minimum_reads(
-                            &dr2,
-                            min_total_reads,
-                            min_xy_reads,
-                            min_yx_reads,
-                        )
-                    {
-                        let empty: &[&RawRecord] = &[];
-                        Self::duplex_read_into(
-                            &mut builder,
-                            &mut read_name_buf,
-                            &mut output,
-                            &dr1,
-                            ReadType::R1,
-                            &base_mi,
-                            &filtered_ab_r1_raws,
-                            empty,
-                            produce_per_base_tags,
-                            read_name_prefix,
-                            read_group_id,
-                            true,
-                            methylation_mode,
-                            cell_tag,
-                            cell_barcode.as_deref(),
-                        )?;
-                        Self::duplex_read_into(
-                            &mut builder,
-                            &mut read_name_buf,
-                            &mut output,
-                            &dr2,
-                            ReadType::R2,
-                            &base_mi,
-                            &filtered_ab_r2_raws,
-                            empty,
-                            produce_per_base_tags,
-                            read_name_prefix,
-                            read_group_id,
-                            false,
-                            methylation_mode,
-                            cell_tag,
-                            cell_barcode.as_deref(),
-                        )?;
-                        stats.record_consensus_pair();
-                        return Ok((output, stats, DuplexGroupOutcome::Kept));
-                    }
-                }
-            }
-            (None, None, Some(ref r1_b), Some(ref r2_b)) if a_records.is_empty() => {
-                // Only BA strand - check if single-strand consensus is allowed.
-                //
-                // Each consensus read is built from the input reads of the same end, as in
-                // the AB-only arm above and as fgbio does: with one strand group present it
-                // treats that group as "AB", so output R1 comes from its R1s and output R2
-                // from its R2s. Mapping output R1 from BA-R2 instead -- to keep output R1 on
-                // the physical strand that AB-R1 would have sequenced -- would be the more
-                // strand-consistent choice, but it puts the opposite end of the molecule in
-                // R1 for `/B`-only molecules than for every other molecule class, and it
-                // does not reproduce fgbio.
-                //
-                // BA is still passed in the BA slot so is_ba_only=true is preserved and the
-                // per-strand methylation tags are emitted as bm/bu/bt: that flag records
-                // which strand *group* the bases came from, which is unaffected by the end.
-                if min_yx_reads == 0 {
-                    let duplex_r1 = Self::duplex_consensus(None, Some(r1_b), None);
-                    let duplex_r2 = Self::duplex_consensus(None, Some(r2_b), None);
-
-                    // Post-filter threshold re-check, as in the AB-only arm above.
-                    if let (Some(dr1), Some(dr2)) = (duplex_r1, duplex_r2)
-                        && Self::duplex_consensus_has_minimum_reads(
-                            &dr1,
-                            min_total_reads,
-                            min_xy_reads,
-                            min_yx_reads,
-                        )
-                        && Self::duplex_consensus_has_minimum_reads(
-                            &dr2,
-                            min_total_reads,
-                            min_xy_reads,
-                            min_yx_reads,
-                        )
-                    {
-                        let empty: &[&RawRecord] = &[];
-                        Self::duplex_read_into(
-                            &mut builder,
-                            &mut read_name_buf,
-                            &mut output,
-                            &dr1,
-                            ReadType::R1,
-                            &base_mi,
-                            empty,
-                            &filtered_ba_r1_raws,
-                            produce_per_base_tags,
-                            read_name_prefix,
-                            read_group_id,
-                            true,
-                            methylation_mode,
-                            cell_tag,
-                            cell_barcode.as_deref(),
-                        )?;
-                        Self::duplex_read_into(
-                            &mut builder,
-                            &mut read_name_buf,
-                            &mut output,
-                            &dr2,
-                            ReadType::R2,
-                            &base_mi,
-                            empty,
-                            &filtered_ba_r2_raws,
-                            produce_per_base_tags,
-                            read_name_prefix,
-                            read_group_id,
-                            false,
-                            methylation_mode,
-                            cell_tag,
-                            cell_barcode.as_deref(),
-                        )?;
-                        stats.record_consensus_pair();
-                        return Ok((output, stats, DuplexGroupOutcome::Kept));
-                    }
-                }
-            }
-            // Each end is called from whichever strands still have reads there, as fgbio does. A
-            // strand can lose an end to an unmapped mate, to alignment filtering, or to reads with
-            // no usable base. Unlike in fgbio, a molecule with no fully mapped pair is not called
-            // if a strand has one end only. It is if /A lost both ends and /B has both, as the
-            // AB-only arm does for the reverse.
-            (ref r1_a, ref r2_a, ref r1_b, ref r2_b)
-                if min_yx_reads == 0
-                    && (has_mapped_pair || (r1_a.is_none() && r2_a.is_none()))
-                    && (r1_a.is_some() || r2_b.is_some())
-                    && (r2_a.is_some() || r1_b.is_some()) =>
+            if let (Some(dr1), Some(dr2)) = (duplex_r1, duplex_r2)
+                && enough(&dr1)
+                && enough(&dr2)
             {
-                let call = |ab: &Option<VanillaConsensusRead>,
-                            ba: &Option<VanillaConsensusRead>| {
-                    let sources: Option<Vec<SourceRead>> =
-                        ab.as_ref().zip(ba.as_ref()).map(|(ab, ba)| {
-                            let reads = ab.source_reads.iter().chain(&ba.source_reads);
-                            reads.flatten().cloned().collect()
-                        });
-                    let sources = sources.as_deref().filter(|reads| !reads.is_empty());
-                    Self::duplex_consensus(ab.as_ref(), ba.as_ref(), sources)
-                };
-                let enough = |read: &DuplexConsensusRead| {
-                    Self::duplex_consensus_has_minimum_reads(
+                for (read, read_type, ab_raws, ba_raws) in [
+                    (&dr1, ReadType::R1, &filtered_ab_r1_raws, r1_ba_raws),
+                    (&dr2, ReadType::R2, &filtered_ab_r2_raws, r2_ba_raws),
+                ] {
+                    Self::duplex_read_into(
+                        &mut builder,
+                        &mut read_name_buf,
+                        &mut output,
                         read,
-                        min_total_reads,
-                        min_xy_reads,
-                        min_yx_reads,
-                    )
-                };
-                if let (Some(dr1), Some(dr2)) = (call(r1_a, r2_b), call(r2_a, r1_b))
-                    && enough(&dr1)
-                    && enough(&dr2)
-                {
-                    for (read, read_type, ab_raws, ba_raws) in [
-                        (&dr1, ReadType::R1, &filtered_ab_r1_raws, &filtered_ba_r2_raws),
-                        (&dr2, ReadType::R2, &filtered_ab_r2_raws, &filtered_ba_r1_raws),
-                    ] {
-                        Self::duplex_read_into(
-                            &mut builder,
-                            &mut read_name_buf,
-                            &mut output,
-                            read,
-                            read_type,
-                            &base_mi,
-                            ab_raws,
-                            ba_raws,
-                            produce_per_base_tags,
-                            read_name_prefix,
-                            read_group_id,
-                            read_type == ReadType::R1,
-                            methylation_mode,
-                            cell_tag,
-                            cell_barcode.as_deref(),
-                        )?;
-                    }
-                    stats.record_consensus_pair();
-                    return Ok((output, stats, DuplexGroupOutcome::Kept));
+                        read_type,
+                        &base_mi,
+                        ab_raws,
+                        ba_raws,
+                        produce_per_base_tags,
+                        read_name_prefix,
+                        read_group_id,
+                        read_type == ReadType::R1,
+                        methylation_mode,
+                        cell_tag,
+                        cell_barcode.as_deref(),
+                    )?;
                 }
-            }
-            _ => {
-                // Partial consensus (e.g., only R1 from one strand) - reject
-                debug!("MI {base_mi}: Falling through to default match arm (partial consensus)");
+                stats.record_consensus_pair();
+                return Ok((output, stats, DuplexGroupOutcome::Kept));
             }
         }
 
-        // Filter out (insufficient reads or conversion failed)
-        debug!(
-            "MI {base_mi}: No duplex consensus created - insufficient reads or conversion failed"
-        );
+        // Filter out (a missing end or strand, or too few reads)
+        debug!("MI {base_mi}: No duplex consensus created");
         stats.record_rejection(
             RejectionReason::InsufficientReads,
             a_records.len() + b_records.len(),
@@ -2874,7 +2626,7 @@ mod tests {
     };
     use fgumi_raw_bam::{ParsedBamRecord, SamBuilder, testutil::encode_op};
     use noodles::sam::alignment::record_buf::data::field::Value;
-    use rstest::rstest;
+    use rstest::{fixture, rstest};
 
     /// One strand consensus of `len` positions from per-position
     /// `(base index into ACGTN, qual, depth, errors)` tuples.
@@ -4143,6 +3895,87 @@ mod tests {
             b.add_string_tag(tag, val);
         }
         b.build()
+    }
+
+    /// Three /A and three /B pairs that disagree at one base: the /A reads have A there, two /B
+    /// reads have C and one has G.
+    #[fixture]
+    fn strands_that_disagree() -> Vec<RawRecord> {
+        let (quals, cigar) = (&[30u8; 10], &[encode_op(0, 10)]);
+        let mut b = SamBuilder::new();
+        let mut reads = Vec::new();
+        for name in [b"ab1", b"ab2", b"ab3"] {
+            let seq = b"ACGTACGTAC";
+            reads.push(ab_r1(&mut b, name, seq, quals, cigar, b"foo/A", &[]));
+            reads.push(ab_r2(&mut b, name, seq, quals, cigar, b"foo/A", &[]));
+        }
+        for (name, seq) in
+            [(b"ba1", b"ACGTCCGTAC"), (b"ba2", b"ACGTCCGTAC"), (b"ba3", b"ACGTGCGTAC")]
+        {
+            reads.push(ba_r1(&mut b, name, seq, quals, cigar, b"foo/B", &[]));
+            reads.push(ba_r2(&mut b, name, seq, quals, cigar, b"foo/B", &[]));
+        }
+        reads
+    }
+
+    /// Calls `reads` as one molecule at `--min-reads 1,1,0` and returns the R1 and R2 records.
+    fn call_pair(reads: Vec<RawRecord>, produce_per_base_tags: bool) -> [ParsedBamRecord; 2] {
+        let mut caller = DuplexConsensusCaller::new(
+            "consensus".to_string(),
+            "A".to_string(),
+            vec![1, 1, 0],
+            10,
+            produce_per_base_tags,
+            false,
+            None,
+            None,
+            false,
+            45,
+            40,
+        )
+        .expect("duplex caller");
+        let output = caller.consensus_reads(reads).expect("duplex consensus succeeds");
+        ParsedBamRecord::parse_all(&output.data)
+            .try_into()
+            .unwrap_or_else(|records: Vec<_>| panic!("{} records, not 2", records.len()))
+    }
+
+    /// The duplex error count is the number of source reads that differ from the raw duplex base,
+    /// as in fgbio, which passes the reads of both strands to `duplexConsensus`
+    /// (`DuplexConsensusCaller.scala:331,337`).
+    ///
+    /// The duplex base is the A of the /A reads, whose consensus quality is the higher, so the
+    /// three /B reads are errors: 3 of 60 bases. Estimated from the strands' own depths and errors,
+    /// the count would be 2, because the /B read with G is an error in the /B consensus.
+    /// fgbio 4.1.1 `CallDuplexConsensusReads --min-reads 1 1 0` gives `cE:f:0.05` on both reads.
+    #[rstest]
+    fn duplex_errors_are_counted_from_the_source_reads(strands_that_disagree: Vec<RawRecord>) {
+        for record in call_pair(strands_that_disagree, true) {
+            let depths = [SamTag::AD, SamTag::BD, SamTag::CD].map(|tag| record.get_int_tag(tag));
+            assert_eq!(depths, [Some(3), Some(3), Some(6)]);
+            let rate = record.get_float_tag(SamTag::CE).expect("cE is present");
+            assert!((rate - 3.0 / 60.0).abs() < 1e-6, "cE is {rate}");
+        }
+    }
+
+    /// The per-base tags of both strands are written only if asked for.
+    #[rstest]
+    #[case::written(true)]
+    #[case::left_out(false)]
+    fn per_base_tags_follow_the_option(
+        strands_that_disagree: Vec<RawRecord>,
+        #[case] produce_per_base_tags: bool,
+    ) {
+        for record in call_pair(strands_that_disagree, produce_per_base_tags) {
+            for tag in [SamTag::AC, SamTag::AQ, SamTag::BC_BASES, SamTag::BQ] {
+                let is_written = record.get_string_tag(tag).is_some();
+                assert_eq!(is_written, produce_per_base_tags, "{tag:?}");
+            }
+            for tag in [SamTag::AD_BASES, SamTag::AE_BASES, SamTag::BD_BASES, SamTag::BE_BASES] {
+                let is_written = record.get_i16_array_tag(tag).is_some();
+                assert_eq!(is_written, produce_per_base_tags, "{tag:?}");
+            }
+        }
     }
 
     /// Port of fgbio test: "not create records from fragments"
@@ -8200,9 +8033,9 @@ mod tests {
             .collect()
     }
 
-    /// Regression test: the single-strand arms must re-check `--min-reads` against
-    /// the POST-alignment-filter depths, as the both-strand arm does and as fgbio
-    /// does for every molecule.
+    /// Regression test: single-strand molecules must be re-checked for `--min-reads`
+    /// against the POST-alignment-filter depths, as two-strand molecules are and as
+    /// fgbio does for every molecule.
     ///
     /// `has_minimum_number_of_reads` runs on the raw pre-filter counts, and
     /// `filter_by_alignment` (fgbio's `filterToMostCommonAlignment`) can drop reads
@@ -8708,9 +8541,9 @@ mod fgbio_oracle_tests {
     /// what makes the read-end mapping observable: with a lone strand group, fgbio
     /// treats it as its "AB" side and builds output R1 from that group's R1s
     /// whichever suffix it carries, so both the `/A`-only and `/B`-only fixtures must
-    /// put `R1_BASES` in output R1. A BA-only arm that instead paired output R1 with
-    /// the group's R2s (the full-duplex `AB-R1 + BA-R2` rule, which does not extend
-    /// to a lone group) would swap the two, and the pinned bases below catch it.
+    /// put `R1_BASES` in output R1. Pairing output R1 with the lone group's R2s (the
+    /// full-duplex `AB-R1 + BA-R2` rule, which does not extend to a lone group) would
+    /// swap the two, and the pinned bases below catch it.
     ///
     /// One pair's R1 carries `VARIANT_R1_BASES`, disagreeing at base 0, so the
     /// per-strand error numerator (`aE`/`ae`) is exercised rather than pinned at 0.
@@ -8797,13 +8630,13 @@ mod fgbio_oracle_tests {
     /// Methylation tags (`au`/`at`, `bu`/`bt`) are not pinned here: fgbio emits them
     /// only for a bisulfite/methylation run, which this fixture is not. The `/B`-only
     /// methylation orientation is covered by
-    /// `test_duplex_ba_only_uses_bottom_strand_methylation_tags`.
+    /// `test_duplex_ba_only_methylation_tags_use_bottom_strand`.
     #[rstest]
     // The two cases pin the same bases in the same output slots: fgbio takes whichever
     // lone strand group is present as its "AB" side, so a `/B`-only molecule yields
-    // the same read ends in the same slots a `/A`-only one does. An arm that paired
-    // output R1 with the group's R2s (the full-duplex `AB-R1 + BA-R2` rule, which does
-    // not extend to a lone group) would swap R1 and R2 in the `/B` case alone.
+    // the same read ends in the same slots a `/A`-only one does. Pairing output R1
+    // with the lone group's R2s (the full-duplex `AB-R1 + BA-R2` rule, which does not
+    // extend to a lone group) would swap R1 and R2 in the `/B` case alone.
     //
     // Only the ERROR POSITION differs, and only because of strand orientation: the
     // disagreeing base is stored at offset 0 of the variant R1 either way, but the
