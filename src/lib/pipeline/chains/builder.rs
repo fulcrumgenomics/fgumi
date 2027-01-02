@@ -1280,11 +1280,7 @@ impl<'a> ChainBuilder<'a> {
                 Some(NativeInput { file: Arc::new(file), len })
             }
             fgumi_bam_io::pread::SeekableInput::Sequential(reason) => {
-                let subject = if fgumi_bam_io::is_stdin_path(path) {
-                    "stdin".to_owned()
-                } else {
-                    path.display().to_string()
-                };
+                let subject = fgumi_bam_io::input_label(path);
                 unavailable(&subject, reason);
                 None
             }

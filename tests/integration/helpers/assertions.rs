@@ -119,6 +119,83 @@ pub fn assert_lacks_bgzf_eof(path: &std::path::Path, label: &str) {
     );
 }
 
+/// Writes the BGZF file at `from` to `to` without its end-of-file marker: the
+/// file a copy stopped at the last block boundary leaves behind.
+///
+/// # Panics
+///
+/// Panics if `from` cannot be read, does not end with the marker, or `to`
+/// cannot be written.
+pub fn write_without_bgzf_eof(from: &std::path::Path, to: &std::path::Path) {
+    let bytes = std::fs::read(from).expect("read the BGZF file to cut");
+    let cut = bytes.strip_suffix(&BGZF_EOF).expect("the fixture ends with the BGZF EOF block");
+    std::fs::write(to, cut).expect("write the cut BGZF file");
+}
+
+/// The lines of `stderr` that warn of an input with no BGZF end-of-file marker.
+pub fn missing_eof_marker_warnings(stderr: &str) -> Vec<&str> {
+    stderr.lines().filter(|line| line.contains("no BGZF end-of-file marker")).collect()
+}
+
+/// Checks that `stderr` warns exactly once, for each input named in `inputs`,
+/// that it has no BGZF end-of-file marker, and warns of no other input. A name
+/// must be the whole of what a warning names, not the end of it. Two inputs
+/// with one name need two warnings.
+///
+/// # Errors
+///
+/// Says what the warnings were instead.
+pub fn check_missing_eof_marker_warnings(stderr: &str, inputs: &[&str]) -> Result<(), String> {
+    let warnings = missing_eof_marker_warnings(stderr);
+    let each_named = inputs.iter().all(|input| {
+        // The space ends the log line's prefix, so `stdin` does not match a
+        // warning that names `/dev/stdin`.
+        let expected = format!(" {input}: no BGZF end-of-file marker");
+        warnings.iter().filter(|warning| warning.contains(&expected)).count()
+            == inputs.iter().filter(|other| other == &input).count()
+    });
+    if warnings.len() == inputs.len() && each_named {
+        Ok(())
+    } else {
+        Err(format!(
+            "expected one end-of-file marker warning for each of {inputs:?}, got {warnings:?}"
+        ))
+    }
+}
+
+/// [`check_missing_eof_marker_warnings`] for a command with one input: `Some`
+/// is the name of the input that must be warned about, `None` that there must
+/// be no warning.
+///
+/// # Errors
+///
+/// Says what the warnings were instead.
+pub fn check_missing_eof_marker_warning(stderr: &str, input: Option<&str>) -> Result<(), String> {
+    check_missing_eof_marker_warnings(stderr, input.as_slice())
+}
+
+/// Asserts what [`check_missing_eof_marker_warning`] checks. `label` names the
+/// run in the failure.
+///
+/// # Panics
+///
+/// Panics if the warnings in `stderr` are not exactly that.
+pub fn assert_missing_eof_marker_warning(stderr: &str, input: Option<&str>, label: &str) {
+    assert_missing_eof_marker_warnings(stderr, input.as_slice(), label);
+}
+
+/// Asserts what [`check_missing_eof_marker_warnings`] checks. `label` names the
+/// run in the failure.
+///
+/// # Panics
+///
+/// Panics if the warnings in `stderr` are not exactly those.
+pub fn assert_missing_eof_marker_warnings(stderr: &str, inputs: &[&str], label: &str) {
+    if let Err(failure) = check_missing_eof_marker_warnings(stderr, inputs) {
+        panic!("{label}: {failure}:\n{stderr}");
+    }
+}
+
 /// Asserts that a rejects BAM's `@HD` sort-order fields (`SO`, `GO`, `SS`)
 /// match those of the input BAM.
 ///

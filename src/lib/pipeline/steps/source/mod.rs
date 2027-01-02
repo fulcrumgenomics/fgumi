@@ -236,7 +236,7 @@ impl InputSource {
             };
             open_stream_by_content(
                 stream_reader(Box::new(io::stdin()), read_buffer, opts.async_reader)?,
-                "stdin",
+                path,
             )
         } else if bam_by_suffix(path, suffix_is_bam) {
             // BAM file: parse header via the existing helper, which
@@ -266,7 +266,7 @@ impl InputSource {
                 // open, as the stdin branch does.
                 return open_stream_by_content(
                     stream_reader(Box::new(file), read_buffer, opts.async_reader)?,
-                    &path.display().to_string(),
+                    path,
                 );
             }
 
@@ -412,9 +412,10 @@ fn open_cram_source(reader: Box<dyn Read + Send>, path: &Path) -> io::Result<Inp
 /// a plain-gzip member hands it to a block reader that rejects it — the
 /// misleading diagnosis that classifier exists to prevent.
 ///
-/// `subject` names the stream in a BAM-header error (`stdin`, or the FIFO's
-/// path).
-fn open_stream_by_content(reader: Box<dyn Read + Send>, subject: &str) -> io::Result<InputSource> {
+/// `path` names the stream in messages: `stdin`, or the FIFO's path.
+fn open_stream_by_content(reader: Box<dyn Read + Send>, path: &Path) -> io::Result<InputSource> {
+    let subject = fgumi_bam_io::input_label(path);
+    let subject = subject.as_str();
     let mut reader = reader;
     let (prefix, format) = take_format_prefix(&mut reader)?;
     match format {
@@ -423,7 +424,7 @@ fn open_stream_by_content(reader: Box<dyn Read + Send>, subject: &str) -> io::Re
             "input stream is empty (expected BAM or SAM records)",
         )),
         InputFormat::Bgzf => {
-            open_bam_from_boxed_buf(buffered(ChainedReader::new(prefix, reader)), subject)
+            open_bam_from_boxed_buf(buffered(bgzf_stream(prefix, reader, path)), subject)
         }
         InputFormat::Text => open_sam_from_boxed_buf(buffered(ChainedReader::new(prefix, reader))),
         // CRAM: with the `cram` feature, read slice by slice on the pipeline
@@ -449,7 +450,7 @@ fn open_stream_by_content(reader: Box<dyn Read + Send>, subject: &str) -> io::Re
             let (inner_prefix, inner_format) = take_format_prefix(&mut *decoded)?;
             match inner_format {
                 InputFormat::Bgzf => open_bam_from_boxed_buf(
-                    buffered(ChainedReader::new(inner_prefix, decoded)),
+                    buffered(bgzf_stream(inner_prefix, decoded, path)),
                     subject,
                 ),
                 // A BAM whose BGZF framing a gzip decompressor stripped: re-frame
@@ -482,6 +483,17 @@ fn open_stream_by_content(reader: Box<dyn Read + Send>, subject: &str) -> io::Re
             }
         }
     }
+}
+
+/// A stream's BGZF blocks, `prefix` replayed ahead of the rest in `reader`. If
+/// the stream ends without the BGZF end-of-file marker, a warning names the input
+/// at `path`, as `normalize_to_bgzf` warns for the inputs it opens.
+fn bgzf_stream(
+    prefix: Vec<u8>,
+    reader: Box<dyn Read + Send>,
+    path: &Path,
+) -> impl Read + Send + 'static {
+    fgumi_bam_io::eof_marker::warn_if_eof_marker_missing(ChainedReader::new(prefix, reader), path)
 }
 
 /// Read a streamed input through a [`fgumi_bam_io::read_buffer::ReadBuffer`]

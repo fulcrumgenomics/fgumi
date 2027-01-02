@@ -19,6 +19,24 @@ pub fn is_stdin_path<P: AsRef<Path>>(path: P) -> bool {
     path_str == "-" || path_str == "/dev/stdin"
 }
 
+/// How the input at `path` is named in messages: `stdin` for either spelling of
+/// stdin, the path otherwise.
+///
+/// # Examples
+///
+/// ```
+/// use fgumi_bam_io::paths::input_label;
+/// use std::path::Path;
+///
+/// assert_eq!(input_label(Path::new("-")), "stdin");
+/// assert_eq!(input_label(Path::new("/dev/stdin")), "stdin");
+/// assert_eq!(input_label(Path::new("reads/in.bam")), "reads/in.bam");
+/// ```
+#[must_use]
+pub fn input_label(path: &Path) -> String {
+    if is_stdin_path(path) { "stdin".to_string() } else { path.display().to_string() }
+}
+
 /// Returns `true` if the input at `path` arrives as a stream rather than from a
 /// regular file: a FIFO, a pipe, a `/dev/fd/N` from process substitution, a
 /// character device. For stdin (`-` or `/dev/stdin`) that is whatever fd 0 is,

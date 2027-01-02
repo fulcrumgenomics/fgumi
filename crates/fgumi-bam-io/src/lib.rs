@@ -14,6 +14,7 @@
 pub mod alignment_writer;
 #[cfg(feature = "cram")]
 pub mod cram_input;
+pub mod eof_marker;
 pub mod format;
 pub mod fs_mode;
 pub mod grouping;
@@ -49,7 +50,7 @@ pub use library::{LibraryIndex, LibraryLookup, build_library_lookup, unknown_lib
 pub use mem_estimate::MemoryEstimate;
 pub use output::{OutputFile, OutputSink, close_buffered, open_output_sink, persist_after_close};
 pub use paths::{
-    bai_sidecar_path, crai_sidecar_path, is_cram_path, is_stdin_path, is_stdout_path,
+    bai_sidecar_path, crai_sidecar_path, input_label, is_cram_path, is_stdin_path, is_stdout_path,
     is_stream_input,
 };
 pub use progress::ProgressTracker;
