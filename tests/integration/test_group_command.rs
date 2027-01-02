@@ -2193,3 +2193,107 @@ fn test_rejected_unmapped_reads_are_not_gathered(
     assert!(batches >= 1);
     assert_eq!(batches > 1, expected_several_batches, "{batches} batches");
 }
+
+/// Sort `(read group, cell, UMI)` reads at one position, then run `group` or `dedup`.
+/// Returns the output's path.
+fn assign_across_unknown_library(
+    dir: &std::path::Path,
+    command: &str,
+    threads: &str,
+    reads: &[(&str, &str, &str)],
+) -> PathBuf {
+    let records: Vec<RawRecord> = reads
+        .iter()
+        .enumerate()
+        .map(|(i, &(read_group, cell, umi))| {
+            let mut b = SamBuilder::new();
+            b.read_name(format!("read{i}").as_bytes())
+                .ref_id(0)
+                .pos(99)
+                .mapq(60)
+                .cigar_ops(&[8 << 4])
+                .sequence(b"ACGTACGT")
+                .qualities(&[30; 8])
+                .add_string_tag(SamTag::RG, read_group.as_bytes())
+                .add_string_tag(SamTag::CB, cell.as_bytes())
+                .add_string_tag(SamTag::RX, umi.as_bytes());
+            b.build()
+        })
+        .collect();
+    let (input, sorted, output) = (dir.join("in.bam"), dir.join("sorted.bam"), dir.join("out.bam"));
+    write_bam(&input, &library_named_unknown_header(), &records);
+    run_and_capture_logs("sort", &input, &sorted, &["--order", "template-coordinate"]);
+    let args = ["--strategy", "identity", "--threads", threads];
+    run_and_capture_logs(command, &sorted, &output, &args);
+    output
+}
+
+const CELLS: [&str; 3] = ["ACGTACGT", "TTGGCCAA", "GATTACAG"];
+
+/// Reads of one cell and UMI in `LB:unknown` and in a read group with no `LB` are one
+/// molecule to `group` and `dedup`, although `sort` writes the two libraries, each with every
+/// cell, one after the other.
+#[rstest]
+fn unknown_and_missing_library_share_molecules(
+    #[values("group", "dedup")] command: &str,
+    #[values("1", "4")] threads: &str,
+) {
+    let reads: Vec<_> =
+        (0..24).map(|i| (["named", "absent"][i % 2], CELLS[i / 2 % 3], "ACGTACGT")).collect();
+    let dir = TempDir::new().unwrap();
+    let output = assign_across_unknown_library(dir.path(), command, threads, &reads);
+
+    let mut molecules = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for record in read_group_records(&output) {
+        let value =
+            |tag: SamTag| format!("{:?}", record.data().get(&tag.to_noodles_tag()).unwrap());
+        molecules.entry(value(SamTag::MI)).or_default().push(value(SamTag::CB));
+    }
+    assert_eq!(molecules.len(), CELLS.len(), "one molecule per cell: {molecules:?}");
+    for cells in molecules.values() {
+        assert_eq!(cells.len(), 8, "every read of the cell: {molecules:?}");
+        assert!(cells.iter().all(|cell| *cell == cells[0]), "one cell only: {molecules:?}");
+    }
+}
+
+/// A cell's reads in `LB:unknown` sort after every cell with no `LB`, so writing one cell's
+/// molecules after another's would break the output's template-coordinate order.
+#[rstest]
+fn unknown_and_missing_library_output_stays_sorted(
+    #[values("group", "dedup")] command: &str,
+    #[values("1", "4")] threads: &str,
+) {
+    // No molecule has reads of both libraries, so the order need not split one.
+    let reads: Vec<_> = (0..24)
+        .map(|i| {
+            let (read_group, umi) = [("named", "ACGTACGT"), ("absent", "TTTTCCCC")][i % 2];
+            (read_group, CELLS[i / 2 % 3], umi)
+        })
+        .collect();
+    let dir = TempDir::new().unwrap();
+    let output = assign_across_unknown_library(dir.path(), command, threads, &reads);
+
+    assert_eq!(read_group_records(&output).len(), reads.len());
+    assert_bam_sorted(&output, "template-coordinate", Some("mi,cb"));
+}
+
+/// The groups of a gathered position are ordered together even when every read of one of them,
+/// whichever it is, is filtered out.
+#[rstest]
+fn unknown_and_missing_library_output_stays_sorted_without_a_cell(
+    #[values(0, 1, 2)] filtered: usize,
+    #[values("1", "4")] threads: &str,
+) {
+    let reads: Vec<_> = (0..24)
+        .map(|i| {
+            let (read_group, umi) = [("named", "ACGTACGT"), ("absent", "TTTTCCCC")][i % 2];
+            let cell = i / 2 % 3;
+            (read_group, CELLS[cell], if cell == filtered { "NNNNNNNN" } else { umi })
+        })
+        .collect();
+    let dir = TempDir::new().unwrap();
+    let output = assign_across_unknown_library(dir.path(), "group", threads, &reads);
+
+    assert_eq!(read_group_records(&output).len(), 16);
+    assert_bam_sorted(&output, "template-coordinate", Some("mi,cb"));
+}

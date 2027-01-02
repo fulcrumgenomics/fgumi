@@ -426,33 +426,35 @@ fn joining_loses_no_consensus_pair(
     assert_eq!(joined, usize::from(pairs + 1 >= min_reads), "with the join");
 }
 
-/// Read groups with no `LB` and with `LB:unknown` are one library to `dedup` and two to the sort,
-/// so a held group can have templates before and after another library's fragment at its end. The
-/// output is in order, and a lone mate that kept its stamp is deduplicated with the fragment next
-/// to it, whichever of the two read groups each is in.
+/// Reads with no read group (`-`) and with `LB:unknown` are one library to `dedup` and two to the
+/// sort, so a held group can have templates before and after another library's fragment at its end.
+/// The output is in order, and a lone mate that kept its stamp is deduplicated with the fragment
+/// next to it, whichever of the two each is in. (A file that also has a read group with no `LB` is
+/// not joined.)
 #[rstest]
 // The molecule numbered first (by its UMI) is the later in the sort.
 #[case::a_held_group(
-    "a\t73\tN\tGGGGGG\t*\na\t133\tN\tGGGGGG\t10M\nz\t73\tU\tAAAAAA\t*\nz\t133\tU\tAAAAAA\t10M\n\
+    "a\t73\t-\tGGGGGG\t*\na\t133\t-\tGGGGGG\t10M\nz\t73\tU\tAAAAAA\t*\nz\t133\tU\tAAAAAA\t10M\n\
      f\t0\tM\tTTTTTT\t-\n",
     &[]
 )]
 #[case::a_lone_mate_of_no_library(
-    "a\t73\tN\tGGGGGG\t*\nz\t0\tU\tGGGGGG\t-\n",
+    "a\t73\t-\tGGGGGG\t*\nz\t0\tU\tGGGGGG\t-\n",
     &["z"]
 )]
 #[case::a_lone_mate_apart_from_the_fragment(
-    "a\t73\tN\tGGGGGG\t*\nf\t0\tM\tTTTTTT\t-\nz\t0\tU\tGGGGGG\t-\n",
+    "a\t73\t-\tGGGGGG\t*\nf\t0\tM\tTTTTTT\t-\nz\t0\tU\tGGGGGG\t-\n",
     &[]
 )]
 fn unnamed_libraries_are_written_in_order(#[case] reads: &str, #[case] expected: &[&str]) {
     let mut sam = HEADER.to_string();
-    sam.push_str("@RG\tID:N\tSM:s\n@RG\tID:U\tSM:s\tLB:unknown\n@RG\tID:M\tSM:s\tLB:mm\n");
+    sam.push_str("@RG\tID:U\tSM:s\tLB:unknown\n@RG\tID:M\tSM:s\tLB:mm\n");
     for read in reads.lines() {
         let [name, flag, library, umi, mc] = read.split('\t').collect::<Vec<_>>()[..] else {
             panic!("five columns: {read}")
         };
         let (mapq, cigar) = if flag == "133" { (0, "*") } else { (60, "10M") };
+        let read_group = if library == "-" { String::new() } else { format!("RG:Z:{library}\t") };
         let (mate, tags) = match mc {
             "-" => ("*\t0", String::new()),
             "*" => ("=\t501", "\ttc:B:i,0,501,0,-1,0,0".to_string()),
@@ -461,7 +463,7 @@ fn unnamed_libraries_are_written_in_order(#[case] reads: &str, #[case] expected:
         writeln!(
             sam,
             "{name}\t{flag}\tchr1\t501\t{mapq}\t{cigar}\t{mate}\t0\tACGTACGTAC\tIIIIIIIIII\t\
-             RG:Z:{library}\tRX:Z:{umi}{tags}",
+             {read_group}RX:Z:{umi}{tags}",
         )
         .unwrap();
     }

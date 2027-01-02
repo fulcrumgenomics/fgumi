@@ -696,6 +696,39 @@ fn copies_are_found_within_a_library_and_cell(
     assert!(is_marked(&pairs, args));
 }
 
+/// Read groups with no `LB` and with `LB:unknown` are one library, which the sort splits in two, so
+/// with both `dedup` warns and processes the file as with `--no-half-mapped-join`: each cell's
+/// pairs of the two are copies of each other. With `LB:unknown` alone it joins, without the warning.
+#[rstest]
+fn read_groups_with_no_library_and_library_unknown_are_not_joined(
+    #[values(true, false)] missing: bool,
+) {
+    let header = HEADER
+        .replace("LB:l1", "LB:unknown")
+        .replace("\tLB:l2", if missing { "" } else { "\tLB:unknown" });
+    let mut pairs = vec![Pair::r1_only(LOWER, "AAAA-CCCC").cell("ACGT")];
+    for (i, cell) in ["ACGT", "TTTT", "GGCC"].into_iter().enumerate() {
+        pairs.push(Pair::full("AAAA-CCCC").cell(cell).named(&format!("a{i}")));
+        pairs.push(Pair::full("AAAA-CCCC").cell(cell).named(&format!("b{i}")).read_group("B"));
+    }
+    let dir = TempDir::new().unwrap();
+    let input = sort_sam(&dir, &sam_of(&pairs, true).replace(HEADER, &header));
+
+    // A molecule of both read groups has two sort keys, so the output's order is not checked.
+    let joining = dedup_threads(dir.path(), "join", &input, IDENTITY);
+    assert_eq!(joining.logs.contains("read groups with LB:unknown"), missing, "{}", joining.logs);
+    let marked = marked(&joining.records);
+    for i in 0..3 {
+        let copies = [format!("a{i}"), format!("b{i}")];
+        assert_eq!(copies.iter().filter(|name| marked.contains(*name)).count(), 1, "{marked:?}");
+    }
+    assert_eq!(marked.contains("half"), !missing, "{marked:?}");
+
+    let opted_out = dedup_threads(dir.path(), "opt_out", &input, &[IDENTITY, OPT_OUT].concat());
+    assert!(!opted_out.logs.contains("read groups with LB:unknown"), "{}", opted_out.logs);
+    assert_eq!(joining.records == opted_out.records, missing);
+}
+
 #[rstest]
 #[case::low_mapping_quality(Pair::full("AAAA-CCCC").mapq(0))]
 #[case::qc_fail(Pair::full("AAAA-CCCC").extra_flags(0x200))]

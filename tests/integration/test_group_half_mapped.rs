@@ -691,6 +691,50 @@ fn a_pair_of_another_library_does_not_make_an_end_ambiguous() {
     );
 }
 
+/// Read groups with no `LB` and with `LB:unknown` are one library, which the sort splits in two, so
+/// with both `group` warns and processes the file as with `--no-half-mapped-join`: each cell's
+/// pairs of the two are one molecule. With `LB:unknown` alone it joins, without the warning.
+#[rstest]
+fn read_groups_with_no_library_and_library_unknown_are_not_joined(
+    #[values(true, false)] missing: bool,
+    #[values("1", "4")] threads: &str,
+) {
+    let header = HEADER
+        .replace("LB:l1", "LB:unknown")
+        .replace("\tLB:l2", if missing { "" } else { "\tLB:unknown" });
+    let mut pairs = vec![Pair::r1_only(LOWER, "AAAA-CCCC").cell("ACGT")];
+    let mut expected = BTreeSet::new();
+    for (i, cell) in ["ACGT", "TTTT", "GGCC"].into_iter().enumerate() {
+        let (a, b) = (format!("a{i}"), format!("b{i}"));
+        pairs.push(Pair::full("AAAA-CCCC").cell(cell).named(&a));
+        pairs.push(Pair::full("AAAA-CCCC").cell(cell).named(&b).read_group("B"));
+        let mut molecule = names(&[&a, &b]);
+        if i == 0 && !missing {
+            molecule.insert("half".to_string());
+        }
+        expected.insert(molecule);
+    }
+    if missing {
+        expected.insert(names(&["half"]));
+    }
+
+    let dir = TempDir::new().unwrap();
+    let [unsorted, sorted, joining, opted_out] =
+        ["in.sam", "in.bam", "out.bam", "opt_out.bam"].map(|name| dir.path().join(name));
+    fs::write(&unsorted, sam_with_header(&header, &pairs, true)).unwrap();
+    run(&["sort", "-i", p(&unsorted), "-o", p(&sorted), "--order", "template-coordinate"]);
+
+    let args = ["--strategy", "identity", "--threads", threads];
+    let logs = group_file(&sorted, &joining, &args);
+    assert_eq!(logs.contains("read groups with LB:unknown"), missing, "{logs}");
+    let records = read_bam_output(&joining).1;
+    assert_eq!(molecules(&records), expected);
+
+    let logs = group_file(&sorted, &opted_out, &[&args[..], OPT_OUT].concat());
+    assert!(!logs.contains("read groups with LB:unknown"), "{logs}");
+    assert_eq!(records == read_bam_output(&opted_out).1, missing);
+}
+
 /// Ties: two molecules as close as each other get nothing.
 #[rstest]
 #[case::two_second_ends(

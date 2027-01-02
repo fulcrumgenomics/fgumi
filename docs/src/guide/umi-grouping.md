@@ -373,6 +373,11 @@ Pass `--no-half-mapped-join` to `group` to skip the join. Query-grouped input, w
 `--allow-unmapped` accepts, is not in the order the join reads, so it is never joined: `group`
 processes it as with that flag, stamped or not, and logs that it does.
 
+A file with both read groups that have no `LB` and read groups with `LB:unknown` is not joined either:
+the two are one library to `group` but are sorted as two, and the join needs each library's
+templates together. `group` warns, and processes the file as with that flag. To join its half-mapped
+pairs, give every read group an `LB` before sorting.
+
 The join's output has no templates waiting at the head of their contig (the one-primary form of
 `tc` places leftovers at the contig end, and the "carried" form places molecules across contigs on
 their far contig); a later `fgumi sort` keeps that order, since it reads the same `tc` tags.
@@ -439,7 +444,8 @@ a copy of a full pair. It decides that by the same [matching rule](#matching-rul
 its own `--strategy` and `--edits`, at either end of a pair whose reads map to two contigs. A
 half-mapped template never makes a full pair a duplicate, nor changes which pair is kept. Like
 `group`, it needs [stamped input](#stamped-input), and deduplicates unstamped half-mapped templates
-as with `--no-half-mapped-join`, with the same warnings. Three things are `dedup`'s own:
+as with `--no-half-mapped-join`, with the same warnings. It does the same for a whole file that has
+both read groups with no `LB` and read groups with `LB:unknown`. Three things are `dedup`'s own:
 
 - A template is marked only if its strand of the molecule has a full pair, since `dedup` keeps the
   two strands of a molecule as separate duplicate sets.
@@ -565,6 +571,14 @@ hash, so on rare occasions the templates of two cells interleave at one position
 and `fgumi dedup` still group each cell separately, provided the input was sorted by the same
 build of `fgumi`: a build for a different CPU, or another version, may hash barcodes differently
 and split such a cell's molecules.
+
+Read groups with no `LB` and read groups with `LB:unknown` are one library to `fgumi group` and
+`fgumi dedup`, as in fgbio, but two to the sort. If a file has both, molecules are assigned
+correctly. But where several cells or a third library share a position, `simplex-metrics`,
+`duplex-metrics` and `--metrics` of the consensus commands can count a cell's reads from the two as
+separate coordinate groups, where `fgumi runall` counts them as one. `runall` can also write the
+consensus reads in another order than the separate commands.
+Give every read group an `LB` to avoid both.
 
 The unclipped 5' coordinate counts terminal soft clips and ignores hard clips: on the forward
 strand it is the alignment start minus the leading soft clips, and on the reverse strand the

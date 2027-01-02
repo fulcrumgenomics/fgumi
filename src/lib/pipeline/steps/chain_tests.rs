@@ -1882,6 +1882,7 @@ fn processed_group(
         mi_base: None,
         windows: None,
         order_keys: None,
+        gathered: false,
     }
 }
 

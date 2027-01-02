@@ -1324,7 +1324,7 @@ mod tests {
                     .collect();
                 let assigner = settings.new_assigner();
                 let mut groups = process_position_group(
-                    RawPositionGroup { group_key: key, records },
+                    RawPositionGroup { group_key: key, records, gathered: false },
                     &settings,
                     assigner.as_ref(),
                     HalfMappedMode::Join,

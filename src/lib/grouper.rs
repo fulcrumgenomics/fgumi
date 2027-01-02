@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::io;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use noodles::sam::alignment::RecordBuf;
 
 use crate::batch_weight::BatchWeight;
@@ -328,6 +328,9 @@ pub struct ProcessedPositionGroup {
     /// records may have different sort keys (`MI` aside): serializing then orders
     /// them with these keys.
     pub(crate) order_keys: Option<std::sync::Arc<OrderKeys>>,
+    /// [`RawPositionGroup::gathered`]: serializing then orders the group's records
+    /// together with those of the group before it.
+    pub(crate) gathered: bool,
 }
 
 // ============================================================================
@@ -351,6 +354,10 @@ pub struct RawPositionGroup {
     pub group_key: GroupKey,
     /// Raw decoded records at this position (not yet grouped into Templates).
     pub records: Vec<DecodedRecord>,
+    /// Whether the records of this group and of the one before it can interleave in sort order,
+    /// because both were gathered from a position with reads of a library named `unknown` and
+    /// reads of none. See [`RecordPositionGrouper::gather_unknown_library`].
+    pub(crate) gathered: bool,
 }
 
 impl BatchWeight for RawPositionGroup {
@@ -514,17 +521,34 @@ struct MixedStampingWarning {
 /// ([`TidLayout::Wide`]), so templates of cells that agree on that part can interleave at one
 /// position. Such cells are gathered side by side, one group per cell, and completed when the
 /// run of them ends, in order of their first record. Any other change of cell completes the
-/// group at once, so only colliding cells are ever held together.
+/// group at once, except as below.
+///
+/// Read groups in a library named `unknown` and read groups without `LB` are one library here,
+/// as in fgbio, but two to the sort, which writes every cell of one and then of the other.
+/// So when the header names a library `unknown` and a position's first read has no library,
+/// every cell and library is held until the position ends. The reads with no position are held
+/// this way only if they are to be grouped (`fgumi group --allow-unmapped`), as they can be most
+/// of the file. No position is held this way for the half-mapped join, which `group` leaves
+/// out for a file with both kinds of read group.
 ///
 /// The hash is recomputed here, and its values depend on the `ahash` version and on whether the
 /// build uses AES instructions, so a collision in a file sorted by a build that hashes
 /// differently is missed.
+#[allow(clippy::struct_excessive_bools)] // independent switches, not a state machine
 pub struct RecordPositionGrouper {
     /// The groups still accumulating records, in order of their first record: one, unless
-    /// colliding cells are gathered.
+    /// colliding cells or a whole position are gathered.
     open: VecDeque<RawPositionGroup>,
+    /// The index in `open` of each group, by position key, while a whole position is gathered.
+    slots: AHashMap<PositionKeyTuple, usize>,
     /// The index in `open` of the group holding the previous record.
     current: usize,
+    /// Read groups the header puts in a library named `unknown`.
+    named_unknown: AHashSet<Vec<u8>>,
+    /// Whether reads with no position are grouped, and so gathered like the rest.
+    group_unmapped: bool,
+    /// Whether every cell and library at the current position is held until it ends.
+    gathering: Gathering,
     /// Whether to include secondary and supplementary reads in groups.
     /// When true, secondary/supplementary reads are kept and coalesced into their
     /// template's group by QNAME adjacency to the preceding accumulated record.
@@ -552,6 +576,18 @@ pub struct RecordPositionGrouper {
 /// Records of fully unmapped templates held before a part of them is emitted. Small, because
 /// `GroupByPosition` gathers many groups into each batch.
 const UNMAPPED_PART_RECORDS: usize = 128;
+
+/// How [`RecordPositionGrouper`] treats the position it is at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gathering {
+    /// Groups complete as they change.
+    Off,
+    /// Every group is held until the position ends. So far none has a read of a library named
+    /// `unknown`, so they are ordinary runs of the input.
+    Runs,
+    /// As `Runs`, but such a read was seen, so the groups can interleave.
+    Interleaved,
+}
 
 /// Whether `key` holds only a read name. A fully unmapped primary also has no
 /// reference, but its strand lane is known.
@@ -586,7 +622,11 @@ impl RecordPositionGrouper {
     pub fn new() -> Self {
         Self {
             open: VecDeque::new(),
+            slots: AHashMap::with_hasher(crate::hashing::deterministic_state()),
             current: 0,
+            named_unknown: AHashSet::with_hasher(crate::hashing::deterministic_state()),
+            group_unmapped: false,
+            gathering: Gathering::Off,
             include_secondary_supplementary: false,
             verifier: None,
             split_unmapped: false,
@@ -623,7 +663,7 @@ impl RecordPositionGrouper {
     /// [`new`](Self::new) and [`with_secondary_supplementary`](Self::with_secondary_supplementary).
     ///
     /// The chain (`--threads N`) path reaches this through
-    /// [`GroupByPosition::verifying`](crate::pipeline::steps::group::position::GroupByPosition::verifying);
+    /// [`GroupByPosition::for_input`](crate::pipeline::steps::group::position::GroupByPosition::for_input);
     /// the non-chain paths call it directly on a `let mut` grouper.
     pub fn enable_verify(&mut self, header: &noodles::sam::Header) {
         self.verifier = Some(OrderVerifier::from_header(header));
@@ -694,11 +734,74 @@ impl RecordPositionGrouper {
         group.records = held;
         // Doubling keeps the total work linear when few templates are whole.
         self.unmapped_part_target = UNMAPPED_PART_RECORDS.max(2 * group.records.len());
-        (!part.is_empty()).then_some(RawPositionGroup { group_key: group.group_key, records: part })
+        (!part.is_empty()).then_some(RawPositionGroup {
+            group_key: group.group_key,
+            records: part,
+            gathered: false,
+        })
     }
 
-    /// Keep cross-contig placement forms in separate position groups for the join when `on`;
-    /// otherwise position grouping is the ordinary one, for other consumers.
+    /// Group reads of a library named `unknown` with reads that have no library, whichever
+    /// cells and libraries lie between them at a position. Does nothing unless `header` has
+    /// a library of that name.
+    pub(crate) fn gather_unknown_library(&mut self, header: &noodles::sam::Header) {
+        self.named_unknown =
+            fgumi_bam_io::named_unknown_read_groups(header).map(<[u8]>::to_vec).collect();
+    }
+
+    /// Set whether reads with no position are to be grouped rather than filtered out or passed
+    /// through, which [`Self::gather_unknown_library`] needs to know.
+    pub(crate) fn set_group_unmapped(&mut self, group_unmapped: bool) {
+        self.group_unmapped = group_unmapped;
+    }
+
+    /// Whether `decoded`, the first record of a position, has no library while the header
+    /// also names one `unknown`. In a template-coordinate sorted input reads without a library
+    /// come first, so if the first record of a position has one, there is nothing to gather.
+    ///
+    /// Never for the half-mapped join, which takes each group in the input's order and could not
+    /// write a gathered position together: `group` does not join when the header has both kinds
+    /// of read group ([`fgumi_bam_io::mixes_unknown_and_missing_library`]).
+    fn starts_gathered_position(&self, decoded: &DecodedRecord) -> bool {
+        !self.cross_placement_boundaries
+            && !self.named_unknown.is_empty()
+            && decoded.key.library_idx == 0
+            && (self.group_unmapped || decoded.key.ref_id1 != GroupKey::UNKNOWN_REF)
+            && !self.is_named_unknown(decoded)
+    }
+
+    /// Whether the record's read group is in a library named `unknown`.
+    fn is_named_unknown(&self, decoded: &DecodedRecord) -> bool {
+        fgumi_raw_bam::RawRecordView::new(decoded.record())
+            .tags()
+            .find_string(fgumi_raw_bam::SamTag::RG)
+            .is_some_and(|rg| self.named_unknown.contains(rg))
+    }
+
+    /// Add a record to an open group.
+    fn push_record(&mut self, group: usize, decoded: DecodedRecord) {
+        if self.gathering == Gathering::Runs
+            && decoded.key.library_idx == 0
+            && self.is_named_unknown(&decoded)
+        {
+            self.gathering = Gathering::Interleaved;
+        }
+        self.open[group].records.push(decoded);
+    }
+
+    /// Take the oldest open group. Its successors at a gathered position are marked only here,
+    /// once every read of the position has been seen.
+    fn pop_group(&mut self) -> Option<RawPositionGroup> {
+        let group = self.open.pop_front()?;
+        if let Some(next) = self.open.front_mut() {
+            next.gathered = self.gathering == Gathering::Interleaved;
+        }
+        Some(group)
+    }
+
+    /// Keep cross-contig placement forms in separate position groups for the join when `on`, and
+    /// gather no position ([`Self::starts_gathered_position`]); otherwise position grouping is
+    /// the ordinary one, for other consumers.
     pub(crate) fn set_cross_placement_boundaries(&mut self, on: bool) {
         self.cross_placement_boundaries = on;
     }
@@ -812,16 +915,27 @@ impl RecordPositionGrouper {
         self.open.front()?.records.first().map(DecodedRecord::raw_bytes)
     }
 
-    /// Whether the sort can interleave the templates of two position keys: they differ only in
-    /// the cell, and only in bits of its hash that [`TidLayout::Wide`] leaves out. Under
-    /// [`TidLayout::Narrow`] such cells do not interleave, and gathering them is harmless.
-    fn may_interleave(a: PositionKeyTuple, b: PositionKeyTuple) -> bool {
-        let sorted =
-            |(tid1, pos1, strand1, tid2, pos2, strand2, library, cell): PositionKeyTuple| {
-                let cell = cell >> TidLayout::WIDE_CB_DROPPED_BITS;
-                (tid1, pos1, strand1, tid2, pos2, strand2, library, cell)
-            };
-        sorted(a) == sorted(b)
+    /// Whether the sort can put more records of position key `a` after one of `b`: they differ
+    /// only in the cell, and only in bits of its hash that [`TidLayout::Wide`] leaves out, or
+    /// `a`'s whole position is being gathered. Under [`TidLayout::Narrow`] colliding cells do not
+    /// interleave, and gathering them is harmless.
+    fn may_interleave(&self, a: PositionKeyTuple, b: PositionKeyTuple) -> bool {
+        let coordinates = |(tid1, pos1, strand1, tid2, pos2, strand2, ..): PositionKeyTuple| {
+            (tid1, pos1, strand1, tid2, pos2, strand2)
+        };
+        let sorted_cell = |(.., library, cell): PositionKeyTuple| {
+            (library, cell >> TidLayout::WIDE_CB_DROPPED_BITS)
+        };
+        coordinates(a) == coordinates(b)
+            && (self.gathering != Gathering::Off || sorted_cell(a) == sorted_cell(b))
+    }
+
+    /// The index in `open` of the group with this position key.
+    fn open_group(&self, position_key: PositionKeyTuple) -> Option<usize> {
+        if self.gathering != Gathering::Off {
+            return self.slots.get(&position_key).copied();
+        }
+        self.open.iter().position(|group| group.group_key.position_key() == position_key)
     }
 
     /// Feed a single record to the grouper, returning the completed groups if the record
@@ -909,22 +1023,44 @@ impl RecordPositionGrouper {
                     Self::cross_placement(last) == Self::cross_placement(&decoded)
                 });
             if (same_placement && current_pos_key == record_pos_key) || same_template() {
-                group.records.push(decoded);
+                self.push_record(self.current, decoded);
                 return Ok(());
             }
-            if !same_placement || !Self::may_interleave(current_pos_key, record_pos_key) {
-                completed.extend(self.open.drain(..));
+            // A read with only a name says nothing about where the input is, so it does not end
+            // a gathered position, and the next record is compared with the position's first.
+            let stays = if self.gathering == Gathering::Off {
+                same_placement && self.may_interleave(current_pos_key, record_pos_key)
+            } else {
+                is_name_only(&decoded.key)
+                    || self.may_interleave(self.open[0].group_key.position_key(), record_pos_key)
+            };
+            if !stays {
+                completed.extend(std::iter::from_fn(|| self.pop_group()));
+                self.slots.clear();
                 self.unmapped_part_target = UNMAPPED_PART_RECORDS;
             }
         }
+        if self.open.is_empty() {
+            self.gathering = if self.starts_gathered_position(&decoded) {
+                Gathering::Runs
+            } else {
+                Gathering::Off
+            };
+        }
 
         // Resume this position key's group if it is still open, else start one.
-        let is_open = |group: &RawPositionGroup| group.group_key.position_key() == record_pos_key;
-        self.current = self.open.iter().position(is_open).unwrap_or(self.open.len());
+        self.current = self.open_group(record_pos_key).unwrap_or(self.open.len());
         if self.current == self.open.len() {
-            self.open.push_back(RawPositionGroup { group_key: decoded.key, records: Vec::new() });
+            if self.gathering != Gathering::Off {
+                self.slots.insert(record_pos_key, self.current);
+            }
+            self.open.push_back(RawPositionGroup {
+                group_key: decoded.key,
+                records: Vec::new(),
+                gathered: false,
+            });
         }
-        self.open[self.current].records.push(decoded);
+        self.push_record(self.current, decoded);
         Ok(())
     }
 }
@@ -946,9 +1082,9 @@ impl Grouper for RecordPositionGrouper {
         Ok(completed_groups)
     }
 
-    /// Returns one remaining group per call, then `None`: interleaved cells can leave several.
+    /// Returns one remaining group per call, then `None`: a gathered position can leave several.
     fn finish(&mut self) -> io::Result<Option<Self::Group>> {
-        Ok(self.open.pop_front())
+        Ok(self.pop_group())
     }
 
     fn has_pending(&self) -> bool {
@@ -2988,6 +3124,146 @@ mod tests {
         assert_eq!(names, ["r1 r3 r3", "r2 r4"]);
     }
 
+    /// A read group in `LB:unknown` and one without `LB` are one library to the grouper but two
+    /// to the sort, so their cells come in two runs, with other libraries between. Each cell
+    /// still makes one group per library, in order of its first record. A position that does
+    /// not start with a read of no library completes groups as they change.
+    #[rstest]
+    #[case::two_cells(
+        &[("r1", 100, "absent", 1), ("r2", 100, "absent", 2), ("r3", 100, "named", 1), ("r4", 100, "named", 2)],
+        &["r1 r3", "r2 r4"], 0, &[false, true]
+    )]
+    #[case::library_between(
+        &[("r1", 100, "absent", 1), ("r2", 100, "other", 1), ("r3", 100, "named", 1)],
+        &["r1 r3", "r2"], 0, &[false, true]
+    )]
+    #[case::next_position(
+        &[("r1", 100, "absent", 1), ("r2", 101, "absent", 2), ("r3", 101, "named", 1)],
+        &["r1", "r2", "r3"], 1, &[false, false, true]
+    )]
+    #[case::no_read_group(
+        &[("r1", 100, "", 1), ("r2", 100, "", 2), ("r3", 100, "named", 1)],
+        &["r1 r3", "r2"], 0, &[false, true]
+    )]
+    #[case::only_absent(
+        &[("r1", 100, "absent", 1), ("r2", 100, "absent", 2), ("r3", 100, "absent", 3)],
+        &["r1", "r2", "r3"], 0, &[false; 3]
+    )]
+    #[case::only_named(
+        &[("r1", 100, "named", 1), ("r2", 100, "named", 2), ("r3", 100, "named", 3)],
+        &["r1", "r2", "r3"], 2, &[false; 3]
+    )]
+    #[case::only_other(
+        &[("r1", 100, "other", 1), ("r2", 100, "other", 2), ("r3", 100, "other", 3)],
+        &["r1", "r2", "r3"], 2, &[false; 3]
+    )]
+    fn unknown_library_groups_with_missing_library(
+        #[case] input: &[(&str, i32, &str, u64)],
+        #[case] expected: &[&str],
+        #[case] complete_before_end: usize,
+        #[case] expected_gathered: &[bool],
+    ) {
+        use noodles::sam::header::record::value::{Map, map::ReadGroup, map::read_group::tag};
+        let library =
+            |name| Map::<ReadGroup>::builder().insert(tag::LIBRARY, name).build().unwrap();
+        let header = noodles::sam::Header::builder()
+            .add_read_group("absent", Map::<ReadGroup>::default())
+            .add_read_group("other", library("other"))
+            .add_read_group("named", library("unknown"))
+            .build();
+        let index = fgumi_bam_io::LibraryIndex::from_header(&header).expect("header indexes");
+        let record = |&(name, pos, rg, cell): &(&str, i32, &str, u64)| {
+            let library_idx = index.get(fgumi_bam_io::LibraryIndex::hash_rg(rg.as_bytes()));
+            let name_hash = fgumi_bam_io::LibraryIndex::hash_name(Some(name.as_bytes()));
+            let key = GroupKey::single(0, pos, 0, library_idx, cell << 40, name_hash);
+            let mut b = RawSamBuilder::new();
+            b.read_name(name.as_bytes()).sequence(b"ACGT").qualities(&[30; 4]);
+            if !rg.is_empty() {
+                b.add_string_tag(SamTag::RG, rg.as_bytes());
+            }
+            DecodedRecord::from_raw_bytes(b.build(), key)
+        };
+
+        let mut grouper = RecordPositionGrouper::new();
+        grouper.gather_unknown_library(&header);
+        let mut groups =
+            grouper.add_records(input.iter().map(record).collect()).expect("records group");
+        assert_eq!(groups.len(), complete_before_end);
+        while let Some(group) = grouper.finish().expect("finish succeeds") {
+            groups.push(group);
+        }
+        assert!(!grouper.has_pending());
+        let names: Vec<String> = groups.iter().map(group_read_names).collect();
+        assert_eq!(names, expected);
+        let gathered: Vec<bool> = groups.iter().map(|group| group.gathered).collect();
+        assert_eq!(gathered, expected_gathered);
+    }
+
+    /// Reads with no position can be most of a file, so they are gathered only when `group`
+    /// assigns them molecules.
+    #[rstest]
+    #[case::filtered(false, &["r1", "r2", "r3"], 2)]
+    #[case::grouped(true, &["r1 r3", "r2"], 0)]
+    fn unmapped_reads_are_gathered_only_if_grouped(
+        #[case] group_unmapped: bool,
+        #[case] expected: &[&str],
+        #[case] complete_before_end: usize,
+    ) {
+        let mut grouper = RecordPositionGrouper::new();
+        grouper.gather_unknown_library(&NAMED_UNKNOWN.parse().unwrap());
+        grouper.set_group_unmapped(group_unmapped);
+        let unmapped = |cell: u64| {
+            let (tid, pos) = (GroupKey::UNKNOWN_REF, GroupKey::UNKNOWN_POS);
+            move |name_hash| GroupKey::single(tid, pos, 0, 0, cell << 40, name_hash)
+        };
+        let records = vec![
+            read_group_record("r1", "absent", unmapped(1)),
+            read_group_record("r2", "absent", unmapped(2)),
+            read_group_record("r3", "named", unmapped(1)),
+        ];
+        let mut groups = grouper.add_records(records).expect("records group");
+        assert_eq!(groups.len(), complete_before_end);
+        while let Some(group) = grouper.finish().expect("finish succeeds") {
+            groups.push(group);
+        }
+        let names: Vec<String> = groups.iter().map(group_read_names).collect();
+        assert_eq!(names, expected);
+    }
+
+    const NAMED_UNKNOWN: &str = "@RG\tID:absent\tSM:s\n@RG\tID:named\tSM:s\tLB:unknown\n";
+
+    fn read_group_record(name: &str, rg: &str, key: impl Fn(u64) -> GroupKey) -> DecodedRecord {
+        let mut b = RawSamBuilder::new();
+        b.read_name(name.as_bytes()).sequence(b"ACGT").qualities(&[30; 4]);
+        b.add_string_tag(SamTag::RG, rg.as_bytes());
+        let name_hash = fgumi_bam_io::LibraryIndex::hash_name(Some(name.as_bytes()));
+        DecodedRecord::from_raw_bytes(b.build(), key(name_hash))
+    }
+
+    /// `dedup` keeps a supplementary read without `tc`, which has only a name. One among the
+    /// reads of a gathered position does not split it.
+    #[test]
+    fn name_only_read_does_not_end_a_gathered_position() {
+        let mut grouper = RecordPositionGrouper::with_secondary_supplementary();
+        grouper.gather_unknown_library(&NAMED_UNKNOWN.parse().unwrap());
+        let at =
+            |pos, cell: u64| move |name_hash| GroupKey::single(0, pos, 0, 0, cell << 40, name_hash);
+        let records = vec![
+            read_group_record("r1", "absent", at(100, 1)),
+            read_group_record("r2", "absent", at(100, 2)),
+            read_group_record("x", "absent", |name_hash| GroupKey {
+                name_hash,
+                ..Default::default()
+            }),
+            read_group_record("r3", "named", at(100, 1)),
+            read_group_record("r4", "named", at(100, 2)),
+            read_group_record("r5", "named", at(101, 1)),
+        ];
+        let groups = grouper.add_records(records).expect("records group");
+        let names: Vec<String> = groups.iter().map(group_read_names).collect();
+        assert_eq!(names, ["r1 r3", "r2 r4", "x"]);
+    }
+
     /// Decode must hash a barcode as the sort does: the grouper recognises cells the sort
     /// cannot tell apart from the decoded hash alone.
     #[rstest]
@@ -3236,7 +3512,7 @@ mod tests {
             make_decoded(GroupKey::single(0, 100, 0, 0, 0, 33333), false, false, None),
             make_decoded(GroupKey::single(0, 100, 0, 0, 0, 44444), false, false, None),
         ];
-        let group = RawPositionGroup { group_key: key, records };
+        let group = RawPositionGroup { group_key: key, records, gathered: false };
 
         // div_ceil(4, 2) = 2 (paired-end estimate)
         assert_eq!(group.batch_weight(), 2);
@@ -3247,7 +3523,7 @@ mod tests {
         let key = GroupKey::single(0, 100, 0, 0, 0, 12345);
         let records =
             vec![make_decoded(GroupKey::single(0, 100, 0, 0, 0, 11111), false, false, None)];
-        let group = RawPositionGroup { group_key: key, records };
+        let group = RawPositionGroup { group_key: key, records, gathered: false };
 
         // div_ceil(1, 2) = 1
         assert_eq!(group.batch_weight(), 1);
@@ -3258,7 +3534,7 @@ mod tests {
         let key = GroupKey::single(0, 100, 0, 0, 0, 12345);
         let records =
             vec![make_decoded(GroupKey::single(0, 100, 0, 0, 0, 11111), false, false, None)];
-        let group = RawPositionGroup { group_key: key, records };
+        let group = RawPositionGroup { group_key: key, records, gathered: false };
 
         // Should return a non-zero value
         assert!(group.estimate_heap_size() > 0);
