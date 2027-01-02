@@ -2,10 +2,11 @@
 //!
 //! Dedup emits each position group's records together, but a group's key need
 //! not match its records' sort keys. Read groups in `LB:unknown` and with no `LB`
-//! share a position group but not a sort key, and a template whose cell barcode
-//! is on one mate only has two sort keys, the later of which can equal the next
-//! group's. Molecule order within a group, and groups written one after another,
-//! can then contradict template-coordinate order.
+//! share a position group but not a sort key, and an unmapped mate without `MC`
+//! sorts at its mate's alignment start, so its template has two sort keys, the
+//! later of which can equal the next group's. Molecule order within a group, and
+//! groups written one after another, can then contradict template-coordinate
+//! order.
 //!
 //! The order is repaired by streaming, not by sorting the whole output:
 //!

@@ -547,6 +547,111 @@ pub struct RecordPositionGrouper {
     split_unmapped: bool,
     /// Records the current group must hold before part of it may be emitted.
     unmapped_part_target: usize,
+    /// Checks that the two reads of a pair have one cell barcode; see [`Self::check_mate_cell`].
+    mate_cells: MateCells,
+}
+
+/// Compares the cell barcodes of the two primary reads of each pair.
+///
+/// Reads with different barcodes can sort apart, but reads with one barcode are adjacent in a
+/// sorted input. So only a read that its mate does not follow is remembered, until its position
+/// ends. An unmapped read without `MC` can sort to another position than its mapped mate, and is
+/// then compared only if no other paired read comes between the two.
+#[derive(Default)]
+struct MateCells {
+    /// The key and side of the last paired read, unless it was its template's second.
+    last: Option<(GroupKey, Mate)>,
+    /// The name of `last`. Kept apart to reuse its allocation.
+    last_name: Vec<u8>,
+    /// The position key, without library and cell, of the reads in `apart`.
+    position_key: Option<PositionKeyTuple>,
+    /// The reads that their mate did not follow, by name. The library is not compared: a read
+    /// that lacks a cell barcode can lack its read group too.
+    apart: AHashMap<Vec<u8>, Mate>,
+}
+
+/// One read of a pair.
+#[derive(Clone, Copy)]
+struct Mate {
+    /// `FIRST_SEGMENT` or `LAST_SEGMENT`.
+    end: u16,
+    cell_hash: u64,
+}
+
+impl MateCells {
+    /// Compare a read with its mate, if that came before it.
+    fn add(&mut self, decoded: &DecodedRecord) -> io::Result<()> {
+        use fgumi_raw_bam::flags::{FIRST_SEGMENT, LAST_SEGMENT, PAIRED, SECONDARY, SUPPLEMENTARY};
+        let flags = decoded.record().flags();
+        let end = flags & (FIRST_SEGMENT | LAST_SEGMENT);
+        if flags & (PAIRED | SECONDARY | SUPPLEMENTARY) != PAIRED
+            || (end != FIRST_SEGMENT && end != LAST_SEGMENT)
+        {
+            return Ok(());
+        }
+        let mate = Mate { end, cell_hash: decoded.key.cell_hash };
+        let name = fgumi_raw_bam::read_name(decoded.raw_bytes());
+        if let Some((key, last)) = self.last
+            && key.name_hash == decoded.key.name_hash
+            && last.end != end
+            && self.last_name == name
+        {
+            self.last = None;
+            return Self::compare(last, mate, name);
+        }
+        self.set_last_apart()?;
+        self.last = Some((decoded.key, mate));
+        self.last_name.clear();
+        self.last_name.extend_from_slice(name);
+        Ok(())
+    }
+
+    /// Compare the last read with its mate among those set apart, or set it apart too. Called
+    /// once its mate can no longer follow it.
+    fn set_last_apart(&mut self) -> io::Result<()> {
+        let Some((key, last)) = self.last.take() else { return Ok(()) };
+        let position_key = Some(GroupKey { library_idx: 0, cell_hash: 0, ..key }.position_key());
+        if self.position_key != position_key {
+            self.position_key = position_key;
+            if !self.apart.is_empty() {
+                // A new map, as clearing one that was once large is slow.
+                self.apart = AHashMap::default();
+            }
+        }
+        match self.apart.get(&self.last_name) {
+            Some(&mate) if mate.end != last.end => {
+                self.apart.remove(&self.last_name);
+                Self::compare(mate, last, &self.last_name)
+            }
+            _ => {
+                self.apart.insert(self.last_name.clone(), last);
+                Ok(())
+            }
+        }
+    }
+
+    fn compare(a: Mate, b: Mate, name: &[u8]) -> io::Result<()> {
+        if a.cell_hash == b.cell_hash {
+            return Ok(());
+        }
+        let segment = |mate: Mate| {
+            if mate.end == fgumi_raw_bam::flags::FIRST_SEGMENT { "first" } else { "second" }
+        };
+        let problem = match (a.cell_hash, b.cell_hash) {
+            (0, _) => format!("only the {} read has one", segment(b)),
+            (_, 0) => format!("only the {} read has one", segment(a)),
+            _ => "their barcodes differ".to_string(),
+        };
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the two reads of '{}' do not have the same cell barcode ({ORDER_CELL_TAG}): \
+                 {problem}. Give both reads of a pair the same cell barcode, or neither, then sort \
+                 the input again with `fgumi sort --order template-coordinate`.",
+                String::from_utf8_lossy(name)
+            ),
+        ))
+    }
 }
 
 /// Records of fully unmapped templates held before a part of them is emitted. Small, because
@@ -607,6 +712,7 @@ impl RecordPositionGrouper {
             verifier: None,
             split_unmapped: false,
             unmapped_part_target: UNMAPPED_PART_RECORDS,
+            mate_cells: MateCells::default(),
         }
     }
 
@@ -822,6 +928,23 @@ impl RecordPositionGrouper {
         Ok(())
     }
 
+    /// Refuse a pair whose two primary reads have different cell barcodes, or of which only one
+    /// has a barcode. The reads would go to different groups, or if adjacent to the group of
+    /// whichever comes first.
+    fn check_mate_cell(&mut self, decoded: &DecodedRecord) -> io::Result<()> {
+        // `group` discards fully unmapped reads one by one unless it groups them, so their
+        // barcodes do not matter. `dedup`, the one command that includes secondary and
+        // supplementary reads, counts templates.
+        let discarded = self.split_unmapped
+            && !self.include_secondary_supplementary
+            && decoded.key.ref_id1 == GroupKey::UNKNOWN_REF;
+        // A name-only key has no cell even if the read does.
+        if discarded || is_name_only(&decoded.key) {
+            return Ok(());
+        }
+        self.mate_cells.add(decoded)
+    }
+
     /// The raw bytes of the first record still held.
     ///
     /// Groups are completed in order of their first record, so this is the first record of
@@ -861,7 +984,8 @@ impl RecordPositionGrouper {
     /// per-call input allocation — useful in streaming hot loops.
     ///
     /// # Errors
-    /// Returns an error if MC-tag validation fails on a paired primary record.
+    /// Returns an error if MC-tag validation fails on a paired primary record, or if the two reads
+    /// of a pair do not have the same cell barcode.
     pub fn add_record(&mut self, decoded: DecodedRecord) -> io::Result<Vec<RawPositionGroup>> {
         let mut completed = Vec::new();
         self.process_record(decoded, &mut completed)?;
@@ -907,6 +1031,7 @@ impl RecordPositionGrouper {
 
         // Validate the mate position resolved during decode (i.e. the MC tag was usable)
         Self::validate_mc_tag(&decoded)?;
+        self.check_mate_cell(&decoded)?;
 
         let record_pos_key = decoded.key.position_key();
         completed.extend(self.take_unmapped_part(&decoded));
@@ -988,6 +1113,7 @@ impl Grouper for RecordPositionGrouper {
 
     /// Returns one remaining group per call, then `None`: a gathered position can leave several.
     fn finish(&mut self) -> io::Result<Option<Self::Group>> {
+        self.mate_cells.set_last_apart()?;
         Ok(self.pop_group())
     }
 
@@ -2112,7 +2238,7 @@ mod tests {
     #[test]
     fn test_record_position_grouper_coalesces_unmapped_mate_by_name_hash() {
         // In template-coordinate sort, a mapped R1 and its unmapped R2 are adjacent,
-        // but their position keys can differ (e.g. without MC, or with CB on one mate).
+        // but their position keys can differ (e.g. without MC).
         // The two hand-built keys stand in for that: the records should stay in the
         // same group because they share a read name.
         let mut grouper = RecordPositionGrouper::new();
@@ -2602,6 +2728,213 @@ mod tests {
     const CELL_A: u64 = 0x1234_5678_9ABC_0000;
     const CELL_B: u64 = CELL_A ^ (1 << (TidLayout::WIDE_CB_DROPPED_BITS - 1));
     const CELL_C: u64 = CELL_A ^ (1 << TidLayout::WIDE_CB_DROPPED_BITS);
+
+    const R1: u16 = raw_flags::PAIRED | raw_flags::FIRST_SEGMENT;
+    const R2: u16 = raw_flags::PAIRED | raw_flags::LAST_SEGMENT;
+
+    /// A read of a mapped pair; both reads of one have this position key.
+    fn mate((name, flags, pos, library, cell): (&str, u16, i32, u16, u64)) -> DecodedRecord {
+        let hash = fgumi_bam_io::LibraryIndex::hash_name(Some(name.as_bytes()));
+        let key = GroupKey::paired(0, pos, 0, 0, pos + 100, 1, library, cell, hash);
+        make_sec_supp_decoded(flags, name.as_bytes(), key)
+    }
+
+    /// Feed `records` one by one, then finish.
+    fn group_all(
+        grouper: &mut RecordPositionGrouper,
+        records: impl IntoIterator<Item = DecodedRecord>,
+    ) -> io::Result<()> {
+        for record in records {
+            grouper.add_record(record)?;
+        }
+        while grouper.finish()?.is_some() {}
+        Ok(())
+    }
+
+    /// `refused` is the start of the error, after "the two reads of ".
+    fn assert_refused(result: &io::Result<()>, refused: Option<&str>) {
+        match (result, refused) {
+            (Ok(()), None) => {}
+            (Err(error), Some(refused)) => {
+                let (name, problem) = refused.split_once(": ").expect("a name and a problem");
+                let start = format!(
+                    "the two reads of '{name}' do not have the same cell barcode (CB): {problem}."
+                );
+                assert!(error.to_string().starts_with(&start), "{error}");
+            }
+            _ => panic!("expected {refused:?} to be refused, got {result:?}"),
+        }
+    }
+
+    /// The two reads of a pair must have one cell barcode or none, whether or not they are
+    /// adjacent and whichever comes first.
+    #[rstest]
+    #[case::only_r2_has_one(&[("p", R1, 100, 0, 0), ("p", R2, 100, 0, CELL_A)], Some("p: only the second read has one"))]
+    #[case::only_r1_has_one(&[("p", R2, 100, 0, 0), ("p", R1, 100, 0, CELL_A)], Some("p: only the first read has one"))]
+    #[case::barcodes_differ(&[("p", R1, 100, 0, CELL_A), ("p", R2, 100, 0, CELL_C)], Some("p: their barcodes differ"))]
+    #[case::barcodes_the_sort_cannot_tell_apart(
+        &[("p", R1, 100, 0, CELL_A), ("p", R2, 100, 0, CELL_B)],
+        Some("p: their barcodes differ")
+    )]
+    #[case::one_has_none_and_apart(
+        &[("p", R1, 100, 0, 0), ("x", R1, 100, 0, 0), ("x", R2, 100, 0, 0), ("p", R2, 100, 0, CELL_A),
+          ("y", R1, 100, 0, CELL_A)],
+        Some("p: only the second read has one")
+    )]
+    #[case::barcodes_differ_and_apart(
+        &[("p", R1, 100, 0, CELL_A), ("x", R1, 100, 0, CELL_A), ("x", R2, 100, 0, CELL_A),
+          ("p", R2, 100, 0, CELL_C), ("y", R1, 100, 0, CELL_C)],
+        Some("p: their barcodes differ")
+    )]
+    #[case::apart_and_last_in_the_input(
+        &[("p", R1, 100, 0, CELL_A), ("x", R1, 100, 0, CELL_A), ("p", R2, 100, 0, CELL_C)],
+        Some("p: their barcodes differ")
+    )]
+    #[case::apart_and_last_at_the_position(
+        &[("p", R1, 100, 0, CELL_A), ("x", R1, 100, 0, CELL_A), ("p", R2, 100, 0, CELL_C),
+          ("y", R1, 200, 0, CELL_A)],
+        Some("p: their barcodes differ")
+    )]
+    #[case::only_the_second_pair_differs(
+        &[("p", R1, 100, 0, CELL_A), ("p", R2, 100, 0, CELL_A), ("q", R1, 100, 0, CELL_A),
+          ("q", R2, 100, 0, CELL_C)],
+        Some("q: their barcodes differ")
+    )]
+    #[case::after_an_earlier_position(
+        &[("x", R1, 100, 0, 0), ("y", R1, 100, 0, CELL_A), ("p", R1, 200, 0, 0), ("z", R1, 200, 0, 0),
+          ("p", R2, 200, 0, CELL_A)],
+        Some("p: only the second read has one")
+    )]
+    #[case::one_barcode(&[("p", R1, 100, 0, CELL_A), ("p", R2, 100, 0, CELL_A)], None)]
+    #[case::no_barcodes(&[("p", R1, 100, 0, 0), ("p", R2, 100, 0, 0)], None)]
+    #[case::one_barcode_and_apart(
+        &[("p", R1, 100, 0, CELL_A), ("x", R1, 100, 0, CELL_B), ("p", R2, 100, 0, CELL_A),
+          ("y", R1, 100, 0, CELL_C)],
+        None
+    )]
+    #[case::mates_missing(
+        &[("p", R1, 100, 0, 0), ("q", R2, 100, 0, CELL_A), ("r", R1, 100, 0, CELL_C)],
+        None
+    )]
+    #[case::one_end_twice(
+        &[("p", R1, 100, 0, 0), ("p", R1, 100, 0, CELL_A), ("x", R1, 100, 0, CELL_A)],
+        None
+    )]
+    #[case::not_paired(&[("p", 0, 100, 0, 0), ("p", 0, 100, 0, CELL_A)], None)]
+    #[case::name_at_another_position(
+        &[("p", R1, 100, 0, 0), ("x", R1, 100, 0, 0), ("p", R2, 200, 0, CELL_A)],
+        None
+    )]
+    #[case::read_group_missing_too(
+        &[("p", R2, 100, 0, 0), ("x", R1, 100, 0, 0), ("p", R1, 100, 1, CELL_A)],
+        Some("p: only the first read has one")
+    )]
+    fn mates_must_have_one_cell_barcode(
+        #[case] input: &[(&str, u16, i32, u16, u64)],
+        #[case] refused: Option<&str>,
+        #[values(false, true)] include_secondary_supplementary: bool,
+    ) {
+        let mut grouper =
+            RecordPositionGrouper { include_secondary_supplementary, ..Default::default() };
+        let result = group_all(&mut grouper, input.iter().copied().map(mate));
+        assert_refused(&result, refused);
+    }
+
+    /// An unmapped read without `MC` sorts to its mate's alignment start, not to its 5' end. The
+    /// two are compared when adjacent; apart, they are not, and are split even with one barcode.
+    #[rstest]
+    #[case::adjacent(false, Some("p: only the first read has one"))]
+    #[case::apart(true, None)]
+    fn half_mapped_mates_at_two_positions(
+        #[case] apart: bool,
+        #[case] refused: Option<&str>,
+        #[values(false, true)] include_secondary_supplementary: bool,
+    ) {
+        let mut grouper =
+            RecordPositionGrouper { include_secondary_supplementary, ..Default::default() };
+        let read = |name: &str, flags: u16, pos: i32, cell: u64| {
+            let hash = fgumi_bam_io::LibraryIndex::hash_name(Some(name.as_bytes()));
+            let key = GroupKey::single(0, pos, 1, 0, cell, hash);
+            make_sec_supp_decoded(flags, name.as_bytes(), key)
+        };
+        let mapped = R1 | raw_flags::REVERSE | raw_flags::MATE_UNMAPPED;
+        let mut records = vec![read("p", R2 | raw_flags::UNMAPPED, 100, 0)];
+        if apart {
+            records.push(read("x", mapped, 110, 0));
+        }
+        records.push(read("p", mapped, 119, CELL_A));
+        assert_refused(&group_all(&mut grouper, records), refused);
+    }
+
+    /// The reads of a fully unmapped pair are compared too, also when the reads are emitted in
+    /// parts, except by a `group` that discards them.
+    #[rstest]
+    #[case::dedup_keeps(true, false, Some("p: only the first read has one"))]
+    #[case::dedup_filters(true, true, Some("p: only the first read has one"))]
+    #[case::group_keeps(false, false, Some("p: only the first read has one"))]
+    #[case::group_discards(false, true, None)]
+    fn unmapped_mates_must_have_one_cell_barcode(
+        #[case] include_secondary_supplementary: bool,
+        #[case] split: bool,
+        #[case] refused: Option<&str>,
+    ) {
+        let mut grouper =
+            RecordPositionGrouper { include_secondary_supplementary, ..Default::default() };
+        if split {
+            grouper.split_unmapped();
+        }
+        let mut records = vec![unmapped_read("p", UNMAPPED_R2)];
+        records.extend((0..UNMAPPED_PART_RECORDS * 3).flat_map(|i| {
+            [UNMAPPED_R1, UNMAPPED_R2].map(|flags| unmapped_read(&format!("u{i}"), flags))
+        }));
+        let mut last = unmapped_read("p", UNMAPPED_R1);
+        last.key.cell_hash = CELL_A;
+        records.push(last);
+        assert_refused(&group_all(&mut grouper, records), refused);
+    }
+
+    /// Only the primary reads are compared: a secondary or supplementary read between or after
+    /// them may have another barcode.
+    #[rstest]
+    #[case::mates_agree(CELL_A, None)]
+    #[case::mates_differ(CELL_C, Some("p: their barcodes differ"))]
+    fn secondary_and_supplementary_reads_are_not_compared(
+        #[case] r2_cell: u64,
+        #[case] refused: Option<&str>,
+        #[values(raw_flags::SECONDARY, raw_flags::SUPPLEMENTARY)] flag: u16,
+        #[values(false, true)] include_secondary_supplementary: bool,
+    ) {
+        let mut grouper =
+            RecordPositionGrouper { include_secondary_supplementary, ..Default::default() };
+        let other = || mate(("p", R1 | flag, 100, 0, 0));
+        let records =
+            [mate(("p", R1, 100, 0, CELL_A)), other(), mate(("p", R2, 100, 0, r2_cell)), other()];
+        assert_refused(&group_all(&mut grouper, records), refused);
+    }
+
+    /// A pair's reads are dropped once compared, and the others when their position ends.
+    #[test]
+    fn only_reads_without_their_mate_are_remembered() {
+        let mut grouper = RecordPositionGrouper::new();
+        for pos in (100..200).step_by(10) {
+            for i in 0..10 {
+                let (pair, lone) = (format!("pair{i}"), format!("lone{i}"));
+                for read in [(&pair, R1), (&pair, R2), (&lone, R1)] {
+                    let record = mate((read.0, read.1, pos, 0, CELL_A));
+                    grouper.add_record(record).expect("records group");
+                }
+            }
+            // The last read is set apart only when another follows it.
+            assert_eq!(grouper.mate_cells.apart.len(), 9);
+            // The mate of the first has the same barcode, and is compared once a read follows.
+            for name in ["lone0", "next"] {
+                let record = mate((name, R2, pos, 0, CELL_A));
+                grouper.add_record(record).expect("records group");
+            }
+            assert!(!grouper.mate_cells.apart.contains_key(&b"lone0"[..]));
+            assert_eq!(grouper.mate_cells.apart.len(), 9);
+        }
+    }
 
     /// Cells whose barcodes the sort cannot tell apart interleave at one position; each still
     /// makes one group there, in order of its first record. Another position, another library

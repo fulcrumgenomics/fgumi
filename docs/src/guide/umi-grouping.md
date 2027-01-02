@@ -128,9 +128,18 @@ different cells are never grouped together, even if they share a UMI and mapping
 The cell barcode is read from the standard `CB` tag. No correction or
 error-handling is performed on cell barcodes — they must be corrected upstream before grouping.
 
+The two reads of a pair must have the same `CB` value, or both have none. Otherwise `fgumi group`
+and `fgumi dedup` stop with an error that names the pair. Some reads are not checked:
+
+- secondary and supplementary reads; `fgumi dedup` can leave one out of its output if its `CB`
+  differs from its primary read's
+- in `fgumi group`, fully unmapped pairs, unless `--allow-unmapped` is given
+- a pair that sorts to two positions because one read is unmapped and has no `MC` tag, which
+  `fgumi zipper` adds
+
 Cell barcodes are detected automatically across the entire pipeline — no additional flags are
-needed. The consensus callers validate that all source reads in a group share the same cell
-barcode and propagate it to the output consensus read.
+needed. The consensus callers keep reads with different cell barcodes apart and copy the barcode to
+the output consensus read.
 
 ## Metrics Output
 
