@@ -614,9 +614,6 @@ pub(super) fn resolve_star(
     Ok(ResolvedAligner {
         backend: ResolvedBackend::Subprocess {
             command,
-            // STAR pairs mates itself; it never splits a pair as bwa's `-K`
-            // chunking can.
-            accept_mid_pair_split: false,
             input_format: UnalignedReadFormat::Sam,
             max_read_ahead: opts.max_read_ahead,
             runtime: SubprocessRuntime {
@@ -1100,18 +1097,11 @@ mod tests {
         let resolved = opts.resolve(&reference, 16, Some(&bin)).unwrap();
         assert_eq!(resolved.threads, Some(expected_threads));
         assert!(matches!(resolved.mode, ResolvedAlignerMode::Preset(AlignerPreset::Star)));
-        let ResolvedBackend::Subprocess {
-            command,
-            accept_mid_pair_split,
-            input_format,
-            runtime,
-            ..
-        } = resolved.backend
+        let ResolvedBackend::Subprocess { command, input_format, runtime, .. } = resolved.backend
         else {
             panic!("star resolves to the subprocess backend");
         };
         assert_eq!(input_format, UnalignedReadFormat::Sam);
-        assert!(!accept_mid_pair_split);
         assert_eq!(runtime.startup_timeout, Some(std::time::Duration::from_mins(15)));
         assert_eq!(runtime.min_in_flight_budget, star_in_flight_budget(expected_threads, chunk));
         let work_dir = runtime.work_dir.expect("star has a scratch directory");

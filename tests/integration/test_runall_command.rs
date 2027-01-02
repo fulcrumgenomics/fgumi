@@ -29,6 +29,7 @@
 //! invisible to a records-only comparison.
 
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -4879,5 +4880,80 @@ fn sam_input_format_rejected_with_preset(#[case] preset: &str) {
         ],
         "--aligner::input-format sam is only valid with --aligner::command",
         &format!("--aligner::preset {preset} --aligner::input-format sam"),
+    );
+}
+
+/// A pair that `mem -p -K` splits between two batches comes back from the bwa presets as two
+/// unpaired reads. The align stage refuses it by name, whichever stage follows: `group` and
+/// `dedup` notice the split only when the two reads sort next to each other, and otherwise treat
+/// each one as its own molecule and exit 0.
+#[cfg(unix)]
+#[rstest::rstest]
+#[case::zipper(&["runall", "--start-from", "align", "--stop-after", "zipper", "--ref"], 99)]
+#[case::group_reads_adjacent(
+    &["runall", "--group::strategy", "identity", "--start-from", "align", "--stop-after", "group", "--ref"],
+    1999
+)]
+#[case::group_reads_apart(
+    &["runall", "--group::strategy", "identity", "--start-from", "align", "--stop-after", "group", "--ref"],
+    199
+)]
+#[case::dedup_reads_apart(
+    &["runall", "--start-from", "align", "--stop-after", "dedup", "--ref"],
+    199
+)]
+#[case::realign(&["realign", "--ref"], 199)]
+fn align_stage_refuses_a_pair_split_into_unpaired_reads(
+    #[case] command: &[&str],
+    // The split pair aligns at 100 and 301; this read sorts between its ends or after them.
+    #[case] single_pos: usize,
+    #[values("bwa", "bwa-mem3")] preset: &str,
+) {
+    use fgumi_lib::sam::SamTag;
+    use fgumi_raw_bam::{SamBuilder, flags};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let unmapped_record = |name: &str, flags: u16| {
+        let mut b = SamBuilder::new();
+        b.read_name(name.as_bytes()).flags(flags).sequence(b"ACGTACGT").qualities(&[30; 8]);
+        b.add_string_tag(SamTag::RX, b"ACGT");
+        b.add_string_tag(SamTag::RW, b"chr1:1-400:+");
+        b.build()
+    };
+    let paired = flags::PAIRED | flags::UNMAPPED | flags::MATE_UNMAPPED;
+    let input = dir.path().join("unmapped.bam");
+    let records = [
+        unmapped_record("single", flags::UNMAPPED),
+        unmapped_record("split", paired | flags::FIRST_SEGMENT),
+        unmapped_record("split", paired | flags::LAST_SEGMENT),
+    ];
+    write_bam(&input, &create_minimal_header("chr1", 10_000), &records);
+
+    // A stand-in for the preset's binary, which prints the alignments bwa would.
+    let mut sam = String::from("@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:10000\n");
+    for (name, flag, pos) in [("single", 0, single_pos), ("split", 0, 100), ("split", 16, 301)] {
+        writeln!(sam, "{name}\t{flag}\tchr1\t{pos}\t60\t8M\t*\t0\t0\tACGTACGT\t????????").unwrap();
+    }
+    let aligned = dir.path().join("aligned.sam");
+    std::fs::write(&aligned, sam).unwrap();
+    let aligner = dir.path().join("aligner");
+    std::fs::write(&aligner, format!("#!/bin/sh\ncat > /dev/null\ncat '{}'\n", p(&aligned)))
+        .unwrap();
+    std::fs::set_permissions(&aligner, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let reference = create_test_reference(dir.path());
+    for extension in ["amb", "ann", "bwt", "pac", "sa", "bwt.2bit.64"] {
+        std::fs::write(format!("{}.{extension}", p(&reference)), "x").unwrap();
+    }
+
+    let output = dir.path().join("out.bam");
+    let mut args = command.to_vec();
+    args.extend([p(&reference), "--input", p(&input), "--output", p(&output)]);
+    args.extend(["--aligner::preset", preset, "--aligner-bin", p(&aligner)]);
+    assert_rejected_with(
+        args,
+        "reader: aligner output for queryname 'split': Multiple non-secondary, non-supplemental R1 \
+         records for read 'split': they are not flagged as paired",
+        "a pair written as two unpaired reads",
     );
 }

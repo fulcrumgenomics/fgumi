@@ -196,9 +196,14 @@ not that the molecule's raw reads were a concordant pair.
 
 A consensus end whose mate is absent (removed by a per-record `fgumi filter
 --filter-by-template false`) is sent to the aligner with a one-base placeholder mate,
-so the aligner's batches (`-K`, cut only after an even number of reads) still hold
-whole pairs; the placeholder is removed again. The end keeps its consensus tags and
-its R1/R2 flag, with its mate marked unmapped and placed at the read itself.
+so it does not make the aligner cut a batch (`-K`, cut only after an even number of
+reads) through a later pair; the placeholder is removed again. The end keeps its
+consensus tags and its R1/R2 flag, with its mate marked unmapped and placed at the
+read itself.
+
+Input that mixes pairs with unpaired consensus reads can still have a pair cut that
+way, which stops the run with an error naming the read. Re-align the pairs and the
+unpaired reads separately.
 
 `--xa-max-hits` sets bwa's `-h`: only hits listed in `XA` can be promoted, so widening
 it widens the candidate set. bwa omits `XA` entirely when more than `-h` hits score

@@ -65,10 +65,8 @@ impl CohortCutter {
     /// running read count is odd at the pair's start, in a mixed SE/PE input)
     /// leaves the boundary inside the template: the second read correctly opens
     /// the next cohort in the cutter's state, but this method returns `false`
-    /// because the boundary is not after the template. Splitting such a
-    /// template into two singles across the two cohorts is the caller's concern
-    /// (`AlignPrepareStep` splits it); the cutter's own running state stays exact
-    /// regardless.
+    /// because the boundary is not after the template. `AlignPrepareStep` rejects
+    /// such a template; the cutter's own running state stays exact regardless.
     ///
     /// Production drives the cutter one read at a time via [`Self::push_read`] (so
     /// it can observe a mid-pair cut); this whole-template convenience is used

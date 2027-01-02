@@ -113,9 +113,47 @@ Do not give `fgumi zipper` the original unmapped BAM for both parts: it writes e
 missing from the alignment as an unmapped read, so each read would appear in both outputs. Sort each
 output with `fgumi sort --order template-coordinate`, then combine them with `fgumi merge`.
 
-`fgumi zipper` stops with an error that names the read when it meets a split pair. `fgumi runall`
-and `fgumi realign` do not stop when they run bwa or bwa-mem3 through `--aligner::preset`: they keep
-the pair as two unpaired reads.
+`fgumi zipper` and `fgumi realign` stop with an error that names the read when they meet a split pair.
+`fgumi runall` does too, but only in a run that includes the `align` or `zipper` stage. A run that
+starts at `sort`, `group` or `dedup` does not reliably detect a pair that was split earlier, and can
+count its two reads as two molecules.
+
+With `fgumi runall`, run each part from `align` to `sort` and merge the two outputs:
+
+```bash
+for part in pairs unpaired; do
+  fgumi runall --start-from align --stop-after sort \
+    --input $part.unmapped.bam --output $part.sorted.bam \
+    --ref ref.fa --aligner::preset bwa-mem3 --threads 16
+done
+fgumi merge --order template-coordinate --output merged.bam pairs.sorted.bam unpaired.sorted.bam
+```
+
+Then continue from `merged.bam` with `--start-from group` or `--start-from dedup`.
+
+The consensus reads called from `merged.bam` are again a mix of pairs and unpaired reads, so do not
+add `--realign` to that run. Stop at `filter` (or `consensus`) with `--group::realign-window true`,
+which records what `fgumi realign` needs, then split the consensus BAM and re-align each part:
+
+```bash
+fgumi runall --start-from group --stop-after filter --consensus simplex \
+  --input merged.bam --output consensus.bam \
+  --group::strategy adjacency --group::realign-window true \
+  --simplex::min-reads 1 --filter::min-reads 3 --threads 16
+
+samtools view -b -f 1 -o pairs.consensus.bam consensus.bam
+samtools view -b -F 1 -o unpaired.consensus.bam consensus.bam
+for part in pairs unpaired; do
+  fgumi realign --input $part.consensus.bam --output $part.realigned.bam \
+    --ref ref.fa --aligner::preset bwa-mem3 --threads 16
+  fgumi sort --order coordinate --input $part.realigned.bam --output $part.final.bam
+done
+fgumi merge --order coordinate --output final.bam pairs.final.bam unpaired.final.bam
+```
+
+Filter before re-aligning, as here: `fgumi filter` needs each template's reads next to each other,
+which a coordinate-sorted BAM does not provide. Call consensus once, on the merged BAM: separate runs
+number their molecules from the start, so their consensus reads can share names.
 
 ## Common Configuration Options
 

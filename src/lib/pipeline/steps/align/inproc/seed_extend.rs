@@ -22,9 +22,7 @@
 //! - it groups them into bwa's `-p` SE/PE batch via the sub-batch's
 //!   [`Layout`]: a `Pair` template contributes its two primaries as an
 //!   [`EnginePair`] (R1 then R2), a `Single` template its one primary as an
-//!   [`EngineRead`]. A pair that Prepare split across a mid-pair cohort boundary
-//!   is already two single-record templates in `unmapped`, each classified as a
-//!   `Single` — so it reconstructs with no special case here.
+//!   [`EngineRead`].
 //!
 //! Each read's SEQ and QUAL are decoded by the same `decode_fastq_seq_qual`
 //! (`commands/fastq.rs`) that `write_fastq_record` uses, **including the
@@ -580,23 +578,20 @@ mod tests {
 
     /// End-to-end on the real pipeline at 1–8 threads: every `AlignWork` yields
     /// exactly one `ExtendedWork`, and its regs tag the same input read indices,
-    /// in emission order (pairs then singles) — including a mixed sub-batch
-    /// whose singles model mid-pair-split reads.
+    /// in emission order (pairs then singles), including a mixed sub-batch.
     #[rstest]
     fn each_work_yields_one_extended_work_tagging_its_input_reads(
         #[values(1, 2, 4, 8)] threads: usize,
     ) {
-        // A mix of shapes: all-pairs, single-only, and mixed sub-batches. The
-        // mixed sub-batch's `Single` templates are single-record templates,
-        // exactly how Prepare represents a mid-pair-split read.
+        // A mix of shapes: all-pairs, single-only, and mixed sub-batches.
         let inputs: Vec<AlignWork> = vec![
             make_work(0, vec![pair_template(b"p0a", 12), pair_template(b"p0b", 12)]),
             make_work(
                 1,
                 vec![
-                    single_template(b"split_left", 20),
-                    pair_template(b"mid_pair", 15),
-                    single_template(b"split_right", 20),
+                    single_template(b"single_left", 20),
+                    pair_template(b"mixed_pair", 15),
+                    single_template(b"single_right", 20),
                 ],
             ),
             make_work(2, vec![pair_template(b"solo_pair", 30)]),
