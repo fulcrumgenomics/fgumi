@@ -44,7 +44,7 @@ jobs:
         with:
           archive: test
       - name: Install nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: nextest
       # Both steps take the same profile, so the doctests reuse the test build.
@@ -88,7 +88,7 @@ jobs:
       - name: Set up compilation cache (sccache)
         uses: ./.github/actions/setup-sccache
       - name: Install nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: nextest
       - name: Tests
@@ -113,7 +113,7 @@ jobs:
       - name: Set up compilation cache (sccache)
         uses: ./.github/actions/setup-sccache
       - name: Install nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: nextest
       - name: Signal regressions
@@ -189,7 +189,7 @@ jobs:
       - name: Set up compilation cache (sccache)
         uses: ./.github/actions/setup-sccache
       - name: Install nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: nextest
       - name: Tests (aligner-bwa-mem3)
@@ -246,7 +246,7 @@ jobs:
       - name: Set up compilation cache (sccache)
         uses: ./.github/actions/setup-sccache
       - name: Install nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: nextest
       - name: Indexed CRAM queries (samtools)
@@ -388,7 +388,7 @@ jobs:
       - name: Set up compilation cache (sccache)
         uses: ./.github/actions/setup-sccache
       - name: Install nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: nextest
       - name: Build reference bwa-mem3 from upstream at the vendored COMMIT
@@ -514,7 +514,7 @@ jobs:
       - name: Set up compilation cache (sccache)
         uses: ./.github/actions/setup-sccache
       - name: Install nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: nextest
       # Release: the models explore enough interleavings that a debug build takes
@@ -556,11 +556,11 @@ jobs:
       - name: Set up compilation cache (sccache)
         uses: ./.github/actions/setup-sccache
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-llvm-cov
       - name: Install nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: nextest
       - name: Install build deps and samtools
@@ -638,7 +638,7 @@ jobs:
       - name: Upload to Codecov
         # Dependabot runs have no CODECOV_TOKEN.
         if: github.actor != 'dependabot[bot]'
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           files: ${{ steps.reports.outputs.files }}
           disable_search: true
@@ -671,7 +671,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install cargo-audit
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-audit
       - name: Audit dependencies for known vulnerabilities
@@ -859,7 +859,7 @@ jobs:
       - name: Set up compilation cache (sccache)
         uses: ./.github/actions/setup-sccache
       - name: Install nextest
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: nextest
       - name: Install samtools
