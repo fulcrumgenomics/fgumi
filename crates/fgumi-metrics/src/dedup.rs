@@ -127,7 +127,7 @@ pub struct DeduplicationMetrics {
     pub secondary_reads: u64,
     /// Supplementary alignments that passed the filter
     pub supplementary_reads: u64,
-    /// Secondary/supplementary reads lacking the `tc` tag
+    /// Secondary/supplementary reads lacking the `tc` tag (always 0: any such read fails the run)
     pub missing_tc_tag: u64,
     /// Mapped read pairs examined, both mates mapped (Picard `READ_PAIRS_EXAMINED`)
     pub mapped_pairs: u64,

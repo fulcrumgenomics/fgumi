@@ -4,8 +4,9 @@
 //! Phase 3 (T3a.3) lifts that logic into
 //! [`crate::pipeline::chains::builder::ChainBuilder`]; this module
 //! now holds the dedup-specific types and step factories that the builder
-//! imports: `DedupSerializeState`, `DedupFinalizeHook`, and the three
-//! step-factory functions used by `ChainBuilder::add_dedup`.
+//! imports: `DedupSerializeState`, `DedupFinalizeHook`,
+//! `DedupMetricsFinalizeHook`, and the three step-factory functions used by
+//! `ChainBuilder::add_dedup`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,8 +16,8 @@ use anyhow::{Result, bail};
 
 use crate::commands::dedup::{
     BatchedProcessedDedupGroups, CollectedDedupMetrics, DedupCounts, DedupSettings,
-    DuplicationLadderRecorder, ProcessedDedupGroup, process_position_group, write_dedup_metrics,
-    write_duplication_ladder, write_family_size_histogram,
+    DuplicationLadderRecorder, ProcessedDedupGroup, library_display_name, process_position_group,
+    write_dedup_metrics, write_duplication_ladder, write_family_size_histogram,
 };
 use crate::grouper::RawPositionGroup;
 use crate::half_mapped::HalfMappedMode;
@@ -75,14 +76,101 @@ impl DedupSerializeState {
 
 impl crate::pipeline::core::item::HeapSize for DedupSerializeState {}
 
-/// Post-pipeline finalize hook for dedup. Reduces per-thread metrics,
-/// writes the optional metrics file and family-size histogram, logs the
-/// summary banner, checks for missing `tc` tags, and calls
-/// `timer.log_completion`.
+/// Sums the per-thread counts by library. Reads without draining, so both dedup
+/// finalize hooks can reduce the same accumulators.
+fn reduce_counts_by_library(
+    accumulators: &PerThreadAccumulator<CollectedDedupMetrics>,
+) -> AHashMap<u16, DedupCounts> {
+    let mut by_library: AHashMap<u16, DedupCounts> = AHashMap::new();
+    for slot in accumulators.slots() {
+        for (&library_idx, counts) in &slot.lock().dedup_counts_by_library {
+            by_library.entry(library_idx).or_default().merge(counts);
+        }
+    }
+    by_library
+}
+
+/// The counts of every library together.
+fn total_counts(by_library: &AHashMap<u16, DedupCounts>) -> DedupCounts {
+    let mut total = DedupCounts::default();
+    for counts in by_library.values() {
+        total.merge(counts);
+    }
+    total
+}
+
+/// Always-run finalize hook for dedup: logs the counts and warnings, which cover
+/// only the records processed so far when the run failed, then fails the command
+/// when any secondary or supplementary read had no `tc` tag.
+///
+/// On the always-run list so the check comes before every success-only hook of
+/// the chain: a run that fails it writes no metrics files. After a failed run
+/// the run's own error is the one reported.
 ///
 /// `pub(crate)` so `ChainBuilder` can construct and register it in
 /// `add_dedup`.
 pub(crate) struct DedupFinalizeHook {
+    pub(crate) accumulators: Arc<PerThreadAccumulator<CollectedDedupMetrics>>,
+    /// Names the libraries in the `tc` error, as in [`DedupMetricsFinalizeHook`].
+    pub(crate) library_index: LibraryIndex,
+    pub(crate) runtime_header: Option<RuntimeHeader>,
+}
+
+impl FinalizeHook for DedupFinalizeHook {
+    fn finalize(self: Box<Self>) -> Result<()> {
+        let DedupFinalizeHook { accumulators, library_index, runtime_header } = *self;
+        let by_library = reduce_counts_by_library(&accumulators);
+        let total = total_counts(&by_library);
+
+        log::info!(
+            "Deduplication: {} templates ({} unique, {} duplicates, {:.2}% duplicate rate)",
+            total.total_templates,
+            total.unique_templates,
+            total.duplicate_templates,
+            total.duplicate_rate() * 100.0
+        );
+        crate::umi::warn_too_long_to_correct(total.too_long_to_correct);
+        // Shared with the non-chain path, so the two cannot drift.
+        crate::commands::dedup::log_filtered_templates(&total.filter_counts);
+        crate::commands::dedup::log_passthrough_templates(&total);
+
+        let missing_tc_tag = total.missing_tc_tag;
+        if missing_tc_tag > 0 {
+            let library_index = resolve_library_index(library_index, runtime_header.as_ref())?;
+            let mut libraries: Vec<String> = by_library
+                .iter()
+                .filter(|(_, counts)| counts.missing_tc_tag > 0)
+                .map(|(&idx, counts)| {
+                    let name = library_display_name(idx, &library_index);
+                    format!("{name} ({})", counts.missing_tc_tag)
+                })
+                .collect();
+            libraries.sort_unstable();
+            let libraries = libraries.join(", ");
+            bail!(
+                "{missing_tc_tag} secondary/supplementary reads are missing the `tc` tag.\n\n\
+                Reads missing it, by library: {libraries}\n\n\
+                The `tc` tag is required for correct UMI-aware deduplication of \
+                secondary and supplementary alignments. This tag is added by \
+                `fgumi zipper` during the merge of unmapped and mapped BAMs.\n\n\
+                To fix this, re-run your pipeline starting from `fgumi zipper`:\n  \
+                fgumi zipper -i aligned.bam --unmapped unmapped.bam -r reference.fa -o merged.bam\n  \
+                fgumi sort -i merged.bam -o sorted.bam --order template-coordinate\n  \
+                fgumi dedup -i sorted.bam -o deduped.bam"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Success-only finalize hook for dedup. Reduces per-thread metrics, writes
+/// the optional metrics file, family-size histogram and duplication ladder,
+/// and logs completion. Neither a failed run nor one
+/// that fails [`DedupFinalizeHook`]'s `tc` check reaches it.
+///
+/// `pub(crate)` so `ChainBuilder` can construct and register it in
+/// `add_dedup`.
+pub(crate) struct DedupMetricsFinalizeHook {
     pub(crate) accumulators: Arc<PerThreadAccumulator<CollectedDedupMetrics>>,
     pub(crate) metrics_path: Option<std::path::PathBuf>,
     pub(crate) family_size_histogram_path: Option<std::path::PathBuf>,
@@ -113,8 +201,9 @@ pub(crate) struct DedupFinalizeHook {
     pub(crate) timer: OperationTimer,
 }
 
-/// The run-time output header a [`DedupFinalizeHook`] consults to resolve
+/// The run-time output header the dedup finalize hooks consult to resolve
 /// library IDs in the same order as decode and to resolve the metrics sample.
+#[derive(Clone)]
 pub(crate) struct RuntimeHeader {
     pub(crate) handle: crate::pipeline::core::header::HeaderHandle,
     /// `--dedup::sample`, which wins over the read groups.
@@ -132,9 +221,20 @@ impl RuntimeHeader {
     }
 }
 
-impl FinalizeHook for DedupFinalizeHook {
+/// The library index of the resolved run-time header, or `planned` without one.
+fn resolve_library_index(
+    planned: LibraryIndex,
+    runtime_header: Option<&RuntimeHeader>,
+) -> Result<LibraryIndex> {
+    match runtime_header.and_then(|h| h.handle.try_get()) {
+        Some(header) => LibraryIndex::from_header(header?),
+        None => Ok(planned),
+    }
+}
+
+impl FinalizeHook for DedupMetricsFinalizeHook {
     fn finalize(self: Box<Self>) -> Result<()> {
-        let DedupFinalizeHook {
+        let DedupMetricsFinalizeHook {
             accumulators,
             metrics_path,
             family_size_histogram_path,
@@ -146,33 +246,20 @@ impl FinalizeHook for DedupFinalizeHook {
             mixed_half_mapped_warned,
             timer,
         } = *self;
-        let library_index = match runtime_header.as_ref().and_then(|h| h.handle.try_get()) {
-            Some(header) => LibraryIndex::from_header(header?)?,
-            None => library_index,
-        };
+        let library_index = resolve_library_index(library_index, runtime_header.as_ref())?;
         let sample = match &runtime_header {
             Some(runtime) => runtime.resolve_sample(sample),
             None => sample,
         };
 
-        // Reduce per-thread accumulators into per-library counts + a grand total.
-        let mut final_counts_by_library: AHashMap<u16, DedupCounts> = AHashMap::new();
+        // Per-library counts, and the total for the metrics file's "All Reads" row.
+        let final_counts_by_library = reduce_counts_by_library(&accumulators);
+        let final_counts = total_counts(&final_counts_by_library);
         let mut final_family_sizes: AHashMap<usize, u64> = AHashMap::new();
         for slot in accumulators.slots() {
-            let acc = slot.lock();
-            for (&library_idx, counts) in &acc.dedup_counts_by_library {
-                final_counts_by_library.entry(library_idx).or_default().merge(counts);
-            }
-            for (&size, &count) in &acc.family_sizes {
+            for (&size, &count) in &slot.lock().family_sizes {
                 *final_family_sizes.entry(size).or_insert(0) += count;
             }
-        }
-
-        // Total across all libraries: the summary log, the `tc`-tag check, and
-        // the metrics file's aggregate "All Reads" row.
-        let mut final_counts = DedupCounts::default();
-        for library_counts in final_counts_by_library.values() {
-            final_counts.merge(library_counts);
         }
 
         // Write metrics file if requested (per-library rows + aggregate).
@@ -200,39 +287,12 @@ impl FinalizeHook for DedupFinalizeHook {
             write_duplication_ladder(&guard, &library_index, &path)?;
         }
 
-        // Log summary banner (verbatim from the original execute).
-        log::info!(
-            "Deduplication complete: {} templates ({} unique, {} duplicates, {:.2}% duplicate rate)",
-            final_counts.total_templates,
-            final_counts.unique_templates,
-            final_counts.duplicate_templates,
-            final_counts.duplicate_rate() * 100.0
-        );
-        crate::umi::warn_too_long_to_correct(final_counts.too_long_to_correct);
-
-        // Check for missing tc tags (bail verbatim from the original execute).
-        if final_counts.missing_tc_tag > 0 {
-            bail!(
-                "{} secondary/supplementary reads are missing the `tc` tag.\n\n\
-                The `tc` tag is required for correct UMI-aware deduplication of \
-                secondary and supplementary alignments. This tag is added by \
-                `fgumi zipper` during the merge of unmapped and mapped BAMs.\n\n\
-                To fix this, re-run your pipeline starting from `fgumi zipper`:\n  \
-                fgumi zipper -i aligned.bam --unmapped unmapped.bam -r reference.fa -o merged.bam\n  \
-                fgumi sort -i merged.bam -o sorted.bam --order template-coordinate\n  \
-                fgumi dedup -i sorted.bam -o deduped.bam",
-                final_counts.missing_tc_tag
-            );
-        }
-
-        // Report filtered templates identically to the non-chain path (shared
-        // helper, so the two paths cannot drift).
-        crate::commands::dedup::log_filtered_templates(&final_counts.filter_counts);
-        crate::commands::dedup::log_passthrough_templates(&final_counts);
+        // `DedupFinalizeHook` has already logged the other counts. The join fills these only
+        // once its input drains, so a failed run has none to log.
         if let Some(counts) = &half_mapped {
             counts.lock().log(mixed_half_mapped_warned.load(std::sync::atomic::Ordering::Relaxed));
         }
-
+        log::info!("Deduplication complete");
         timer.log_completion(final_counts.total_reads);
 
         Ok(())
@@ -773,5 +833,112 @@ mod tests {
             .expect_err("cumulative MI counter should overflow");
         assert_eq!(err.kind(), std::io::ErrorKind::Other);
         assert!(err.to_string().contains("MoleculeId offset overflow"));
+    }
+
+    /// One accumulator slot per element of `slots`, each holding
+    /// `(library_idx, counts)` entries.
+    fn accumulators(
+        slots: Vec<Vec<(u16, DedupCounts)>>,
+    ) -> Arc<PerThreadAccumulator<CollectedDedupMetrics>> {
+        let accumulators = PerThreadAccumulator::<CollectedDedupMetrics>::new(slots.len());
+        for (slot, counts) in accumulators.slots().iter().zip(slots) {
+            let mut acc = slot.lock();
+            acc.dedup_counts_by_library = counts.into_iter().collect();
+            acc.family_sizes.insert(2, 1);
+        }
+        accumulators
+    }
+
+    /// The `tc` check counts every slot and library, and reports the total and
+    /// each affected library.
+    #[rstest::rstest]
+    #[case::none(vec![vec![(0, 0)], vec![(1, 0)]], None)]
+    #[case::one_slot(vec![vec![(0, 3)], vec![]], Some((3, "Unknown Library (3)")))]
+    #[case::split_across_slots(vec![vec![(1, 1)], vec![(1, 2)]], Some((3, "x (3)")))]
+    #[case::split_across_libraries(
+        vec![vec![(2, 1), (1, 4), (0, 0)]],
+        Some((5, "x (4), y (1)"))
+    )]
+    fn finalize_hook_rejects_missing_tc_tags(
+        #[case] missing: Vec<Vec<(u16, u64)>>,
+        #[case] expected: Option<(u64, &str)>,
+    ) {
+        let counts = |(library, missing_tc_tag): (u16, u64)| {
+            (library, DedupCounts { missing_tc_tag, ..Default::default() })
+        };
+        let slots =
+            missing.into_iter().map(|slot| slot.into_iter().map(counts).collect()).collect();
+        let header = header_with_libraries(&[("a", Some("x")), ("b", Some("y"))]);
+        let result = Box::new(DedupFinalizeHook {
+            accumulators: accumulators(slots),
+            library_index: LibraryIndex::from_header(&header).unwrap(),
+            runtime_header: None,
+        })
+        .finalize();
+        let expected = expected.map(|(n, libraries)| {
+            format!(
+                "{n} secondary/supplementary reads are missing the `tc` tag.
+
+Reads missing it, by library: {libraries}
+
+The `tc` tag is required for correct UMI-aware deduplication of secondary and supplementary \
+alignments. This tag is added by `fgumi zipper` during the merge of unmapped and mapped BAMs.
+
+To fix this, re-run your pipeline starting from `fgumi zipper`:
+  fgumi zipper -i aligned.bam --unmapped unmapped.bam -r reference.fa -o merged.bam
+  fgumi sort -i merged.bam -o sorted.bam --order template-coordinate
+  fgumi dedup -i sorted.bam -o deduped.bam"
+            )
+        });
+        assert_eq!(result.err().map(|e| e.to_string()), expected);
+    }
+
+    /// The metrics hook writes every requested file, summed over all worker
+    /// slots; with no paths set it writes nothing.
+    #[rstest::rstest]
+    #[case::every_path(true)]
+    #[case::no_paths(false)]
+    fn metrics_hook_writes_the_requested_files(#[case] requested: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| requested.then(|| dir.path().join(name));
+        let counts =
+            || DedupCounts { total_templates: 2, unique_templates: 1, ..Default::default() };
+        let mut ladder = DuplicationLadderRecorder::new(1);
+        ladder.record(0, &counts());
+        Box::new(DedupMetricsFinalizeHook {
+            accumulators: accumulators(vec![vec![(0, counts())], vec![(0, counts())]]),
+            metrics_path: path("metrics.txt"),
+            family_size_histogram_path: path("sizes.txt"),
+            duplication_ladder: path("ladder.txt")
+                .map(|path| (path, Arc::new(parking_lot::Mutex::new(ladder)))),
+            library_index: LibraryIndex::from_header(&header_with_read_groups(&[("rg1", "S1")]))
+                .unwrap(),
+            sample: "S1".to_string(),
+            runtime_header: None,
+            half_mapped: None,
+            mixed_half_mapped_warned: Arc::default(),
+            timer: OperationTimer::new("test"),
+        })
+        .finalize()
+        .unwrap();
+
+        let mut written: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        written.sort_unstable();
+        let expected: &[&str] =
+            if requested { &["ladder.txt", "metrics.txt", "sizes.txt"] } else { &[] };
+        assert_eq!(written, expected);
+        if requested {
+            let sizes = std::fs::read_to_string(dir.path().join("sizes.txt")).unwrap();
+            let row: Vec<_> = sizes.lines().nth(1).unwrap().split('\t').take(2).collect();
+            assert_eq!(row, ["2", "2"], "families of size 2, one from each slot: {sizes}");
+            let metrics = std::fs::read_to_string(dir.path().join("metrics.txt")).unwrap();
+            let rows: Vec<Vec<_>> =
+                metrics.lines().map(|line| line.split('\t').collect()).collect();
+            let column = rows[0].iter().position(|name| *name == "total_templates").unwrap();
+            assert_eq!(rows.last().unwrap()[column], "4", "two templates per slot: {metrics}");
+        }
     }
 }

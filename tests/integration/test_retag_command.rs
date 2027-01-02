@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 use crate::helpers::bam_generator::{create_minimal_header, write_bam};
+use crate::helpers::cli::{
+    assert_failed_run_reports_nothing, logged_count, run_and_capture_logs, utf8_path,
+};
 use crate::helpers::read_bam_output;
 
 /// A minimal mapped record with the given name and optional RX/BX tags. Sequence
@@ -378,4 +381,44 @@ fn pair_fails_on_a_non_string_source(#[case] threads: Option<usize>) {
     let msg = format!("{err:#}");
     assert!(msg.contains("requires string (Z) source tags"), "unexpected error: {msg}");
     assert!(msg.contains("tag 'mb' on read 'read1'"), "error names the tag and read: {msg}");
+}
+
+/// A run that fails part-way does not write its `--metrics` file, leaves an earlier run's file
+/// alone, and logs its partial counts but no completion line.
+#[rstest]
+fn a_failed_retag_writes_no_metrics(
+    #[values(false, true)] existing: bool,
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let (input, metrics) = (mixed_input(dir.path(), 20_000), path("metrics.txt"));
+    let stderr = assert_failed_run_reports_nothing(
+        &[
+            "retag",
+            "-i",
+            utf8_path(&input),
+            "-o",
+            "/dev/stdout",
+            "--metrics",
+            utf8_path(&metrics),
+            "RX::copy::BX",
+            "--compression-level",
+            "0",
+            "--threads",
+            threads,
+        ],
+        std::slice::from_ref(&metrics),
+        existing,
+    );
+    assert!(logged_count(&stderr, "Records processed: ") > 0, "{stderr}");
+}
+
+/// A successful run logs its completion lines without `--metrics` too.
+#[test]
+fn a_successful_retag_logs_completion_without_metrics() {
+    let dir = TempDir::new().unwrap();
+    let (input, output) = (mixed_input(dir.path(), 40), dir.path().join("out.bam"));
+    let stderr = run_and_capture_logs("retag", &input, &output, &["RX::copy::BX"]);
+    assert!(stderr.contains("Rewriting tags completed: 40 "), "{stderr}");
 }

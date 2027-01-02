@@ -57,6 +57,21 @@ impl GroupMetricsAccumulator {
     pub(crate) fn record_too_long_to_correct(&mut self, count: u64) {
         self.too_long_to_correct += count;
     }
+
+    /// Adds another worker's counts to these.
+    pub(crate) fn merge(&mut self, other: &Self) {
+        let Self { family_sizes, position_group_sizes, filter_counts, too_long_to_correct, census } =
+            other;
+        for (&size, &count) in family_sizes {
+            *self.family_sizes.entry(size).or_insert(0) += count;
+        }
+        for (&size, &count) in position_group_sizes {
+            *self.position_group_sizes.entry(size).or_insert(0) += count;
+        }
+        self.filter_counts.merge(filter_counts);
+        self.too_long_to_correct += too_long_to_correct;
+        self.census.merge(census);
+    }
 }
 
 // =============================================================================
@@ -1035,7 +1050,7 @@ pub(crate) fn group_metrics_paths(prefix: &Path) -> Result<[PathBuf; 3]> {
 
 /// Write all group metrics files for the chain-builder finalize hook.
 ///
-/// Called from `GroupFinalizeHook::finalize` with the fully reduced
+/// Called from `GroupMetricsFinalizeHook::finalize` with the fully reduced
 /// per-thread accumulators. Takes explicit paths rather than reading from
 /// `&self` so it can be called from the finalize hook, which only has the
 /// resolved `GroupOptions`.

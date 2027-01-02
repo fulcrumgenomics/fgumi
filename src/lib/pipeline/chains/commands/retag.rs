@@ -39,10 +39,11 @@ use crate::pipeline::steps::types::{DecodedRecordBatch, DecompressedBlock, Recor
 // Finalize hooks
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Always-run finalize hook: logs the `=== Summary ===` banner and completes the
-/// timer. Registered on the always-run `finalize` list (matching filter/dedup),
-/// so it reports even on a failed/partial run — the summary counts what was
-/// processed before the failure rather than being suppressed by an early `?`.
+/// Always-run finalize hook: logs the `=== Summary ===` banner. Registered on
+/// the always-run `finalize` list, so it reports even on a failed/partial run —
+/// the summary counts what was processed before the failure rather than being
+/// suppressed by an early `?`. The completion line belongs to the success-only
+/// [`RetagMetricsFinalizeHook`].
 ///
 /// `record_count` comes from the shared `progress` counter (the process step
 /// increments it once per record), NOT from summing `records_applied` across ops
@@ -51,12 +52,11 @@ pub(crate) struct RetagFinalizeHook {
     pub(crate) accumulators: Arc<PerThreadAccumulator<Vec<OpCounts>>>,
     pub(crate) operations: Vec<RetagOp>,
     pub(crate) progress: Arc<AtomicU64>,
-    pub(crate) timer: OperationTimer,
 }
 
 impl FinalizeHook for RetagFinalizeHook {
     fn finalize(self: Box<Self>) -> Result<()> {
-        let RetagFinalizeHook { accumulators, operations, progress, timer } = *self;
+        let RetagFinalizeHook { accumulators, operations, progress } = *self;
         let record_count = progress.load(Ordering::Relaxed);
         let counts = sum_slot_counts(&accumulators, operations.len());
 
@@ -69,24 +69,25 @@ impl FinalizeHook for RetagFinalizeHook {
             );
         }
 
-        timer.log_completion(record_count);
         Ok(())
     }
 }
 
-/// Success-only finalize hook: the warn-on-zero-match loop and the `--metrics`
-/// TSV write. Registered on `finalize_on_success` (not the always-run list) so a
-/// failed/partial run publishes neither the warning nor the TSV — a zero-match
-/// warning or a metrics file are only meaningful once every record was processed.
+/// Success-only finalize hook: the warn-on-zero-match loop, the `--metrics` TSV
+/// write and the completion line. Registered on `finalize_on_success` (not the
+/// always-run list) so a failed/partial run publishes none of them — each is
+/// only meaningful once every record was processed.
 pub(crate) struct RetagMetricsFinalizeHook {
     pub(crate) accumulators: Arc<PerThreadAccumulator<Vec<OpCounts>>>,
     pub(crate) operations: Vec<RetagOp>,
     pub(crate) metrics: Option<PathBuf>,
+    pub(crate) progress: Arc<AtomicU64>,
+    pub(crate) timer: OperationTimer,
 }
 
 impl FinalizeHook for RetagMetricsFinalizeHook {
     fn finalize(self: Box<Self>) -> Result<()> {
-        let RetagMetricsFinalizeHook { accumulators, operations, metrics } = *self;
+        let RetagMetricsFinalizeHook { accumulators, operations, metrics, progress, timer } = *self;
         let counts = sum_slot_counts(&accumulators, operations.len());
 
         // Warn on operations that never matched — the usual sign of a mistyped
@@ -107,6 +108,7 @@ impl FinalizeHook for RetagMetricsFinalizeHook {
             info!("Wrote metrics to: {}", path.display());
         }
 
+        timer.log_completion(progress.load(Ordering::Relaxed));
         Ok(())
     }
 }

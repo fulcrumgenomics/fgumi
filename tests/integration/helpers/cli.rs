@@ -170,3 +170,74 @@ pub fn clipped_mixed_input(dir: &Path) -> std::path::PathBuf {
     run_and_capture_logs("sort", &clipped, &sorted, &["--order", "template-coordinate"]);
     sorted
 }
+
+/// Run `fgumi <args>...`, which must fail after its pipeline started, and return its stderr.
+///
+/// With `-o /dev/stdout` in `args` this makes the run fail: its output pipe is closed after
+/// the first few kilobytes, so the next write fails. Those bytes hold records, so the run has
+/// processed some by then whatever the thread count, provided its output is larger than they
+/// and a pipe's buffer (64 KiB) together.
+///
+/// Asserts that the failed run left each of `files` as it was (absent or, with `existing`,
+/// holding an earlier run's content) and logged no line saying it completed or wrote
+/// something.
+pub fn assert_failed_run_reports_nothing(
+    args: &[&str],
+    files: &[std::path::PathBuf],
+    existing: bool,
+) -> String {
+    use std::io::Read;
+
+    const EARLIER: &str = "from an earlier run\n";
+    if existing {
+        for file in files {
+            std::fs::write(file, EARLIER).expect("seed an earlier run's file");
+        }
+    }
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_fgumi"))
+        .env("RUST_LOG", "info")
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn fgumi");
+    let stdout = child.stdout.take().expect("piped stdout");
+    // Drops the read end once it has its bytes, or at once if nothing is written there.
+    stdout.take(8 * 1024).read_to_end(&mut Vec::new()).expect("read the start of the output");
+    let result = child.wait_with_output().expect("wait for fgumi");
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+    assert!(!result.status.success(), "{args:?} must fail:\n{stderr}");
+    assert!(stderr.contains("Run aborted"), "the pipeline must start, then fail:\n{stderr}");
+    for file in files {
+        let content = file.exists().then(|| std::fs::read_to_string(file).expect("read file"));
+        let expected = existing.then(|| EARLIER.to_string());
+        assert_eq!(content, expected, "a failed run changed {}", file.display());
+    }
+    for claim in [
+        "completed successfully",
+        "consensus calling complete",
+        "Consensus calling complete",
+        "Deduplication complete",
+        "Done!",
+        "Fastq: completed",
+        "Extract: completed",
+        " completed: ",
+        "Wrote ",
+        "also written to",
+    ] {
+        assert!(!stderr.contains(claim), "a failed run logged {claim:?}:\n{stderr}");
+    }
+    stderr
+}
+
+/// The first count a run logged right after `label`, e.g. `1234` for `Input reads: 1,234`.
+pub fn logged_count(stderr: &str, label: &str) -> u64 {
+    let (_, rest) =
+        stderr.split_once(label).unwrap_or_else(|| panic!("no {label:?} in:\n{stderr}"));
+    let digits: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == ',')
+        .filter(|c| *c != ',')
+        .collect();
+    digits.parse().unwrap_or_else(|_| panic!("no count after {label:?} in:\n{stderr}"))
+}

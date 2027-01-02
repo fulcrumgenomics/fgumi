@@ -27,7 +27,7 @@ use crate::pipeline::steps::process::{
 };
 use crate::pipeline::steps::types::{DecodedRecordBatch, DecompressedBlock};
 
-/// Post-pipeline finalize hook for the fastq stage: logs the record count and
+/// Success-only finalize hook for the fastq stage: logs the record count and
 /// the per-stage wall-time line.
 pub(crate) struct FastqFinalizeHook {
     pub(crate) records_written: Arc<AtomicU64>,

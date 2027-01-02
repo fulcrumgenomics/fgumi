@@ -93,7 +93,7 @@ pub struct DedupCounts {
     pub secondary_reads: u64,
     /// Supplementary reads processed
     pub supplementary_reads: u64,
-    /// Secondary/supplementary without `tc` tag
+    /// Secondary/supplementary without `tc` tag; any fails the run
     pub missing_tc_tag: u64,
     /// Per-reason counts from the template filter
     pub filter_counts: TemplateFilterCounts,
@@ -380,7 +380,7 @@ fn to_deduplication_metrics(
 /// `LibraryIndex` reserves index 0 for reads whose `@RG` has no `LB` field
 /// (or no `RG` tag at all). For metrics *display*, match Picard
 /// `DuplicationMetrics`' convention of naming that bucket "Unknown Library".
-fn library_display_name(idx: u16, library_index: &LibraryIndex) -> String {
+pub(crate) fn library_display_name(idx: u16, library_index: &LibraryIndex) -> String {
     if idx == 0 {
         "Unknown Library".to_string()
     } else {
@@ -414,7 +414,7 @@ pub(crate) fn resolve_sample(header: &Header, override_sample: Option<&str>) -> 
 
 /// Metrics collected per position group, aggregated after pipeline completion.
 ///
-/// The chain's `DedupFinalizeHook` reduces per-thread slots of this type
+/// The chain's `DedupMetricsFinalizeHook` reduces per-thread slots of this type
 /// (aliased as `CollectedDedupMetrics`).
 #[derive(Default, Debug)]
 pub(crate) struct CollectedDedupCounts {
@@ -2552,7 +2552,7 @@ pub(crate) fn write_family_size_histogram(
 }
 
 /// Log the "Filtered out N templates before marking" diagnostic, if any were
-/// rejected. Called by the chain's `DedupFinalizeHook`.
+/// rejected. Called by the chain's `DedupMetricsFinalizeHook`.
 ///
 /// `--metrics` is optional, so this must not be the only channel reporting
 /// dropped templates: a run that filters everything otherwise logs a bare
@@ -2622,8 +2622,8 @@ pub(crate) fn write_duplication_ladder(
 // Tests
 //////////////////////////////////////////////////////////////////////////////
 
-/// Alias for [`CollectedDedupCounts`] under the name the chain finalize hook
-/// (`DedupFinalizeHook`) uses for its per-thread accumulator slots.
+/// Alias for [`CollectedDedupCounts`] under the name the chain finalize hooks
+/// (`DedupFinalizeHook`, `DedupMetricsFinalizeHook`) use for their per-thread accumulator slots.
 pub(crate) use self::CollectedDedupCounts as CollectedDedupMetrics;
 
 /// A batch of `ProcessedDedupGroup`s carrying a monotonic ordinal so the

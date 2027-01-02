@@ -138,16 +138,18 @@ impl BuiltPipeline {
     /// Convenience: run the pipeline and drain finalize hooks in order.
     ///
     /// `finalize` hooks are *always* drained in a finally-style path, even
-    /// when `Pipeline::run` fails: the hooks own the metrics drains,
-    /// summary logging, `--min-corrected`-style gates, and rejects-file
-    /// finalization that must happen regardless of how the run ended.
+    /// when `Pipeline::run` fails: the hooks own the summary logging and
+    /// checks that must happen regardless of how the run ended. They may log
+    /// partial counts, but must not write a file or say a stage completed.
     /// Every hook is run even if an earlier hook errors, so one failing
     /// hook cannot prevent later cleanup. The first error encountered
     /// (pipeline run first, then hooks in registration order) is
     /// returned.
     ///
     /// `finalize_on_success` hooks run only once the run and every
-    /// always-drain hook have succeeded — see the field docs.
+    /// always-drain hook have succeeded — see the field docs. Metrics files and
+    /// completion lines belong there. A termination request stops the hooks that
+    /// have not started yet.
     ///
     /// # Errors
     ///
@@ -212,7 +214,9 @@ fn run_error(e: PipelineError) -> anyhow::Error {
 /// pipeline-run error takes precedence over any hook error. Success-gated
 /// hooks are skipped entirely unless everything above succeeded; once running,
 /// the first of them to error short-circuits the rest (they publish derived
-/// artifacts, so there is no "drain everything" obligation on their path).
+/// artifacts, so there is no "drain everything" obligation on their path). A
+/// termination request that arrives in the meantime stops them too, but only
+/// between hooks: one that is already running finishes.
 fn drain_finalize(
     run_result: Result<()>,
     finalize: Vec<Box<dyn FinalizeHook>>,
@@ -228,9 +232,8 @@ fn drain_finalize(
         }
     }
 
-    // The always-run hooks above log their summaries — "completed (N records
-    // written)" — even when the run failed, so say plainly that it did not
-    // complete. Logged last so it is the final word before the error, for a
+    // The always-run hooks above log their summaries even when the run failed,
+    // so say plainly that it did not complete. Logged last so it is the final word before the error, for a
     // reader of a log from a shell pipeline without `pipefail` (#1068).
     if let Err(e) = &run_result {
         if termination::is_cancellation(e) {
@@ -246,6 +249,7 @@ fn drain_finalize(
 
     // Reached only on full success: now safe to publish derived artifacts.
     for hook in finalize_on_success {
+        termination::check()?;
         hook.finalize()?;
     }
     Ok(())
@@ -276,7 +280,8 @@ mod tests {
     }
 
     /// A cancelled run keeps its message and is recognisable as a
-    /// cancellation; any other failure is not, and the hooks drain on both.
+    /// cancellation; any other failure is not. Either way the always-run hooks
+    /// drain and no success hook runs.
     #[rstest::rstest]
     #[case::cancelled(PipelineError::Cancelled, true)]
     #[case::step_failure(
@@ -290,9 +295,79 @@ mod tests {
         assert_eq!(termination::is_cancellation(&err), cancelled);
 
         let ran = Arc::new(AtomicUsize::new(0));
-        let result = drain_finalize(Err(err), vec![counting_hook(&ran, false)], vec![]);
+        let on_success = Arc::new(AtomicUsize::new(0));
+        let result = drain_finalize(
+            Err(err),
+            vec![counting_hook(&ran, false)],
+            vec![counting_hook(&on_success, false)],
+        );
         assert_eq!(ran.load(Ordering::SeqCst), 1, "hooks drain on every error path");
+        assert_eq!(on_success.load(Ordering::SeqCst), 0, "no success hook runs");
         assert_eq!(result.map_err(|e| termination::is_cancellation(&e)), Err(cancelled));
+    }
+
+    /// Makes [`termination::check`] report a request on this thread until dropped.
+    struct TestRequest;
+
+    impl TestRequest {
+        fn raise() {
+            termination::set_test_request_on_this_thread(true);
+        }
+    }
+
+    impl Drop for TestRequest {
+        fn drop(&mut self) {
+            termination::set_test_request_on_this_thread(false);
+        }
+    }
+
+    /// A termination request stops the success hooks that have not started: all
+    /// of them when it arrives before the first, the rest when it arrives during
+    /// one. The always-run hooks still drain.
+    #[rstest::rstest]
+    #[case::before_the_first(true, 0)]
+    #[case::during_the_first(false, 1)]
+    fn drain_finalize_stops_success_hooks_on_a_termination_request(
+        #[case] before: bool,
+        #[case] expected_runs: usize,
+    ) {
+        struct RequestingHook(Arc<AtomicUsize>);
+        impl FinalizeHook for RequestingHook {
+            fn finalize(self: Box<Self>) -> Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                TestRequest::raise();
+                Ok(())
+            }
+        }
+
+        let _reset = TestRequest;
+        if before {
+            TestRequest::raise();
+        }
+        let (always, first, second) = <(Arc<AtomicUsize>, Arc<_>, Arc<_>)>::default();
+        let result = drain_finalize(
+            Ok(()),
+            vec![counting_hook(&always, false)],
+            vec![Box::new(RequestingHook(Arc::clone(&first))), counting_hook(&second, false)],
+        );
+        assert!(termination::is_cancellation(&result.unwrap_err()));
+        assert_eq!(always.load(Ordering::SeqCst), 1);
+        assert_eq!(first.load(Ordering::SeqCst), expected_runs);
+        assert_eq!(second.load(Ordering::SeqCst), 0);
+    }
+
+    /// The run's own error is reported, not that of an always-run hook which fails too
+    /// (such as dedup's `tc` check).
+    #[test]
+    fn drain_finalize_reports_the_run_error_over_a_hook_error() {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let result = drain_finalize(
+            Err(anyhow::anyhow!("pipeline boom")),
+            vec![counting_hook(&ran, true)],
+            vec![],
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert_eq!(result.unwrap_err().to_string(), "pipeline boom");
     }
 
     #[test]
@@ -407,8 +482,8 @@ mod tests {
         );
     }
 
-    /// Issue #1068: the always-run hooks still log their "completed" lines
-    /// (with partial counts) after a failed run, so a pipeline run without
+    /// Issue #1068: the always-run hooks still log their partial counts and
+    /// warnings after a failed run, so a pipeline run without
     /// `pipefail` could read the log as a success. A failed run must end with
     /// an explicit error saying it was aborted and its output is incomplete —
     /// logged after the hooks, so it is the last word.
@@ -419,7 +494,7 @@ mod tests {
         struct LoggingHook;
         impl FinalizeHook for LoggingHook {
             fn finalize(self: Box<Self>) -> Result<()> {
-                log::info!("Stage: completed (3 records written)");
+                log::info!("Stage: 3 records written so far");
                 Ok(())
             }
         }
@@ -433,7 +508,7 @@ mod tests {
         assert!(result.is_err());
 
         let logs = captured_with_level();
-        let completed = logs.iter().position(|(_, m)| m.contains("completed (3 records"));
+        let counts = logs.iter().position(|(_, m)| m.contains("3 records written so far"));
         // Match this run's own cause: under plain `cargo test`, sibling tests that
         // drain a failed run log their own abort lines into the shared buffer.
         let aborted = logs.iter().position(|(level, m)| {
@@ -442,10 +517,10 @@ mod tests {
                 && m.contains("incomplete")
                 && m.contains("pipeline deadlock")
         });
-        let (Some(completed), Some(aborted)) = (completed, aborted) else {
+        let (Some(counts), Some(aborted)) = (counts, aborted) else {
             panic!("expected a hook line and an abort error, got {logs:?}");
         };
-        assert!(aborted > completed, "the abort must follow the hooks' lines: {logs:?}");
+        assert!(aborted > counts, "the abort must follow the hooks' lines: {logs:?}");
     }
 
     #[test]

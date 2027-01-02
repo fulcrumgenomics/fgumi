@@ -4,7 +4,7 @@
 //! Phase 3 (T3a.5) lifts that logic into
 //! [`crate::pipeline::chains::builder::ChainBuilder`]; this module
 //! now holds the clip-specific types and step factories that the builder
-//! imports: `ClipAtomicMetrics`, `ClipFinalizeHook`, and the two
+//! imports: `ClipAtomicMetrics`, the two finalize hooks, and the two
 //! step-factory functions used by `ChainBuilder::add_clip`.
 
 use std::io;
@@ -60,26 +60,24 @@ impl Default for ClipAtomicMetrics {
 // ClipFinalizeHook
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Post-pipeline finalize hook for clip. Reads atomic counters, logs
-/// the summary banner, and calls `timer.log_completion`.
+/// Always-run finalize hook for clip: logs the counts, which cover only the
+/// records processed so far when the run failed. The `--metrics` file and the
+/// completion lines belong to the success-only [`ClipMetricsFinalizeHook`].
 ///
 /// `pub(crate)` so `ChainBuilder` can construct and register it in
 /// `add_clip`.
 pub(crate) struct ClipFinalizeHook {
     pub(crate) metrics: Arc<ClipAtomicMetrics>,
-    pub(crate) progress_counter: Arc<AtomicU64>,
-    pub(crate) timer: OperationTimer,
 }
 
 impl FinalizeHook for ClipFinalizeHook {
     fn finalize(self: Box<Self>) -> Result<()> {
-        let ClipFinalizeHook { metrics, progress_counter, timer } = *self;
+        let ClipFinalizeHook { metrics } = *self;
 
         let total_templates = metrics.total_templates.load(Ordering::Relaxed);
         let total_overlap_clipped = metrics.overlap_clipped.load(Ordering::Relaxed);
         let total_extend_clipped = metrics.extend_clipped.load(Ordering::Relaxed);
         let modification_tags_removed = metrics.modification_tags_removed.load(Ordering::Relaxed);
-        let records_written = progress_counter.load(Ordering::Relaxed);
 
         info!("Total templates processed: {total_templates}");
         info!("Templates with overlap clipping: {total_overlap_clipped}");
@@ -90,10 +88,6 @@ impl FinalizeHook for ClipFinalizeHook {
                  modification tags could not be updated to match the clipped SEQ"
             );
         }
-        info!("Done!");
-
-        timer.log_completion(records_written);
-
         Ok(())
     }
 }
@@ -102,11 +96,11 @@ impl FinalizeHook for ClipFinalizeHook {
 // ClipMetricsFinalizeHook
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Success-only finalize hook: reduces the per-thread `--metrics` accumulator
-/// and writes the detailed clipping-metrics TSV. Registered on
-/// `finalize_on_success` (not the always-run `finalize` list) so a
-/// failed/partial run publishes no stale metrics file — a metrics TSV is only
-/// meaningful once every record was processed.
+/// Success-only finalize hook: with `--metrics`, reduces the per-thread
+/// accumulator and writes the detailed clipping-metrics TSV; then logs
+/// completion. Registered on `finalize_on_success` (not the always-run
+/// `finalize` list) so a failed/partial run publishes no stale metrics file and
+/// does not claim to have finished.
 ///
 /// Each worker's slot holds raw (unfinalized) `fragment`/`read_one`/`read_two`
 /// counters (see [`ClippingMetricsCollection::merge`]), which are summed
@@ -117,20 +111,28 @@ impl FinalizeHook for ClipFinalizeHook {
 /// `pair`/`all` aggregates the TSV reports byte-for-byte reproducible regardless
 /// of how work was sharded across threads.
 pub(crate) struct ClipMetricsFinalizeHook {
-    pub(crate) accumulator: Arc<PerThreadAccumulator<ClippingMetricsCollection>>,
-    pub(crate) metrics_path: PathBuf,
+    /// The `--metrics` accumulator and path; `None` without the option.
+    pub(crate) metrics_target:
+        Option<(Arc<PerThreadAccumulator<ClippingMetricsCollection>>, PathBuf)>,
+    pub(crate) progress_counter: Arc<AtomicU64>,
+    pub(crate) timer: OperationTimer,
 }
 
 impl FinalizeHook for ClipMetricsFinalizeHook {
     fn finalize(self: Box<Self>) -> Result<()> {
-        let ClipMetricsFinalizeHook { accumulator, metrics_path } = *self;
+        let ClipMetricsFinalizeHook { metrics_target, progress_counter, timer } = *self;
 
-        let mut merged = ClippingMetricsCollection::new();
-        for slot in accumulator.slots() {
-            merged.merge(&slot.lock());
+        if let Some((accumulator, metrics_path)) = metrics_target {
+            let mut merged = ClippingMetricsCollection::new();
+            for slot in accumulator.slots() {
+                merged.merge(&slot.lock());
+            }
+            merged.finalize_and_write(&metrics_path)?;
+            info!("Wrote metrics to: {}", metrics_path.display());
         }
-        merged.finalize_and_write(&metrics_path)?;
-        info!("Wrote metrics to: {}", metrics_path.display());
+
+        info!("Done!");
+        timer.log_completion(progress_counter.load(Ordering::Relaxed));
 
         Ok(())
     }

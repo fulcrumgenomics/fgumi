@@ -542,9 +542,9 @@ impl Command for Duplex {
         // always dispatches to `execute_chain`, with or without `--threads`
         // (absent `--threads` runs the chain at a single worker). `add_duplex`
         // logs the `Calling duplex consensus` timer and the `Starting Duplex`
-        // banner + option lines; the duplex finalize hook logs the overlapping
-        // stats, the summary, and the `--stats` TSV. Running any of those here
-        // would double-log and pre-consume stdin, so `execute` only does the
+        // banner + option lines; the duplex finalize hooks log the overlapping
+        // stats and the summary and write the `--stats` TSV. Running any of those
+        // here would double-log and pre-consume stdin, so `execute` only does the
         // pre-flight above.
         self.execute_chain(command_line)
     }
@@ -591,8 +591,8 @@ impl Duplex {
     /// execution path, with or without `--threads`.
     ///
     /// The chain opens its own source, validates the template-coordinate sort
-    /// order, calls consensus, writes the output BAM, and writes the
-    /// rejects/stats via `DuplexFinalizeHook`. `--threads 1` (or absent
+    /// order, calls consensus, writes the output BAM and rejects, and
+    /// writes the stats via `DuplexStatsFinalizeHook`. `--threads 1` (or absent
     /// `--threads`) runs the chain at a single worker, which is the in-process
     /// parity oracle for the multi-worker case (see
     /// `test_duplex_chain_matches_single_threaded`).

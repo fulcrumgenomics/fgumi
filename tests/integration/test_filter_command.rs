@@ -22,6 +22,9 @@ use tempfile::TempDir;
 use crate::helpers::bam_generator::{
     create_coordinate_sorted_header, create_minimal_header, create_test_reference,
 };
+use crate::helpers::cli::{
+    assert_failed_run_reports_nothing, logged_count, run_and_capture_logs, utf8_path,
+};
 
 /// Convert a raw BAM record to a `RecordBuf` using the given header.
 ///
@@ -1292,4 +1295,76 @@ fn test_filter_chain_rejects_headerless_input() {
         cmd.execute("fgumi filter").expect_err("chain path must also reject header-less input");
     let msg = err.to_string();
     assert!(msg.contains("queryname sorted or query grouped"), "unexpected error message: {msg}");
+}
+
+/// A run that fails part-way does not write its `--stats` file, leaves an earlier run's file
+/// alone, and logs its partial counts but no completion line.
+#[rstest]
+fn a_failed_filter_writes_no_metrics(
+    #[values(false, true)] existing: bool,
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let (input, rejects, metrics) = (path("in.bam"), path("rejects.bam"), path("stats.txt"));
+    // Depth 10 passes and depth 5 is rejected.
+    let records: Vec<_> = (0..10_000).flat_map(|_| filter_consensus_records()).collect();
+    create_consensus_bam(&input, records);
+    let reference = create_test_reference(dir.path());
+    let stderr = assert_failed_run_reports_nothing(
+        &[
+            "filter",
+            "-i",
+            utf8_path(&input),
+            "-o",
+            "/dev/stdout",
+            "--ref",
+            utf8_path(&reference),
+            "--min-reads",
+            "8",
+            "--filter-by-template",
+            "false",
+            "--rejects",
+            utf8_path(&rejects),
+            "--stats",
+            utf8_path(&metrics),
+            "--compression-level",
+            "0",
+            "--threads",
+            threads,
+        ],
+        std::slice::from_ref(&metrics),
+        existing,
+    );
+    assert!(logged_count(&stderr, "Processed ") > 0, "{stderr}");
+}
+
+/// A successful run logs its completion lines without `--stats` too.
+#[test]
+fn a_successful_filter_logs_completion_without_stats() {
+    let dir = TempDir::new().unwrap();
+    let (input, output) = (dir.path().join("in.bam"), dir.path().join("out.bam"));
+    let rejects = dir.path().join("rejects.bam");
+    write_filter_consensus_bam(&input);
+    let reference = create_test_reference(dir.path());
+    let stderr = run_and_capture_logs(
+        "filter",
+        &input,
+        &output,
+        &[
+            "--ref",
+            utf8_path(&reference),
+            "--min-reads",
+            "8",
+            "--filter-by-template",
+            "false",
+            "--rejects",
+            utf8_path(&rejects),
+        ],
+    );
+    for line in
+        ["Wrote 1 rejected records to rejects file", "Filtering consensus reads completed: 2 "]
+    {
+        assert!(stderr.contains(line), "{line}\n{stderr}");
+    }
 }

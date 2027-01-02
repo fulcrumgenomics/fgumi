@@ -481,10 +481,10 @@ impl Command for Simplex {
         // the chain at a single worker). `add_simplex` logs the `Calling simplex
         // consensus` timer, the `Starting Simplex` banner + Input/Output/Min
         // reads/Error rate lines, and `Processing reads and calling consensus
-        // (streaming)…`; `SimplexFinalizeHook` logs the overlapping stats, the
-        // summary, and the `--stats` TSV. Running any of those here first would
-        // double-log and pre-consume stdin, so `execute` only does the
-        // pre-flight above.
+        // (streaming)…`; `SimplexFinalizeHook` logs the overlapping stats and
+        // summary, and `SimplexStatsFinalizeHook` writes the `--stats` TSV.
+        // Running any of those here first would double-log and pre-consume
+        // stdin, so `execute` only does the pre-flight above.
         self.execute_chain(command_line)
     }
 }
@@ -509,8 +509,8 @@ impl Simplex {
     /// execution path, with or without `--threads`.
     ///
     /// The chain opens its own source, validates the template-coordinate sort
-    /// order, calls consensus, writes the output BAM, and writes the
-    /// rejects/stats via `SimplexFinalizeHook`. `--threads 1` (or absent
+    /// order, calls consensus, writes the output BAM and rejects, and
+    /// writes the stats via `SimplexStatsFinalizeHook`. `--threads 1` (or absent
     /// `--threads`) runs the chain at a single worker, which is the in-process
     /// parity oracle for the multi-worker case (see
     /// `test_simplex_chain_matches_single_threaded`).

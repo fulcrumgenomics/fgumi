@@ -293,7 +293,8 @@ pub struct CorrectUmis {
     #[arg(long, default_value = "100000")]
     pub cache_size: usize,
 
-    /// Minimum fraction of reads that must pass correction.
+    /// Minimum fraction of reads that must pass correction. If fewer pass, the command fails
+    /// after writing its output and `--metrics` files.
     #[arg(long)]
     pub min_corrected: Option<f64>,
 
@@ -370,7 +371,8 @@ pub struct CorrectOptions {
     /// UMI match cache size.
     #[arg(long, default_value = "100000")]
     pub cache_size: usize,
-    /// Minimum corrected fraction before failing.
+    /// Minimum corrected fraction before failing. A run that fails this check still writes the
+    /// correct metrics, but no later stage's metrics files.
     #[arg(long)]
     pub min_corrected: Option<f64>,
     /// Also match the reverse complement.

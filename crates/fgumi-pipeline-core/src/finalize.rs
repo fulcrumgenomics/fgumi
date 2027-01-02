@@ -1,10 +1,10 @@
 //! Post-pipeline finalize hook contract.
 //!
 //! [`FinalizeHook`] is the bare trait that lets a chain register
-//! heterogeneous post-pipeline cleanup actions — metrics drains, summary
-//! logging, gate checks, rejects-file finalization, BAI indexing — in a single
-//! `Vec<Box<dyn FinalizeHook>>` that the caller drains after `Pipeline::run`
-//! returns.
+//! heterogeneous post-pipeline actions — summary logging, gate checks, metrics
+//! files — in a `Vec<Box<dyn FinalizeHook>>` that the caller drains after
+//! `Pipeline::run` returns. The caller decides which of them also run after a
+//! failed run.
 //!
 //! It lives in `fgumi-pipeline-core` (rather than the umbrella `fgumi` crate)
 //! so that any CLI crate built directly on the pipeline core — e.g.
@@ -19,14 +19,14 @@
 
 use anyhow::Result;
 
-/// Post-pipeline cleanup. Each stage with metrics, summary logging,
-/// `--min-corrected`-style gates, or rejects-file finalization registers one or
-/// more hooks during chain build. The caller iterates the registered hooks
-/// (typically via `try_for_each`) after `Pipeline::run` returns.
+/// A post-pipeline action. Each stage with metrics, summary logging or
+/// `--min-corrected`-style gates registers one or more hooks during chain
+/// build. The caller iterates the registered hooks (typically via
+/// `try_for_each`) after `Pipeline::run` returns.
 ///
-/// Trait object so heterogeneous hooks (correct's metrics drain, consensus's
-/// summary log, AAM's records-aligned counter, sort's BAI indexer, etc.) can
-/// share a `Vec<Box<dyn FinalizeHook>>`.
+/// Trait object so heterogeneous hooks (correct's metrics file, consensus's
+/// summary log, AAM's records-aligned counter, etc.) can share a
+/// `Vec<Box<dyn FinalizeHook>>`.
 pub trait FinalizeHook: Send {
     /// Run the post-pipeline action. Called exactly once, after
     /// `Pipeline::run` returns and before the caller exits.

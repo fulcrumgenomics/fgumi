@@ -47,23 +47,21 @@ use crate::pipeline::steps::types::{
 
 /// Post-pipeline finalize hook for filter. Reduces per-thread metrics and logs
 /// the summary banner. Registered on the **always-run** `finalize` list so the
-/// summary is reported even after a failure; the stats *file* is written by the
-/// success-only [`FilterStatsFinalizeHook`] instead, so a partial run never
-/// publishes counts.
+/// summary is reported even after a failure; the stats *file* and the lines
+/// saying what was written or completed belong to the success-only
+/// [`FilterStatsFinalizeHook`].
 ///
 /// `pub(crate)` so `ChainBuilder` can construct and register it in
 /// `add_filter`.
 pub(crate) struct FilterFinalizeHook {
     pub(crate) accumulators: Arc<PerThreadAccumulator<CollectedFilterMetrics>>,
-    pub(crate) has_rejects: bool,
-    pub(crate) timer: OperationTimer,
     /// Records the methylation filters could not evaluate.
     pub(crate) methylation_skips: Arc<crate::commands::filter::MethylationFilterSkips>,
 }
 
 impl FinalizeHook for FilterFinalizeHook {
     fn finalize(self: Box<Self>) -> Result<()> {
-        let FilterFinalizeHook { accumulators, has_rejects, timer, methylation_skips } = *self;
+        let FilterFinalizeHook { accumulators, methylation_skips } = *self;
 
         let mut total_reads = 0u64;
         let mut passed_reads = 0u64;
@@ -80,15 +78,10 @@ impl FinalizeHook for FilterFinalizeHook {
         }
 
         info!("Processed {total_reads} reads; kept {passed_reads} and rejected {failed_reads}");
-        if has_rejects && failed_reads > 0 {
-            info!("Wrote {failed_reads} rejected records to rejects file");
-        }
         info!("Total bases masked: {total_bases_masked}");
         for warning in methylation_skip_warnings(evaluated_records, &methylation_skips) {
             warn!("{warning}");
         }
-
-        timer.log_completion(total_reads);
 
         Ok(())
     }
@@ -185,18 +178,21 @@ fn methylation_skip_warnings(
     warnings
 }
 
-/// Success-only finalize hook that writes the `--filter::stats` file. Registered
-/// on `finalize_on_success` (not the always-run `finalize`) so a failed or
-/// partial run never publishes filter counts. Shares the accumulators with
+/// Success-only finalize hook that writes the `--filter::stats` file, when one
+/// was asked for, and logs completion. Registered on `finalize_on_success` (not
+/// the always-run `finalize`) so a failed or partial run neither publishes
+/// filter counts nor claims to have finished. Shares the accumulators with
 /// [`FilterFinalizeHook`] via `Arc`.
 pub(crate) struct FilterStatsFinalizeHook {
     pub(crate) accumulators: Arc<PerThreadAccumulator<CollectedFilterMetrics>>,
-    pub(crate) stats_path: std::path::PathBuf,
+    pub(crate) stats_path: Option<std::path::PathBuf>,
+    pub(crate) has_rejects: bool,
+    pub(crate) timer: OperationTimer,
 }
 
 impl FinalizeHook for FilterStatsFinalizeHook {
     fn finalize(self: Box<Self>) -> Result<()> {
-        let FilterStatsFinalizeHook { accumulators, stats_path } = *self;
+        let FilterStatsFinalizeHook { accumulators, stats_path, has_rejects, timer } = *self;
 
         let mut total_reads = 0u64;
         let mut passed_reads = 0u64;
@@ -208,7 +204,14 @@ impl FinalizeHook for FilterStatsFinalizeHook {
             failed_reads += m.failed_records;
         }
 
-        write_filter_stats(&stats_path, total_reads, passed_reads, failed_reads)
+        if let Some(path) = &stats_path {
+            write_filter_stats(path, total_reads, passed_reads, failed_reads)?;
+        }
+        if has_rejects && failed_reads > 0 {
+            info!("Wrote {failed_reads} rejected records to rejects file");
+        }
+        timer.log_completion(total_reads);
+        Ok(())
     }
 }
 

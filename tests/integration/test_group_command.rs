@@ -19,7 +19,9 @@ use crate::helpers::bam_generator::{
     create_minimal_header, create_umi_family, create_umi_family_at_pos, planted_umi_families,
     to_record_buf, write_bam,
 };
-use crate::helpers::cli::run_and_capture_logs;
+use crate::helpers::cli::{
+    assert_failed_run_reports_nothing, logged_count, run_and_capture_logs, utf8_path,
+};
 use crate::helpers::umi_routing::pool_routing;
 use fgumi_lib::sam::SamTag;
 use fgumi_raw_bam::{RawRecord, SamBuilder, flags};
@@ -2192,4 +2194,56 @@ fn test_rejected_unmapped_reads_are_not_gathered(
         .unwrap_or_else(|| panic!("no {step} row in:\n{logs}"));
     assert!(batches >= 1);
     assert_eq!(batches > 1, expected_several_batches, "{batches} batches");
+}
+
+/// A run that fails part-way writes none of its metrics files, leaves an earlier run's files
+/// alone, and logs its partial counts but no completion line.
+#[rstest]
+fn a_failed_group_writes_no_metrics(
+    #[values(false, true)] existing: bool,
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let input = path("input.bam");
+    create_multi_batch_input_bam(&input, 20_000);
+    let files = [
+        "sizes.txt",
+        "grouping.txt",
+        "prefix.family_sizes.txt",
+        "prefix.grouping_metrics.txt",
+        "prefix.position_group_sizes.txt",
+        "census.assign_calls.txt",
+        "census.position_groups.txt",
+    ]
+    .map(path);
+    let (prefix, census) = (path("prefix"), path("census"));
+    let stderr = assert_failed_run_reports_nothing(
+        &[
+            "group",
+            "-i",
+            utf8_path(&input),
+            "-o",
+            "/dev/stdout",
+            "--strategy",
+            "identity",
+            "--edits",
+            "0",
+            "--family-size-histogram",
+            utf8_path(&files[0]),
+            "--grouping-metrics",
+            utf8_path(&files[1]),
+            "--metrics",
+            utf8_path(&prefix),
+            "--assign-census",
+            utf8_path(&census),
+            "--compression-level",
+            "0",
+            "--threads",
+            threads,
+        ],
+        &files,
+        existing,
+    );
+    assert!(logged_count(&stderr, "Total records: ") > 0, "{stderr}");
 }

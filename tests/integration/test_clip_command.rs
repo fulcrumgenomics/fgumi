@@ -22,6 +22,9 @@ use tempfile::TempDir;
 use crate::helpers::bam_generator::{
     create_coordinate_sorted_header, create_minimal_header, create_test_reference, to_record_buf,
 };
+use crate::helpers::cli::{
+    assert_failed_run_reports_nothing, logged_count, run_and_capture_logs, utf8_path,
+};
 
 /// Create a BAM with paired reads using the shared minimal (query-grouped) header.
 fn create_paired_bam(path: &Path, pairs: Vec<(RawRecord, RawRecord)>) {
@@ -3572,4 +3575,57 @@ fn test_clip_command_past_mate_hard_mode_cigars(#[case] threads: Option<&str>) {
         vec![(CigarKind::HardClip, 60), (CigarKind::SoftClip, 20), (CigarKind::Match, 20)],
         "disjoint r2 CIGAR mismatch; got {disjoint_r2_cigar:?}"
     );
+}
+
+/// A run that fails part-way does not write its `--metrics` file, leaves an earlier run's file
+/// alone, and logs its partial counts but no completion line.
+#[rstest]
+fn a_failed_clip_writes_no_metrics(
+    #[values(false, true)] existing: bool,
+    #[values("1", "4")] threads: &str,
+) {
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let (input, metrics) = (path("in.bam"), path("metrics.txt"));
+    create_multiblock_clip_bam(&input);
+    let reference = create_test_reference(dir.path());
+    let stderr = assert_failed_run_reports_nothing(
+        &[
+            "clip",
+            "-i",
+            utf8_path(&input),
+            "-o",
+            "/dev/stdout",
+            "--ref",
+            utf8_path(&reference),
+            "--clip-overlapping-reads",
+            "--metrics",
+            utf8_path(&metrics),
+            "--compression-level",
+            "0",
+            "--threads",
+            threads,
+        ],
+        std::slice::from_ref(&metrics),
+        existing,
+    );
+    assert!(logged_count(&stderr, "Total templates processed: ") > 0, "{stderr}");
+}
+
+/// A successful run logs its completion lines without `--metrics` too.
+#[test]
+fn a_successful_clip_logs_completion_without_metrics() {
+    let dir = TempDir::new().unwrap();
+    let (input, output) = (dir.path().join("in.bam"), dir.path().join("out.bam"));
+    create_multiblock_clip_bam(&input);
+    let reference = create_test_reference(dir.path());
+    let stderr = run_and_capture_logs(
+        "clip",
+        &input,
+        &output,
+        &["--ref", utf8_path(&reference), "--clip-overlapping-reads"],
+    );
+    for line in ["Done!", "Clipping reads completed: 6,000 "] {
+        assert!(stderr.contains(line), "{line}\n{stderr}");
+    }
 }
