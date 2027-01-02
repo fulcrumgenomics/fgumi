@@ -269,7 +269,9 @@ impl Pieces for Pending {
             too_long_to_correct,
             mi_base,
             mixed_order,
+            gathered,
         } = group;
+        debug_assert!(!gathered, "the grouper gathers no position for the join");
         let head = out.out();
         (*id, *release_after).encode(head);
         key.encode(head);
@@ -306,6 +308,7 @@ impl Pieces for Pending {
             too_long_to_correct,
             mi_base,
             mixed_order,
+            gathered: false,
         };
         Ok(Pending { id, group, release_after })
     }
@@ -669,6 +672,7 @@ impl Joiner {
                     too_long_to_correct: 0,
                     mi_base: None,
                     mixed_order: true,
+                    gathered: false,
                 };
                 self.processor.assign_molecules(&mut tail, None)?;
                 self.add_tail(tail)?;
@@ -1252,6 +1256,7 @@ impl Joiner {
             too_long_to_correct: 0,
             mi_base: None,
             mixed_order: false,
+            gathered: false,
         };
         self.push(id, placeholder, None)
     }
@@ -1330,6 +1335,7 @@ impl Joiner {
             too_long_to_correct,
             mi_base,
             mixed_order: true,
+            gathered: false,
         };
         (group, own)
     }
@@ -1505,6 +1511,7 @@ impl Joiner {
             too_long_to_correct: 0,
             mi_base: None,
             mixed_order: true,
+            gathered: false,
         }
     }
 
@@ -1722,6 +1729,7 @@ mod tests {
             too_long_to_correct: 0,
             mi_base: None,
             mixed_order: true,
+            gathered: false,
         }
     }
 

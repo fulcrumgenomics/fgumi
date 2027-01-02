@@ -4,13 +4,14 @@
 use std::io;
 
 use fgumi_bam_io::GroupKey;
+use noodles::sam::Header;
 
 use crate::half_mapped::block::{HeldBlock, JoinCounts};
 use crate::half_mapped::output::{
     has_tc, is_lone_mate_keyed_first, is_resolved_by_earlier_join, set_unstamped_tc,
 };
 use crate::half_mapped::spill::is_cancellation;
-use crate::half_mapped::{is_half_mapped, is_lone_mate};
+use crate::half_mapped::{HalfMappedMode, is_half_mapped, is_lone_mate};
 use crate::pipeline::core::PipelineSignal;
 use crate::pipeline::core::step::StepOutcome;
 use crate::template::Template;
@@ -90,6 +91,31 @@ impl JoinCommand {
             Self::Group => " (column half_mapped_late)",
             Self::Dedup => "",
         }
+    }
+
+    /// `mode`, or [`HalfMappedMode::Separate`], with a warning, when `header` has both read groups
+    /// with no `LB` and read groups with `LB:unknown`. The two are one library to the command but
+    /// two to the sort, so at a position where both have reads the grouper has to gather every
+    /// group, which the join cannot take.
+    pub(crate) fn mode_for_libraries(
+        self,
+        mode: HalfMappedMode,
+        header: &Header,
+    ) -> HalfMappedMode {
+        if mode != HalfMappedMode::Join || !fgumi_bam_io::mixes_unknown_and_missing_library(header)
+        {
+            return mode;
+        }
+        let processed = match self {
+            Self::Group => "grouped",
+            Self::Dedup => "deduplicated",
+        };
+        log::warn!(
+            "The input has both read groups with no LB and read groups with LB:unknown, which are \
+             one library but are sorted as two: half-mapped pairs are {processed} as with \
+             --no-half-mapped-join. To join them, give every read group an LB"
+        );
+        HalfMappedMode::Separate
     }
 }
 

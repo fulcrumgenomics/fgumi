@@ -544,6 +544,7 @@ mod tests {
             too_long_to_correct: 3,
             mi_base: Some(u64::try_from(lower).unwrap()),
             mixed_order: true,
+            gathered: false,
         }
     }
 

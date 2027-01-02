@@ -6852,6 +6852,7 @@ impl<'a> ChainBuilder<'a> {
             );
             half_mapped = HalfMappedMode::Separate;
         }
+        half_mapped = JoinCommand::Group.mode_for_libraries(half_mapped, &self.header);
         let join = half_mapped == HalfMappedMode::Join;
         let join_budget = if join {
             let budgets =
@@ -7007,6 +7008,8 @@ impl<'a> ChainBuilder<'a> {
         // join nothing is joined, so the mix changes nothing).
         let mixed_half_mapped_warned = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut group_by_position = GroupByPosition::new(self.tuning.per_step_byte_limit)
+            .for_input(&self.header, self.pending_header_handle.as_ref(), group.verify)
+            .grouping_unmapped(group.allow_unmapped)
             .with_cross_placement_boundaries(join);
         if join {
             group_by_position = group_by_position.warning_on_mixed_stamping(
@@ -7016,12 +7019,6 @@ impl<'a> ChainBuilder<'a> {
         }
         if !group.allow_unmapped {
             group_by_position = group_by_position.splitting_unmapped();
-        }
-        if group.verify {
-            group_by_position = match &self.pending_header_handle {
-                Some(header) => group_by_position.verifying_runtime(header.clone()),
-                None => group_by_position.verifying(&self.header),
-            };
         }
         let tail = self.pipeline.append_step(group_by_position, tail);
         let half_mapped_counts = if join {
@@ -9328,7 +9325,8 @@ impl<'a> ChainBuilder<'a> {
         // their contig have passed, deciding per record from `tc`; unstamped ones are left where
         // they are, as `--no-half-mapped-join` leaves them. It keeps a quarter of `--max-memory`
         // and the queues the rest (see `half_mapped_budgets`), spilling to disk past its share.
-        let half_mapped_mode = dedup.half_mapped_mode();
+        let half_mapped_mode =
+            JoinCommand::Dedup.mode_for_libraries(dedup.half_mapped_mode(), &self.header);
         let join = half_mapped_mode == crate::half_mapped::HalfMappedMode::Join;
         // What deduplicates each position group, and what the join deduplicates lone mates and
         // fragments again with.
@@ -9387,6 +9385,7 @@ impl<'a> ChainBuilder<'a> {
         let mut group_by_position =
             GroupByPosition::with_secondary_supplementary(self.tuning.per_step_byte_limit)
                 .tracking_next_group_start()
+                .for_input(&self.header, self.pending_header_handle.as_ref(), dedup.verify)
                 .with_cross_placement_boundaries(join);
         if join {
             group_by_position = group_by_position.warning_on_mixed_stamping(
@@ -9396,12 +9395,6 @@ impl<'a> ChainBuilder<'a> {
         }
         if !dedup.include_unmapped {
             group_by_position = group_by_position.splitting_unmapped();
-        }
-        if dedup.verify {
-            group_by_position = match &self.pending_header_handle {
-                Some(header) => group_by_position.verifying_runtime(header.clone()),
-                None => group_by_position.verifying(&self.header),
-            };
         }
         let tail = self.pipeline.append_step(group_by_position, tail);
         let tail = self.pipeline.append_step(process_step, tail);

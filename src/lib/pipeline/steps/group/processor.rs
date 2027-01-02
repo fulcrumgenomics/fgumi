@@ -75,6 +75,8 @@ pub(crate) struct FilteredPositionGroup {
     pub(crate) mi_base: Option<u64>,
     /// Whether its records have different sort keys, so that writing them needs [`OrderKeys`].
     pub(crate) mixed_order: bool,
+    /// [`RawPositionGroup::gathered`]. Never set with the half-mapped join.
+    pub(crate) gathered: bool,
 }
 
 impl FilteredPositionGroup {
@@ -126,6 +128,7 @@ impl GroupProcessor {
             too_long_to_correct: 0,
             mi_base: None,
             mixed_order,
+            gathered: group.gathered,
         };
         if !group.templates.is_empty() {
             self.assign_molecules(&mut group, batch_assigner)?;
@@ -215,6 +218,7 @@ impl GroupProcessor {
             too_long_to_correct,
             mi_base,
             mixed_order,
+            gathered,
             ..
         } = group;
 
@@ -231,6 +235,7 @@ impl GroupProcessor {
                 mi_base,
                 windows: None,
                 order_keys: None,
+                gathered,
             });
         }
 
@@ -315,6 +320,7 @@ impl GroupProcessor {
             mi_base,
             windows,
             order_keys,
+            gathered,
         })
     }
 }

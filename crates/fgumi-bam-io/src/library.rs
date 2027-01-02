@@ -46,6 +46,26 @@ pub fn unknown_library() -> Arc<str> {
     Arc::clone(&UNKNOWN_LIBRARY)
 }
 
+/// The ids of the read groups whose `LB` is literally [`unknown_library`]'s name.
+///
+/// [`LibraryIndex`] files them with the read groups that have no `LB`; the template-coordinate
+/// sort keeps the two apart.
+pub fn named_unknown_read_groups(header: &Header) -> impl Iterator<Item = &[u8]> {
+    header.read_groups().iter().filter_map(|(id, rg)| {
+        let library = rg.other_fields().get(&rg_tag::LIBRARY)?;
+        (*library == **UNKNOWN_LIBRARY).then_some(id.as_ref())
+    })
+}
+
+/// Whether `header` has both read groups with no `LB` and read groups whose `LB` is literally
+/// [`unknown_library`]'s name: one library to [`LibraryIndex`], two to the template-coordinate
+/// sort (see [`named_unknown_read_groups`]).
+#[must_use]
+pub fn mixes_unknown_and_missing_library(header: &Header) -> bool {
+    named_unknown_read_groups(header).next().is_some()
+        && header.read_groups().values().any(|rg| !rg.other_fields().contains_key(&rg_tag::LIBRARY))
+}
+
 /// Builds a library lookup table from a SAM header.
 ///
 /// Iterates through all `@RG` lines in the header and creates a mapping from
@@ -230,6 +250,28 @@ mod tests {
             Map::<ReadGroup>::builder().build().expect("read group builds"),
         );
         header.build()
+    }
+
+    /// Only a header with both kinds of read group mixes them.
+    #[rstest::rstest]
+    #[case::both(&[Some("unknown"), None], true)]
+    #[case::both_and_another(&[Some("libA"), None, Some("unknown")], true)]
+    #[case::only_named(&[Some("unknown"), Some("libA")], false)]
+    #[case::only_missing(&[None, Some("libA")], false)]
+    #[case::no_read_groups(&[], false)]
+    fn mixes_unknown_and_missing_library_needs_both(
+        #[case] libraries: &[Option<&str>],
+        #[case] expected: bool,
+    ) {
+        let mut header = Header::default();
+        for (i, library) in libraries.iter().enumerate() {
+            let mut rg = Map::<ReadGroup>::default();
+            if let Some(library) = library {
+                rg.other_fields_mut().insert(rg_tag::LIBRARY, (*library).into());
+            }
+            header.read_groups_mut().insert(format!("RG{i}").into(), rg);
+        }
+        assert_eq!(mixes_unknown_and_missing_library(&header), expected);
     }
 
     /// `library_idx` is the field `GroupKey` equality depends on, so read groups
