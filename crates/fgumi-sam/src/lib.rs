@@ -130,7 +130,8 @@ use log::warn;
 use noodles::sam::Header;
 
 use noodles::sam::alignment::record_buf::data::field::Value as BufValue;
-use noodles::sam::header::record::value::map::header::sort_order::{QUERY_NAME, UNSORTED};
+use noodles::sam::header::record::value::map::header::group_order::REFERENCE;
+use noodles::sam::header::record::value::map::header::sort_order::{QUERY_NAME, UNKNOWN, UNSORTED};
 use std::path::Path;
 
 /// Checks if a BAM file has a specified sort order according to its header.
@@ -317,36 +318,80 @@ pub fn is_query_grouped(header: &Header) -> bool {
     }
 }
 
-/// Checks if a BAM file is queryname sorted and logs a warning if not.
+/// Checks if a header declares an order other than sorted or grouped by read name.
 ///
-/// This function validates that the input file has the correct sort order for
-/// processing (typically queryname). If the sort order is incorrect, it logs
-/// a warning but does not fail, allowing processing to continue with potentially
-/// incorrect results.
+/// This is not the negation of [`is_query_grouped`]: a header that says nothing about its
+/// order (no `@HD`, no `SO`, or a bare `SO:unsorted` or `SO:unknown`) does not conflict.
 ///
-/// Use this for non-critical validation where you want to warn users but not
-/// prevent them from proceeding.
+/// An `SO` that names another order (e.g. `coordinate`) always conflicts, even alongside
+/// `GO:query`: Picard `SortSam` leaves a stale `GO:query` in place when it coordinate-sorts.
+/// Otherwise `GO:reference`, or an `SS` sub-sort such as the one `samtools sort -t` writes
+/// with `SO:unsorted`, conflicts unless the header also satisfies [`is_query_grouped`].
+fn conflicts_with_query_grouping(header: &Header) -> bool {
+    let Some(hdr_map) = header.header() else { return false };
+    let other_fields = hdr_map.other_fields();
+
+    let sorted_otherwise = other_fields.get(b"SO").is_some_and(|so| {
+        ![UNKNOWN, UNSORTED, QUERY_NAME].contains(&<_ as AsRef<[u8]>>::as_ref(so))
+    });
+    let grouped_by_reference =
+        other_fields.get(b"GO").is_some_and(|go| <_ as AsRef<[u8]>>::as_ref(go) == REFERENCE);
+    let has_sub_sort = other_fields.get(b"SS").is_some();
+
+    sorted_otherwise || ((grouped_by_reference || has_sub_sort) && !is_query_grouped(header))
+}
+
+/// Logs a warning if a file's header does not declare it sorted or grouped by read name.
+///
+/// Both `SO:queryname` and `GO:query` are accepted, except that `GO:query` does not excuse
+/// an `SO` naming another order, such as `coordinate`. It only warns, so processing
+/// continues with potentially incorrect results. For aligner output, whose header often
+/// declares no order, use [`check_mapped_sort`].
 ///
 /// # Arguments
 ///
 /// * `header` - SAM header to check
-/// * `path` - Path to the BAM file (used in warning messages)
+/// * `path` - Path to the file (used in warning messages)
 /// * `name` - Descriptive name of the file (e.g., "unmapped", "input")
 ///
 /// # Examples
 ///
 /// ```rust,ignore
 /// check_sort(&header, input_path, "input");
-/// // Will log: "input file 'foo.bam' does not appear to be queryname sorted..."
+/// // Will log: "input file foo.bam does not appear to be sorted or grouped by read name..."
 /// ```
 pub fn check_sort(header: &Header, path: &Path, name: &str) {
-    if !is_sorted(header, QUERY_NAME) {
-        warn!(
-            "{name} file {} does not appear to be queryname sorted per the SAM header.",
-            path.display()
-        );
-        warn!("Continuing, but your output may be incorrect.");
+    if !is_query_grouped(header) || conflicts_with_query_grouping(header) {
+        warn_not_query_grouped(path, name);
     }
+}
+
+/// Logs a warning if an aligner's output declares an order other than sorted or grouped by
+/// read name.
+///
+/// More lenient than [`check_sort`]: aligners emit reads in their input order but often
+/// write a bare `SO:unsorted` header, or none, so a header that declares no order is not
+/// reported. This deliberately differs from fgbio, whose `ZipperBams.checkSort` applies the
+/// same strict check to both files.
+///
+/// # Arguments
+///
+/// * `header` - SAM header to check
+/// * `path` - Path to the file (used in warning messages)
+/// * `name` - Descriptive name of the file (e.g., "mapped")
+pub fn check_mapped_sort(header: &Header, path: &Path, name: &str) {
+    if conflicts_with_query_grouping(header) {
+        warn_not_query_grouped(path, name);
+    }
+}
+
+/// Logs the warning shared by [`check_sort`] and [`check_mapped_sort`].
+fn warn_not_query_grouped(path: &Path, name: &str) {
+    warn!(
+        "{name} file {} does not appear to be sorted or grouped by read name per the SAM header.",
+        path.display()
+    );
+    warn!("Continuing, but your output may be incorrect.");
 }
 
 /// Rebuilds `header` with a replaced `@HD` (header) map, preserving its read
@@ -1182,6 +1227,30 @@ mod tests {
         let header = create_template_coord_header(so, go, ss);
         assert_eq!(is_query_grouped(&header), expected_query_grouped);
         assert_eq!(is_query_grouped_unsorted(&header), expected_query_grouped_unsorted);
+    }
+
+    #[rstest]
+    #[case::no_hd("", false)]
+    #[case::no_order("@HD\tVN:1.6\n", false)]
+    #[case::unknown("@HD\tVN:1.6\tSO:unknown\n", false)]
+    #[case::bare_unsorted("@HD\tVN:1.6\tSO:unsorted\n", false)]
+    #[case::unsorted_go_none("@HD\tVN:1.6\tSO:unsorted\tGO:none\n", false)]
+    #[case::queryname("@HD\tVN:1.6\tSO:queryname\n", false)]
+    #[case::go_query("@HD\tVN:1.6\tSO:unsorted\tGO:query\n", false)]
+    #[case::template_coordinate(
+        "@HD\tVN:1.6\tSO:unsorted\tGO:query\tSS:unsorted:template-coordinate\n",
+        false
+    )]
+    #[case::queryname_sub_sort("@HD\tVN:1.6\tSO:queryname\tSS:queryname:natural\n", false)]
+    // Picard SortSam leaves a stale GO:query behind when it coordinate-sorts.
+    #[case::coordinate_go_query("@HD\tVN:1.6\tSO:coordinate\tGO:query\n", true)]
+    #[case::duplicate("@HD\tVN:1.6\tSO:duplicate\n", true)]
+    #[case::tag_sub_sort("@HD\tVN:1.6\tSO:unsorted\tSS:unsorted:RX:coordinate\n", true)]
+    #[case::coordinate("@HD\tVN:1.6\tSO:coordinate\n", true)]
+    #[case::go_reference("@HD\tVN:1.6\tSO:unsorted\tGO:reference\n", true)]
+    fn test_conflicts_with_query_grouping(#[case] header: &str, #[case] expected: bool) {
+        let header: Header = header.parse().expect("valid SAM header");
+        assert_eq!(conflicts_with_query_grouping(&header), expected);
     }
 
     #[test]

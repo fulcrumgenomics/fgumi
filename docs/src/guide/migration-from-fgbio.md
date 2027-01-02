@@ -344,6 +344,17 @@ A record can carry no bases (`SEQ` `*`), as `bwa mem -a` writes secondary alignm
 
 With `--max-no-call-fraction` below 1.0, both tools reject a read with no bases.
 
+### Input Order Warnings in zipper
+
+`fgumi zipper` and fgbio `ZipperBams` both need the two inputs sorted or grouped by read name, and
+both warn when a header does not declare it. They differ in two cases:
+
+- A mapped file that declares no order, such as the bare `SO:unsorted` many aligners write: fgbio
+  warns, fgumi does not.
+- A file that declares both `SO:coordinate` and `GO:query`: fgumi warns, fgbio does not.
+
+Both tools fail if mapped reads are left over because the read names do not line up.
+
 ### Program Records (@PG)
 
 `fgumi zipper` writes the unmapped BAM's `@PG` records first, then the mapped BAM's (a record

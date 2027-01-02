@@ -49,7 +49,7 @@
 use crate::commands::command::Command;
 use crate::logging::OperationTimer;
 use crate::reference::find_dict_path;
-use crate::sam::{SamTag, check_sort};
+use crate::sam::{SamTag, check_mapped_sort, check_sort};
 use crate::template::{TcStamping, Template, TemplateIterator};
 use crate::umi::TagInfo;
 use crate::validation::{validate_file_exists, validate_input_exists};
@@ -1438,7 +1438,7 @@ impl Command for Zipper {
     ///
     /// Main workflow:
     /// 1. Opens and validates input BAM files
-    /// 2. Checks queryname sorting
+    /// 2. Warns if either header does not fit name-sorted or name-grouped input
     /// 3. Builds output header from both inputs and reference dictionary
     /// 4. Iterates through templates from both files in parallel
     /// 5. Merges tags from unmapped to mapped reads
@@ -1452,9 +1452,9 @@ impl Command for Zipper {
     ///
     /// Returns an error if:
     /// - Input files cannot be opened
-    /// - Files are not properly queryname sorted/grouped
     /// - Reference dictionary is missing or invalid
-    /// - Input files have different sets of read names
+    /// - Mapped reads are left over once the unmapped file ends, because their names are
+    ///   missing from it or the two files order their names differently
     /// - I/O errors occur during reading or writing
     fn execute(&self, command_line: &str) -> Result<()> {
         // Fail before any input is opened (stdin/FIFO headers would otherwise be consumed).
@@ -1528,7 +1528,7 @@ impl Command for Zipper {
         };
 
         check_sort(&unmapped_header, &self.unmapped, "unmapped");
-        check_sort(&mapped_header, &self.input, "mapped");
+        check_mapped_sort(&mapped_header, &self.input, "mapped");
 
         let output_header = build_output_header(&unmapped_header, &mapped_header, &dict_path)?;
 
