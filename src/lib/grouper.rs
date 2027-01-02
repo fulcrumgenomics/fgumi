@@ -547,6 +547,11 @@ pub struct RecordPositionGrouper {
     named_unknown: AHashSet<Vec<u8>>,
     /// Whether reads with no position are grouped, and so gathered like the rest.
     group_unmapped: bool,
+    /// The library and cell hash of each completed group of reads with no position, kept if
+    /// `group_unmapped`, with the name of any read in it that [`claims_unplaced_mate`].
+    /// Query-grouped input can return to such a group, which would split its molecules. Holds one
+    /// entry per library and cell barcode among those reads for the whole run.
+    completed_unmapped: AHashMap<(u16, u64), Option<Vec<u8>>>,
     /// Whether every cell and library at the current position is held until it ends.
     gathering: Gathering,
     /// Whether to include secondary and supplementary reads in groups.
@@ -614,6 +619,42 @@ fn unplaceable_primary_error(decoded: &DecodedRecord) -> io::Error {
     )
 }
 
+/// The error for an unmapped read whose library and cell return after their group completed.
+/// `misflagged` is a read of that group that sorting would not bring to the others; see
+/// [`claims_unplaced_mate`].
+fn split_unmapped_error(decoded: &DecodedRecord, misflagged: Option<&[u8]>) -> io::Error {
+    let tags = fgumi_raw_bam::RawRecordView::new(decoded.record()).tags();
+    let value = |tag| tags.find_string(tag).map_or("none".into(), String::from_utf8_lossy);
+    let read = String::from_utf8_lossy(fgumi_raw_bam::read_name(decoded.raw_bytes()));
+    let (rg, cell) = (value(fgumi_raw_bam::SamTag::RG), value(ORDER_CELL_TAG));
+    let remedy = match misflagged.map(String::from_utf8_lossy) {
+        Some(earlier) => format!(
+            "Read '{earlier}' is one of the earlier reads, and is flagged as having a mapped mate \
+             but has no mate position, so sorting does not bring them together. Correct the flags \
+             of such reads, for example with `samtools fixmate`, then sort"
+        ),
+        None => "Sort".to_string(),
+    };
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "unmapped read '{read}' (read group: {rg}, cell barcode: {cell}) has the same library \
+             and cell barcode as earlier unmapped reads, but other reads lie between them, so \
+             their molecules could be split. {remedy} the input with `fgumi sort --order \
+             template-coordinate` before `fgumi group --allow-unmapped`."
+        ),
+    )
+}
+
+/// Whether an unmapped read is flagged as having a mapped mate. One keyed as having no position
+/// then lacks a usable mate position too. Template-coordinate order puts it by its mate, before
+/// the mapped reads, and other reads with no position after them.
+fn claims_unplaced_mate(decoded: &DecodedRecord) -> bool {
+    use fgumi_raw_bam::flags::{MATE_UNMAPPED, PAIRED, UNMAPPED};
+    let flags = fgumi_raw_bam::RawRecordView::new(decoded.record()).flags();
+    flags & (PAIRED | UNMAPPED | MATE_UNMAPPED) == PAIRED | UNMAPPED
+}
+
 impl RecordPositionGrouper {
     /// Create a new record-level position grouper.
     ///
@@ -626,6 +667,7 @@ impl RecordPositionGrouper {
             current: 0,
             named_unknown: AHashSet::with_hasher(crate::hashing::deterministic_state()),
             group_unmapped: false,
+            completed_unmapped: AHashMap::with_hasher(crate::hashing::deterministic_state()),
             gathering: Gathering::Off,
             include_secondary_supplementary: false,
             verifier: None,
@@ -750,7 +792,8 @@ impl RecordPositionGrouper {
     }
 
     /// Set whether reads with no position are to be grouped rather than filtered out or passed
-    /// through, which [`Self::gather_unknown_library`] needs to know.
+    /// through. If so, they are gathered by [`Self::gather_unknown_library`], and it is an error
+    /// for those of one library and cell not to be together.
     pub(crate) fn set_group_unmapped(&mut self, group_unmapped: bool) {
         self.group_unmapped = group_unmapped;
     }
@@ -793,6 +836,12 @@ impl RecordPositionGrouper {
     /// once every read of the position has been seen.
     fn pop_group(&mut self) -> Option<RawPositionGroup> {
         let group = self.open.pop_front()?;
+        if self.group_unmapped && group.group_key.ref_id1 == GroupKey::UNKNOWN_REF {
+            let GroupKey { library_idx, cell_hash, .. } = group.group_key;
+            let misflagged = group.records.iter().find(|record| claims_unplaced_mate(record));
+            let name = misflagged.map(|r| fgumi_raw_bam::read_name(r.raw_bytes()).to_vec());
+            self.completed_unmapped.insert((library_idx, cell_hash), name);
+        }
         if let Some(next) = self.open.front_mut() {
             next.gathered = self.gathering == Gathering::Interleaved;
         }
@@ -943,7 +992,8 @@ impl RecordPositionGrouper {
     /// per-call input allocation — useful in streaming hot loops.
     ///
     /// # Errors
-    /// Returns an error if MC-tag validation fails on a paired primary record.
+    /// Returns an error if MC-tag validation fails on a paired primary record, or if unmapped
+    /// reads are grouped and those of one library and cell are not together.
     pub fn add_record(&mut self, decoded: DecodedRecord) -> io::Result<Vec<RawPositionGroup>> {
         let mut completed = Vec::new();
         self.process_record(decoded, &mut completed)?;
@@ -1051,6 +1101,12 @@ impl RecordPositionGrouper {
         // Resume this position key's group if it is still open, else start one.
         self.current = self.open_group(record_pos_key).unwrap_or(self.open.len());
         if self.current == self.open.len() {
+            let GroupKey { ref_id1, library_idx, cell_hash, .. } = decoded.key;
+            if ref_id1 == GroupKey::UNKNOWN_REF
+                && let Some(misflagged) = self.completed_unmapped.get(&(library_idx, cell_hash))
+            {
+                return Err(split_unmapped_error(&decoded, misflagged.as_deref()));
+            }
             if self.gathering != Gathering::Off {
                 self.slots.insert(record_pos_key, self.current);
             }
@@ -3228,6 +3284,50 @@ mod tests {
         }
         let names: Vec<String> = groups.iter().map(group_read_names).collect();
         assert_eq!(names, expected);
+    }
+
+    /// Query-grouped input need not keep the unmapped reads of a library and cell together. When
+    /// they are to be grouped, coming back to a completed group is an error, not a second group.
+    #[rstest]
+    #[case::one_cell(&[Some((0, 1)), Some((0, 1))], &["r0 r1"], true)]
+    #[case::cells_in_turn(&[Some((0, 1)), Some((0, 2)), Some((0, 3))], &["r0", "r1", "r2"], true)]
+    #[case::cells_alternate(&[Some((0, 1)), Some((0, 2)), Some((0, 1))], &["r0", "r1", "r2"], false)]
+    #[case::libraries_alternate(
+        &[Some((0, 0)), Some((1, 0)), Some((0, 0))], &["r0", "r1", "r2"], false
+    )]
+    #[case::mapped_between(&[Some((0, 0)), None, Some((0, 0))], &["r0", "r1", "r2"], false)]
+    #[case::mapped_around(&[None, Some((0, 0)), None], &["r0", "r1", "r2"], true)]
+    fn unmapped_reads_of_a_cell_must_be_together(
+        #[case] unmapped: &[Option<(u16, u64)>],
+        #[case] expected: &[&str],
+        #[case] accepted: bool,
+        #[values(false, true)] group_unmapped: bool,
+    ) {
+        let mut grouper = RecordPositionGrouper::new();
+        grouper.set_group_unmapped(group_unmapped);
+        let records = (0..).zip(unmapped).map(|(i, &unmapped)| {
+            read_group_record(&format!("r{i}"), "rg", |name_hash| match unmapped {
+                Some((library, cell)) => {
+                    let (tid, pos) = (GroupKey::UNKNOWN_REF, GroupKey::UNKNOWN_POS);
+                    GroupKey::single(tid, pos, 0, library, cell << 40, name_hash)
+                }
+                None => GroupKey::single(0, 100 + i, 0, 0, 0, name_hash),
+            })
+        });
+        let result = grouper.add_records(records.collect());
+        if accepted || !group_unmapped {
+            let mut groups = result.expect("records group");
+            while let Some(group) = grouper.finish().expect("finish succeeds") {
+                groups.push(group);
+            }
+            let names: Vec<String> = groups.iter().map(group_read_names).collect();
+            assert_eq!(names, expected);
+        } else {
+            let error = result.expect_err("the group is split").to_string();
+            let read = "unmapped read 'r2' (read group: rg, cell barcode: none)";
+            assert!(error.contains(read), "{error}");
+            assert!(error.contains("Sort the input with `fgumi sort --order"), "{error}");
+        }
     }
 
     const NAMED_UNKNOWN: &str = "@RG\tID:absent\tSM:s\n@RG\tID:named\tSM:s\tLB:unknown\n";

@@ -6737,7 +6737,8 @@ impl<'a> ChainBuilder<'a> {
     /// path.
     ///
     /// Accepts both template-coordinate-sorted and (with `--allow-unmapped`)
-    /// queryname-sorted inputs, matching `GroupReadsByUmi::execute`'s validation.
+    /// query-grouped inputs, matching `GroupReadsByUmi::execute`'s validation; the
+    /// grouper stops if the latter needs sorting.
     ///
     /// Registers a `GroupFinalizeHook` for accumulators reduce + family-size
     /// histogram + grouping-metrics + summary banner + timer.
@@ -6801,9 +6802,12 @@ impl<'a> ChainBuilder<'a> {
             group.index_threshold,
         );
         if group.allow_unmapped {
-            info!("Allow unmapped: enabled (unmapped templates will be grouped by UMI only)");
+            info!(
+                "Allow unmapped: enabled (unmapped templates will be grouped by UMI within each \
+                 library and cell barcode)"
+            );
             warn!(
-                "WARNING: All unmapped reads are placed in a single position group. \
+                "WARNING: All unmapped reads of a library and cell are placed in one position group. \
                  Reads with identical/similar UMIs will be grouped together even if they \
                  originate from different genomic locations."
             );

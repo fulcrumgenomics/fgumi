@@ -83,9 +83,9 @@ position considered only by the pooled override instead keeps the N-gram index i
 sample or admission declines. These fallbacks change only speed, not molecule IDs or record order.
 
 `--allow-unmapped` no longer selects a parallel assigner for any strategy; it includes fully
-unmapped templates and also accepts query-grouped input (`SO:queryname` or `GO:query`). Use
-template-coordinate order to group mapped templates by position; query grouping alone can split
-their families. Every position group that does not take the pool route above is assigned on a
+unmapped templates and also accepts query-grouped input (`SO:queryname` or `GO:query`), within
+[limits](umi-grouping.md#grouping-unmapped-reads). Use template-coordinate order to group mapped
+templates by position; query grouping alone can split their families. Every position group that does not take the pool route above is assigned on a
 single thread: every `identity` group, every `edit` or `adjacency` group that keeps the set-merge
 or pairwise scan, and every group too small for the pool. Because output is now identical at every
 `--threads` value, the MI numbering can differ from an earlier multi-threaded run that used
