@@ -751,6 +751,10 @@ impl Template {
     pub fn fix_mate_info(&mut self) -> Result<()> {
         use fgumi_raw_bam;
 
+        for record in &self.records {
+            fgumi_raw_bam::check_tags(record)?;
+        }
+
         // remove_tag / append_*_tag below rewrite MS/MC/MQ aux entries on
         // primary records, which can shift RX bytes. Drop any cached UMI
         // offset so `cached_umi()` does not return stale slices.

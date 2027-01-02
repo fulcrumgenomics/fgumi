@@ -462,6 +462,7 @@ fn templates_to_mi_step(
                         if !consensus_pregroup_keep_raw(raw, allow_unmapped) {
                             continue;
                         }
+                        fgumi_raw_bam::check_tags(raw)?;
                         state.scratch.clear();
                         state.scratch.extend_from_slice(raw);
                         fgumi_raw_bam::update_string_tag(

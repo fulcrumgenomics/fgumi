@@ -254,6 +254,7 @@ fn run_batch(
 
         if correction.matched {
             for raw in &mut records {
+                fgumi_raw_bam::check_tags(raw)?;
                 correct::CorrectUmis::apply_correction_to_raw(
                     raw,
                     &correction,
