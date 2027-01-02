@@ -45,8 +45,8 @@ use fgumi_pipeline_core::step::{StepCtx, StepOutcome};
 use fgumi_pipeline_core::{HeldSlot, Job, JobError, JobStep, OrderedInbox, Unpushed};
 use fgumi_sort::RecordSink;
 use fgumi_sort::{
-    CbKey32, RangeMerge, RangePlan, RangeSizing, RangeStats, RawCoordinateKey, SortMergeSlot,
-    SortOrder, SpillKeyKind, TemplateKey, TemplateKey24, TertKey32,
+    CbKey32, FarEndMark, RangeMerge, RangePlan, RangeSizing, RangeStats, RawCoordinateKey,
+    SortMergeSlot, SortOrder, SpillKeyKind, TemplateKey, TemplateKey24, TertKey32,
 };
 
 use super::claim::ClaimTable;
@@ -415,6 +415,8 @@ pub(super) struct RangeModeState<B: MergeBatchBuilder> {
     /// The open batch's builder when the batch holds a fused range's records
     /// (see the module docs); it goes to the next batch plan that closes.
     lead: Option<B>,
+    /// Every batch builder's mark.
+    mark: FarEndMark,
     /// Batches the fused range in progress closed, in order.
     fused_closed: Vec<B>,
     /// The merge thread's own job is a fused range.
@@ -558,6 +560,7 @@ impl<B: MergeBatchBuilder> RangeModeState<B> {
             framed_bytes,
             job,
             target_batch_count,
+            mark: self.mark.clone(),
             lead,
             timing,
             recycle: Some(Arc::clone(&self.buffers)),
@@ -585,7 +588,14 @@ impl<B: MergeBatchBuilder> RangeModeState<B> {
 
     /// Start a fused range (see [`begin_fused`]).
     fn begin_fused(&mut self, bytes_cap: usize, target_batch_count: usize) -> io::Result<()> {
-        begin_fused(&mut self.cutter, &mut self.lead, bytes_cap, target_batch_count, &self.buffers)
+        begin_fused(
+            &mut self.cutter,
+            &mut self.lead,
+            bytes_cap,
+            target_batch_count,
+            &self.mark,
+            &self.buffers,
+        )
     }
 }
 
@@ -598,6 +608,7 @@ pub(super) fn begin_fused<B: MergeBatchBuilder>(
     lead: &mut Option<B>,
     bytes_cap: usize,
     target_batch_count: usize,
+    mark: &FarEndMark,
     buffers: &RangeBufPool,
 ) -> io::Result<()> {
     let segments = cutter.take_open_segments();
@@ -605,7 +616,8 @@ pub(super) fn begin_fused<B: MergeBatchBuilder>(
         return Ok(());
     }
     let ordinal = cutter.next_ordinal();
-    let lead = lead.get_or_insert_with(|| B::with_capacity(ordinal, bytes_cap, target_batch_count));
+    let lead =
+        lead.get_or_insert_with(|| B::with_capacity(ordinal, bytes_cap, target_batch_count, mark));
     for segment in segments {
         lead.push_framed_records(&segment.range.framed[segment.start..segment.end])?;
         if let Some(out) = Arc::into_inner(segment.range) {
@@ -739,6 +751,7 @@ impl<B: MergeBatchBuilder> RangeModeState<B> {
                 closed: &mut self.fused_closed,
                 bytes_cap,
                 target_batch_count,
+                mark: &self.mark,
             };
             let done =
                 job.run_fused_slice(budget, &mut sink).map_err(|e| JobError::wrap(ordinal, e))?;
@@ -910,6 +923,7 @@ pub(super) struct FusedSink<'a, B> {
     pub(super) closed: &'a mut Vec<B>,
     pub(super) bytes_cap: usize,
     pub(super) target_batch_count: usize,
+    pub(super) mark: &'a FarEndMark,
 }
 
 impl<B: MergeBatchBuilder> RecordSink for FusedSink<'_, B> {
@@ -921,9 +935,9 @@ impl<B: MergeBatchBuilder> RecordSink for FusedSink<'_, B> {
             )
         })?;
         let ordinal = self.cutter.next_ordinal();
-        let (bytes_cap, target) = (self.bytes_cap, self.target_batch_count);
+        let (bytes_cap, target, mark) = (self.bytes_cap, self.target_batch_count, self.mark);
         self.lead
-            .get_or_insert_with(|| B::with_capacity(ordinal, bytes_cap, target))
+            .get_or_insert_with(|| B::with_capacity(ordinal, bytes_cap, target, mark))
             .push_record_bytes(body)?;
         if self.cutter.push_fused(len).is_some() {
             self.closed.push(self.lead.take().expect("the lead holds the closed batch"));
@@ -1057,6 +1071,7 @@ impl<O: MergeOutput> SortMerge<O> {
                     .unwrap_or(usize::MAX),
             )),
             lead: None,
+            mark: self.far_end_mark.clone(),
             fused_closed: Vec::new(),
             own_fused: false,
             out_blocks: VecDeque::new(),

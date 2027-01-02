@@ -494,6 +494,7 @@ fn gather_mode_posts_jobs_within_window() {
                     i as u64,
                     INITIAL_OUTPUT_BUFFER_BYTES,
                     TARGET,
+                    &FarEndMark::Keep,
                 )
                 .unwrap()
             })
@@ -1334,7 +1335,9 @@ where
         for (i, &len) in lens.iter().enumerate() {
             let ordinal = want.len() as u64;
             builder
-                .get_or_insert_with(|| O::Builder::with_capacity(ordinal, 0, target))
+                .get_or_insert_with(|| {
+                    O::Builder::with_capacity(ordinal, 0, target, &FarEndMark::Keep)
+                })
                 .push_record_bytes(&body(r, i, len))
                 .unwrap();
             count += 1;
@@ -1356,12 +1359,12 @@ where
             let plan: crate::sort::range_cut::BatchPlan = plan;
             let l =
                 if plan.lead { Some(lead.take().expect("a lead batch has a lead")) } else { None };
-            got.push(assemble_batch::<O>(&plan, target, l).unwrap());
+            got.push(assemble_batch::<O>(&plan, target, &FarEndMark::Keep, l).unwrap());
         }
     };
     for (r, lens) in ranges.iter().enumerate() {
         if fused[r] {
-            begin_fused(&mut cutter, &mut lead, 0, target, &pool).unwrap();
+            begin_fused(&mut cutter, &mut lead, 0, target, &FarEndMark::Keep, &pool).unwrap();
             let mut closed = Vec::new();
             let mut sink = FusedSink {
                 cutter: &mut cutter,
@@ -1369,6 +1372,7 @@ where
                 closed: &mut closed,
                 bytes_cap: 0,
                 target_batch_count: target,
+                mark: &FarEndMark::Keep,
             };
             for (i, &len) in lens.iter().enumerate() {
                 sink.push_record(&body(r, i, len)).unwrap();

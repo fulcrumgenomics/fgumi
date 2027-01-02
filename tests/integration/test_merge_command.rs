@@ -22,6 +22,7 @@ use crate::helpers::assertions::assert_bam_sorted;
 use crate::helpers::bam_generator::{
     create_coordinate_sorted_header, create_minimal_header, to_record_buf,
 };
+use crate::helpers::cli::run_args_and_capture_logs;
 
 /// Path to the built `fgumi` binary, for the end-to-end merge-output test.
 const FGUMI: &str = env!("CARGO_BIN_EXE_fgumi");
@@ -98,6 +99,193 @@ fn merge(
     order: SortOrderArg,
 ) -> anyhow::Result<()> {
     merge_with_command_line(output, inputs, order, "fgumi merge")
+}
+
+/// The template [`merge_of_mixed_stamping`] puts in both inputs.
+#[derive(Debug, Clone, Copy)]
+enum Copied {
+    /// A half-mapped template mapped at chr1:500, stamped with the "first" `tc`.
+    HalfMapped,
+    /// A pair at chr1:500 and chr2:700, stamped with the "cross-first" `tc`.
+    CrossContig,
+}
+
+/// A pair named `name` whose R1 maps forward at chr1:500 and whose R2 maps forward at 700 on
+/// reference `r2_tid` (`None`: R2 unmapped, placed at its mate), both carrying `tc` if given.
+fn pair(name: &[u8], r2_tid: Option<i32>, tc: Option<[i32; 6]>) -> [RawRecord; 2] {
+    let (r2_tid, r2_pos, r2_flag, r1_flag) = match r2_tid {
+        Some(tid) => (tid, 699, 0, 0),
+        None => (0, 499, flags::UNMAPPED, flags::MATE_UNMAPPED),
+    };
+    [
+        (flags::FIRST_SEGMENT | r1_flag, (0, 499), (r2_tid, r2_pos), true),
+        (flags::LAST_SEGMENT | r2_flag, (r2_tid, r2_pos), (0, 499), r2_flag == 0),
+    ]
+    .map(|(flag, (tid, pos), (mate_tid, mate_pos), mapped)| {
+        let mut b = SamBuilder::new();
+        b.read_name(name)
+            .flags(flags::PAIRED | flag)
+            .ref_id(tid)
+            .pos(pos)
+            .mate_ref_id(mate_tid)
+            .mate_pos(mate_pos)
+            .sequence(b"ACGTACGT")
+            .qualities(&[30; 8])
+            .add_string_tag(SamTag::MC, b"8M");
+        if mapped {
+            b.mapq(60).cigar_ops(&[8 << 4]);
+        }
+        if let Some(tc) = tc {
+            b.add_array_i32(SamTag::TC, &tc);
+        }
+        b.build()
+    })
+}
+
+/// The records of `name`: the template `copied`, stamped as zipper stamps it by default when
+/// `stamp`, else with no `tc`.
+fn copied_template(name: &[u8], copied: Copied, stamp: bool) -> [RawRecord; 2] {
+    use fgumi_raw_bam::TemplateCoordinateTag as Tc;
+    let (r2_tid, tc) = match copied {
+        Copied::HalfMapped => (None, Tc::one_primary_first((0, 500, false))),
+        Copied::CrossContig => (Some(1), Tc::cross_first((0, 500, false), (1, 700, false))),
+    };
+    pair(name, r2_tid, stamp.then(|| tc.to_values()))
+}
+
+/// Each record of the BAM at `path` in order: its name and whether it is R1.
+fn read_name_r1(path: &Path) -> Vec<(String, bool)> {
+    let mut reader = bam::io::Reader::new(fs::File::open(path).unwrap());
+    let _ = reader.read_header().unwrap();
+    reader
+        .records()
+        .map(|r| {
+            let rec = r.unwrap();
+            let name = String::from_utf8(rec.name().unwrap().to_vec()).unwrap();
+            (name, rec.flags().is_first_segment())
+        })
+        .collect()
+}
+
+/// A merge of inputs `a` (a copy of `copied` stamped when `a_stamped`, and a same-contig `spacer`
+/// pair) and `b` (the copy, stamped when `b_stamped`), each sorted in `order` first, writes
+/// exactly the records of both copies and the spacer, each once, and passes `fgumi sort --verify --order <order>`. In
+/// template-coordinate order the records come in `expected` order ("copy" stands for either copy,
+/// where the two are uniform and tie): stamped copies at the head of chr1, unstamped ones after
+/// the `spacer` pair. Mixed stamping (stamped `a-copy`, unstamped `b-copy`) logs one warning
+/// naming the stamped and the unstamped read, and the kind; uniform inputs, and coordinate and
+/// queryname merges of mixed inputs (whose order ignores `tc`), log none.
+#[rstest::rstest]
+#[case::mixed_half_mapped(
+    Copied::HalfMapped, true, false, "template-coordinate",
+    Some(&["a-copy", "a-copy", "spacer", "spacer", "b-copy", "b-copy"][..]),
+    Some("half-mapped templates"),
+)]
+#[case::mixed_cross_contig(
+    Copied::CrossContig, true, false, "template-coordinate",
+    Some(&["a-copy", "a-copy", "spacer", "spacer", "b-copy", "b-copy"][..]),
+    Some("pairs across contigs"),
+)]
+#[case::uniform_stamped_half_mapped(
+    Copied::HalfMapped, true, true, "template-coordinate",
+    Some(&["copy", "copy", "copy", "copy", "spacer", "spacer"][..]), None,
+)]
+#[case::uniform_stamped_cross_contig(
+    Copied::CrossContig, true, true, "template-coordinate",
+    Some(&["copy", "copy", "copy", "copy", "spacer", "spacer"][..]), None,
+)]
+#[case::uniform_standard_half_mapped(
+    Copied::HalfMapped, false, false, "template-coordinate",
+    Some(&["spacer", "spacer", "copy", "copy", "copy", "copy"][..]), None,
+)]
+#[case::uniform_standard_cross_contig(
+    Copied::CrossContig, false, false, "template-coordinate",
+    Some(&["spacer", "spacer", "copy", "copy", "copy", "copy"][..]), None,
+)]
+#[case::coordinate_half_mapped(Copied::HalfMapped, true, false, "coordinate", None, None)]
+#[case::coordinate_cross_contig(Copied::CrossContig, true, false, "coordinate", None, None)]
+#[case::queryname_half_mapped(Copied::HalfMapped, true, false, "queryname", None, None)]
+#[case::queryname_cross_contig(Copied::CrossContig, true, false, "queryname", None, None)]
+fn merge_of_mixed_stamping(
+    #[case] copied: Copied,
+    #[case] a_stamped: bool,
+    #[case] b_stamped: bool,
+    #[case] order: &str,
+    #[case] expected: Option<&[&str]>,
+    #[case] warned_noun: Option<&str>,
+) {
+    let dir = TempDir::new().unwrap();
+    let header: Header = "@SQ\tSN:chr1\tLN:10000\n@SQ\tSN:chr2\tLN:10000\n".parse().unwrap();
+    let mut inputs = Vec::new();
+    for (name, stamp) in [("a", a_stamped), ("b", b_stamped)] {
+        let mut records =
+            copied_template(format!("{name}-copy").as_bytes(), copied, stamp).to_vec();
+        if name == "a" {
+            records.extend(pair(b"spacer", Some(0), None));
+        }
+        let unsorted = dir.path().join(format!("{name}-unsorted.bam"));
+        let sorted = dir.path().join(format!("{name}.bam"));
+        write_bam(&unsorted, &header, &records);
+        run_args_and_capture_logs(&[
+            "sort".as_ref(),
+            "--order".as_ref(),
+            order.as_ref(),
+            "-i".as_ref(),
+            unsorted.as_os_str(),
+            "-o".as_ref(),
+            sorted.as_os_str(),
+        ]);
+        inputs.push(sorted);
+    }
+    let out = dir.path().join("merged.bam");
+    let stderr = run_args_and_capture_logs(&[
+        "merge".as_ref(),
+        "--order".as_ref(),
+        order.as_ref(),
+        "-o".as_ref(),
+        out.as_os_str(),
+        inputs[0].as_os_str(),
+        inputs[1].as_os_str(),
+    ]);
+    let records = read_name_r1(&out);
+    let mut sorted_records = records.clone();
+    sorted_records.sort();
+    let both = |name: &str| [(name.to_string(), false), (name.to_string(), true)];
+    let all: Vec<_> = ["a-copy", "b-copy", "spacer"].into_iter().flat_map(both).collect();
+    assert_eq!(sorted_records, all);
+    if let Some(expected) = expected {
+        assert_eq!(records.len(), expected.len(), "{records:?}");
+        let names: Vec<&str> = records
+            .iter()
+            .zip(expected)
+            .map(
+                |((name, _), &want)| {
+                    if want == "copy" && name.ends_with("-copy") { want } else { name }
+                },
+            )
+            .collect();
+        assert_eq!(names, expected);
+    }
+    assert_bam_sorted(&out, order, None);
+    let warnings = stderr.matches("mixes stamped and unstamped").count();
+    match warned_noun {
+        Some(noun) => {
+            assert_eq!(warnings, 1, "{stderr}");
+            let text = format!(
+                "the input mixes stamped and unstamped {noun}: 'a-copy' has a tc form that \
+                 fgumi writes on such templates, 'b-copy' has none"
+            );
+            assert!(stderr.contains(&text), "missing {text}: {stderr}");
+            assert!(
+                stderr.contains(
+                    "run 'fgumi zipper' without those options before sorting to stamp them"
+                ),
+                "{stderr}"
+            );
+        }
+        None => assert_eq!(warnings, 0, "{stderr}"),
+    }
+    assert_no_leftover_temp(dir.path());
 }
 
 /// [`merge`], recording `command_line` as the merge's command line.

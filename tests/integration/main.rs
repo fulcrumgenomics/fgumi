@@ -88,6 +88,7 @@ mod test_sort_bam_api;
 mod test_sort_consolidation_wake;
 mod test_sort_correctness;
 mod test_sort_cutover_parity;
+mod test_sort_half_mapped_far_ends;
 mod test_sort_max_temp_files;
 mod test_sort_multiple_inputs;
 mod test_sort_native_reads;

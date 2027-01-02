@@ -175,6 +175,9 @@ SORT ORDERS:
 
   template-coordinate      Template-level position sort for UMI grouping.
                           Use for `fgumi group`, `fgumi dedup`, and `fgumi downsample` input.
+                          Also marks, in its `tc` tag, each pair across contigs that `fgumi
+                          zipper` stamped if the file is known to have no stamped half-mapped
+                          template at the pair's far end. Other records are written unchanged.
 
 PERFORMANCE:
 
@@ -310,7 +313,7 @@ pub struct Sort {
     ///
     /// The library is always part of the key. The `library` token is still
     /// accepted for compatibility and has no effect (`library` alone is auto).
-    /// For a header with more than 65,535 reference sequences the CB lane is
+    /// For a header with more than 16,383 reference sequences the CB lane is
     /// always kept: it also carries the strands and library, which no longer fit
     /// beside the wider tids.
     ///
@@ -674,7 +677,7 @@ pub struct SortOptions {
     ///
     /// The library is always part of the key. The `library` token is still
     /// accepted for compatibility and has no effect (`library` alone is auto).
-    /// For a header with more than 65,535 reference sequences the CB lane is
+    /// For a header with more than 16,383 reference sequences the CB lane is
     /// always kept: it also carries the strands and library, which no longer fit
     /// beside the wider tids.
     ///
@@ -1613,7 +1616,9 @@ impl Sort {
                     |bam| extract_template_key_inline(bam, &lib_lookup, cell_tag, &hasher, layout),
                     // Use core_cmp to ignore name_hash tie-breaker differences, so
                     // samtools-sorted files pass too (except where several CB or MI
-                    // values share a position; see `TemplateKey::core_cmp`)
+                    // values share a position, see `TemplateKey::core_cmp`, and where
+                    // half-mapped templates carry the "first" `tc` form, which samtools
+                    // ignores)
                     |key, prev| key.core_cmp(prev) == Ordering::Less,
                 )?
             }

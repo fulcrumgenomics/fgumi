@@ -35,6 +35,7 @@ use noodles::sam::Header;
 
 use crate::arena_pool::PooledSegmentedBuf;
 use crate::frame_keyed_record_into;
+use crate::half_mapped_ends::HalfMappedEnds;
 use crate::inline::{
     CbKey32, InMemoryChunk, TemplateKey, TemplateKey24, TemplateKey40, TemplateLaneKey,
     TemplateRecordRef, TertKey32, sort_template_refs_into_pieces, sort_template_refs_into_records,
@@ -405,6 +406,13 @@ impl TemplateArenaAccumulator {
         }
     }
 
+    /// Collect the ends of the sort's half-mapped templates in `ends`; see
+    /// [`TemplateKeySeed::set_half_mapped_ends`](crate::TemplateKeySeed::set_half_mapped_ends).
+    /// Call before the first record is pushed.
+    pub fn set_half_mapped_ends(&mut self, ends: Arc<HalfMappedEnds>) {
+        self.seed.set_half_mapped_ends(ends);
+    }
+
     /// Refs accumulated for the current run (what the next seal sorts).
     #[must_use]
     pub fn pending_len(&self) -> usize {
@@ -440,6 +448,7 @@ impl TemplateArenaAccumulator {
         }
         let Some((ctx, refs)) = self.state.as_mut() else {
             let ctx = self.seed.provision(body);
+            ctx.note_half_mapped_end(body);
             let mut refs = TemplateArenaRefs::for_variant(ctx.variant);
             refs.push_full(&ctx.first_key, body_off, len);
             self.state = Some((ctx, refs));
@@ -449,6 +458,7 @@ impl TemplateArenaAccumulator {
         if let Some(v) = violation {
             return Err(dropped_lane_error(&violation_read_name(body), v));
         }
+        ctx.note_half_mapped_end(body);
         refs.push_full(&key, body_off, len);
         Ok(())
     }

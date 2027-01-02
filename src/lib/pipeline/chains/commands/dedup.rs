@@ -701,7 +701,7 @@ mod tests {
         #[case] reads: (KeyedRead, KeyedRead),
         #[case] accepted: bool,
         #[values(false, true)] next_batch: bool,
-        // Past 65,535 references the sort key packs positions differently.
+        // Past 16,383 references the sort key packs positions differently.
         #[values(1, 65_536)] references: usize,
     ) {
         use crate::pipeline::core::header::HeaderHandle;

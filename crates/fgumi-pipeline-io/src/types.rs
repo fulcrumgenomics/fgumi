@@ -273,6 +273,12 @@ impl RecordBatchBuilder {
         self.ranges.push((start, end));
     }
 
+    /// The last record appended, for a change that keeps its length; empty when there is none.
+    pub(crate) fn last_record_mut(&mut self) -> &mut [u8] {
+        let (start, end) = self.ranges.last().copied().unwrap_or_default();
+        &mut self.backing[start as usize..end as usize]
+    }
+
     /// Number of records appended so far.
     #[must_use]
     pub fn len(&self) -> usize {

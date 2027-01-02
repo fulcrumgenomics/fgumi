@@ -173,7 +173,8 @@ mod tests {
         let mut via_serialize = Vec::new();
         frame_record_into(&mut via_serialize, body).expect("frame_record_into");
 
-        let mut builder = BlockBuilder::with_capacity(0, body.len() + 4, 1);
+        let mut builder =
+            BlockBuilder::with_capacity(0, body.len() + 4, 1, &fgumi_sort::FarEndMark::Keep);
         builder.push_record_bytes(body).expect("push_record_bytes");
         let via_block_builder = builder.build().bytes;
 

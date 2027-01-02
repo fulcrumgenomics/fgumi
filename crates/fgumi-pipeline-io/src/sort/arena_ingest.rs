@@ -1538,6 +1538,11 @@ impl TemplateStrategy {
     pub fn new(acc: fgumi_sort::TemplateArenaAccumulator) -> Self {
         Self { acc }
     }
+
+    /// See [`fgumi_sort::TemplateArenaAccumulator::set_half_mapped_ends`].
+    pub(crate) fn set_half_mapped_ends(&mut self, ends: Arc<fgumi_sort::HalfMappedEnds>) {
+        self.acc.set_half_mapped_ends(ends);
+    }
 }
 
 impl ArenaSortStrategy for TemplateStrategy {

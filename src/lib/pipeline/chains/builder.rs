@@ -4737,11 +4737,11 @@ impl<'a> ChainBuilder<'a> {
         // The zipper merge every aligned template goes through, run by the
         // backend (the subprocess backend's shared `Parallel` merge step, or the
         // in-process pair/emit step).
-        let ZipperMergeRules { tag_info, skip_tc_tags, keep_aligner_qc_fail } =
+        let ZipperMergeRules { tag_info, tc_stamping, keep_aligner_qc_fail } =
             self.fused_merge_rules()?;
         let merge_config = std::sync::Arc::new(MergeConfig {
             tag_info,
-            skip_tc_tags,
+            tc_stamping,
             keep_aligner_qc_fail,
             lone_mates: false,
             records_emitted: std::sync::Arc::clone(&records_emitted),
@@ -5010,7 +5010,7 @@ impl<'a> ChainBuilder<'a> {
         let consensus = || vec!["Consensus".to_string()];
         let merge_config = Arc::new(MergeConfig {
             tag_info: Arc::new(TagInfo::new(vec![], consensus(), consensus())),
-            skip_tc_tags: false,
+            tc_stamping: crate::template::TcStamping::Standard,
             keep_aligner_qc_fail: realign_opts.keep_aligner_qc_fail,
             lone_mates: true,
             records_emitted: Arc::new(AtomicU64::new(0)),
@@ -6073,6 +6073,10 @@ impl<'a> ChainBuilder<'a> {
         // A queryname sort shares one class table and one set of key
         // counters across its front and its summary.
         let qn_keys = fgumi_sort::QnSortState::new(s.sort_stats);
+        // A template-coordinate sort collects its half-mapped templates' ends in
+        // its front, and its merge says on each pair across contigs whether one
+        // is at the pair's far end.
+        let half_mapped_ends = Arc::<fgumi_sort::HalfMappedEnds>::default();
         // A sort leaves mimalloc's purge delay alone, as v0.7.0 did: on a
         // production-sized sort, align's retained 60 s delay cost 3–5 GiB of
         // peak RSS for no speed gain. Report it, since an align stage in the same
@@ -6120,8 +6124,9 @@ impl<'a> ChainBuilder<'a> {
                 // front except for template order under `--key-types auto`,
                 // whose boundary step publishes it once the first record
                 // chooses the lanes.
-                let template_seed =
+                let mut template_seed =
                     fgumi_sort::TemplateKeySeed::from_header(input.header, cell_tag, s.key_types);
+                template_seed.set_half_mapped_ends(Arc::clone(&half_mapped_ends));
                 let known_width = match sort_order {
                     SortOrder::Coordinate => CoordinateKeys::known_ref_width(&n_ref),
                     SortOrder::Queryname(_) => {
@@ -6224,7 +6229,8 @@ impl<'a> ChainBuilder<'a> {
                 let mut sort_buffer = SortBuffer::new(buffer_config, input.header, byte_limit)
                     .map_err(|e| anyhow!("SortBuffer::new: {e}"))?
                     .with_affinity(affinity)
-                    .with_queryname_keys(qn_keys.clone());
+                    .with_queryname_keys(qn_keys.clone())
+                    .with_half_mapped_ends(Arc::clone(&half_mapped_ends));
                 if let Some(header) = &input.runtime_header {
                     sort_buffer = sort_buffer.with_runtime_header(header.clone(), buffer_config);
                 }
@@ -6403,6 +6409,7 @@ impl<'a> ChainBuilder<'a> {
             supply,
             supply_diagnostics,
             qn_keys,
+            half_mapped_ends,
             claim_policy,
             refill,
             drain_first,
@@ -6443,6 +6450,7 @@ impl<'a> ChainBuilder<'a> {
             supply,
             supply_diagnostics,
             qn_keys,
+            half_mapped_ends,
             claim_policy,
             gate_main,
             ..
@@ -6462,6 +6470,9 @@ impl<'a> ChainBuilder<'a> {
             .with_spill_supply(&supply)
             .with_supply_diagnostics(supply_diagnostics)
             .with_class_table(Arc::clone(&qn_keys.table));
+        if s.order == fgumi_sort::SortOrder::TemplateCoordinate {
+            merge = merge.with_half_mapped_ends(half_mapped_ends);
+        }
         if let Some(main) = gate_main {
             merge = merge.with_memory_gate_main(main);
         }
@@ -6582,6 +6593,7 @@ impl<'a> ChainBuilder<'a> {
             supply,
             supply_diagnostics,
             qn_keys,
+            half_mapped_ends,
             claim_policy,
             stats_slot,
             spill_stats,
@@ -6627,6 +6639,9 @@ impl<'a> ChainBuilder<'a> {
             .with_spill_supply(&supply)
             .with_supply_diagnostics(supply_diagnostics)
             .with_class_table(Arc::clone(&qn_keys.table));
+        if s.order == fgumi_sort::SortOrder::TemplateCoordinate {
+            merge = merge.with_half_mapped_ends(half_mapped_ends);
+        }
         if let Some(main) = gate_main {
             merge = merge.with_memory_gate_main(main);
         }
@@ -9604,6 +9619,8 @@ struct SortCore {
     supply_diagnostics: Option<crate::pipeline::steps::sort::SupplyDiagnostics>,
     /// The queryname class table and counters, shared by front and merge.
     qn_keys: fgumi_sort::QnSortState,
+    /// The ends of the half-mapped templates, collected by the front for the merge.
+    half_mapped_ends: Arc<fgumi_sort::HalfMappedEnds>,
     /// Who may claim the range merge's jobs.
     claim_policy: fgumi_pipeline_io::sort::ClaimPolicy,
     /// The refill hint the sort's caller registers under its owner.

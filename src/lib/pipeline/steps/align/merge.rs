@@ -40,9 +40,9 @@ pub(crate) struct MergeConfig {
     /// Tag-merge rules (remove / reverse / revcomp) plumbed to `merge_raw`.
     pub(crate) tag_info: Arc<TagInfo>,
 
-    /// Whether to skip TC (template-coordinate) tag handling. Mirrors
-    /// `ZipperMergeConfig::skip_tc_tags`.
-    pub(crate) skip_tc_tags: bool,
+    /// How TC (template-coordinate) tags are stamped. Mirrors
+    /// `ZipperMergeConfig::tc_stamping`.
+    pub(crate) tc_stamping: crate::template::TcStamping,
 
     /// Whether a mapped record keeps a QC-fail flag the aligner set. Mirrors
     /// `ZipperMergeConfig::keep_aligner_qc_fail`.
@@ -191,7 +191,7 @@ pub(crate) fn merge_zipper_batch(
             unmapped_template,
             &mut mapped_template,
             tags,
-            cfg.skip_tc_tags,
+            cfg.tc_stamping,
             cfg.keep_aligner_qc_fail,
             &mut aux_scratch,
         )
@@ -272,7 +272,7 @@ mod tests {
     fn make_test_cfg() -> MergeConfig {
         MergeConfig {
             tag_info: Arc::new(TagInfo::new(vec![], vec![], vec![])),
-            skip_tc_tags: true,
+            tc_stamping: crate::template::TcStamping::Skip,
             keep_aligner_qc_fail: false,
             lone_mates: false,
             records_emitted: Arc::new(AtomicU64::new(0)),
@@ -439,7 +439,11 @@ mod tests {
         use fgumi_raw_bam::flags::{
             MATE_REVERSE, MATE_UNMAPPED, PAIRED, PROPER_PAIR, SUPPLEMENTARY, UNMAPPED,
         };
-        let cfg = MergeConfig { lone_mates, skip_tc_tags: false, ..make_test_cfg() };
+        let cfg = MergeConfig {
+            lone_mates,
+            tc_stamping: crate::template::TcStamping::Standard,
+            ..make_test_cfg()
+        };
         let tags = ZipperTags::from_tag_info(&cfg.tag_info);
         let mut unmapped = Template::from_records(vec![make_record_with_string_tag(
             b"cons",
