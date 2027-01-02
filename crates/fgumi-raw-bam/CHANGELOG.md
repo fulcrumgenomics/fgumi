@@ -2,6 +2,41 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.10.0] - 2027-01-02
+
+### Bug Fixes
+
+- Key tc-tagged secondary and supplementary reads with their primaries ([#1091](https://github.com/fulcrumgenomics/fgumi/pull/1091))
+- Key one-primary templates' tc-tagged reads with their primary ([#1092](https://github.com/fulcrumgenomics/fgumi/pull/1092))
+- Determine FR pair orientation from both records' alignments ([#1104](https://github.com/fulcrumgenomics/fgumi/pull/1104))
+- [**breaking**] Compare library before cell barcode in template-coordinate order ([#1149](https://github.com/fulcrumgenomics/fgumi/pull/1149))
+  - Template-coordinate sort order changed for input carrying both cell barcodes and multiple libraries at the same position, which now sorts by library before cell barcode (matching samtools). Such BAMs sorted by an earlier fgumi must be re-sorted before fgumi merge or --verify. Under auto key types, multi-library input whose first record has no MI no longer keeps the MI lane, so a later record with an MI fails the sort; pass --key-types mi for such input. The --key-types library token no longer keeps a lane. The fgumi-sort crate drops DroppedLaneViolation::Library and LibraryLookup::distinct_header_ordinals, select_template_variant no longer takes a header_library_varies argument, and the fgumi-raw-bam TemplateAuxTags mi field is now an Option.
+- Group mapped reads without a CIGAR at their alignment start ([#1228](https://github.com/fulcrumgenomics/fgumi/pull/1228))
+- Return errors for invalid CIGAR operations in mate tags ([#1215](https://github.com/fulcrumgenomics/fgumi/pull/1215))
+- [**breaking**] Ignore hard clips in molecular 5' coordinates ([#1202](https://github.com/fulcrumgenomics/fgumi/pull/1202))
+  - Hard clips no longer count toward 5' coordinates, so template-coordinate order, families, duplicate calls and paired-UMI orientation can change for hard-clipped input. Re-sort template-coordinate files written by an earlier release before running `group` or `dedup`. If their records carry `tc` tags from an earlier `zipper`, rerun `zipper` and then sort, because `dedup` can otherwise drop secondary and supplementary records and nothing detects it. `dedup --no-umi` no longer uses the same endpoints as Picard `MarkDuplicates` when primary alignments are hard-clipped.
+- Document every unsafe block and enforce SAFETY comments ([#1189](https://github.com/fulcrumgenomics/fgumi/pull/1189))
+- Trim half-mapped reads at their pairs' fragment end and prefer full pairs in alignment ties ([#1268](https://github.com/fulcrumgenomics/fgumi/pull/1268))
+
+### Features
+
+- [**breaking**] Stamp half-mapped templates and cross-contig pairs to sort first on their contig ([#1208](https://github.com/fulcrumgenomics/fgumi/pull/1208))
+  - zipper now stamps by default and its output sorts differently; pass --no-half-mapped-join for the previous output. fgumi 0.9.0 and earlier misread the new tc forms: their sort misplaces the secondary and supplementary records of a stamped template and their dedup drops them, so process stamped files with this version or later, or pass --no-half-mapped-join. The fgumi-sort and fgumi-raw-bam library APIs change as well: TemplateKey::new and extract_template_key_inline take a TidLayout (TidLayout::for_refs of the header's reference count), and TemplateCoordinateTag has a private form marker, so it is built with its constructors (from_values, from_primaries, one_primary_first, cross_first) rather than a struct literal.
+- [**breaking**] Join half-mapped templates to the molecule they copy by default ([#1209](https://github.com/fulcrumgenomics/fgumi/pull/1209))
+  - `group` and `dedup` stop with an error on an unmapped read whose mate is mapped but which has no MC tag, where they used to group the template or drop the read. Run `fgumi zipper` to add MC tags, then `fgumi sort --order template-coordinate`.  * feat(metrics): add grouping metrics with half-mapped join counts  Add UmiGroupingHalfMappedMetrics: fgbio's five grouping columns followed by counts of the half-mapped templates a join saw, joined at the lower or upper end, left ambiguous, matched to nothing, or found late, and how many of the joins were to a molecule across contigs. Add a fixed-order word form of TemplateFilterCounts so the counts can be stored outside memory.  * feat(group)!: join half-mapped templates to the molecule they copy by default  By default, group holds each contig's half-mapped templates (stamped first by zipper, its default) and gives each the MI of the molecule it copies, writing it inside that molecule with the molecule's tc. One that copies nothing, or is as close to two molecules, is written at the end of its contig with the one-primary tc.  Which molecule a half-mapped template copies is decided in one place, EndCopies, by the rule --strategy applies to full pairs: a UMI at an end links the closest UMI of the pairs there, within --edits and, under adjacency and paired, by the assigner's count test (now
+- [**breaking**] Mark half-mapped copies of a mapped pair by default ([#1210](https://github.com/fulcrumgenomics/fgumi/pull/1210))
+  - fgumi dedup now marks half-mapped copies of a mapped pair as duplicates by default on input stamped by fgumi zipper, at either end of a pair whose reads map to two contigs, which changes its output and metrics. Input that is not stamped is deduplicated as before, with a warning, until it is run through fgumi zipper and fgumi sort again. Pass --no-half-mapped-join (in runall, the dedup stage's option of that name) to keep the previous output.  * docs: describe marking half-mapped copies in dedup  Say in the guide how dedup marks half-mapped copies of a mapped pair, how that differs from what group joins, what dedup on group's output marks, why to merge files before deduplicating them, and what the join keeps in memory.
+
+### Miscellaneous Tasks
+
+- Raise MSRV to 1.95 and bump parking_lot to 0.13 and sysinfo to 0.40 ([#1114](https://github.com/fulcrumgenomics/fgumi/pull/1114))
+
+### Build
+
+- Bump noodles to 0.119 ([#1116](https://github.com/fulcrumgenomics/fgumi/pull/1116))
+
+<!-- generated by git-cliff -->
+
 ## [0.9.0] - 2026-10-27
 
 ### Features

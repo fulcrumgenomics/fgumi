@@ -4,6 +4,156 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.10.0] - 2027-01-02
+
+### Bug Fixes
+
+- Key tc-tagged secondary and supplementary reads with their primaries ([#1091](https://github.com/fulcrumgenomics/fgumi/pull/1091))
+- Key one-primary templates' tc-tagged reads with their primary ([#1092](https://github.com/fulcrumgenomics/fgumi/pull/1092))
+- Determine FR pair orientation from both records' alignments ([#1104](https://github.com/fulcrumgenomics/fgumi/pull/1104))
+- Fully clip the reverse read when overlapping reads share a 5' end ([#1106](https://github.com/fulcrumgenomics/fgumi/pull/1106))
+- Accept a bwa-mem3 --meth-only index under --methylation-mode em-seq ([#1122](https://github.com/fulcrumgenomics/fgumi/pull/1122))
+- Never block the align stage indefinitely on a full in-flight budget ([#1138](https://github.com/fulcrumgenomics/fgumi/pull/1138))
+- Report the aligner-output error, not the broken pipe it causes ([#1143](https://github.com/fulcrumgenomics/fgumi/pull/1143))
+- Send each batch's pairing token before writing it to the aligner ([#1144](https://github.com/fulcrumgenomics/fgumi/pull/1144))
+- [**breaking**] Filter by duplex-supported consensus bases ([#1147](https://github.com/fulcrumgenomics/fgumi/pull/1147))
+  - in the default overlap mode, --min-duplex-length now counts positions called by both single-strand consensuses instead of the length of the aligned reference intersection. Pairs whose soft-clipped bases are called by both strands can now pass a higher threshold, while pairs with single-strand no-calls can now fail it. Phase and consensus-length checks now run before this threshold, so some rejections move from raw_reads_rejected_for_r1_r2_overlap_too_short to the indel-error or clip-overlap-failed rows in --stats. --legacy-overlap-window keeps the previous behavior.
+- Kill the aligner's process group on teardown ([#1140](https://github.com/fulcrumgenomics/fgumi/pull/1140))
+- [**breaking**] Compare library before cell barcode in template-coordinate order ([#1149](https://github.com/fulcrumgenomics/fgumi/pull/1149))
+  - Template-coordinate sort order changed for input carrying both cell barcodes and multiple libraries at the same position, which now sorts by library before cell barcode (matching samtools). Such BAMs sorted by an earlier fgumi must be re-sorted before fgumi merge or --verify. Under auto key types, multi-library input whose first record has no MI no longer keeps the MI lane, so a later record with an MI fails the sort; pass --key-types mi for such input. The --key-types library token no longer keeps a lane. The fgumi-sort crate drops DroppedLaneViolation::Library and LibraryLookup::distinct_header_ordinals, select_template_variant no longer takes a header_library_varies argument, and the fgumi-raw-bam TemplateAuxTags mi field is now an Option.
+- Bound the stderr-relay join after the aligner exits ([#1146](https://github.com/fulcrumgenomics/fgumi/pull/1146))
+- Clean up and stop the aligner when fgumi is interrupted ([#1150](https://github.com/fulcrumgenomics/fgumi/pull/1150))
+- Poll for the aligner's exit instead of waiting in finalize ([#1155](https://github.com/fulcrumgenomics/fgumi/pull/1155))
+- Warn when UMIs are too long to error-correct ([#1156](https://github.com/fulcrumgenomics/fgumi/pull/1156))
+- Never compare UMIs across dash layouts in edit and adjacency grouping ([#1160](https://github.com/fulcrumgenomics/fgumi/pull/1160))
+- Upgrade serde_json to 1.0.157 ([#1179](https://github.com/fulcrumgenomics/fgumi/pull/1179))
+- Remove unsound, unused radix_sort_coordinate_adaptive ([#1187](https://github.com/fulcrumgenomics/fgumi/pull/1187))
+- Prevent ordered-output stalls under backpressure ([#1184](https://github.com/fulcrumgenomics/fgumi/pull/1184))
+- Initialise the radix scratch buffers ([#1207](https://github.com/fulcrumgenomics/fgumi/pull/1207))
+- Keep the .bai when an indexed BAM cannot be created ([#1196](https://github.com/fulcrumgenomics/fgumi/pull/1196))
+- Refresh template coordinates after clipping primaries ([#1218](https://github.com/fulcrumgenomics/fgumi/pull/1218))
+- Refuse an unindexable --write-index before creating temp dirs ([#1197](https://github.com/fulcrumgenomics/fgumi/pull/1197))
+- [**breaking**] Key template-coordinate order on headers with more than 65,535 references ([#1220](https://github.com/fulcrumgenomics/fgumi/pull/1220))
+  - Template-coordinate BAMs whose header has more than 65,535 reference sequences, sorted by an earlier fgumi, were misordered and must be re-sorted before fgumi merge or --verify. On such headers every --key-types setting keeps the cell-barcode lane. In the fgumi-sort crate, TemplateKey::new, TemplateKey::unmapped, extract_template_key_inline and select_template_variant take a new TidLayout argument, built from the header with TidLayout::for_header.
+- Explain a pair that the aligner wrote as two unpaired reads ([#1170](https://github.com/fulcrumgenomics/fgumi/pull/1170))
+- Write dedup output in template-coordinate order and group an unmapped read at its mapped mate ([#1227](https://github.com/fulcrumgenomics/fgumi/pull/1227))
+- Call molecules with half-mapped pairs from their mapped reads ([#1171](https://github.com/fulcrumgenomics/fgumi/pull/1171))
+- Group mapped reads without a CIGAR at their alignment start ([#1228](https://github.com/fulcrumgenomics/fgumi/pull/1228))
+- Keep output in template-coordinate order when a position group mixes sort keys ([#1229](https://github.com/fulcrumgenomics/fgumi/pull/1229))
+- Call each end from the strands left after filtering, without swapping R1 and R2 ([#1221](https://github.com/fulcrumgenomics/fgumi/pull/1221))
+- Keep a cell's templates in one group when barcodes interleave ([#1246](https://github.com/fulcrumgenomics/fgumi/pull/1246))
+- Share descriptor budgets with trailing realignment sorts ([#1201](https://github.com/fulcrumgenomics/fgumi/pull/1201))
+- Return errors for invalid CIGAR operations in mate tags ([#1215](https://github.com/fulcrumgenomics/fgumi/pull/1215))
+- Reject fully unmapped reads without holding them all in memory ([#1251](https://github.com/fulcrumgenomics/fgumi/pull/1251))
+- [**breaking**] Ignore hard clips in molecular 5' coordinates ([#1202](https://github.com/fulcrumgenomics/fgumi/pull/1202))
+  - Hard clips no longer count toward 5' coordinates, so template-coordinate order, families, duplicate calls and paired-UMI orientation can change for hard-clipped input. Re-sort template-coordinate files written by an earlier release before running `group` or `dedup`. If their records carry `tc` tags from an earlier `zipper`, rerun `zipper` and then sort, because `dedup` can otherwise drop secondary and supplementary records and nothing detects it. `dedup --no-umi` no longer uses the same endpoints as Picard `MarkDuplicates` when primary alignments are hard-clipped.
+- Document every unsafe block and enforce SAFETY comments ([#1189](https://github.com/fulcrumgenomics/fgumi/pull/1189))
+- [**breaking**] Reconcile headers the same way as sort ([#1260](https://github.com/fulcrumgenomics/fgumi/pull/1260))
+  - `fgumi merge` now combines @PG records that differ only in their command line (`CL`), keeping the first, unless they ran different fgumi or samtools subcommands, instead of writing later ones under a new ID and rewriting read tags. It also rejects inputs whose reference sequences have the same names but different lengths.
+- Report a corrupt BGZF block size in a streamed BAM instead of panicking ([#1265](https://github.com/fulcrumgenomics/fgumi/pull/1265))
+- Name --sort::max-memory in messages about sort memory ([#1266](https://github.com/fulcrumgenomics/fgumi/pull/1266))
+- Trim half-mapped reads at their pairs' fragment end and prefer full pairs in alignment ties ([#1268](https://github.com/fulcrumgenomics/fgumi/pull/1268))
+
+### Documentation
+
+- Fix extract --inputs examples and adjacency count-rule wording ([#1137](https://github.com/fulcrumgenomics/fgumi/pull/1137))
+- Note adjacency's fgbio count rule and fix runall extract flag names ([#1145](https://github.com/fulcrumgenomics/fgumi/pull/1145))
+- Say how to size --read-buffer ([#1158](https://github.com/fulcrumgenomics/fgumi/pull/1158))
+- Move CLAUDE.md detail next to the code it describes ([#1186](https://github.com/fulcrumgenomics/fgumi/pull/1186))
+- Remove incomplete-link warnings from the generated guide ([#1216](https://github.com/fulcrumgenomics/fgumi/pull/1216))
+
+### Features
+
+- Keep reading piped input while a run is sealed (--read-buffer) ([#1096](https://github.com/fulcrumgenomics/fgumi/pull/1096))
+- Add --keep-aligner-qc-fail to keep an aligner-set QC-fail flag ([#1123](https://github.com/fulcrumgenomics/fgumi/pull/1123))
+- Add --include-invalid-umis to pass through templates with unusable UMIs ([#1124](https://github.com/fulcrumgenomics/fgumi/pull/1124))
+- [**breaking**] Link bwa-mem3 v0.18.0 and follow its genomic EM-seq scoring ([#1127](https://github.com/fulcrumgenomics/fgumi/pull/1127))
+  - With --methylation-mode em-seq, the bwa-mem3 and bwa-mem3-inproc presets align with genomic scoring (-B 4) instead of collapsed (-B 2), whatever the bwa-mem3 version, which changes AS, MAPQ, NM and some placements; realign rescores promoted hits accordingly, and reads a bare --meth in an --aligner::command as genomic. Pass `--aligner::command` with `bwa-mem3 mem --meth --meth-scoring collapsed ...` to keep the previous scoring.
+- [**breaking**] Add opt-in CRAM input and output ([#1121](https://github.com/fulcrumgenomics/fgumi/pull/1121))
+  - Outputs named *.cram now require a build with --features cram instead of silently containing BAM. CRAM input older than version 2.1 is refused because truncation cannot be detected reliably.
+- [**breaking**] Align TAPS reads with bwa-mem3 --meth=taps ([#1126](https://github.com/fulcrumgenomics/fgumi/pull/1126))
+  - With --methylation-mode taps, the bwa-mem3 and bwa-mem3-inproc presets of runall and realign align with bwa-mem3 mem --meth=taps instead of plain bwa-mem3 mem (the presets pass --meth=taps --meth-scoring neutral), which changes alignments (and the aligner emits XR, XG and XM tags), and they now require the index built by bwa-mem3 index --meth beside the reference. Build it once with that command, or use --aligner::command to keep plain alignment. A subprocess aligner command that passes --meth and whose bwa-mem3 @PG reports a release before 0.8.0 now fails instead of writing NM (and realign scores) that count conversions as mismatches.
+- Add unaligned SAM output for SAM-input aligners ([#1139](https://github.com/fulcrumgenomics/fgumi/pull/1139))
+- Add a dedup stage ([#1141](https://github.com/fulcrumgenomics/fgumi/pull/1141))
+- Add a star aligner preset ([#1142](https://github.com/fulcrumgenomics/fgumi/pull/1142))
+- [**breaking**] Add --group::output to write the grouped BAM as an intermediate output ([#1183](https://github.com/fulcrumgenomics/fgumi/pull/1183))
+  - fgumi_pipeline_io::sink::write_bgzf::ResolvedHeaderTransform is now Arc<dyn Fn(Header) -> io::Result<Header> + Send + Sync> (was Box).  * feat(runall): add --group::output to write the grouped BAM as an intermediate output  * test(runall): cover --group::output identity, compression, CRAM and chain shape
+- Add --consensus::output to write the unfiltered consensus BAM as an intermediate output ([#1185](https://github.com/fulcrumgenomics/fgumi/pull/1185))
+- Add --explain to print the equivalent standalone commands ([#1188](https://github.com/fulcrumgenomics/fgumi/pull/1188))
+- Build the inline BAI on deferred-creation and pending-header BAM sinks ([#1195](https://github.com/fulcrumgenomics/fgumi/pull/1195))
+- [**breaking**] Draw simplex-metrics and duplex-metrics QC plots without R ([#1193](https://github.com/fulcrumgenomics/fgumi/pull/1193))
+  - The library functions `is_r_available`, `is_r_pdf_reproducible` and `execute_r_script` are removed from `commands::shared_metrics`; the commands no longer need R, ggplot2 or scales. `SimplexMetricsOptions` and `DuplexMetricsOptions` gain a public `description` field, so code that builds them with a struct literal must set it (`None` keeps the default titles).  * feat(metrics): write the QC PDF from simplex-metrics and duplex-metrics --threads  The parallel `--threads` path now writes `<prefix>.simplex_qc.pdf` / `<prefix>.duplex_qc.pdf` and honours `--description`, byte-identical to the serial path, instead of writing only the metrics TSVs. Inline `--metrics` on the consensus commands still writes the TSVs alone.  `SimplexMetricsOptions` and `DuplexMetricsOptions` gain a `description` field.  * fix(metrics): end the axis break search on near-constant data and drop stale QC PDFs  Axis breaks treat a span within rounding of zero as one value, as `scales::zero_range` does, and count break candidates with an integer, so near-constant values far from zero no longer loop forever. A failed QC PDF no longer leaves a partial file or one from an earlier run beside the new metrics files. The help text and guide no longer call the PDF optional.  * fix(metrics): keep QC PDFs drawable on large inputs and label the colourbar in whole counts  A sample with about a million distinct UMIs, or a family of about two million reads, put more than a million elements on one page, past the renderer's limit, so the whole PDF was lost. The UMI page now draws each distinct (raw, unique) point once, and the log2 family-size pages keep at most about 1000 minor gridlines, dropping only lines under a pixel apart.  The AB/BA heatmap colourbar no longer labels counts that cannot exist (2.83, 22.6): only whole powers of 8 are labelled when the range holds one, and a narrower range shows counts to two significant digits. A heatmap of one count is drawn in the midpoint colour, as scales::rescale_mid does, and since its colourbar would have no range to label, that count is shown as one labelled swatch in its place. A page title prints a --description containing `$` as typed, and one with control characters no longer fails the PDF. A heatmap whose families all lie past its grid is left out with a warning.  The PDF is drawn once, inside the shared simplex/duplex metrics writers, for the serial and --threads paths alike, from the metrics the TSVs were written from; its path lives with the other derived file names, and the default "Sample" title in one constant. The plotting call is gated on the consensus feature, as the plotting module is. The docs now say the PDF is not fatal and that inline --metrics writes none.  An output (a TSV or the PDF) that is the input BAM or the --intervals file, by hard link or symlink, is refused before anything is read, both by the commands and by chain validation for a direct Stage::Metrics caller. <prefix>.duplex_umi_counts.txt is checked only with --duplex-umi-counts, the only time it is written.
+- Add a coordinate-sorted, indexed grouped side output ([#1200](https://github.com/fulcrumgenomics/fgumi/pull/1200))
+- [**breaking**] Accept repeated -i/--input to sort several inputs together ([#1219](https://github.com/fulcrumgenomics/fgumi/pull/1219))
+  - `fgumi::commands::sort::Sort::input` is now `Vec<PathBuf>` (was `PathBuf`), `fgumi::commands::runall::RunAll::input` is now `Vec<PathBuf>` (was `Option<PathBuf>`), and the public enums `SourceSpec` and `InputSource` gain a variant.
+- Write QC PDFs from inline consensus --metrics ([#1194](https://github.com/fulcrumgenomics/fgumi/pull/1194))
+- [**breaking**] Stamp half-mapped templates and cross-contig pairs to sort first on their contig ([#1208](https://github.com/fulcrumgenomics/fgumi/pull/1208))
+  - zipper now stamps by default and its output sorts differently; pass --no-half-mapped-join for the previous output. fgumi 0.9.0 and earlier misread the new tc forms: their sort misplaces the secondary and supplementary records of a stamped template and their dedup drops them, so process stamped files with this version or later, or pass --no-half-mapped-join. The fgumi-sort and fgumi-raw-bam library APIs change as well: TemplateKey::new and extract_template_key_inline take a TidLayout (TidLayout::for_refs of the header's reference count), and TemplateCoordinateTag has a private form marker, so it is built with its constructors (from_values, from_primaries, one_primary_first, cross_first) rather than a struct literal.
+- [**breaking**] Join half-mapped templates to the molecule they copy by default ([#1209](https://github.com/fulcrumgenomics/fgumi/pull/1209))
+  - `group` and `dedup` stop with an error on an unmapped read whose mate is mapped but which has no MC tag, where they used to group the template or drop the read. Run `fgumi zipper` to add MC tags, then `fgumi sort --order template-coordinate`.  * feat(metrics): add grouping metrics with half-mapped join counts  Add UmiGroupingHalfMappedMetrics: fgbio's five grouping columns followed by counts of the half-mapped templates a join saw, joined at the lower or upper end, left ambiguous, matched to nothing, or found late, and how many of the joins were to a molecule across contigs. Add a fixed-order word form of TemplateFilterCounts so the counts can be stored outside memory.  * feat(group)!: join half-mapped templates to the molecule they copy by default  By default, group holds each contig's half-mapped templates (stamped first by zipper, its default) and gives each the MI of the molecule it copies, writing it inside that molecule with the molecule's tc. One that copies nothing, or is as close to two molecules, is written at the end of its contig with the one-primary tc.  Which molecule a half-mapped template copies is decided in one place, EndCopies, by the rule --strategy applies to full pairs: a UMI at an end links the closest UMI of the pairs there, within --edits and, under adjacency and paired, by the assigner's count test (now
+- [**breaking**] Mark half-mapped copies of a mapped pair by default ([#1210](https://github.com/fulcrumgenomics/fgumi/pull/1210))
+  - fgumi dedup now marks half-mapped copies of a mapped pair as duplicates by default on input stamped by fgumi zipper, at either end of a pair whose reads map to two contigs, which changes its output and metrics. Input that is not stamped is deduplicated as before, with a warning, until it is run through fgumi zipper and fgumi sort again. Pass --no-half-mapped-join (in runall, the dedup stage's option of that name) to keep the previous output.  * docs: describe marking half-mapped copies in dedup  Say in the guide how dedup marks half-mapped copies of a mapped pair, how that differs from what group joins, what dedup on group's output marks, why to merge files before deduplicating them, and what the join keeps in memory.
+
+### Miscellaneous Tasks
+
+- Bump the all-actions group across 1 directory with 2 updates ([#1025](https://github.com/fulcrumgenomics/fgumi/pull/1025))
+- Raise MSRV to 1.95 and bump parking_lot to 0.13 and sysinfo to 0.40 ([#1114](https://github.com/fulcrumgenomics/fgumi/pull/1114))
+- Bump taiki-e/install-action ([#1128](https://github.com/fulcrumgenomics/fgumi/pull/1128))
+- Open nightly bwa-mem3-rs updates with matching aligner pins ([#1120](https://github.com/fulcrumgenomics/fgumi/pull/1120))
+- Pin sccache to v0.19.0 and build uncached if its server cannot start ([#1135](https://github.com/fulcrumgenomics/fgumi/pull/1135))
+- Raise the test job's time limit to 30 minutes ([#1240](https://github.com/fulcrumgenomics/fgumi/pull/1240))
+- Stop merge queue runs from saving to the compilation cache ([#1247](https://github.com/fulcrumgenomics/fgumi/pull/1247))
+- Run the full test suite once per feature set ([#1277](https://github.com/fulcrumgenomics/fgumi/pull/1277))
+- Lightly optimize the heavy crates in the test job ([#1243](https://github.com/fulcrumgenomics/fgumi/pull/1243))
+- Restore the test job's compilation cache as one archive ([#1250](https://github.com/fulcrumgenomics/fgumi/pull/1250))
+
+### Performance
+
+- Time default pipeline stats on a coarse clock ([#1095](https://github.com/fulcrumgenomics/fgumi/pull/1095))
+- Cut serial work in a spilled coordinate sort's final merge ([#1094](https://github.com/fulcrumgenomics/fgumi/pull/1094))
+- Run the in-memory parallel gather on the pipeline pool, not a private thread pool ([#1098](https://github.com/fulcrumgenomics/fgumi/pull/1098))
+- Merge spilled coordinate and template-coordinate sorts by key range in parallel ([#1099](https://github.com/fulcrumgenomics/fgumi/pull/1099))
+- Cap CRAM record parsing with the sort's phase-1 counter ([#1134](https://github.com/fulcrumgenomics/fgumi/pull/1134))
+- Find edit and adjacency neighbours by enumeration for large position groups ([#1166](https://github.com/fulcrumgenomics/fgumi/pull/1166))
+- [**breaking**] Run large k>=2 neighbour discovery on a shared thread pool ([#1167](https://github.com/fulcrumgenomics/fgumi/pull/1167))
+  - the fgumi-umi assigners no longer take a thread count. The constructor AdjacencyUmiAssigner::new and the factory Strategy::new_assigner_full drop the argument; the constructor PairedUmiAssigner::new_with_threads becomes new_with_index_threshold without it; and the removed factory Strategy::new_assigner_with_threads has no direct equivalent. To share threads, build one AssignerPool::new(n) per run and pass it to the factory Strategy::new_assigner_with_pool, or attach it with .with_pool(pool) to a SimpleErrorUmiAssigner or AdjacencyUmiAssigner. The pool parallelises only large neighbour-hash edge discovery at two or more mismatches; the threaded adjacency scan and the paired assigner's private pool have no replacement, and that work now runs on the calling thread. Output is identical at every thread count, so in fgumi group and dedup, flagged --strategy edit, adjacency and identity runs at --threads > 1 now get the sequential MI numbering, which can differ from earlier releases.  * perf(umi): choose neighbour-hash for adjacency at k>=2 by the scan's pair count  Adjacency at two or more mismatches now compares the pairs its count-gated scan would visit (scan_pairs, computed from the position's counts) with neighbour-hash's U * N probes: neighbour-hash is chosen when 5 * N * U < P and the existing k>=2 density guard holds, shared with Edit through MultiMismatchCost. k=1 never computes the pair count.  Fit on the adjacency k=2 rows of EC2 c6a.8xlarge runs 1 to 3, with P from the bench's new FGUMI_BENCH_PAIRS mode: L12 rows where neighbour-hash lost by more than 8% have P / (N * U) <= 4.33, and the wins to take (L12 7,268 distinct, singleton-heavy 5,540, the run 2 deep pool at 8,361 to 11,185) have >= 5.79, so ADJ_NH_PAIR_COST = 5 (no power of two fits). With the density guard no losing row is admitted and 13 of 14 winning rows are; the guard keeps every L8 k=2 row above 3,237 distinct (1.14 to 3.04x slower) off neighbour-hash, forgoing one L8 win (38,134 distinct, 0.83x). The run 2 deep row at 4,101 distinct is admitted at 1.07x, within noise. k=3 adjacency is unmeasured.  * perf(umi): run large k>=2 neighbour-hash discovery on a shared pool  * perf(group): build one assigner pool per run and route only paired through the parallel flags  `group` and `dedup` now build one `--threads`-sized `AssignerPool` per stage and hand it to every batch's assigner via `new_assigner_with_pool`, so large k>=2 neighbour-hash discovery shares a single lazily built pool.  `--allow-unmapped` and `--parallel-group-min-templates` now select the parallel assigner for `--strategy paired` only; `should_use_parallel` returns false for every other strategy and `create_umi_assigner`'s parallel arm is `ParallelPairedAssigner` alone. Paired behaviour is unchanged.  Flagged `-s edit` and `-s adjacency` runs at `--threads > 1` now get the sequential MI numbering; the partitions are unchanged. For edit, adjacency and identity, `--parallel-group-min-templates` no longer changes the assigner, and setting it logs a warning; `--allow-unmapped` still controls unmapped filtering. A new test confirms that `ParallelIdentityAssigner` already hands out the same molecule ids as the sequential identity assigner (plain, dashed, mixed-case and invalid UMIs), so flagged identity runs keep their MI numbering.  * test(umi): bench the shared-pool discovery arms  * perf(umi): number edit components by index rather than by string  When the edit assigner rebuilds a large group by neighbour-hash or the N-gram index, the post-discovery work ran serially on strings: it cloned every distinct UMI into a per-component BTreeSet, sorted the sets by their smallest string, and looked each input up in a String-keyed map. On large groups at --edits 2 this serial tail left the discovery pool idle.  The rebuild now yields a union-find root per distinct index, ranks the distinct UMIs once by string (sorting on an inline 8-byte prefix, falling back to the whole string on ties), numbers each component from next_id() at its smallest member, and maps each input position to its id through the distinct index recorded when the UMI was first seen. The ids and their order are unchanged; the incremental set-merge path is untouched. A new test pins the rebuilt ids to the merge path's, with invalid and mixed-case UMIs.  Bound retained adjacency neighbour lists across concurrent positions sharing one AssignerPool. A non-blocking lease admits one retained-list position and stays with its lists through the graph walk; contenders use complete on-demand lookups. Cap-trip and failed-build fallbacks return admission. Document the aggregate 2^24-entry cap, conservative 512 MiB capacity bound on 64-bit targets, per-position headers, and separate working allocations. Concurrent live-list and exact-ID parity tests cover admission and refunds.  Make shared-pool concurrency tests unwind-safe on worker startup and discovery failures while preserving concurrent execution and live-list admission checks.
+- [**breaking**] Thread every UMI strategy on the shared pool and delete the parallel assigners ([#1168](https://github.com/fulcrumgenomics/fgumi/pull/1168))
+  - the group option parallel-group-min-templates is still accepted but is ignored, with a warning logged once per run. The allow-unmapped option no longer selects a UMI assigner; it controls unmapped-read filtering and allows query-grouped input that is rejected without it. Runs with --strategy paired at --threads above 1 that used either option now get the MI numbering of a --threads 1 run, which can differ from earlier releases.  * test(umi): port the parallel-assigner tests to the unified assigners  Port the parallel assigners' tests to the sequential assigners with a shared pool. Each former parallel-vs-sequential scenario now requires neighbour-hash forced onto a 2-thread pool (and the production pooled builder) to give exactly the NeighbourHash::Never molecule ids, plus the fgbio paired oracle table and the dash-layout naive fgbio oracle where they apply. The dash_parity module moves to fgumi-umi, the paired parity proptests now re-run each pooled assigner, and the umi::assign_umis tests use Pooled assigners in place of the parallel ones. Tests of the parallel union-find and edge-discovery wrappers are not ported; those internals go with the parallel module.  * refactor(umi)!: delete the parallel UMI assigners  Every strategy now builds its sequential assigner on the run's shared pool through Strategy::new_assigner_with_pool, and the parallel assigners' tests were ported to fgumi-umi, so src/lib/umi/parallel_assigner.rs had no callers.  Also remove neighbour_hash::discover_edges_par, which only its own tests called; drop the unused no_umi argument from the --parallel-group-min-templates deprecation warning; and rewrite the umi_assigner_threshold bench around the sequential and pooled arms, adding pooled arms for the 9+9 prefixed paired sweep shape.
+- Fit the shared-pool routing thresholds on EC2 ([#1169](https://github.com/fulcrumgenomics/fgumi/pull/1169))
+- Send k>=2 discovery to pooled neighbour-hash when it is cheaper there ([#1173](https://github.com/fulcrumgenomics/fgumi/pull/1173))
+- Rename clashing read groups and programs of several inputs in parallel ([#1239](https://github.com/fulcrumgenomics/fgumi/pull/1239))
+- Parse several SAM inputs in parallel ([#1242](https://github.com/fulcrumgenomics/fgumi/pull/1242))
+- Decode several CRAM inputs in parallel ([#1248](https://github.com/fulcrumgenomics/fgumi/pull/1248))
+
+### Refactor
+
+- Give --min-map-q a clap default in group and dedup ([#1125](https://github.com/fulcrumgenomics/fgumi/pull/1125))
+- [**breaking**] Remove the deprecated --parallel-group-min-templates option ([#1174](https://github.com/fulcrumgenomics/fgumi/pull/1174))
+  - `fgumi group --parallel-group-min-templates` and `fgumi runall --group::parallel-group-min-templates` are removed, so command lines that pass either now fail to parse; remove the option from them. In the library, the ParallelMinTemplates type and the parallel_group_min_templates fields of GroupReadsByUmi and GroupOptions are removed.
+- Have a terminal sort wire its own output writer ([#1190](https://github.com/fulcrumgenomics/fgumi/pull/1190))
+
+### Security
+
+- Bump libz-sys to 1.1.33 for RUSTSEC-2026-0544 ([#1110](https://github.com/fulcrumgenomics/fgumi/pull/1110))
+
+### Testing
+
+- Wait for the input FIFO to be read before signalling during setup ([#1162](https://github.com/fulcrumgenomics/fgumi/pull/1162))
+- Add assigner thread-sweep benches and a group assign-call census ([#1165](https://github.com/fulcrumgenomics/fgumi/pull/1165))
+- Stop the kill test's sleeper from racing the SIGTERM trap ([#1192](https://github.com/fulcrumgenomics/fgumi/pull/1192))
+- Give the failed-write test a pipe that is already closed ([#1238](https://github.com/fulcrumgenomics/fgumi/pull/1238))
+- Stabilize I/O fixtures without increasing timeouts ([#1217](https://github.com/fulcrumgenomics/fgumi/pull/1217))
+- Accept a signal notice printed just before fgumi exits ([#1283](https://github.com/fulcrumgenomics/fgumi/pull/1283))
+
+### Build
+
+- Bump read-structure to 0.3 ([#1111](https://github.com/fulcrumgenomics/fgumi/pull/1111))
+- Bump noodles to 0.119 ([#1116](https://github.com/fulcrumgenomics/fgumi/pull/1116))
+- Bump syn to 3 in fgumi-cli-macros ([#1113](https://github.com/fulcrumgenomics/fgumi/pull/1113))
+- Bump fgoxide, itertools, rstest, statrs, lru and mach2 ([#1112](https://github.com/fulcrumgenomics/fgumi/pull/1112))
+
+<!-- generated by git-cliff -->
+
 ## [0.9.0] - 2026-10-27
 
 ### Bug Fixes

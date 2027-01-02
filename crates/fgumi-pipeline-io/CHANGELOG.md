@@ -2,6 +2,70 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.10.0] - 2027-01-02
+
+### Bug Fixes
+
+- Keep the .bai when an indexed BAM cannot be created ([#1196](https://github.com/fulcrumgenomics/fgumi/pull/1196))
+- Refuse an unindexable --write-index before creating temp dirs ([#1197](https://github.com/fulcrumgenomics/fgumi/pull/1197))
+- [**breaking**] Key template-coordinate order on headers with more than 65,535 references ([#1220](https://github.com/fulcrumgenomics/fgumi/pull/1220))
+  - Template-coordinate BAMs whose header has more than 65,535 reference sequences, sorted by an earlier fgumi, were misordered and must be re-sorted before fgumi merge or --verify. On such headers every --key-types setting keeps the cell-barcode lane. In the fgumi-sort crate, TemplateKey::new, TemplateKey::unmapped, extract_template_key_inline and select_template_variant take a new TidLayout argument, built from the header with TidLayout::for_header.
+- Keep output in template-coordinate order when a position group mixes sort keys ([#1229](https://github.com/fulcrumgenomics/fgumi/pull/1229))
+- Document every unsafe block and enforce SAFETY comments ([#1189](https://github.com/fulcrumgenomics/fgumi/pull/1189))
+- Report a corrupt BGZF block size in a streamed BAM instead of panicking ([#1265](https://github.com/fulcrumgenomics/fgumi/pull/1265))
+- Name --sort::max-memory in messages about sort memory ([#1266](https://github.com/fulcrumgenomics/fgumi/pull/1266))
+
+### Documentation
+
+- Move CLAUDE.md detail next to the code it describes ([#1186](https://github.com/fulcrumgenomics/fgumi/pull/1186))
+
+### Features
+
+- Keep reading piped input while a run is sealed (--read-buffer) ([#1096](https://github.com/fulcrumgenomics/fgumi/pull/1096))
+- [**breaking**] Add opt-in CRAM input and output ([#1121](https://github.com/fulcrumgenomics/fgumi/pull/1121))
+  - Outputs named *.cram now require a build with --features cram instead of silently containing BAM. CRAM input older than version 2.1 is refused because truncation cannot be detected reliably.
+- Add unaligned SAM output for SAM-input aligners ([#1139](https://github.com/fulcrumgenomics/fgumi/pull/1139))
+- Add a dedup stage ([#1141](https://github.com/fulcrumgenomics/fgumi/pull/1141))
+- [**breaking**] Add --group::output to write the grouped BAM as an intermediate output ([#1183](https://github.com/fulcrumgenomics/fgumi/pull/1183))
+  - fgumi_pipeline_io::sink::write_bgzf::ResolvedHeaderTransform is now Arc<dyn Fn(Header) -> io::Result<Header> + Send + Sync> (was Box).  * feat(runall): add --group::output to write the grouped BAM as an intermediate output  * test(runall): cover --group::output identity, compression, CRAM and chain shape
+- Build the inline BAI on deferred-creation and pending-header BAM sinks ([#1195](https://github.com/fulcrumgenomics/fgumi/pull/1195))
+- Add a memory hand-off gate between sequential sorts ([#1198](https://github.com/fulcrumgenomics/fgumi/pull/1198))
+- Add a coordinate-sorted, indexed grouped side output ([#1200](https://github.com/fulcrumgenomics/fgumi/pull/1200))
+- [**breaking**] Accept repeated -i/--input to sort several inputs together ([#1219](https://github.com/fulcrumgenomics/fgumi/pull/1219))
+  - `fgumi::commands::sort::Sort::input` is now `Vec<PathBuf>` (was `PathBuf`), `fgumi::commands::runall::RunAll::input` is now `Vec<PathBuf>` (was `Option<PathBuf>`), and the public enums `SourceSpec` and `InputSource` gain a variant.
+- [**breaking**] Stamp half-mapped templates and cross-contig pairs to sort first on their contig ([#1208](https://github.com/fulcrumgenomics/fgumi/pull/1208))
+  - zipper now stamps by default and its output sorts differently; pass --no-half-mapped-join for the previous output. fgumi 0.9.0 and earlier misread the new tc forms: their sort misplaces the secondary and supplementary records of a stamped template and their dedup drops them, so process stamped files with this version or later, or pass --no-half-mapped-join. The fgumi-sort and fgumi-raw-bam library APIs change as well: TemplateKey::new and extract_template_key_inline take a TidLayout (TidLayout::for_refs of the header's reference count), and TemplateCoordinateTag has a private form marker, so it is built with its constructors (from_values, from_primaries, one_primary_first, cross_first) rather than a struct literal.
+- [**breaking**] Join half-mapped templates to the molecule they copy by default ([#1209](https://github.com/fulcrumgenomics/fgumi/pull/1209))
+  - `group` and `dedup` stop with an error on an unmapped read whose mate is mapped but which has no MC tag, where they used to group the template or drop the read. Run `fgumi zipper` to add MC tags, then `fgumi sort --order template-coordinate`.  * feat(metrics): add grouping metrics with half-mapped join counts  Add UmiGroupingHalfMappedMetrics: fgbio's five grouping columns followed by counts of the half-mapped templates a join saw, joined at the lower or upper end, left ambiguous, matched to nothing, or found late, and how many of the joins were to a molecule across contigs. Add a fixed-order word form of TemplateFilterCounts so the counts can be stored outside memory.  * feat(group)!: join half-mapped templates to the molecule they copy by default  By default, group holds each contig's half-mapped templates (stamped first by zipper, its default) and gives each the MI of the molecule it copies, writing it inside that molecule with the molecule's tc. One that copies nothing, or is as close to two molecules, is written at the end of its contig with the one-primary tc.  Which molecule a half-mapped template copies is decided in one place, EndCopies, by the rule --strategy applies to full pairs: a UMI at an end links the closest UMI of the pairs there, within --edits and, under adjacency and paired, by the assigner's count test (now
+
+### Miscellaneous Tasks
+
+- Raise MSRV to 1.95 and bump parking_lot to 0.13 and sysinfo to 0.40 ([#1114](https://github.com/fulcrumgenomics/fgumi/pull/1114))
+- Run the full test suite once per feature set ([#1277](https://github.com/fulcrumgenomics/fgumi/pull/1277))
+
+### Performance
+
+- Cut serial work in a spilled coordinate sort's final merge ([#1094](https://github.com/fulcrumgenomics/fgumi/pull/1094))
+- Run the in-memory parallel gather on the pipeline pool, not a private thread pool ([#1098](https://github.com/fulcrumgenomics/fgumi/pull/1098))
+- Merge spilled coordinate and template-coordinate sorts by key range in parallel ([#1099](https://github.com/fulcrumgenomics/fgumi/pull/1099))
+- Rename clashing read groups and programs of several inputs in parallel ([#1239](https://github.com/fulcrumgenomics/fgumi/pull/1239))
+- Decode several CRAM inputs in parallel ([#1248](https://github.com/fulcrumgenomics/fgumi/pull/1248))
+
+### Refactor
+
+- Have a terminal sort wire its own output writer ([#1190](https://github.com/fulcrumgenomics/fgumi/pull/1190))
+
+### Testing
+
+- Record reader-worker reads with a scoped source, not a global hook ([#1100](https://github.com/fulcrumgenomics/fgumi/pull/1100))
+- Stamp a key batch before the probe releases the held scan ([#1159](https://github.com/fulcrumgenomics/fgumi/pull/1159))
+
+### Build
+
+- Bump fgoxide, itertools, rstest, statrs, lru and mach2 ([#1112](https://github.com/fulcrumgenomics/fgumi/pull/1112))
+
+<!-- generated by git-cliff -->
+
 ## [0.9.0] - 2026-10-27
 
 ### Bug Fixes
