@@ -184,8 +184,7 @@ pub fn regenerate_alignment_tags(
                         // Always push match count (even 0) before mismatch per SAM spec
                         write!(md_string, "{match_count}").expect("write to String is infallible");
                         match_count = 0;
-                        // Preserve reference case (matches fgbio behavior)
-                        md_string.push(ref_base as char);
+                        md_string.push(ref_base.to_ascii_uppercase() as char);
                     } else if !seq_base.eq_ignore_ascii_case(&ref_base) {
                         // Mismatch
                         nm += 1;
@@ -194,8 +193,7 @@ pub fn regenerate_alignment_tags(
                         // Always push match count (even 0) before mismatch per SAM spec
                         write!(md_string, "{match_count}").expect("write to String is infallible");
                         match_count = 0;
-                        // Preserve reference case (matches fgbio behavior)
-                        md_string.push(ref_base as char);
+                        md_string.push(ref_base.to_ascii_uppercase() as char);
                     } else {
                         // Match
                         match_count += 1;
@@ -229,9 +227,8 @@ pub fn regenerate_alignment_tags(
                 // Use slice of pre-fetched reference bases
                 let ref_bases = &all_ref_bases[ref_offset..ref_offset + len];
 
-                // Preserve reference case (matches fgbio behavior)
                 for &base in ref_bases {
-                    md_string.push(base as char);
+                    md_string.push(base.to_ascii_uppercase() as char);
                 }
 
                 ref_offset += len;
@@ -489,7 +486,7 @@ pub fn regenerate_alignment_tags_raw_with_scoring(
                         uq += u32::from(qual_score);
                         write!(md_string, "{match_count}").expect("write to String is infallible");
                         match_count = 0;
-                        md_string.push(ref_base as char);
+                        md_string.push(ref_base.to_ascii_uppercase() as char);
                     } else if !seq_base.eq_ignore_ascii_case(&ref_base) {
                         // Mismatch. MD always lists it so that SEQ + CIGAR + MD reconstruct the
                         // reference; NM/UQ skip a hidden conversion.
@@ -499,7 +496,7 @@ pub fn regenerate_alignment_tags_raw_with_scoring(
                         }
                         write!(md_string, "{match_count}").expect("write to String is infallible");
                         match_count = 0;
-                        md_string.push(ref_base as char);
+                        md_string.push(ref_base.to_ascii_uppercase() as char);
                     } else {
                         match_count += 1;
                     }
@@ -526,7 +523,7 @@ pub fn regenerate_alignment_tags_raw_with_scoring(
                 md_string.push('^');
                 let ref_bases = &all_ref_bases[ref_offset..ref_offset + op_len];
                 for &base in ref_bases {
-                    md_string.push(base as char);
+                    md_string.push(base.to_ascii_uppercase() as char);
                 }
                 ref_offset += op_len;
             }
@@ -785,6 +782,32 @@ mod tests {
         assert_eq!(record.data().get(&nm_tag()), Some(&Value::from(2)));
         assert_eq!(record.data().get(&md_tag()), Some(&Value::from("3A4A1".to_string())));
         assert_eq!(record.data().get(&uq_tag()), Some(&Value::from(40)));
+
+        Ok(())
+    }
+
+    /// SAM allows only uppercase bases in MD, so soft-masked reference bases are uppercased at
+    /// a mismatch, a masked base and a deletion, in both forms.
+    #[test]
+    fn test_md_is_uppercase_on_a_soft_masked_reference() -> Result<()> {
+        let mut file = NamedTempFile::new()?;
+        writeln!(file, ">chr1")?;
+        writeln!(file, "acgtacgtacgtacgt")?;
+        file.flush()?;
+        let reference = MockReference::from_fasta(file.path())?;
+        let header = create_test_header();
+
+        // Reference acgt|ac|gt: C>T at base 2, N at base 4, then AC deleted.
+        let mut record = create_mapped_record("ATGNGT", &[30; 6], "4M2D2M", 1);
+        let mut raw = encode_record_buf_to_raw(&header, &record)?;
+        regenerate_alignment_tags(&mut record, &header, &reference)?;
+        regenerate_alignment_tags_raw(&mut raw, &header, &reference)?;
+
+        assert_eq!(record.data().get(&md_tag()), Some(&Value::from("1C1T0^AC2".to_string())));
+        assert_eq!(record.data().get(&nm_tag()), Some(&Value::from(4)));
+        let aux = fgumi_raw_bam::aux_data_slice(&raw);
+        assert_eq!(fgumi_raw_bam::find_string_tag(aux, SamTag::MD), Some(&b"1C1T0^AC2"[..]));
+        assert_eq!(fgumi_raw_bam::find_int_tag(aux, SamTag::NM), Some(4));
 
         Ok(())
     }

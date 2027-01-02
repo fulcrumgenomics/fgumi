@@ -514,16 +514,6 @@ fn promote(
     regenerate_alignment_tags_raw(record, header, reference).with_context(|| {
         format!("regenerating MD of the promoted alignment of {}", read_name(record))
     })?;
-    // The shared regeneration keeps the FASTA's case (fgbio's MD, for filter and
-    // clip), so a hit in soft-masked (lowercase) reference would get lowercase
-    // bases. bwa writes MD from its 2-bit reference, in uppercase, as SAM requires.
-    if let Some(md) =
-        fgumi_raw_bam::find_string_tag(fgumi_raw_bam::aux_data_slice(record), SamTag::MD)
-        && md.iter().any(u8::is_ascii_lowercase)
-    {
-        let upper = md.to_ascii_uppercase();
-        fgumi_raw_bam::update_string_tag(record, SamTag::MD, &upper);
-    }
     let indel: i64 =
         ops.iter().filter(|&&op| matches!(op & 0xF, 1 | 2)).map(|&op| i64::from(op >> 4)).sum();
     let mismatches = (i64::from(hit.nm) - indel).max(0);
