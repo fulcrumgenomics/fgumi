@@ -75,10 +75,10 @@ nix = { version = "0.31", default-features = false, features = ["fs"] }
 # resolve to the same sub-crate versions or their types (e.g. `bgzf::VirtualPosition`,
 # `csi::binning_index::Indexer`) do not unify. When bumping, check that
 # `bgzf::io::MultithreadedReader::with_worker_count` still sizes its own worker pool (it does in
-# noodles-bgzf 0.52), or `--threads` would stop bounding BGZF decompression in `fgumi extract`.
-noodles = "0.119.0"
-noodles-bgzf = { version = "0.52.0", features = ["libdeflate"] }
-noodles-csi = "0.62.0"
+# noodles-bgzf 0.55), or `--threads` would stop bounding BGZF decompression in `fgumi extract`.
+noodles = "0.122.0"
+noodles-bgzf = { version = "0.55.0", features = ["libdeflate"] }
+noodles-csi = "0.65.0"
 num-format = "0.4"
 parking_lot = "0.13"
 proptest = "1.10"
