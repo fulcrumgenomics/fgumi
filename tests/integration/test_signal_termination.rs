@@ -116,10 +116,25 @@ impl Fgumi {
         }
     }
 
+    /// Wait for the notice fgumi prints on the signal. fgumi may exit right after printing it, so
+    /// this polls for the exit before it reads stderr: a notice printed between the two is seen.
     fn wait_for_notice(&mut self) {
-        self.wait_until(Duration::from_secs(10), "the signal notice", |f| {
-            f.stderr().contains(NOTICE)
-        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let exited = self.child.try_wait().expect("poll fgumi");
+            let stderr = self.stderr();
+            if stderr.contains(NOTICE) {
+                return;
+            }
+            if let Some(status) = exited {
+                panic!("fgumi exited ({status}) without the signal notice:\n{stderr}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the signal notice:\n{stderr}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// The exit status, or `None` if fgumi is still running after `within`.
