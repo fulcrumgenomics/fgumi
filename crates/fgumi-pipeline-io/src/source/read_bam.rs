@@ -271,6 +271,10 @@ pub fn read_bam_from_reader(
 /// by reusing the first reader's position: skipping the header blocks corrupts
 /// the raw-block stream.
 ///
+/// The re-opened stream is checked for the BGZF end-of-file marker as the
+/// stdin route's is ([`read_bam_stdin`]): a file without one fails the read
+/// that reaches its end.
+///
 /// # Errors
 ///
 /// Returns I/O errors from file open or BAM-header parse.
@@ -282,10 +286,14 @@ pub fn read_bam<P: AsRef<Path>>(
 ) -> io::Result<(ReadBgzfBlocks, Header)> {
     let path = path.as_ref();
     let (_, header) = fgumi_bam_io::create_raw_bam_reader_with_opts(path, 1, opts)
-        .map_err(|e| io::Error::other(format!("create_raw_bam_reader_with_opts: {e}")))?;
+        .map_err(|e| io::Error::other(format!("create_raw_bam_reader_with_opts: {e:#}")))?;
 
     let file = File::open(path)?;
     let reader = sequential_or_async_reader(file, path, opts.async_reader);
+    let reader: Box<dyn io::Read + Send> = Box::new(fgumi_bam_io::eof_marker::require_eof_marker(
+        reader,
+        fgumi_bam_io::input_label(path),
+    ));
     Ok(read_bam_from_reader(reader, header, blocks_per_batch, output_byte_limit))
 }
 
@@ -701,6 +709,41 @@ mod tests {
         // Guards the branch condition in `read_bam_auto` without consuming the
         // process's real stdin, which a test must not do.
         assert!(fgumi_bam_io::is_stdin_path(Path::new(sentinel)));
+    }
+
+    /// A file without its BGZF end-of-file marker fails `read_bam`, as the same
+    /// bytes on stdin fail `read_bam_stdin`: when it is opened if the header
+    /// read reaches the end of the file, and otherwise when the step reads its
+    /// last block. Either way the error says what is missing.
+    #[rstest]
+    #[case::ends_within_the_header_read(4)]
+    #[case::ends_after_many_blocks(200_000)]
+    fn read_bam_fails_on_a_file_without_the_eof_marker(
+        #[case] records: usize,
+        #[values(false, true)] async_reader: bool,
+    ) {
+        let (path, bytes) = temp_bam(records);
+        let cut = bytes.strip_suffix(&fgumi_bgzf::BGZF_EOF).expect("the fixture ends with it");
+        std::fs::write(&path, cut).unwrap();
+        let opts = PipelineReaderOpts { async_reader, ..Default::default() };
+
+        let error = match read_bam(&path, opts, 4, 1024 * 1024) {
+            Err(error) => error.to_string(),
+            Ok((source, _)) => {
+                let received = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+                let builder = fgumi_pipeline_core::builder::Pipeline::builder();
+                builder.chain(source).chain(BlockSink { received }).into_sink_marker();
+                let config = fgumi_pipeline_core::builder::PipelineConfig {
+                    threads: 2,
+                    ..Default::default()
+                };
+                let run = builder.build().unwrap().run(config);
+                run.expect_err("a file without its marker fails the run").to_string()
+            }
+        };
+
+        let expected = format!("{}: no BGZF end-of-file marker", path.display());
+        assert!(error.contains(&expected), "{error}");
     }
 
     #[test]

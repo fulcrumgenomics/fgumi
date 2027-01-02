@@ -1519,7 +1519,7 @@ fn a_stale_index_is_removed() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "a truncated input fails the run:\n{stderr}");
     assert!(
-        stderr.contains("truncated BGZF block"),
+        stderr.contains(crate::helpers::MISSING_EOF_MARKER),
         "reading the truncated input fails the run:\n{stderr}"
     );
     assert!(side.exists(), "the side BAM was opened before the failure:\n{stderr}");

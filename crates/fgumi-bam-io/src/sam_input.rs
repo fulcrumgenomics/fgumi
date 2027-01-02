@@ -551,10 +551,11 @@ fn require_sam_header(header: &sam::Header, path: &Path) -> Result<()> {
 /// The magic bytes are consumed from `reader` and replayed, so this is safe
 /// for non-seekable inputs (stdin, FIFOs) and never reopens `path`.
 ///
-/// A BGZF input that turns out not to end with the BGZF end-of-file marker is
-/// warned about once it has been read to its end (see [`crate::eof_marker`]),
-/// whether it arrives bare or inside a gzip member. SAM, CRAM and BAM bytes
-/// without BGZF framing have no such marker and are not checked.
+/// A BGZF input that turns out not to end with the BGZF end-of-file marker
+/// fails the read that reaches its end (see [`crate::eof_marker`]), whether it
+/// arrives bare or inside a gzip member. SAM, CRAM and BAM bytes without BGZF
+/// framing have no such marker and are not checked. A gzip member that stops
+/// short fails the read that reaches the cut, whatever it holds.
 ///
 /// # Errors
 ///
@@ -567,11 +568,20 @@ pub fn normalize_to_bgzf(
     reader: Box<dyn Read + Send>,
     path: &Path,
 ) -> Result<Box<dyn Read + Send>> {
+    // The stream this returns is read by noodles BGZF readers, which take an
+    // `UnexpectedEof` error from it for a clean end. Neither transcoder below
+    // may pass one on from a record that stops short.
+    let checked = |stream: Box<dyn Read + Send>| -> Box<dyn Read + Send> {
+        Box::new(crate::eof_marker::fail_on_truncation(stream, crate::input_label(path)))
+    };
     let text = match classify_stream(reader, path)? {
         AlignmentStream::Bgzf(reader) => {
-            return Ok(Box::new(crate::eof_marker::warn_if_eof_marker_missing(reader, path)));
+            return Ok(Box::new(crate::eof_marker::require_eof_marker(
+                reader,
+                crate::input_label(path),
+            )));
         }
-        AlignmentStream::UnframedBam(reader) => return Ok(frame_unframed_bam(reader)),
+        AlignmentStream::UnframedBam(reader) => return Ok(checked(frame_unframed_bam(reader))),
         AlignmentStream::Cram(reader) => return open_cram(reader, path),
         AlignmentStream::Text(reader) => reader,
     };
@@ -580,7 +590,7 @@ pub fn normalize_to_bgzf(
     // Left alone, a truncated or wrong-format file would transcode into a
     // valid-looking BAM with no reference sequences at all.
     require_sam_header(&sam.header, path)?;
-    Ok(Box::new(sam))
+    Ok(checked(Box::new(sam)))
 }
 
 /// Find out what `reader` holds, decompressing it if it is plain gzip.
@@ -589,9 +599,9 @@ pub fn normalize_to_bgzf(
 ///
 /// Unlike [`normalize_to_bgzf`], this does not check a BGZF input for the BGZF
 /// end-of-file marker. A caller that reads [`AlignmentStream::Bgzf`] to its end
-/// either checks the marker itself, as the multi-input sort does (it fails an
-/// input without one), or wraps the reader in
-/// [`warn_if_eof_marker_missing`](crate::eof_marker::warn_if_eof_marker_missing).
+/// wraps the reader in
+/// [`require_eof_marker`](crate::eof_marker::require_eof_marker), as the
+/// multi-input sort does with a label that gives the input's position.
 ///
 /// # Errors
 ///
@@ -620,8 +630,14 @@ pub fn classify_stream(mut reader: Box<dyn Read + Send>, path: &Path) -> Result<
                 path.display()
             );
 
+            // A gzip member that stops short is reported by the decoder as an
+            // `UnexpectedEof` error, which a noodles reader further up would
+            // take for the end of the input.
             let mut decoded: Box<dyn Read + Send> =
-                Box::new(MultiGzDecoder::new(ChainedReader::new(magic, reader)));
+                Box::new(crate::eof_marker::fail_on_truncation(
+                    MultiGzDecoder::new(ChainedReader::new(magic, reader)),
+                    crate::input_label(path),
+                ));
             let inner = read_format_prefix(&mut decoded).with_context(|| {
                 format!("Failed to read gzip-decompressed input: {}", path.display())
             })?;
@@ -1035,31 +1051,53 @@ mod tests {
     )]
     #[case::gzipped_unframed_bam("gzip.bam", gzip(&unframed(&header_only_bam())), false)]
     #[case::sam("text.sam", SAM_TEXT.as_bytes().to_vec(), false)]
-    fn warns_when_a_bgzf_input_ends_without_the_eof_marker(
+    fn fails_when_a_bgzf_input_ends_without_the_eof_marker(
         #[case] name: &str,
         #[case] input: Vec<u8>,
-        #[case] warns: bool,
+        #[case] fails: bool,
     ) -> Result<()> {
-        use crate::eof_marker::test_support::{capture_warnings, missing_marker_warnings};
-        capture_warnings();
-        // A label no other test uses: tests may share a process and its log.
-        let label = format!("warns_when_a_bgzf_input_ends_without_the_eof_marker/{name}");
+        // Opening succeeds either way: nothing is known before the end.
+        let mut normalized = normalize_to_bgzf(Box::new(io::Cursor::new(input)), Path::new(name))?;
+        let read = io::copy(&mut normalized, &mut io::sink());
 
-        let mut normalized =
-            normalize_to_bgzf(Box::new(io::Cursor::new(input)), Path::new(&label))?;
-        assert!(missing_marker_warnings(&label).is_empty(), "nothing is known before the end");
-        io::copy(&mut normalized, &mut io::sink())?;
+        let expected = format!("{name}: no BGZF end-of-file marker, so the input may be truncated");
+        let error = read.err().map(|error| error.to_string());
+        assert_eq!(error.is_some(), fails, "{error:?}");
+        assert!(error.is_none_or(|error| error.starts_with(&expected)));
+        Ok(())
+    }
 
-        assert_eq!(missing_marker_warnings(&label).len(), usize::from(warns));
+    /// A gzip member that stops short is reported by the decoder with an error
+    /// of kind `UnexpectedEof`, which the noodles readers of the normalized
+    /// stream take for a clean end. Whatever the member holds, the stream must
+    /// fail with another kind, naming the input. The member here has only its
+    /// trailer cut off, so every byte it holds is decoded before the error.
+    /// Catches: a truncated `.sam.gz` or gzipped BAM read as a complete input.
+    #[rstest]
+    #[case::gzipped_bam_blocks(gzip(&header_only_bam()))]
+    #[case::gzipped_unframed_bam(gzip(&unframed(&header_only_bam())))]
+    #[case::gzipped_sam(gzip(SAM_TEXT.as_bytes()))]
+    fn a_gzip_member_that_stops_short_is_not_a_clean_end(#[case] member: Vec<u8>) -> Result<()> {
+        let cut = member[..member.len() - 8].to_vec();
+
+        let error = normalize_to_bgzf(Box::new(io::Cursor::new(cut)), Path::new("in.gz"))
+            .map_err(|error| io::Error::other(format!("{error:#}")))
+            .and_then(|mut normalized| io::copy(&mut normalized, &mut io::sink()))
+            .expect_err("a truncated gzip member is an error");
+
+        assert_ne!(error.kind(), io::ErrorKind::UnexpectedEof, "{error}");
+        assert!(error.to_string().contains("in.gz"), "{error}");
+        // The complete member is read without complaint.
+        let mut whole = normalize_to_bgzf(Box::new(io::Cursor::new(member)), Path::new("in.gz"))?;
+        io::copy(&mut whole, &mut io::sink())?;
         Ok(())
     }
 
     /// `classify_stream` leaves the marker to its caller: the multi-input sort
-    /// fails an input without one, and a warning here would only repeat that.
+    /// wraps the blocks itself, to name the input by its position among the
+    /// inputs.
     #[test]
     fn classify_stream_does_not_check_the_eof_marker() -> Result<()> {
-        use crate::eof_marker::test_support::{capture_warnings, missing_marker_warnings};
-        capture_warnings();
         let label = "classify_stream_does_not_check_the_eof_marker.bam";
         let input = bam_without_eof_marker();
 
@@ -1071,7 +1109,6 @@ mod tests {
         reader.read_to_end(&mut read_back)?;
 
         assert_eq!(read_back, input);
-        assert!(missing_marker_warnings(label).is_empty());
         Ok(())
     }
 

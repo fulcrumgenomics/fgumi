@@ -25,23 +25,36 @@ fgumi sort -i input.bam -o sorted.bam --order template-coordinate
 
 ## "no BGZF end-of-file marker, so the input may be truncated"
 
-**Cause.** A complete BAM ends with an empty BGZF block. A BAM without one was probably cut short, for example by a job that was killed or a copy that did not finish. fgumi warns once and names the input (`stdin` for standard input). What happens next depends on where the cut fell:
+**Cause.** A complete BAM ends with an empty BGZF block. A BAM without one was probably cut short, for example by a job that was killed or a copy that did not finish, or is still being written. fgumi stops with this error and names the input (`stdin` for standard input; `input N (path)` when `fgumi sort` or `fgumi runall --start-from sort` reads more than one `--input`).
 
-- Between two blocks and also between two records, as is usual for a BAM that samtools wrote: the BAM is otherwise valid, so fgumi processes the records that are there and exits zero. The warning is the only sign that records are missing.
-- Partway through a record, which is where a block often ends in a BAM that fgumi wrote: the command usually goes on to fail with a truncated-record or unexpected-end-of-file error.
+A missing marker does not prove that records are missing: some tools do not write one. fgumi cannot tell the two cases apart, so it stops either way. The error is raised even when every record that is present reads cleanly: a BAM cut between two blocks and also between two records, as is usual for a BAM that samtools wrote, is otherwise valid, and the missing marker is the only sign that anything may be gone.
 
-A missing marker does not prove that records are missing: some tools do not write one. Check that the input is complete before using the output.
+When the error is raised depends on how the input is read:
+
+- A file that `fgumi sort` or `fgumi merge` reads at several positions at once is refused when it is opened, before anything is written.
+- Everything else (standard input, a named pipe, a file read from start to end) fails once its last byte has been read. By then the command has usually written part of its output. A BAM output is left without its own end-of-file marker, so it is reported as truncated in turn; `fgumi sort` and `fgumi merge` leave an existing output file as it was.
+
+Either way the exit status is non-zero, and the output must not be used. Delete whatever else the failed run wrote, too. A text output has no marker to withhold: FASTQ from `fgumi fastq` holds only the records written before the failure, and any metrics, statistics or histogram file that the run did write covers only the part of the input read before it.
 
 fgumi checks every BAM that a command reads as BGZF from start to end: a file, standard input or a named pipe, each input of `fgumi merge`, and a BAM that was compressed again with `gzip`. These are not checked:
 
-- SAM, CRAM, and BAM bytes that plain `gzip` holds without BGZF blocks, which have no such marker.
+- SAM, CRAM, and BAM bytes that plain `gzip` holds without BGZF blocks, which have no such marker. A `gzip` file that stops short fails with `the input ends before it is complete`.
 - FASTQ, even when it is BGZF-compressed and so has one.
 - The BAMs `fgumi review` reads through an index.
 - The output of an aligner that `fgumi runall` or `fgumi realign` runs.
 
-`fgumi sort`, and `fgumi runall --start-from sort`, with more than one `--input` do not warn: they fail with `missing BGZF EOF marker`, naming the input.
+**Fix.** First find out whether the file is complete, for example by comparing its size or checksum with the source, or its record count with what the tool that wrote it reported.
 
-**Fix.** Check the file with `samtools quickcheck`, then write or copy it again.
+If it is not complete, write or copy it again from its source; that is the only way to get back any records that were lost. If the input comes from another program through a pipe, look at why that program stopped early.
+
+If it is complete and its writer left the marker out, or if it cannot be made again and you accept that it may be missing records, `samtools view` rewrites the records that are present into a BAM that ends with the marker:
+
+```bash
+samtools quickcheck input.bam        # exits non-zero for a BAM without the marker
+samtools view -b -o rewritten.bam input.bam
+```
+
+samtools warns that the marker is absent and keeps every record it can read. If the file was cut inside a block or inside a record, it also reports a read error and exits non-zero, but `rewritten.bam` still holds the records before the cut and ends with the marker. fgumi reads `rewritten.bam` without complaint, so if records were lost it is up to you to remember that.
 
 ## `samtools sort` output gives wrong grouping or dedup results
 

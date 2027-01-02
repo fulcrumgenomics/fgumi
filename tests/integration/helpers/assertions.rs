@@ -132,65 +132,110 @@ pub fn write_without_bgzf_eof(from: &std::path::Path, to: &std::path::Path) {
     std::fs::write(to, cut).expect("write the cut BGZF file");
 }
 
-/// The lines of `stderr` that warn of an input with no BGZF end-of-file marker.
-pub fn missing_eof_marker_warnings(stderr: &str) -> Vec<&str> {
+/// What the error for an input with no BGZF end-of-file marker says after the
+/// input's name.
+pub const MISSING_EOF_MARKER: &str = "no BGZF end-of-file marker, so the input may be truncated; \
+     if it is complete, rewrite it with `samtools view -b` to add the marker";
+
+/// The lines of `stderr` that report an input with no BGZF end-of-file marker.
+pub fn missing_eof_marker_errors(stderr: &str) -> Vec<&str> {
     stderr.lines().filter(|line| line.contains("no BGZF end-of-file marker")).collect()
 }
 
-/// Checks that `stderr` warns exactly once, for each input named in `inputs`,
-/// that it has no BGZF end-of-file marker, and warns of no other input. A name
-/// must be the whole of what a warning names, not the end of it.
+/// Checks that `stderr` reports a missing BGZF end-of-file marker for one of
+/// `inputs` and for nothing else, or reports none at all when `inputs` is
+/// empty. A name must be the whole of what a report names, not the end of it.
+///
+/// A run stops at the first input it finds without the marker, so when several
+/// lack it the report names one of them; which one depends on the order the
+/// command reads them in.
 ///
 /// # Errors
 ///
-/// Says what the warnings were instead.
-pub fn check_missing_eof_marker_warnings(stderr: &str, inputs: &[&str]) -> Result<(), String> {
-    let warnings = missing_eof_marker_warnings(stderr);
-    let each_named_once = inputs.iter().all(|input| {
-        // The space ends the log line's prefix, so `stdin` does not match a
-        // warning that names `/dev/stdin`.
-        let expected = format!(" {input}: no BGZF end-of-file marker");
-        warnings.iter().filter(|warning| warning.contains(&expected)).count() == 1
-    });
-    if warnings.len() == inputs.len() && each_named_once {
+/// Says what the reports were instead.
+pub fn check_missing_eof_marker_error(stderr: &str, inputs: &[&str]) -> Result<(), String> {
+    let reports = missing_eof_marker_errors(stderr);
+    let names_one_of_them = |report: &&str| {
+        inputs.iter().any(|input| {
+            // The space ends whatever comes before the name, so `stdin` does
+            // not match a report that names `/dev/stdin`.
+            let expected = format!("{input}: {MISSING_EOF_MARKER}");
+            report.starts_with(&expected) || report.contains(&format!(" {expected}"))
+        })
+    };
+    if reports.is_empty() != inputs.is_empty() || !reports.iter().all(names_one_of_them) {
+        return Err(format!(
+            "expected the end-of-file marker of one of {inputs:?} to be reported missing, and \
+             nothing else, got {reports:?}"
+        ));
+    }
+    // The error the command exits with is the last `Error:` on stderr, with
+    // any causes listed under it.
+    let error = stderr.rfind("Error:").map_or("", |at| &stderr[at..]);
+    if inputs.is_empty() || error.contains(MISSING_EOF_MARKER) {
         Ok(())
     } else {
-        Err(format!(
-            "expected one end-of-file marker warning for each of {inputs:?}, got {warnings:?}"
-        ))
+        Err("the missing end-of-file marker is logged but is not the error".to_string())
     }
 }
 
-/// [`check_missing_eof_marker_warnings`] for a command with one input: `Some`
-/// is the name of the input that must be warned about, `None` that there must
-/// be no warning.
+/// Asserts what [`check_missing_eof_marker_error`] checks. `label` names the
+/// run in the failure.
+///
+/// # Panics
+///
+/// Panics if the reports in `stderr` are not that.
+pub fn assert_missing_eof_marker_error(stderr: &str, inputs: &[&str], label: &str) {
+    if let Err(failure) = check_missing_eof_marker_error(stderr, inputs) {
+        panic!("{label}: {failure}:\n{stderr}");
+    }
+}
+
+/// Checks that nothing at `path` reads as a finished output: `path` is absent,
+/// or is an empty file, or is a BGZF file that does not end with the BGZF
+/// end-of-file marker, or is a directory holding only such files.
+///
+/// This is what a run that failed on its input may leave behind. A text output
+/// (FASTQ, metrics) has no marker to lack, so any text at all fails the check.
 ///
 /// # Errors
 ///
-/// Says what the warnings were instead.
-pub fn check_missing_eof_marker_warning(stderr: &str, input: Option<&str>) -> Result<(), String> {
-    check_missing_eof_marker_warnings(stderr, input.as_slice())
-}
-
-/// Asserts what [`check_missing_eof_marker_warning`] checks. `label` names the
-/// run in the failure.
+/// Names the first file that reads as finished.
 ///
 /// # Panics
 ///
-/// Panics if the warnings in `stderr` are not exactly that.
-pub fn assert_missing_eof_marker_warning(stderr: &str, input: Option<&str>, label: &str) {
-    assert_missing_eof_marker_warnings(stderr, input.as_slice(), label);
+/// Panics if something at `path` exists and cannot be read: an output that
+/// cannot be inspected has not been shown to be unfinished.
+pub fn check_no_finished_output(path: &std::path::Path) -> Result<(), String> {
+    if path.is_dir() {
+        let entries = std::fs::read_dir(path)
+            .unwrap_or_else(|e| panic!("failed to list {}: {e}", path.display()));
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|e| panic!("failed to list {}: {e}", path.display()));
+            check_no_finished_output(&entry.path())?;
+        }
+        return Ok(());
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => panic!("failed to read {} to see whether it is finished: {e}", path.display()),
+    };
+    check_bytes_are_no_finished_output(&bytes).map_err(|why| format!("{}: {why}", path.display()))
 }
 
-/// Asserts what [`check_missing_eof_marker_warnings`] checks. `label` names the
-/// run in the failure.
+/// [`check_no_finished_output`] for output captured in memory, such as stdout.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the warnings in `stderr` are not exactly those.
-pub fn assert_missing_eof_marker_warnings(stderr: &str, inputs: &[&str], label: &str) {
-    if let Err(failure) = check_missing_eof_marker_warnings(stderr, inputs) {
-        panic!("{label}: {failure}:\n{stderr}");
+/// Says why `bytes` read as a finished output.
+pub fn check_bytes_are_no_finished_output(bytes: &[u8]) -> Result<(), String> {
+    if bytes.ends_with(&BGZF_EOF) {
+        Err("ends with the BGZF end-of-file marker".to_string())
+    } else if !bytes.is_empty() && !bytes.starts_with(&[0x1f, 0x8b]) {
+        Err(format!("holds {} bytes of output that is not BGZF", bytes.len()))
+    } else {
+        Ok(())
     }
 }
 

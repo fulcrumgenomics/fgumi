@@ -1,7 +1,8 @@
-//! A BAM that does not end with the BGZF end-of-file marker is warned about
-//! once, naming it; a BAM that ends with the marker is not.
+//! A BAM that does not end with the BGZF end-of-file marker fails the command
+//! that reads it, with an error naming it; a BAM that ends with the marker does
+//! not.
 //!
-//! Which commands warn at all is the `missing_eof_marker` axis of
+//! Which commands fail at all is the `missing_eof_marker` axis of
 //! `test_input_source_matrix`, which runs each command one way and cuts only
 //! its first input. These tests cover what that one invocation cannot reach:
 //!
@@ -13,8 +14,9 @@
 //! - `runall` starting from the sort.
 //!
 //! Every fixture here is cut by removing the marker alone, so no record is
-//! lost and the command still succeeds. A sort of several inputs fails on such
-//! an input rather than warn; that is in `test_sort_multiple_inputs`.
+//! lost: but for the check, the command would succeed. A failed run must leave
+//! nothing that reads as a finished output. A sort of several inputs names the
+//! input by its position as well; that is in `test_sort_multiple_inputs`.
 
 use std::ffi::OsString;
 use std::fs;
@@ -30,26 +32,50 @@ use tempfile::TempDir;
 
 use crate::helpers::merge_fixtures::{read_raw, sort_for, sorted_inputs};
 use crate::helpers::{
-    assert_missing_eof_marker_warning, assert_missing_eof_marker_warnings, create_minimal_header,
+    assert_missing_eof_marker_error, check_no_finished_output, create_minimal_header,
     create_test_reference, create_umi_family, read_bam_output, write_bam, write_without_bgzf_eof,
 };
+
+/// What a run that must not touch its destination finds there beforehand.
+const EARLIER_OUTPUT: &[u8] = b"the output of an earlier run";
+
+/// Assert that a failed run left nothing at `output` that reads as finished.
+fn assert_no_finished_output(output: &Path, stderr: &str) {
+    if let Err(finished) = check_no_finished_output(output) {
+        panic!("a failed run left a finished output: {finished}:\n{stderr}");
+    }
+}
 
 /// Records in the BAM [`write_input`] writes: enough to fill several BGZF blocks.
 const RECORDS: usize = 4_000;
 
+/// Records in each input of the `zipper` test: enough that the serial route is
+/// writing its output long before it has read its inputs to their ends.
+const ZIPPER_RECORDS: usize = 40_000;
+
 /// Write an unsorted BAM of [`RECORDS`] records, which ends with the marker.
 fn write_input(path: &Path) {
-    let mut records = create_umi_family("ACGTACGT", RECORDS / 2, "fam_a", "ACGTACGTAC", 35);
-    records.extend(create_umi_family("TTTTGGGG", RECORDS / 2, "fam_b", "ACGTACGTAC", 35));
-    assert_eq!(records.len(), RECORDS);
+    write_input_of(path, RECORDS);
+}
+
+/// Write an unsorted BAM of `count` records, which ends with the marker.
+fn write_input_of(path: &Path, count: usize) {
+    let mut records = create_umi_family("ACGTACGT", count / 2, "fam_a", "ACGTACGTAC", 35);
+    records.extend(create_umi_family("TTTTGGGG", count / 2, "fam_b", "ACGTACGTAC", 35));
+    assert_eq!(records.len(), count);
     write_bam(path, &create_minimal_header("chr1", 10_000), &records);
 }
 
 /// `complete.bam` from [`write_input`] and `cut.bam`, the same file without
 /// its marker, both in `dir`.
 fn complete_and_cut(dir: &Path) -> (PathBuf, PathBuf) {
+    complete_and_cut_of(dir, RECORDS)
+}
+
+/// [`complete_and_cut`] for a BAM of `count` records.
+fn complete_and_cut_of(dir: &Path, count: usize) -> (PathBuf, PathBuf) {
     let complete = dir.join("complete.bam");
-    write_input(&complete);
+    write_input_of(&complete, count);
     let cut = dir.join("cut.bam");
     write_without_bgzf_eof(&complete, &cut);
     (complete, cut)
@@ -85,7 +111,7 @@ enum Route {
 struct Routed {
     /// The argument that names the input.
     arg: OsString,
-    /// What a warning about the input calls it.
+    /// What an error about the input calls it.
     named: String,
     /// The file to redirect stdin from.
     stdin_file: Option<PathBuf>,
@@ -176,23 +202,28 @@ fn os(args: &[&str]) -> Vec<OsString> {
 
 /// `sort` reads a regular file positionally by default and sequentially with
 /// `--read-streams 1`, and reads stdin and a named pipe as streams. Each must
-/// warn about an input without its marker, name it, and still write every
-/// record in order.
+/// fail on an input without its marker, naming it, and leave its destination
+/// as it was; the complete input sorts to every record in order.
+///
+/// A file read positionally is refused when it is opened, before the pipeline
+/// that reads it is run; a stream cannot be, and fails where it ends.
 #[rstest]
-#[case::positional_reads(&[], Route::Path)]
-#[case::one_read_stream(&["--read-streams", "1"], Route::Path)]
-#[case::stdin_from_a_file(&[], Route::StdinFromFile)]
-#[case::stdin_from_a_pipe(&[], Route::StdinFromPipe)]
-#[case::named_pipe(&[], Route::Fifo)]
-fn sort_warns_about_an_input_without_the_eof_marker(
+#[case::positional_reads(&[], Route::Path, true)]
+#[case::one_read_stream(&["--read-streams", "1"], Route::Path, false)]
+#[case::stdin_from_a_file(&[], Route::StdinFromFile, false)]
+#[case::stdin_from_a_pipe(&[], Route::StdinFromPipe, false)]
+#[case::named_pipe(&[], Route::Fifo, false)]
+fn sort_fails_on_an_input_without_the_eof_marker(
     #[case] extra: &[&str],
     #[case] route: Route,
+    #[case] refused_at_open: bool,
     #[values(true, false)] marker: bool,
 ) {
     let dir = TempDir::new().unwrap();
     let (complete, cut) = complete_and_cut(dir.path());
     let input = if marker { &complete } else { &cut };
     let output = dir.path().join("sorted.bam");
+    fs::write(&output, EARLIER_OUTPUT).unwrap();
     let routed = Routed::new(route, input, "-", dir.path());
 
     let mut args = os(&["sort", "--order", "queryname", "-o"]);
@@ -202,9 +233,15 @@ fn sort_warns_about_an_input_without_the_eof_marker(
     args.extend(os(extra));
     let (success, stderr) = run(&args, Some(&routed));
 
-    assert!(success, "{stderr}");
-    assert_missing_eof_marker_warning(&stderr, (!marker).then_some(routed.named.as_str()), "sort");
-    assert!(records(&output) == sorted_by_name(&complete), "every record, in queryname order");
+    assert_eq!(success, marker, "{stderr}");
+    if marker {
+        assert_missing_eof_marker_error(&stderr, &[], "sort");
+        assert!(records(&output) == sorted_by_name(&complete), "every record, in queryname order");
+    } else {
+        assert_missing_eof_marker_error(&stderr, &[routed.named.as_str()], "sort");
+        assert_eq!(fs::read(&output).unwrap(), EARLIER_OUTPUT, "the destination is untouched");
+        assert_eq!(!stderr.contains("Run aborted"), refused_at_open, "{stderr}");
+    }
 }
 
 /// Where a BAM's blocks end and what follows them.
@@ -227,7 +264,7 @@ fn first_block(bgzf: &[u8]) -> &[u8] {
 }
 
 /// Only the end of the input counts, on the positional and the sequential read
-/// alike: markers elsewhere neither excuse a missing one nor raise a warning.
+/// alike: markers elsewhere neither excuse a missing one nor fail the sort.
 #[rstest]
 #[case::header_only(Layout::HeaderOnly, false)]
 #[case::marker_in_the_middle(Layout::MarkerInTheMiddle, false)]
@@ -235,7 +272,7 @@ fn first_block(bgzf: &[u8]) -> &[u8] {
 #[case::marker_only_in_the_middle(Layout::MarkerOnlyInTheMiddle, true)]
 fn sort_looks_only_at_the_end_of_its_input(
     #[case] layout: Layout,
-    #[case] warns: bool,
+    #[case] fails: bool,
     #[values(&[], &["--read-streams", "1"])] extra: &[&str],
 ) {
     let dir = TempDir::new().unwrap();
@@ -269,22 +306,26 @@ fn sort_looks_only_at_the_end_of_its_input(
     args.extend(os(extra));
     let (success, stderr) = run(&args, None);
 
-    assert!(success, "{stderr}");
+    assert_eq!(success, !fails, "{stderr}");
     let named = input.display().to_string();
-    assert_missing_eof_marker_warning(&stderr, warns.then_some(named.as_str()), "sort");
-    assert!(records(&output) == sorted_by_name(&complete), "every record, in queryname order");
+    assert_missing_eof_marker_error(&stderr, fails.then_some(named.as_str()).as_slice(), "sort");
+    if fails {
+        assert!(!output.exists(), "no output is published:\n{stderr}");
+    } else {
+        assert!(records(&output) == sorted_by_name(&complete), "every record, in queryname order");
+    }
 }
 
 /// `merge` reads a regular file positionally and anything else as a stream.
-/// Either way it warns about each input without its marker, naming it, and
-/// about no other: two cut inputs get a warning each. The merged records are
-/// those of the complete inputs.
+/// Either way an input without its marker fails the merge, which names it and
+/// no complete input, and leaves its destination as it was; with two cut
+/// inputs it names whichever it finds first. Complete inputs merge to all their records.
 #[rstest]
 #[case::neither_cut(&[])]
 #[case::first_cut(&[0])]
 #[case::second_cut(&[1])]
 #[case::both_cut(&[0, 1])]
-fn merge_warns_about_each_input_without_the_eof_marker(
+fn merge_fails_on_an_input_without_the_eof_marker(
     #[case] cut: &[usize],
     #[values(Route::Path, Route::StdinFromPipe)] second_route: Route,
 ) {
@@ -303,6 +344,7 @@ fn merge_warns_about_each_input_without_the_eof_marker(
         })
         .collect();
     let output = dir.path().join("merged.bam");
+    fs::write(&output, EARLIER_OUTPUT).unwrap();
     let first = inputs[0].display().to_string();
     let second = Routed::new(second_route, &inputs[1], "/dev/stdin", dir.path());
     let named = [first.as_str(), second.named.as_str()];
@@ -314,30 +356,40 @@ fn merge_warns_about_each_input_without_the_eof_marker(
     args.push(second.arg.clone());
     let (success, stderr) = run(&args, Some(&second));
 
-    assert!(success, "{stderr}");
-    assert_missing_eof_marker_warnings(&stderr, &expected, "merge");
-    assert!(read_raw(&output).1 == sort_for(order, &header, &concat), "the merged records");
+    assert_eq!(success, cut.is_empty(), "{stderr}");
+    assert_missing_eof_marker_error(&stderr, &expected, "merge");
+    if cut.is_empty() {
+        assert!(read_raw(&output).1 == sort_for(order, &header, &concat), "the merged records");
+    } else {
+        assert_eq!(fs::read(&output).unwrap(), EARLIER_OUTPUT, "the destination is untouched");
+    }
 }
 
 /// `zipper` opens its unmapped and its mapped BAM separately, and differently
-/// on its serial route and on the pipeline it uses from four threads up. Each
-/// input without its marker is warned about on both, and the output is that of
-/// the complete inputs.
+/// on its serial route and on the pipeline it uses from four threads up. An
+/// input without its marker fails both, named, and neither leaves an output
+/// that reads as finished: the serial route once wrote the marker on its way
+/// out of a failed run.
+///
+/// The inputs are large enough that the serial route has created its output
+/// and written records to it before it reaches the end of an input. The test
+/// requires that, since an output that was never created shows nothing about
+/// how a failed run leaves one.
 #[rstest]
 #[case::neither_cut(false, false)]
 #[case::unmapped_cut(true, false)]
 #[case::mapped_cut(false, true)]
 #[case::both_cut(true, true)]
-fn zipper_warns_about_each_input_without_the_eof_marker(
+fn zipper_fails_on_an_input_without_the_eof_marker(
     #[case] cut_unmapped: bool,
     #[case] cut_mapped: bool,
     #[values(None, Some("4"))] threads: Option<&str>,
 ) {
     let dir = TempDir::new().unwrap();
     let reference = create_test_reference(dir.path());
-    // `write_input`'s reads serve as both sides: each has a name, and the
-    // unmapped side gives its tags to the mapped read of that name.
-    let (complete, cut_file) = complete_and_cut(dir.path());
+    // The same reads serve as both sides: each has a name, and the unmapped
+    // side gives its tags to the mapped read of that name.
+    let (complete, cut_file) = complete_and_cut_of(dir.path(), ZIPPER_RECORDS);
     let other_cut = dir.path().join("cut_mapped.bam");
     fs::copy(&cut_file, &other_cut).unwrap();
     let zip = |unmapped: &Path, mapped: &Path, output: &Path| {
@@ -352,19 +404,19 @@ fn zipper_warns_about_each_input_without_the_eof_marker(
         if let Some(threads) = threads {
             args.extend(os(&["--threads", threads]));
         }
-        let (success, stderr) = run(&args, None);
-        assert!(success, "{stderr}");
-        stderr
+        run(&args, None)
     };
     let reference_output = dir.path().join("from_complete.bam");
     let output = dir.path().join("zipped.bam");
     let unmapped = if cut_unmapped { &cut_file } else { &complete };
     let mapped = if cut_mapped { &other_cut } else { &complete };
 
-    let stderr_complete = zip(&complete, &complete, &reference_output);
-    let stderr = zip(unmapped, mapped, &output);
+    let (complete_succeeded, stderr_complete) = zip(&complete, &complete, &reference_output);
+    let (success, stderr) = zip(unmapped, mapped, &output);
 
-    assert_missing_eof_marker_warnings(&stderr_complete, &[], "zipper, complete inputs");
+    assert!(complete_succeeded, "{stderr_complete}");
+    assert_missing_eof_marker_error(&stderr_complete, &[], "zipper, complete inputs");
+    assert_eq!(records(&reference_output).len(), ZIPPER_RECORDS);
     let (unmapped_name, mapped_name) =
         (unmapped.display().to_string(), mapped.display().to_string());
     let mut expected = Vec::new();
@@ -374,21 +426,176 @@ fn zipper_warns_about_each_input_without_the_eof_marker(
     if cut_mapped {
         expected.push(mapped_name.as_str());
     }
-    assert_missing_eof_marker_warnings(&stderr, &expected, "zipper");
-    let zipped = records(&output);
-    assert_eq!(zipped.len(), RECORDS);
-    assert!(zipped == records(&reference_output), "the records of the complete inputs");
+    assert_eq!(success, expected.is_empty(), "{stderr}");
+    assert_missing_eof_marker_error(&stderr, &expected, "zipper");
+    if expected.is_empty() {
+        assert!(records(&output) == records(&reference_output), "the same records again");
+    } else {
+        assert_no_finished_output(&output, &stderr);
+        if threads.is_none() {
+            let written = fs::metadata(&output).map_or(0, |metadata| metadata.len());
+            assert!(written > 0, "the serial route had not started its output:\n{stderr}");
+        }
+    }
 }
 
-/// `compare bams` opens each of its two files itself, and reads each twice. A
-/// file without its marker is warned about once, whichever side it is on.
+/// What a gzip member that stops short holds.
+#[derive(Clone, Copy, Debug)]
+enum Gzipped {
+    /// The BGZF blocks of a BAM, ending three bytes into a block's header.
+    BamBlocks,
+    /// The bytes of a BAM without their BGZF framing, ending between records.
+    UnframedBam,
+    /// SAM text, ending between lines.
+    Sam,
+}
+
+/// How `zipper` or `compare` is made to read the member.
+#[derive(Clone, Copy, Debug)]
+enum GzipReader {
+    /// `zipper` with the member as its mapped input on stdin.
+    ZipperStdin,
+    /// `zipper --threads 2` with the member as its mapped input file.
+    ZipperTwoThreads,
+    /// `compare bams --threads 4` of the member with a copy of itself.
+    #[cfg(feature = "compare")]
+    CompareFourThreads,
+}
+
+/// `bytes` as one gzip member with its trailer cut off. A decoder yields every
+/// byte of `bytes` and then reports that the member stops short.
+fn gzip_that_stops_short(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(bytes).unwrap();
+    let member = encoder.finish().unwrap();
+    member[..member.len() - 8].to_vec()
+}
+
+/// The offset in the BAM bytes `bam`, which have no BGZF framing, at which
+/// the record after the first `records` records starts.
+fn unframed_record_offset(bam: &[u8], records: usize) -> usize {
+    let u32_at = |at: usize| u32::from_le_bytes(bam[at..at + 4].try_into().unwrap()) as usize;
+    assert_eq!(&bam[..4], b"BAM\x01");
+    let mut at = 8 + u32_at(4);
+    let references = u32_at(at);
+    at += 4;
+    for _ in 0..references {
+        at += 4 + u32_at(at) + 4;
+    }
+    for _ in 0..records {
+        at += 4 + u32_at(at);
+    }
+    at
+}
+
+/// A gzip member that stops short is reported by the decoder as an error that
+/// the noodles readers take for the end of their input. With the cut between
+/// two records (or, for BGZF blocks, just inside a block's header) nothing else
+/// is wrong with what was decoded, so these readers once exited zero with half
+/// the records: `zipper` wrote the rest as unmapped, and `compare` found two
+/// such files identical. Each must fail, naming the input.
+#[rstest]
+fn a_gzip_input_that_stops_short_fails(
+    #[values(Gzipped::BamBlocks, Gzipped::UnframedBam, Gzipped::Sam)] gzipped: Gzipped,
+    #[values(GzipReader::ZipperStdin, GzipReader::ZipperTwoThreads)] reader: GzipReader,
+) {
+    gzip_input_that_stops_short_fails(gzipped, reader);
+}
+
+/// [`a_gzip_input_that_stops_short_fails`] for `compare`.
+#[cfg(feature = "compare")]
+#[rstest]
+fn a_gzip_input_that_stops_short_fails_a_comparison(
+    #[values(Gzipped::BamBlocks, Gzipped::UnframedBam, Gzipped::Sam)] gzipped: Gzipped,
+) {
+    gzip_input_that_stops_short_fails(gzipped, GzipReader::CompareFourThreads);
+}
+
+fn gzip_input_that_stops_short_fails(gzipped: Gzipped, reader: GzipReader) {
+    let dir = TempDir::new().unwrap();
+    let reference = create_test_reference(dir.path());
+    let complete = dir.path().join("complete.bam");
+    write_input(&complete);
+    let blocks = fs::read(&complete).unwrap();
+    let half = match gzipped {
+        Gzipped::BamBlocks => {
+            let mut end = 0;
+            while end < blocks.len() / 2 {
+                end += first_block(&blocks[end..]).len();
+            }
+            blocks[..end + 3].to_vec()
+        }
+        Gzipped::UnframedBam => {
+            let mut bam = Vec::new();
+            std::io::Read::read_to_end(&mut noodles::bgzf::io::Reader::new(&blocks[..]), &mut bam)
+                .unwrap();
+            bam[..unframed_record_offset(&bam, RECORDS / 2)].to_vec()
+        }
+        Gzipped::Sam => {
+            let (header, records) = read_bam_output(&complete);
+            let mut writer = noodles::sam::io::Writer::new(Vec::new());
+            writer.write_header(&header).unwrap();
+            for record in &records[..RECORDS / 2] {
+                noodles::sam::alignment::io::Write::write_alignment_record(
+                    &mut writer,
+                    &header,
+                    record,
+                )
+                .unwrap();
+            }
+            writer.into_inner()
+        }
+    };
+    let cut = dir.path().join("cut.gz");
+    fs::write(&cut, gzip_that_stops_short(&half)).unwrap();
+    let output = dir.path().join("out.bam");
+
+    let zipper = |mapped: &str| {
+        let mut args = os(&["zipper", "-u"]);
+        args.push(complete.clone().into());
+        args.extend(os(&["-i", mapped, "-r"]));
+        args.push(reference.clone().into());
+        args.push("-o".into());
+        args.push(output.clone().into());
+        args
+    };
+    let (success, stderr) = match reader {
+        GzipReader::ZipperStdin => {
+            let stdin = Routed::new(Route::StdinFromFile, &cut, "-", dir.path());
+            run(&zipper("-"), Some(&stdin))
+        }
+        GzipReader::ZipperTwoThreads => {
+            let mut args = zipper(cut.to_str().unwrap());
+            args.extend(os(&["--threads", "2"]));
+            run(&args, None)
+        }
+        #[cfg(feature = "compare")]
+        GzipReader::CompareFourThreads => {
+            let copy = dir.path().join("copy.gz");
+            fs::copy(&cut, &copy).unwrap();
+            let mut args = os(&["compare", "bams"]);
+            args.push(cut.clone().into());
+            args.push(copy.into());
+            args.extend(os(&["--threads", "4"]));
+            run(&args, None)
+        }
+    };
+
+    assert!(!success, "a gzip member that stops short was read as complete:\n{stderr}");
+    assert!(stderr.contains("the input ends before it is complete"), "{stderr}");
+    assert_no_finished_output(&output, &stderr);
+}
+
+/// `compare bams` opens each of its two files itself. A file without its
+/// marker fails the comparison, whichever side it is on: two files that differ
+/// only in where one was cut must not compare equal.
 #[cfg(feature = "compare")]
 #[rstest]
 #[case::neither_cut(false, false)]
 #[case::first_cut(true, false)]
 #[case::second_cut(false, true)]
 #[case::both_cut(true, true)]
-fn compare_warns_about_each_file_without_the_eof_marker(
+fn compare_fails_on_a_file_without_the_eof_marker(
     #[case] cut_first: bool,
     #[case] cut_second: bool,
 ) {
@@ -404,8 +611,6 @@ fn compare_warns_about_each_file_without_the_eof_marker(
     args.push(second.into());
     let (success, stderr) = run(&args, None);
 
-    // Only the marker differs, so the files compare equal.
-    assert!(success, "{stderr}");
     let (first_name, second_name) = (first.display().to_string(), second.display().to_string());
     let mut expected = Vec::new();
     if cut_first {
@@ -414,13 +619,15 @@ fn compare_warns_about_each_file_without_the_eof_marker(
     if cut_second {
         expected.push(second_name.as_str());
     }
-    assert_missing_eof_marker_warnings(&stderr, &expected, "compare");
+    // But for the marker the files are the same, and would compare equal.
+    assert_eq!(success, expected.is_empty(), "{stderr}");
+    assert_missing_eof_marker_error(&stderr, &expected, "compare");
 }
 
-/// `runall` opens its input as the stage it starts from does, so it warns too,
-/// and writes what it writes for the complete input.
+/// `runall` opens its input as the stage it starts from does, so it fails too,
+/// and leaves no output that reads as finished.
 #[test]
-fn runall_warns_about_an_input_without_the_eof_marker() {
+fn runall_fails_on_an_input_without_the_eof_marker() {
     let dir = TempDir::new().unwrap();
     let (complete, cut) = complete_and_cut(dir.path());
     let group = |input: &Path, output: &Path| {
@@ -429,26 +636,18 @@ fn runall_warns_about_an_input_without_the_eof_marker() {
         args.push(output.into());
         args.push("-i".into());
         args.push(input.into());
-        let (success, stderr) = run(&args, None);
-        assert!(success, "{stderr}");
-        stderr
+        run(&args, None)
     };
     let (from_complete, from_cut) = (dir.path().join("complete.out"), dir.path().join("cut.out"));
 
-    let stderr_complete = group(&complete, &from_complete);
-    let stderr_cut = group(&cut, &from_cut);
+    let (complete_succeeded, stderr_complete) = group(&complete, &from_complete);
+    let (cut_succeeded, stderr_cut) = group(&cut, &from_cut);
 
-    assert_missing_eof_marker_warning(&stderr_complete, None, "runall, complete input");
+    assert!(complete_succeeded, "{stderr_complete}");
+    assert_missing_eof_marker_error(&stderr_complete, &[], "runall, complete input");
+    assert_eq!(records(&from_complete).len(), RECORDS, "every read of the complete input");
+    assert!(!cut_succeeded, "{stderr_cut}");
     let named = cut.display().to_string();
-    assert_missing_eof_marker_warning(&stderr_cut, Some(named.as_str()), "runall");
-    let grouped = records(&from_cut);
-    assert!(grouped == records(&from_complete), "the records of the complete input");
-    // Grouping adds a tag and reorders, so the input is matched by read name.
-    let read_names = |records: &[RecordBuf]| {
-        let mut sorted: Vec<_> =
-            records.iter().map(|record| record.name().map(|name| name.to_vec())).collect();
-        sorted.sort();
-        sorted
-    };
-    assert_eq!(read_names(&grouped), read_names(&records(&complete)), "every read of the input");
+    assert_missing_eof_marker_error(&stderr_cut, &[named.as_str()], "runall");
+    assert_no_finished_output(&from_cut, &stderr_cut);
 }
