@@ -197,6 +197,7 @@ pub(crate) struct DuplexConsensusTuning {
     pub(crate) error_rate_pre_umi: u8,
     pub(crate) error_rate_post_umi: u8,
     pub(crate) tie_rule: fgumi_consensus::TieRule,
+    pub(crate) rescue_half_mapped: bool,
     pub(crate) methylation_mode: fgumi_consensus::MethylationMode,
 }
 
@@ -214,6 +215,7 @@ pub(crate) fn duplex_consensus_tuning(
         error_rate_post_umi: consensus.error_rate_post_umi,
         // `duplex.tie_rule` is already the resolved `TieRule` on `DuplexOptions`.
         tie_rule: duplex.tie_rule,
+        rescue_half_mapped: duplex.rescue_half_mapped,
         methylation_mode: duplex.methylation_mode,
     }
 }
@@ -243,6 +245,9 @@ pub(crate) struct DuplexConsensusCaptures {
     /// Resolved tie-breaking rule (`--tie-rule`). Threaded through so the chain
     /// caller applies `.with_tie_rule(..)`.
     pub(crate) tie_rule: fgumi_consensus::TieRule,
+    /// Whether to call molecules made only of half-mapped pairs from their mapped reads alone
+    /// (`--rescue-half-mapped`).
+    pub(crate) rescue_half_mapped: bool,
     pub(crate) cell_tag: noodles::sam::alignment::record::data::field::Tag,
     pub(crate) accumulators: Arc<PerThreadAccumulator<CollectedDuplexMetrics>>,
     pub(crate) progress: Arc<AtomicU64>,
@@ -281,6 +286,7 @@ fn make_duplex_consensus_init(
     methylation_mode: fgumi_consensus::MethylationMode,
     overlapping_enabled: bool,
     tie_rule: fgumi_consensus::TieRule,
+    rescue_half_mapped: bool,
     header: Option<Arc<noodles::sam::Header>>,
     library_index: Option<Arc<fgumi_bam_io::LibraryIndex>>,
     output_ceiling: usize,
@@ -313,7 +319,8 @@ fn make_duplex_consensus_init(
         .expect("DuplexConsensusCaller::new failed during worker init")
         // Apply the resolved `--tie-rule`. `TieRule` is `Copy`, so the `Fn`
         // closure re-applies it on every per-worker init.
-        .with_tie_rule(tie_rule);
+        .with_tie_rule(tie_rule)
+        .with_half_mapped_rescue(rescue_half_mapped);
         if let Some((ref reference, ref ref_names)) = methylation_ref {
             caller.set_reference(Arc::clone(reference), Arc::clone(ref_names), methylation_mode);
         }
@@ -516,6 +523,7 @@ pub(crate) fn build_duplex_consensus_step_with_rejects_and_metrics(
         error_rate_pre_umi,
         error_rate_post_umi,
         tie_rule,
+        rescue_half_mapped,
         cell_tag,
         accumulators,
         progress,
@@ -542,6 +550,7 @@ pub(crate) fn build_duplex_consensus_step_with_rejects_and_metrics(
         methylation_mode,
         overlapping_enabled,
         tie_rule,
+        rescue_half_mapped,
         header,
         library_index,
         usize::try_from(limit_bytes).unwrap_or(usize::MAX),
@@ -617,6 +626,7 @@ pub(crate) fn build_duplex_consensus_step_metrics(
         error_rate_pre_umi,
         error_rate_post_umi,
         tie_rule,
+        rescue_half_mapped,
         cell_tag,
         accumulators,
         progress,
@@ -642,6 +652,7 @@ pub(crate) fn build_duplex_consensus_step_metrics(
         methylation_mode,
         overlapping_enabled,
         tie_rule,
+        rescue_half_mapped,
         header,
         library_index,
         usize::try_from(limit_bytes).unwrap_or(usize::MAX),
@@ -692,6 +703,7 @@ pub(crate) fn build_duplex_consensus_step_with_rejects(
         error_rate_pre_umi,
         error_rate_post_umi,
         tie_rule,
+        rescue_half_mapped,
         cell_tag,
         accumulators,
         progress,
@@ -716,6 +728,7 @@ pub(crate) fn build_duplex_consensus_step_with_rejects(
         methylation_mode,
         overlapping_enabled,
         tie_rule,
+        rescue_half_mapped,
         header,
         library_index,
         usize::try_from(limit_bytes).unwrap_or(usize::MAX),
@@ -788,6 +801,7 @@ pub(crate) fn build_duplex_consensus_step_kept_only(
         error_rate_pre_umi,
         error_rate_post_umi,
         tie_rule,
+        rescue_half_mapped,
         cell_tag,
         accumulators,
         progress,
@@ -812,6 +826,7 @@ pub(crate) fn build_duplex_consensus_step_kept_only(
         methylation_mode,
         overlapping_enabled,
         tie_rule,
+        rescue_half_mapped,
         header,
         library_index,
         usize::try_from(limit_bytes).unwrap_or(usize::MAX),
@@ -929,6 +944,7 @@ mod tests {
             fgumi_consensus::MethylationMode::Disabled,
             false,
             fgumi_consensus::TieRule::default(),
+            false,
             None,
             None,
             usize::MAX,

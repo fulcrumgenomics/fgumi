@@ -96,7 +96,10 @@ fgumi duplex --input grouped.bam --output consensus.bam --min-reads 1,1,0
 ```
 
 A molecule is then collapsed regardless of whether it makes duplex, which is useful when
-the duplex consensus BAM is also meant to stand in for the simplex one. Molecules that made
+the duplex consensus BAM is also meant to stand in for the simplex one. (With
+`--rescue-half-mapped`, a molecule made only of half-mapped pairs can yield
+[one unpaired read](consensus-calling.md#calling-half-mapped-molecules-from-their-mapped-reads)
+instead of a pair.) Molecules that made
 duplex are still distinguishable afterward: a single-strand consensus carries `bD:i:0`,
 meaning no reads on the second strand. Filter on `aD`/`bD` (or with `fgumi filter
 --min-reads`) if you need only true duplex molecules. The tags are per read: where a strand

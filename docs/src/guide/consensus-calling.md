@@ -118,7 +118,8 @@ Any consensus base with quality below the minimum threshold is masked to `N`.
   such a molecule, including those of fully unmapped pairs that share its MI, are dropped before
   consensus calling and are neither counted in the statistics nor written to `--rejects`.
 - `simplex` and `duplex` call a molecule made only of half-mapped pairs as a pair, so the consensus
-  of an end at which no read mapped is built from unmapped reads. An unmapped read is never combined
+  of an end at which no read mapped is built from unmapped reads, unless `--rescue-half-mapped` is
+  given (see [below](#calling-half-mapped-molecules-from-their-mapped-reads)). An unmapped read is never combined
   with mapped ones. Where an end has both, because some pairs have only R1 mapped and others only
   R2, the larger group is used: the unmapped reads, or the mapped reads that share an alignment. The
   mapped reads are used in a tie. The others are rejected as a minority alignment. With
@@ -133,3 +134,68 @@ Any consensus base with quality below the minimum threshold is masked to `N`.
   the strands disagree about an indel, or because every base of its reads there is below
   `--min-input-base-quality`. Each end is called from the strands that have reads there, and an end
   called from one strand has that strand's depths and errors in the `a*` tags, as in fgbio, so `a*` can describe a different strand on R1 than on R2.
+
+## Calling Half-Mapped Molecules from Their Mapped Reads
+
+Some molecules are made only of half-mapped pairs (one read mapped, its mate not), for example where
+the mates fall in sequence that the reference does not have. `simplex` and `duplex` can call them in
+two ways:
+
+| | Default | `--rescue-half-mapped` |
+|---|---|---|
+| Output | A consensus pair | Only the ends with enough mapped reads: usually one unpaired read |
+| End where nothing mapped | Consensus of the unmapped mates | Not written; its sequence is lost |
+| Use it | To keep the mates' sequence, as for finding insertions, or to let the consensus be aligned again | To keep only consensus reads that are built from aligned reads |
+
+Neither choice affects a molecule that has a fully mapped pair, or one in which no read is mapped. Nor,
+in `simplex`, does the flag affect a molecule that also holds an unpaired read, mapped or not: it is not
+made only of half-mapped pairs, and is called as by default. `duplex` rejects unpaired reads and applies
+the flag to the rest. In `runall` the flag is `--simplex::rescue-half-mapped` or
+`--duplex::rescue-half-mapped`.
+
+With the flag:
+
+- The unmapped reads of these molecules are dropped, with or without `--allow-unmapped`. They are
+  not counted in the statistics or written to `--rejects`.
+- Each end is called on its own, and its reads are rejected if they fall short of `--min-reads`. If
+  one end is called, it is written as an unpaired read: flag 4, with no mate fields and the usual
+  consensus tags. If both are, because some pairs have only R1 mapped and others only R2, they are
+  written as a pair.
+- In `duplex`, an end is called from both strands if both have mapped reads there. An end called from
+  one strand needs a third `--min-reads` value of 0, and has that strand's depths and errors in the
+  `a*` tags. Where an end has enough reads but only of one strand, and `--min-reads` asks for both,
+  the statistics count its reads in `raw_reads_rejected_for_single_strand_only`. That row covers only
+  the molecules that this flag applies to. In all others such reads are counted in
+  `raw_reads_rejected_for_insufficient_support`.
+- R1 and R2 are the same ends as by default, except where `--allow-unmapped` adds fully unmapped pairs
+  and the only `/A` reads of a `duplex` molecule are theirs. An unpaired read does not record which
+  of the two it is.
+- The statistics gain the rows `half_mapped_molecules_rescued`, the molecules called this way, and
+  `half_mapped_fragments_emitted`, the unpaired reads, which are also counted in
+  `consensus_reads_emitted`.
+
+`codec` has no such option, as it needs both reads of a pair to be mapped. Nor has fgbio, which calls
+these molecules as pairs.
+
+### Recommendations
+
+- **Trim adapters before alignment.** Adapter can be the reason that a mate does not map: in one
+  library, most half-mapped templates contained adapter. An unpaired consensus read has no mate that
+  shows where the fragment ends, so adapter in it cannot be clipped later.
+- **Run `fgumi filter` on the consensus reads,** with or without the flag. These molecules often come
+  from noisy reads. By default, `filter` removes both reads of a pair if either fails, so a noisy
+  unmapped mate also costs the mapped end. With the flag, the mapped end is filtered by itself.
+- **Align pairs and unpaired reads separately.** With the flag, the output mixes them. See
+  [Input That Mixes Pairs and Unpaired Reads](best-practices.md#input-that-mixes-pairs-and-unpaired-reads).
+  `fgumi zipper`, `fgumi filter`, `fgumi sort` and `fgumi merge` accept both in one file, unless a
+  `simplex` molecule has both unpaired reads and pairs. Its consensus reads then share a name, with or
+  without the flag, so give `zipper` and `filter` the pairs and the unpaired reads separately.
+- **Do not use `runall --realign` with the flag.** It aligns the pairs and the unpaired reads together,
+  and logs a warning. Replace `--realign` and its options with `--group::realign-window`, so that the
+  run stops at consensus or filter, and run `fgumi realign` on the pairs and on the unpaired reads. A
+  run that starts from consensus has no grouping step: there, drop `--realign` and its options. The
+  input must already have been grouped with `fgumi group --realign-window`.
+- **For methylation data, use the flag only in `duplex`.** `simplex` refuses it with
+  `--methylation-mode`: an unpaired simplex read does not record whether it was called from R1s or
+  R2s, which aligners for converted reads, `fgumi filter` and `fgumi clip` need to know. A duplex read
+  holds the sequence of the molecule, so they do not need it there.

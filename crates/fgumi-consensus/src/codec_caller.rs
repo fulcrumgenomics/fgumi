@@ -1961,6 +1961,7 @@ impl ConsensusCaller for CodecConsensusCaller {
             consensus_reads: self.stats.consensus_reads_generated as usize,
             filtered_reads: self.stats.reads_filtered as usize,
             rejection_reasons: self.stats.rejection_reasons.clone(),
+            ..ConsensusCallingStats::new()
         }
     }
 

@@ -19,8 +19,8 @@ use crate::commands::command::Command;
 use crate::commands::common::{
     AllowUnmappedOptions, BamIoOptions, CompressionOptions, ConsensusCallingOptions,
     MinConsensusBaseQualityOptions, OverlappingConsensusOptions, QualityTrimOptions,
-    QueueMemoryOptions, ReadGroupOptions, RejectsOptions, SchedulerOptions, StatsOptions,
-    ThreadingOptions, reject_output_collisions,
+    QueueMemoryOptions, ReadGroupOptions, RejectsOptions, RescueHalfMappedOptions,
+    SchedulerOptions, StatsOptions, ThreadingOptions, reject_output_collisions,
 };
 // Used only by unit tests that read back the `--stats` TSV.
 #[cfg(test)]
@@ -76,7 +76,8 @@ used.
 
 A molecule made only of half-mapped pairs is called as a pair, as in fgbio. At each end, unmapped reads are combined
 only with each other, and are used if they outnumber the mapped ones that share an alignment. In a molecule with a
-fully mapped pair, unmapped reads are not used.
+fully mapped pair, unmapped reads are not used. `--rescue-half-mapped` calls a molecule made only of half-mapped
+pairs from its mapped reads alone, and writes a single unpaired read if only one end can be called.
 
 The consensus reads produced are unaligned, due to the difficulty and error-prone nature of inferring the consensus
 alignment. Consensus reads should therefore be aligned after, which should not be too expensive as likely there
@@ -192,6 +193,11 @@ pub struct Simplex {
     #[command(flatten)]
     pub allow_unmapped: AllowUnmappedOptions,
 
+    /// Whether to call molecules made only of half-mapped pairs from their mapped reads alone (the
+    /// shared `--rescue-half-mapped` flag).
+    #[command(flatten)]
+    pub rescue_half_mapped: RescueHalfMappedOptions,
+
     /// Scheduler and pipeline statistics options.
     #[command(flatten)]
     pub scheduler_opts: SchedulerOptions,
@@ -264,6 +270,7 @@ pub struct Simplex {
 ///
 /// `reference` is `#[arg(skip)]`: `--ref` is a cross-stage top-level `runall`
 /// flag (PR B), not a `--simplex::` flag.
+#[allow(clippy::struct_excessive_bools)]
 #[fgumi_cli_macros::multi_options("simplex", "Simplex Options")]
 #[derive(Debug, Clone, clap::Args)]
 pub struct SimplexOptions {
@@ -309,6 +316,11 @@ pub struct SimplexOptions {
     /// `read_group`, rather than as a bare `bool`.
     #[arg(skip = AllowUnmappedOptions { enabled: false })]
     pub allow_unmapped: AllowUnmappedOptions,
+    /// Call molecules made only of half-mapped pairs from their mapped reads alone, writing an
+    /// unpaired read where one end is called, instead of as a pair in which an end can be built from
+    /// unmapped reads. See the option of the standalone command for details.
+    #[arg(long = "rescue-half-mapped", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub rescue_half_mapped: bool,
     /// Input/output paths and reader mode.
     #[arg(skip)]
     pub io: BamIoOptions,
@@ -355,6 +367,7 @@ impl Default for SimplexOptions {
             metrics: None,
             intervals: None,
             allow_unmapped: AllowUnmappedOptions { enabled: false },
+            rescue_half_mapped: false,
             io: BamIoOptions::default(),
             rejects_opts: RejectsOptions::default(),
             stats_opts: StatsOptions::default(),
@@ -383,6 +396,7 @@ impl Simplex {
             metrics: self.metrics.clone(),
             intervals: self.intervals.clone(),
             allow_unmapped: self.allow_unmapped.clone(),
+            rescue_half_mapped: self.rescue_half_mapped.enabled,
             io: self.io.clone(),
             rejects_opts: self.rejects_opts.clone(),
             stats_opts: self.stats_opts.clone(),
@@ -440,10 +454,28 @@ impl SimplexOptions {
         {
             bail!("--max-reads ({}) must be >= --min-reads ({})", max, self.min_reads);
         }
+        self.validate_half_mapped_rescue("--rescue-half-mapped")?;
         MinConsensusBaseQualityOptions {
             min_consensus_base_quality: self.min_consensus_base_quality,
         }
         .validate()
+    }
+}
+
+impl SimplexOptions {
+    /// Refuses `--rescue-half-mapped`, given as `flag`, in methylation mode. An unpaired read called
+    /// from R2s does not say so, and `filter` and `clip` would take it for an R1 and look for
+    /// conversions of the other strand. (A duplex read holds the sequence of the molecule, so there
+    /// they do not need to know.)
+    pub(crate) fn validate_half_mapped_rescue(&self, flag: &str) -> Result<()> {
+        if self.rescue_half_mapped && self.methylation_mode.is_enabled() {
+            bail!(
+                "{flag} cannot be used with --methylation-mode in simplex: an unpaired consensus \
+                 read does not record whether it was called from R1s or R2s, which filter and clip \
+                 need to tell converted bases from mismatches"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -791,6 +823,7 @@ mod tests {
             // real CLI default (false) is pinned by
             // `test_allow_unmapped_defaults_to_false`.
             allow_unmapped: AllowUnmappedOptions { enabled: true },
+            rescue_half_mapped: RescueHalfMappedOptions::default(),
             scheduler_opts: SchedulerOptions::default(),
             methylation_mode: None,
             reference: None,

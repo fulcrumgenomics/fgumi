@@ -261,6 +261,12 @@ pub struct ConsensusCallingStats {
     pub filtered_reads: usize,
     /// Breakdown of rejection reasons
     pub rejection_reasons: HashMap<RejectionReason, usize>,
+    /// Molecules made only of half-mapped pairs that were called from their mapped reads alone
+    /// (see [`ConsensusCallingStats::record_half_mapped_rescue`]).
+    pub half_mapped_molecules_rescued: usize,
+    /// Unpaired consensus reads written for those of them called at one end only; each is also
+    /// counted in `consensus_reads`.
+    pub half_mapped_fragments: usize,
 }
 
 impl ConsensusCallingStats {
@@ -272,6 +278,8 @@ impl ConsensusCallingStats {
             consensus_reads: 0,
             filtered_reads: 0,
             rejection_reasons: HashMap::new(),
+            half_mapped_molecules_rescued: 0,
+            half_mapped_fragments: 0,
         }
     }
 
@@ -294,6 +302,14 @@ impl ConsensusCallingStats {
         self.consensus_reads += 2;
     }
 
+    /// Records a molecule made only of half-mapped pairs that was called from its mapped reads
+    /// alone: as one unpaired consensus read if `fragment`, else as a pair. The
+    /// consensus reads themselves are recorded separately.
+    pub fn record_half_mapped_rescue(&mut self, fragment: bool) {
+        self.half_mapped_molecules_rescued += 1;
+        self.half_mapped_fragments += usize::from(fragment);
+    }
+
     /// Records that input reads were processed
     pub fn record_input(&mut self, count: usize) {
         self.total_reads += count;
@@ -304,6 +320,8 @@ impl ConsensusCallingStats {
         self.total_reads += other.total_reads;
         self.consensus_reads += other.consensus_reads;
         self.filtered_reads += other.filtered_reads;
+        self.half_mapped_molecules_rescued += other.half_mapped_molecules_rescued;
+        self.half_mapped_fragments += other.half_mapped_fragments;
         for (reason, count) in &other.rejection_reasons {
             *self.rejection_reasons.entry(*reason).or_insert(0) += count;
         }
@@ -433,6 +451,8 @@ pub enum RejectionReason {
     /// Too many disagreements between the top/bottom strands of a duplex
     /// (codec; fgbio `CodecConsensusCaller.scala:255` `HighDuplexDisagreement`).
     HighDuplexDisagreement,
+    /// Enough reads, but only of one strand where both are required (duplex)
+    SingleStrandOnly,
     /// Potential collision
     PotentialCollision,
     /// Template did not have a single primary FR pair of reads (codec)
@@ -474,6 +494,7 @@ impl RejectionReason {
             Self::IndelErrorBetweenStrands => 'D',
             Self::ClipOverlapFailed => 'L',
             Self::HighDuplexDisagreement => 'H',
+            Self::SingleStrandOnly => 's',
             Self::PotentialCollision => 'C',
             Self::NotPrimaryFrPair => 'R',
             Self::Downsampled => 'd',
@@ -505,6 +526,7 @@ impl RejectionReason {
             Self::IndelErrorBetweenStrands => "Overlap boundary lands in indel between strands",
             Self::ClipOverlapFailed => "Overlap clipping failed (consensus shorter than a strand)",
             Self::HighDuplexDisagreement => "Too many disagreements between top/bottom strands",
+            Self::SingleStrandOnly => "Reads of one strand only where both are required",
             Self::PotentialCollision => {
                 "Potential collisions (reads with the same MI but different strands)"
             }
@@ -546,6 +568,7 @@ impl RejectionReason {
             Self::HighDuplexDisagreement => CentralReason::HighDuplexDisagreement,
             Self::ZeroLengthAfterTrimming => CentralReason::ZeroBasesPostTrimming,
             Self::OrphanConsensus => CentralReason::OrphanConsensus,
+            Self::SingleStrandOnly => CentralReason::SameStrandOnly,
             Self::PotentialCollision => CentralReason::DuplicateUmi,
             Self::NotPrimaryFrPair => CentralReason::NotPrimaryFrPair,
             // fgumi-specific: fgbio has no downsampled rejection metric yet
@@ -1043,6 +1066,7 @@ mod tests {
             RejectionReason::ClipOverlapFailed,
             RejectionReason::HighDuplexDisagreement,
             RejectionReason::NotPrimaryFrPair,
+            RejectionReason::SingleStrandOnly,
             RejectionReason::PotentialCollision,
             RejectionReason::Other,
         ];
@@ -1374,6 +1398,7 @@ mod tests {
     #[case::indel_error_between_strands(RejectionReason::IndelErrorBetweenStrands)]
     #[case::clip_overlap_failed(RejectionReason::ClipOverlapFailed)]
     #[case::high_duplex_disagreement(RejectionReason::HighDuplexDisagreement)]
+    #[case::single_strand_only(RejectionReason::SingleStrandOnly)]
     #[case::potential_collision(RejectionReason::PotentialCollision)]
     #[case::not_primary_fr_pair(RejectionReason::NotPrimaryFrPair)]
     #[case::other(RejectionReason::Other)]
@@ -1389,6 +1414,7 @@ mod tests {
         RejectionReason::InsufficientReads,
         CentralReason::InsufficientSupport
     )]
+    #[case::single_strand_only(RejectionReason::SingleStrandOnly, CentralReason::SameStrandOnly)]
     #[case::quality_too_low(RejectionReason::QualityTooLow, CentralReason::LowBaseQuality)]
     #[case::unmapped(RejectionReason::Unmapped, CentralReason::NoValidAlignment)]
     #[case::mapped(RejectionReason::Mapped, CentralReason::NoValidAlignment)]

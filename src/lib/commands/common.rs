@@ -411,8 +411,10 @@ fn header_sort_and_group_order(header: &Header) -> (String, String, Option<Strin
 /// Both reads of a half-mapped pair are therefore kept, so that a molecule made
 /// only of such pairs can be called as a pair. After grouping,
 /// `drop_unmapped_ends` removes every unmapped read of a molecule that has a
-/// mapped pair. In the other molecules the callers combine unmapped reads only
-/// with each other, never with mapped ones.
+/// mapped pair. With `--rescue-half-mapped`, `simplex` and `duplex` also drop
+/// those of a molecule made only of half-mapped pairs. In the other molecules
+/// the callers combine unmapped reads only with each other, never with mapped
+/// ones.
 ///
 /// `--allow-unmapped` relaxes **only** the mapping rule, also admitting the
 /// primary records of fully unmapped templates into grouping (mirroring `fgumi
@@ -447,7 +449,8 @@ pub fn consensus_pregroup_keep_flags(flags: u16, allow_unmapped: bool) -> bool {
 /// unmapped pairs. Where no mapped read of the molecule has the same segment and strand,
 /// they would otherwise be consensus called with no alignment supporting them. Like the reads the
 /// pre-group filter drops, they are not counted as input and are not written to `--rejects`.
-/// A molecule with no mapped pair keeps all its reads.
+/// A molecule with no mapped pair keeps all its reads here. With `--rescue-half-mapped` the simplex
+/// and duplex callers drop the unmapped reads of one made only of half-mapped pairs.
 pub(crate) fn drop_unmapped_ends(records: &mut Vec<fgumi_raw_bam::RawRecord>) {
     if records.iter().any(fgumi_raw_bam::RawRecord::is_unmapped)
         && records.iter().any(|record| fgumi_consensus::is_mapped_pair(record.flags()))
@@ -1295,8 +1298,33 @@ pub struct AllowUnmappedOptions {
     /// Note that `codec` requires a mapped FR pair, so it emits no consensus for
     /// an unmapped pair even with this flag. With or without it, in a molecule that
     /// has a pair with both reads mapped, all unmapped reads are dropped before
-    /// consensus calling, and are neither counted nor written to `--rejects`.
+    /// consensus calling, and are neither counted nor written to `--rejects`. In
+    /// `simplex` and `duplex`, `--rescue-half-mapped` does the same for a molecule
+    /// made only of half-mapped pairs.
     #[arg(long = "allow-unmapped", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
+    pub enabled: bool,
+}
+
+/// Option controlling whether a consensus caller calls molecules made only of half-mapped pairs from
+/// their mapped reads alone.
+///
+/// Shared by the `simplex` and `duplex` commands so the `--rescue-half-mapped` flag stays
+/// identical across both.
+#[derive(Debug, Clone, Default, Args)]
+pub struct RescueHalfMappedOptions {
+    /// Call a molecule made only of half-mapped pairs (one read mapped, its mate not) from its
+    /// mapped reads alone. By default such a molecule is called as a pair, and the consensus of an
+    /// end where nothing mapped is built from the unmapped mates. With this option the unmapped
+    /// reads are dropped, also with --allow-unmapped, and are neither counted nor written to
+    /// --rejects. Each end with enough mapped reads for --min-reads is called. If that is one end, a
+    /// single unpaired consensus read is written (no paired flags or mate fields), so the output can
+    /// mix pairs and unpaired reads, and the sequence of the unmapped mates is lost. Use it to keep
+    /// only consensus reads that are built from aligned reads. Trim adapters before alignment, as
+    /// an unpaired read cannot be trimmed against its mate. Molecules with a fully mapped pair, or
+    /// with no mapped read, do not change. Nor, in simplex, do those that also hold an unpaired
+    /// read; duplex rejects unpaired reads and applies the option to the rest. Simplex refuses this
+    /// option with --methylation-mode.
+    #[arg(id = "rescue_half_mapped", long = "rescue-half-mapped", value_name = "true|false", default_value = "false", num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), hide_possible_values = true)]
     pub enabled: bool,
 }
 

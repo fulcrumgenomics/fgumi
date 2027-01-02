@@ -834,6 +834,36 @@ fn derive_stages_for(
     Ok(stages)
 }
 
+/// The warning for `--<mode>::rescue-half-mapped` in a run that goes on to align the consensus
+/// reads: the aligner then reads pairs and unpaired reads from one interleaved input, in which it
+/// can split a pair.
+///
+/// `fgumi realign` needs the window that `--realign` makes the group stage record, so the advice to
+/// use it instead has to say how to get that window without `--realign`.
+#[cfg(feature = "consensus")]
+fn rescue_before_realign_warning(
+    stages: &[crate::pipeline::chains::Stage],
+    mode: &str,
+) -> Option<String> {
+    use crate::pipeline::chains::Stage;
+    stages.contains(&Stage::Realign).then(|| {
+        let (instead, window) = if stages.contains(&Stage::Group) {
+            ("Replace --realign and its options with --group::realign-window", "")
+        } else {
+            (
+                "Drop --realign and its options",
+                "; this needs an input grouped with `fgumi group --realign-window`",
+            )
+        };
+        format!(
+            "--{mode}::rescue-half-mapped writes both pairs and unpaired consensus reads, and \
+             --realign aligns them together, which can make the aligner split a pair into two \
+             unpaired reads. {instead}, and align the pairs and the unpaired reads separately \
+             with `fgumi realign`{window}"
+        )
+    })
+}
+
 /// The warning for `--consensus` on a dedup chain, which has no consensus stage:
 /// dedup's grouping is set by `--dedup::*` (strategy, edits, …), not by
 /// `--consensus` or `--group::*`.
@@ -2573,6 +2603,12 @@ impl RunAll {
                     opts.methylation_mode =
                         crate::commands::common::resolve_methylation_mode(self.methylation_mode);
                     opts.reference = self.methylation_reference();
+                    opts.validate_half_mapped_rescue("--simplex::rescue-half-mapped")?;
+                    if opts.rescue_half_mapped
+                        && let Some(warning) = rescue_before_realign_warning(stages, "simplex")
+                    {
+                        log::warn!("{warning}");
+                    }
                     if opts.metrics.is_none() {
                         opts.metrics = self.derived_metrics_prefix("simplex")?;
                     }
@@ -2593,6 +2629,11 @@ impl RunAll {
                     opts.methylation_mode =
                         crate::commands::common::resolve_methylation_mode(self.methylation_mode);
                     opts.reference = self.methylation_reference();
+                    if opts.rescue_half_mapped
+                        && let Some(warning) = rescue_before_realign_warning(stages, "duplex")
+                    {
+                        log::warn!("{warning}");
+                    }
                     if opts.metrics.is_none() {
                         opts.metrics = self.derived_metrics_prefix("duplex")?;
                     }

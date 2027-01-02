@@ -214,6 +214,9 @@ pub(crate) struct SimplexConsensusCaptures {
     pub(crate) track_rejects: bool,
     pub(crate) overlapping_enabled: bool,
     pub(crate) consensus_options: VanillaUmiConsensusOptions,
+    /// Whether to call molecules made only of half-mapped pairs from their mapped reads alone
+    /// (`--rescue-half-mapped`).
+    pub(crate) rescue_half_mapped: bool,
     pub(crate) read_name_prefix: String,
     pub(crate) read_group_id: String,
     pub(crate) methylation_ref: MethylationRef,
@@ -238,6 +241,7 @@ fn make_simplex_consensus_init(
     read_name_prefix: String,
     read_group_id: String,
     consensus_options: VanillaUmiConsensusOptions,
+    rescue_half_mapped: bool,
     methylation_ref: MethylationRef,
     track_rejects: bool,
     overlapping_enabled: bool,
@@ -252,6 +256,7 @@ fn make_simplex_consensus_init(
             consensus_options.clone(),
             track_rejects,
         );
+        caller.set_rescue_half_mapped(rescue_half_mapped);
         if let Some((ref reference, ref ref_names)) = methylation_ref {
             caller.set_reference(Arc::clone(reference), Arc::clone(ref_names));
         }
@@ -306,6 +311,7 @@ fn run_simplex_consensus_batch(
     for MiGroup { mi, records: mut raw_records } in groups {
         state.caller.clear();
         crate::commands::common::drop_unmapped_ends(&mut raw_records);
+        state.caller.drop_unmapped_if_rescued(&mut raw_records);
         total_input_records += raw_records.len() as u64;
 
         if raw_records.len() < min_reads {
@@ -451,6 +457,7 @@ pub(crate) fn build_simplex_consensus_step_with_rejects_and_metrics(
         track_rejects,
         overlapping_enabled,
         consensus_options,
+        rescue_half_mapped,
         read_name_prefix,
         read_group_id,
         methylation_ref,
@@ -468,6 +475,7 @@ pub(crate) fn build_simplex_consensus_step_with_rejects_and_metrics(
         read_name_prefix,
         read_group_id,
         consensus_options,
+        rescue_half_mapped,
         methylation_ref,
         track_rejects,
         overlapping_enabled,
@@ -539,6 +547,7 @@ pub(crate) fn build_simplex_consensus_step_metrics(
         track_rejects,
         overlapping_enabled,
         consensus_options,
+        rescue_half_mapped,
         read_name_prefix,
         read_group_id,
         methylation_ref,
@@ -555,6 +564,7 @@ pub(crate) fn build_simplex_consensus_step_metrics(
         read_name_prefix,
         read_group_id,
         consensus_options,
+        rescue_half_mapped,
         methylation_ref,
         track_rejects,
         overlapping_enabled,
@@ -599,6 +609,7 @@ pub(crate) fn build_simplex_consensus_step_with_rejects(
         track_rejects,
         overlapping_enabled,
         consensus_options,
+        rescue_half_mapped,
         read_name_prefix,
         read_group_id,
         methylation_ref,
@@ -614,6 +625,7 @@ pub(crate) fn build_simplex_consensus_step_with_rejects(
         read_name_prefix,
         read_group_id,
         consensus_options,
+        rescue_half_mapped,
         methylation_ref,
         track_rejects,
         overlapping_enabled,
@@ -685,6 +697,7 @@ pub(crate) fn build_simplex_consensus_step_kept_only(
         track_rejects,
         overlapping_enabled,
         consensus_options,
+        rescue_half_mapped,
         read_name_prefix,
         read_group_id,
         methylation_ref,
@@ -700,6 +713,7 @@ pub(crate) fn build_simplex_consensus_step_kept_only(
         read_name_prefix,
         read_group_id,
         consensus_options,
+        rescue_half_mapped,
         methylation_ref,
         track_rejects,
         overlapping_enabled,
@@ -820,6 +834,7 @@ mod tests {
             "p".into(),
             "A".into(),
             options,
+            false,
             None,
             false,
             false,

@@ -567,6 +567,10 @@ fn explain_succeeds_without_inputs(#[case] args: &[&str], #[case] needs_dict: bo
 #[case::simplex_min_reads_zero(&["--start-from", "group", "--stop-after", "consensus",
     "--consensus", "simplex", "-i", "{dir}/in.bam", "--group::strategy", "adjacency",
     "--simplex::min-reads", "0"])]
+#[case::simplex_rescue_in_methylation_mode(&["--start-from", "group", "--stop-after", "consensus",
+    "--consensus", "simplex", "-i", "{dir}/in.bam", "--group::strategy", "adjacency",
+    "--simplex::min-reads", "1", "--simplex::rescue-half-mapped", "--methylation-mode", "em-seq",
+    "--ref", "{dir}/ref.fa"])]
 #[case::zero_threads(&["--start-from", "group", "--stop-after", "group", "-i", "{dir}/in.bam",
     "--group::strategy", "adjacency", "--threads", "0"])]
 #[case::correct_umis_of_two_lengths(&["--start-from", "correct", "--stop-after", "correct", "-i",
