@@ -1879,6 +1879,7 @@ fn processed_group(
         filter_counts: fgumi_metrics::TemplateFilterCounts::default(),
         input_record_count,
         distinct_mi_count: u64::from(mi.id().is_some()),
+        mi_base: None,
         windows: None,
         order_keys: None,
     }

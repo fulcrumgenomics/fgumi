@@ -325,6 +325,35 @@ BAM inputs are decompressed, SAM inputs parsed, CRAM inputs (with the `cram` fea
 
 `fgumi runall --start-from sort` also accepts repeated `--input`, and streams the sorted records on to the later stages (see [Running Pipelines](running-pipelines.md)).
 
+### Step 1.3a: Joining Half-Mapped Templates
+
+By default `group` gives half-mapped pairs (one read mapped) the molecule of the full pair they
+copy, including molecules whose reads map to two contigs. A pair joins the molecule `--strategy` would
+group it with if both its reads were mapped; when two molecules are as close, it joins neither (see
+[Matching rule](umi-grouping.md#matching-rule)). Run it on output that `fgumi zipper` stamped (its
+default), then sorted with `fgumi sort --order template-coordinate`. Unstamped input (from
+`fgumi zipper --no-half-mapped-join`, or `fgumi zipper --skip-tc-tags`, which implies it) is not
+joined: `group` groups it as with `--no-half-mapped-join` and warns once, naming the count and the
+fix (re-run `fgumi zipper`, then `fgumi sort --order template-coordinate`). Pass
+`--no-half-mapped-join` to `group` to skip the join and keep the earlier output. The grouping
+metrics gain half-mapped columns, including `half_mapped_joined_cross` for pairs joined to a
+molecule across contigs.
+
+Half-mapped copies are often low in quality, so call consensus on joined output with
+`--min-input-base-quality 20`, as the commands of [Step 2a.1](#step-2a1-consensus-calling) do.
+
+```bash
+fgumi zipper ... | fgumi sort --order template-coordinate ... \
+  | fgumi group ...
+```
+
+`fgumi runall` stamps in its merge; a chain with no stamping merge adds no stamps, so it joins only
+input that is already stamped. Do not use
+`samtools sort` on stamped files or on the result: it ignores `tc`, moves joined pairs to the
+contig end and molecules across contigs back to their lower contig, and makes `group` fail on a
+stamped file. `fgumi sort`, `fgumi merge` and `--verify` keep the order. See
+[Half-Mapped Templates](umi-grouping.md#half-mapped-templates).
+
 ### Step 1.3b: (Optional) Merging Multiple BAMs
 
 When processing multiple lanes or flowcells separately, merge the sorted BAMs before grouping.

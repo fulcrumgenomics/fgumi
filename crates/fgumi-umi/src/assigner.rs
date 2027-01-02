@@ -454,6 +454,13 @@ fn count_index(counts_desc: impl IntoIterator<Item = usize>) -> Vec<(usize, usiz
     index
 }
 
+/// The most reads a UMI may have to be an error of one with `parent` reads: the count test of
+/// the adjacency and paired strategies.
+#[must_use]
+pub fn max_child_count(parent: usize) -> usize {
+    parent / 2 + 1
+}
+
 /// Where the count-gated scan starts for a parent whose children may have at most
 /// `max_child_count` reads: the first index (of `len` nodes, counts descending) whose count
 /// is at most `max_child_count`, or `len` when there is none.
@@ -476,7 +483,7 @@ fn scan_pairs_from_index(index: &[(usize, usize)], len: usize) -> u128 {
         .iter()
         .map(|&(count, first)| {
             let tier = tiers.next().expect("one end per tier") - first;
-            let range = len - scan_start(index, len, count / 2 + 1);
+            let range = len - scan_start(index, len, max_child_count(count));
             tier as u128 * range as u128
         })
         .sum()
@@ -3219,7 +3226,7 @@ impl AdjacencyUmiAssigner {
         retention_probe::sample();
         sampled_entries_exceed(umi_counts.len(), self.retained_cap, |i| {
             index.neighbours_of(&umi_counts[i].0, &mut found);
-            found.iter().filter(|&&j| umi_counts[j].1 <= umi_counts[i].1 / 2 + 1).count()
+            found.iter().filter(|&&j| umi_counts[j].1 <= max_child_count(umi_counts[i].1)).count()
         })
     }
 
@@ -3400,8 +3407,9 @@ impl AdjacencyUmiAssigner {
         encoded: &[BitEnc],
         index: Option<&NeighbourIndex>,
     ) -> Option<Vec<Vec<usize>>> {
-        let admits =
-            |parent: usize, child: usize| umi_counts[child].1 <= umi_counts[parent].1 / 2 + 1;
+        let admits = |parent: usize, child: usize| {
+            umi_counts[child].1 <= max_child_count(umi_counts[parent].1)
+        };
         let mut lists = vec![Vec::new(); encoded.len()];
         let mut retained = 0usize;
         // Edges come sorted by `(i, j)` with `i < j`, so every list first receives its lower
@@ -3563,7 +3571,7 @@ impl AdjacencyUmiAssigner {
         // Counts descend, so no node can be anyone's child when the smallest count exceeds the
         // largest count's child cap. Then every node is a root, in index order (the order the
         // BFS below would visit them), and no discovery, index or scan is worth building.
-        let largest_child_cap = nodes[0].count / 2 + 1;
+        let largest_child_cap = max_child_count(nodes[0].count);
         if nodes.last().is_some_and(|smallest| smallest.count > largest_child_cap) {
             for node in &mut nodes {
                 node.assigned = true;
@@ -3610,11 +3618,11 @@ impl AdjacencyUmiAssigner {
             while let Some(idx) = queue.pop_front() {
                 nodes[idx].assigned = true;
 
-                let max_child_count = nodes[idx].count / 2 + 1;
+                let largest_child = max_child_count(nodes[idx].count);
 
                 // Find where to start searching (for count constraint): the first node with
-                // count <= max_child_count, by binary search over count_index.
-                let search_from = scan_start(&count_index, nodes.len(), max_child_count);
+                // count <= largest_child, by binary search over count_index.
+                let search_from = scan_start(&count_index, nodes.len(), largest_child);
 
                 if search_from < nodes.len() {
                     let parent_enc = &umi_counts[idx].0;
@@ -3634,8 +3642,7 @@ impl AdjacencyUmiAssigner {
                             }
                         };
                         for &child_idx in candidates {
-                            if !nodes[child_idx].assigned
-                                && nodes[child_idx].count <= max_child_count
+                            if !nodes[child_idx].assigned && nodes[child_idx].count <= largest_child
                             {
                                 nodes[idx].children.push(child_idx);
                                 queue.push_back(child_idx);
@@ -3651,7 +3658,7 @@ impl AdjacencyUmiAssigner {
                             .into_iter()
                             .filter_map(|(child_idx, _dist)| {
                                 if !nodes[child_idx].assigned
-                                    && nodes[child_idx].count <= max_child_count
+                                    && nodes[child_idx].count <= largest_child
                                 {
                                     Some(child_idx)
                                 } else {
@@ -3665,7 +3672,7 @@ impl AdjacencyUmiAssigner {
                         (start_idx..nodes.len())
                             .filter(|&child_idx| {
                                 !nodes[child_idx].assigned
-                                    && nodes[child_idx].count <= max_child_count
+                                    && nodes[child_idx].count <= largest_child
                                     && parent_enc.hamming_distance(&umi_counts[child_idx].0)
                                         <= self.max_mismatches
                             })
@@ -3780,10 +3787,10 @@ impl AdjacencyUmiAssigner {
             while let Some(idx) = queue.pop_front() {
                 nodes[idx].assigned = true;
 
-                let max_child_count = nodes[idx].count / 2 + 1;
+                let largest_child = max_child_count(nodes[idx].count);
 
                 // Find where to start searching (for count constraint).
-                let search_from = scan_start(count_index, nodes.len(), max_child_count);
+                let search_from = scan_start(count_index, nodes.len(), largest_child);
 
                 if search_from < nodes.len() {
                     let parent_umi = &umi_counts[idx].0;
@@ -3795,8 +3802,7 @@ impl AdjacencyUmiAssigner {
                         // node once, so marking one child assigned never changes a later
                         // entry's test.
                         for &child_idx in neighbours.candidates(idx, &mut probed) {
-                            if !nodes[child_idx].assigned
-                                && nodes[child_idx].count <= max_child_count
+                            if !nodes[child_idx].assigned && nodes[child_idx].count <= largest_child
                             {
                                 nodes[idx].children.push(child_idx);
                                 queue.push_back(child_idx);
@@ -3820,7 +3826,7 @@ impl AdjacencyUmiAssigner {
                             .map(|(child_idx, _dist)| child_idx)
                             .filter(|&child_idx| {
                                 !nodes[child_idx].assigned
-                                    && nodes[child_idx].count <= max_child_count
+                                    && nodes[child_idx].count <= largest_child
                             })
                             .collect()
                     } else {
@@ -3835,7 +3841,7 @@ impl AdjacencyUmiAssigner {
                             umi_counts,
                             search_from,
                             unassigned_end,
-                            max_child_count,
+                            largest_child,
                             |child| matcher(parent_umi, child),
                             pooled_scan,
                         )
@@ -4393,8 +4399,9 @@ impl PairedUmiAssigner {
             return false;
         }
         let index = index();
-        let admits =
-            |parent: usize, child: usize| umi_counts[child].1 <= umi_counts[parent].1 / 2 + 1;
+        let admits = |parent: usize, child: usize| {
+            umi_counts[child].1 <= max_child_count(umi_counts[parent].1)
+        };
         let mut found = Vec::new();
         sampled_entries_exceed(forward.len(), adjacency.retained_cap, |i| {
             found.clear();
@@ -4424,8 +4431,9 @@ impl PairedUmiAssigner {
     ) -> Option<Vec<Vec<usize>>> {
         let max_mismatches = self.adjacency.max_mismatches;
         let cap = self.adjacency.retained_cap;
-        let admits =
-            |parent: usize, child: usize| umi_counts[child].1 <= umi_counts[parent].1 / 2 + 1;
+        let admits = |parent: usize, child: usize| {
+            umi_counts[child].1 <= max_child_count(umi_counts[parent].1)
+        };
         let mut lists = vec![Vec::new(); forward.len()];
         let mut retained = 0usize;
         let mut push = |lists: &mut [Vec<usize>], parent: usize, child: usize| {

@@ -245,6 +245,14 @@ pub fn stats_step_names(stderr: &str) -> Vec<String> {
     names
 }
 
+/// FNV-1a over `bytes`: a stable digest for a committed expectation of output bytes.
+#[must_use]
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325, |hash, &b| (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

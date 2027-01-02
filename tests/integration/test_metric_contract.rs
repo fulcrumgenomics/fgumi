@@ -41,7 +41,9 @@ use fgumi_metrics::duplex::{
     DuplexFamilySizeMetric, DuplexUmiMetric, DuplexYieldMetric, FamilySizeMetric,
 };
 use fgumi_metrics::filter_stats::FilterStatsMetrics;
-use fgumi_metrics::group::{FamilySizeMetrics, PositionGroupSizeMetrics, UmiGroupingMetrics};
+use fgumi_metrics::group::{
+    FamilySizeMetrics, PositionGroupSizeMetrics, UmiGroupingHalfMappedMetrics, UmiGroupingMetrics,
+};
 use fgumi_metrics::shared::UmiMetric;
 use fgumi_metrics::simplex::{SimplexFamilySizeMetric, SimplexYieldMetric};
 use fgumi_metrics::writer::write_metrics_auto;
@@ -125,6 +127,11 @@ fn emitted_metric_files() -> Vec<(&'static str, &'static str, Vec<String>)> {
         ("filter.stats", "FilterStatsMetrics", columns_of::<FilterStatsMetrics>()),
         ("group.family_sizes", "FamilySizeMetrics", columns_of::<FamilySizeMetrics>()),
         ("group.grouping_metrics", "UmiGroupingMetrics", columns_of::<UmiGroupingMetrics>()),
+        (
+            "group.grouping_metrics_half_mapped_join",
+            "UmiGroupingHalfMappedMetrics",
+            columns_of::<UmiGroupingHalfMappedMetrics>(),
+        ),
         (
             "group.position_group_sizes",
             "PositionGroupSizeMetrics",
