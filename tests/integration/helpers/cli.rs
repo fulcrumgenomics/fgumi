@@ -49,8 +49,8 @@ pub fn run_args_and_capture_logs(args: &[&OsStr]) -> String {
     stderr
 }
 
-/// What a joining `group` run says it spilled, from its log; all zero if it spilled
-/// nothing.
+/// What a joining `group` or `dedup` run says it spilled, from its log; all zero
+/// if it spilled nothing.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Spilled {
     /// Parked templates or groups of them.
@@ -67,7 +67,7 @@ pub struct Spilled {
     pub bytes: u64,
     /// The most bytes on disk at once.
     pub peak_bytes: u64,
-    /// Groups of pairs across contigs set aside whose records were written to disk.
+    /// Parked while pairs across contigs wait: `group`'s set-aside groups, `dedup`'s far ends.
     pub set_aside: u64,
 }
 

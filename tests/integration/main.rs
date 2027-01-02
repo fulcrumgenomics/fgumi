@@ -38,6 +38,7 @@ mod test_correct_cutover_parity;
 mod test_cram;
 mod test_dedup_command;
 mod test_dedup_cutover_parity;
+mod test_dedup_half_mapped;
 mod test_downsample_command;
 #[cfg(feature = "consensus")]
 mod test_duplex_command;
@@ -60,6 +61,7 @@ mod test_group_metrics_fused_parity;
 #[cfg(feature = "consensus")]
 mod test_half_mapped_consensus;
 mod test_half_mapped_keying;
+mod test_half_mapped_paths;
 mod test_half_mapped_record_order;
 mod test_input_source_matrix;
 mod test_merge_command;

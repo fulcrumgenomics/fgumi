@@ -354,6 +354,10 @@ contig end and molecules across contigs back to their lower contig, and makes `g
 stamped file. `fgumi sort`, `fgumi merge` and `--verify` keep the order. See
 [Half-Mapped Templates](umi-grouping.md#half-mapped-templates).
 
+`fgumi dedup` finds the same copies and marks them as duplicates. It needs stamped input too, and
+`--no-half-mapped-join` (`--dedup::no-half-mapped-join` in `runall`) turns it off. See
+[Marking duplicates](umi-grouping.md#marking-duplicates).
+
 ### Step 1.3b: (Optional) Merging Multiple BAMs
 
 When processing multiple lanes or flowcells separately, merge the sorted BAMs before grouping.

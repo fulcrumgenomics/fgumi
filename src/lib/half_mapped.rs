@@ -20,6 +20,7 @@ use crate::template::Template;
 
 pub(crate) mod block;
 pub(crate) mod copies;
+pub(crate) mod far_ends;
 pub(crate) mod matcher;
 pub(crate) mod output;
 pub(crate) mod set_aside;
@@ -334,7 +335,7 @@ fn slot_of(key: &GroupKey, half: &HalfMapped) -> Option<bool> {
 
 /// Calls `visit` with each end of the fully mapped pairs among `templates`, of the position group
 /// keyed `key`, that is at its second position if `second`, else at its first, read with `reader`:
-/// its table ([`EndReader::table`]), its whole UMI, and the molecule id of its template with the
+/// whether it is R2's, its whole UMI, and the molecule id of its template with the
 /// strand suffix a template of the molecule with R1 at the end takes (so both strands of a duplex
 /// molecule have one). Templates without a molecule and ends whose UMI cannot be compared are
 /// skipped.
@@ -343,7 +344,7 @@ fn each_end(
     key: &GroupKey,
     reader: EndReader,
     second: bool,
-    mut visit: impl FnMut(usize, &[u8], (u64, u8)),
+    mut visit: impl FnMut(bool, &[u8], (u64, u8)),
 ) {
     let mut whole = Vec::new();
     for template in templates {
@@ -357,7 +358,7 @@ fn each_end(
             umi.write_whole(&mut whole);
             if reader.is_readable(&whole) {
                 let r1_strand = if is_r2 { opposite(strand) } else { strand };
-                visit(reader.table(is_r2), &whole, (id, r1_strand));
+                visit(is_r2, &whole, (id, r1_strand));
             }
         }
     }
@@ -372,7 +373,7 @@ pub(crate) struct EndEntries {
     entries: Vec<EndEntry>,
 }
 
-/// One end in [`EndEntries`]: whether it is in the second table, its whole UMI, and its molecule
+/// One end in [`EndEntries`]: whether it is R2's, its whole UMI, and its molecule
 /// ([`each_end`]).
 type EndEntry = (bool, Box<[u8]>, u64, u8);
 
@@ -386,8 +387,8 @@ impl EndEntries {
         second: bool,
     ) -> Self {
         let mut entries = Vec::with_capacity(templates.len());
-        each_end(templates, key, reader, second, |table, umi, (id, strand)| {
-            entries.push((table == 1, umi.into(), id, strand));
+        each_end(templates, key, reader, second, |is_r2, umi, (id, strand)| {
+            entries.push((is_r2, umi.into(), id, strand));
         });
         Self { entries }
     }
@@ -404,14 +405,14 @@ impl spill::Weighed for EndEntries {
 impl spill::Codec for EndEntries {
     fn encode(&self, out: &mut Vec<u8>) {
         self.entries.len().encode(out);
-        for (second_table, umi, id, strand) in &self.entries {
-            (*second_table, *id, *strand).encode(out);
+        for (is_r2, umi, id, strand) in &self.entries {
+            (*is_r2, *id, *strand).encode(out);
             umi.encode(out);
         }
     }
     fn encoded_len(&self) -> usize {
-        let entries = self.entries.iter().map(|(second_table, umi, id, strand)| {
-            (*second_table, *id, *strand).encoded_len() + umi.encoded_len()
+        let entries = self.entries.iter().map(|(is_r2, umi, id, strand)| {
+            (*is_r2, *id, *strand).encoded_len() + umi.encoded_len()
         });
         self.entries.len().encoded_len() + entries.sum::<usize>()
     }
@@ -419,8 +420,8 @@ impl spill::Codec for EndEntries {
         let len = usize::decode(input)?;
         let mut entries = Vec::with_capacity(len.min(input.len()));
         for _ in 0..len {
-            let (second_table, id, strand) = <(bool, u64, u8)>::decode(input)?;
-            entries.push((second_table, Box::decode(input)?, id, strand));
+            let (is_r2, id, strand) = <(bool, u64, u8)>::decode(input)?;
+            entries.push((is_r2, Box::decode(input)?, id, strand));
         }
         Ok(Self { entries })
     }
@@ -440,7 +441,15 @@ impl spill::DecodedSize for EndEntries {
 
 /// The distinct whole UMIs at one end of the fully mapped pairs of one position group, each with
 /// its molecule and the number of the molecule's pairs that carry it ([`each_end`]).
-pub(crate) struct PairEnd([EndUmis<(u64, u8)>; 2]);
+pub(crate) struct PairEnd {
+    /// The UMIs, by [`EndReader::table`].
+    tables: [EndUmis<(u64, u8)>; 2],
+    /// Of the molecules that have strands (`--strategy paired`), each with the strand a template of
+    /// it with R1 at the end takes, as [`each_end`] gives it, and whether the read of a pair that
+    /// gave it is R2 (`true`) or R1 (`false`), in order. Only a pair with both ends here gives its
+    /// molecule two such strands.
+    reads: Vec<(u64, u8, bool)>,
+}
 
 impl PairEnd {
     /// The end of the fully mapped pairs among `templates` at the second position of the group
@@ -451,44 +460,66 @@ impl PairEnd {
         reader: EndReader,
         second: bool,
     ) -> Self {
-        Self::build(reader, |tables| {
-            each_end(templates, key, reader, second, |table, umi, molecule| {
-                tables[table].push(umi, molecule);
-            });
-        })
+        Self::build(reader, |add| each_end(templates, key, reader, second, add))
     }
 
     /// The end `entries` holds, read with `reader`.
     pub(crate) fn from_entries(entries: &EndEntries, reader: EndReader) -> Self {
-        Self::build(reader, |tables| {
-            for (second_table, umi, id, strand) in &entries.entries {
-                tables[usize::from(*second_table)].push(umi, (*id, *strand));
+        Self::build(reader, |add| {
+            for (is_r2, umi, id, strand) in &entries.entries {
+                add(*is_r2, umi, (*id, *strand));
             }
         })
     }
 
-    fn build(reader: EndReader, fill: impl FnOnce(&mut [EndUmis<(u64, u8)>; 2])) -> Self {
+    /// The end whose UMIs `fill` adds, each as [`each_end`] gives it.
+    fn build(reader: EndReader, fill: impl FnOnce(&mut dyn FnMut(bool, &[u8], (u64, u8)))) -> Self {
         let mut tables = [0, 1].map(|_| EndUmis::new(reader.tolerance));
-        fill(&mut tables);
+        let mut reads = Vec::new();
+        fill(&mut |is_r2, umi, (id, strand)| {
+            tables[reader.table(is_r2)].push(umi, (id, strand));
+            if strand != 0 {
+                reads.push((id, strand, is_r2));
+            }
+        });
         tables.iter_mut().for_each(EndUmis::finish);
-        Self(tables)
+        reads.sort_unstable();
+        reads.dedup();
+        Self { tables, reads }
+    }
+
+    /// Whether the molecule `id` has a pair on the strand of a template whose read at the end is
+    /// R1, and on that of one whose read there is R2. Both are true of a molecule without strands.
+    fn strands_with_pairs(&self, (id, r1_strand): (u64, u8)) -> [bool; 2] {
+        [false, true].map(|is_r2| {
+            r1_strand == 0 || self.reads.binary_search(&(id, r1_strand, is_r2)).is_ok()
+        })
     }
 
     /// The UMIs of one table ([`EndReader::table`]).
     fn table(&self, table: usize) -> &EndUmis<(u64, u8)> {
-        &self.0[table]
+        &self.tables[table]
     }
 }
 
-/// Gives each of `placed`, half-mapped templates in the position group keyed `key`, the molecule it
-/// copies among those of `templates`, the group's others ([`EndCopies`]), and returns those given
-/// one and those not, each in their order. The molecules of `templates` do not change.
-pub(crate) fn attach(
-    templates: &[Template],
-    placed: Vec<Template>,
+/// Whether the mapped end of `template`, in the position group keyed `key`, is the group's second
+/// (`Some(false)` for the first), or `None` if it cannot be read or is neither.
+pub(crate) fn at_second_end(
+    template: &Template,
     key: &GroupKey,
     reader: EndReader,
-) -> (Vec<Template>, Vec<Template>) {
+) -> Option<bool> {
+    slot_of(key, &reader.read_half(template, key)?)
+}
+
+/// What each of `placed`, half-mapped templates in the position group keyed `key`, copies among
+/// `templates`, the group's others ([`EndCopies`]), in their order.
+pub(crate) fn outcomes_of_placed(
+    templates: &[Template],
+    placed: &[Template],
+    key: &GroupKey,
+    reader: EndReader,
+) -> Vec<Outcome> {
     // By whether the end is the group's second.
     let mut ends = [false, true].map(|_| EndCopies::new(reader));
     let slots: Vec<Option<usize>> = placed
@@ -506,10 +537,23 @@ pub(crate) fn attach(
         second = true;
         copies.decide()
     });
+    let outcome = |slot: Option<usize>| slot.and_then(|second| outcomes[second].next());
+    slots.into_iter().map(outcome).map(|o| o.unwrap_or(Outcome::NoMatch)).collect()
+}
+
+/// Gives each of `placed`, half-mapped templates in the position group keyed `key`, the molecule it
+/// copies among those of `templates`, the group's others ([`outcomes_of_placed`]), and returns
+/// those given one and those not, each in their order. The molecules of `templates` do not change.
+pub(crate) fn attach(
+    templates: &[Template],
+    placed: Vec<Template>,
+    key: &GroupKey,
+    reader: EndReader,
+) -> (Vec<Template>, Vec<Template>) {
+    let outcomes = outcomes_of_placed(templates, &placed, key, reader);
     let (mut attached, mut alone) = (Vec::new(), Vec::new());
-    for (mut template, slot) in placed.into_iter().zip(slots) {
-        let outcome = slot.and_then(|second| outcomes[second].next());
-        if let Some(Outcome::Joined { molecule, .. }) = outcome {
+    for (mut template, outcome) in placed.into_iter().zip(outcomes) {
+        if let Outcome::Joined { molecule, .. } = outcome {
             template.mi = molecule;
             attached.push(template);
         } else {
@@ -561,7 +605,7 @@ pub(crate) mod tests {
         copies.offer(&PairEnd::read(templates, key, reader, second), 0, second);
         match copies.decide().next().expect("one template") {
             Outcome::Joined { molecule, .. } => Ok(molecule),
-            Outcome::Ambiguous => Err(true),
+            Outcome::Ambiguous { .. } => Err(true),
             Outcome::NoMatch => Err(false),
         }
     }

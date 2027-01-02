@@ -25,6 +25,7 @@ use std::ops::Bound;
 use ahash::AHashMap;
 use fgumi_bam_io::GroupKey;
 
+use super::far_ends::FarEnds;
 use super::output::TailKey;
 use super::spill::{
     Codec, DecodedSize, Extent, Parked, RECORD_READ_ERROR_BYTES, RecordSpill, SpillDir, Weighed,
@@ -41,6 +42,12 @@ pub(crate) type GroupId = u64;
 /// The bit every [`GroupId`] has set.
 const SET_ASIDE_BIT: u64 = 1 << 63;
 
+/// The id of the `n`th group of pairs across contigs a join offers, which [`is_set_aside_id`].
+/// `dedup` numbers those groups so too, though it writes them where they come.
+pub(crate) fn set_aside_id(n: u64) -> GroupId {
+    SET_ASIDE_BIT | n
+}
+
 /// Whether `id` is the id of a group set aside rather than the ordinal of another group.
 pub(crate) fn is_set_aside_id(id: u64) -> bool {
     id & SET_ASIDE_BIT != 0
@@ -50,14 +57,6 @@ pub(crate) fn is_set_aside_id(id: u64) -> bool {
 /// end, its template-coordinate key with the "carried" form of `tc` (as it is written on its far
 /// contig, so it compares with the keys of that contig's records), then its id.
 type Slot = (i32, TailKey, GroupId);
-
-/// Where a group's far end sorts among the far ends kept: contig, position, then id.
-type FarSlot = (i32, i32, GroupId);
-
-/// Where the far end of the group `id`, keyed `key`, sorts.
-fn far_slot(key: &GroupKey, id: GroupId) -> FarSlot {
-    (key.ref_id2, key.pos2, id)
-}
 
 /// A group kept aside, as it is parked: what is written of it.
 struct Aside {
@@ -112,12 +111,6 @@ impl DecodedSize for Aside {
     }
 }
 
-/// The far end of a group kept aside: its key, and the UMIs of its pairs at that end, parked.
-struct FarEnd {
-    key: GroupKey,
-    ends: Parked<EndEntries>,
-}
-
 /// A group taken back from the store ([`SetAside::drain`]).
 pub(crate) struct SetAsideGroup {
     /// The id it was set aside with.
@@ -141,7 +134,7 @@ pub(crate) struct SetAside {
     /// `keys` until drained, but cannot be scheduled again or end a later contig's pairs.
     scheduled_through: Option<Slot>,
     /// The far ends the stream has not passed yet.
-    far_ends: BTreeMap<FarSlot, FarEnd>,
+    far_ends: FarEnds,
     records: RecordSpill,
     /// The copies attached to each group that has any.
     copies: AHashMap<GroupId, Vec<Parked<Template>>>,
@@ -162,7 +155,7 @@ impl SetAside {
         Self {
             keys: BTreeMap::new(),
             scheduled_through: None,
-            far_ends: BTreeMap::new(),
+            far_ends: FarEnds::default(),
             records: RecordSpill::new(dir.clone(), budget),
             copies: AHashMap::new(),
             copies_held: 0,
@@ -177,7 +170,7 @@ impl SetAside {
 
     /// A new id for a group about to be set aside.
     pub(crate) fn new_id(&mut self) -> GroupId {
-        let id = SET_ASIDE_BIT | self.next_id;
+        let id = set_aside_id(self.next_id);
         self.next_id += 1;
         id
     }
@@ -234,9 +227,7 @@ impl SetAside {
     ) -> io::Result<()> {
         debug_assert!(is_set_aside_id(id), "a set-aside group's id comes from new_id");
         let FilteredPositionGroup { key, templates, too_long_to_correct, mi_base, .. } = group;
-        let ends = EndEntries::read(&templates, &key, self.reader, true);
-        let ends = self.records.park(ends)?;
-        self.far_ends.insert(far_slot(&key, id), FarEnd { key, ends });
+        self.far_ends.insert(&mut self.records, id, &key, &templates, self.reader)?;
         let aside = self.records.park(Aside { key, templates, too_long_to_correct, mi_base })?;
         if aside.is_on_disk() {
             self.dir.count_set_aside();
@@ -257,21 +248,9 @@ impl SetAside {
         tid: i32,
         through: i32,
         wanted: impl Fn(&GroupKey) -> bool,
-        mut offer: impl FnMut(GroupId, &GroupKey, &EndEntries),
+        offer: impl FnMut(GroupId, &GroupKey, &EndEntries),
     ) -> io::Result<()> {
-        let (first, last) = ((tid, i32::MIN, GroupId::MIN), (tid, through, GroupId::MAX));
-        while let Some((&slot, _)) = self.far_ends.range(first..=last).next() {
-            let FarEnd { key, ends } = self.far_ends.remove(&slot).expect("found above");
-            let (_, _, id) = slot;
-            if wanted(&key) {
-                for ends in self.records.take_all(vec![ends])? {
-                    offer(id, &key, &ends);
-                }
-            } else {
-                self.records.discard(&ends)?;
-            }
-        }
-        Ok(())
+        self.far_ends.pass(&mut self.records, tid, through, wanted, offer)
     }
 
     /// Attaches `copy`, with the molecule it takes in the group, to the group `id`, which must be
@@ -459,9 +438,7 @@ impl SetAside {
         }
         // The stream passed their far ends, unless their far contig had no records.
         for group in &taken {
-            if let Some(far) = self.far_ends.remove(&far_slot(&group.key, group.id)) {
-                self.records.discard(&far.ends)?;
-            }
+            self.far_ends.discard(&mut self.records, group.id, &group.key)?;
         }
         Ok(taken)
     }
@@ -841,7 +818,7 @@ mod tests {
         assert_eq!(pass(&mut store, 2, i32::MAX), [(a, 900, expected("a", 100, 2, 900))]);
         assert_eq!(pass(&mut store, 2, i32::MAX), []);
         // The stream has no records on contigs 3 and 5: their far ends go with their groups.
-        assert_eq!(store.far_ends.keys().map(|slot| slot.2).collect::<Vec<_>>(), [b, e]);
+        assert_eq!(store.far_ends.ids(), [b, e]);
         assert_eq!(drain_all(&mut store, i32::MAX, None).len(), 5);
         assert!(store.far_ends.is_empty() && store.is_empty());
         assert_eq!(store.records.bytes_in_memory(), 0);
@@ -852,8 +829,7 @@ mod tests {
     fn a_damaged_far_end_is_an_error() {
         let mut store = store(0, &SpillDir::new(Vec::new()));
         insert(&mut store, group("a", 1, 100, 2, 900), 0);
-        let FarEnd { ends, .. } = store.far_ends.values().next().unwrap();
-        store.records.corrupt_parked(ends);
+        store.records.corrupt_parked(store.far_ends.first().unwrap());
         let error = store.pass_far_ends(2, 900, |_| true, |_, _, _| ()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }

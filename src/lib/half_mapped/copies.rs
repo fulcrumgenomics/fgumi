@@ -46,6 +46,9 @@ impl Target {
 struct Nearest {
     distance: Distance,
     target: Option<Target>,
+    /// Whether a molecule as close as any has a pair on the strand of a template whose read at the
+    /// end is R1, and on that of one whose read there is R2 ([`PairEnd::strands_with_pairs`]).
+    paired_strands: [bool; 2],
 }
 
 impl Nearest {
@@ -57,6 +60,9 @@ impl Nearest {
                 let same = best.target.zip(other.target).is_some_and(|(a, b)| a.same_molecule(&b));
                 if !same {
                     best.target = None;
+                }
+                for (best, other) in best.paired_strands.iter_mut().zip(other.paired_strands) {
+                    *best |= other;
                 }
             }
             _ => *into = Some(other),
@@ -95,9 +101,16 @@ pub(crate) enum Outcome {
         molecule: MoleculeId,
         /// Whether it was reached through another half-mapped template's UMI.
         chained: bool,
+        /// Whether the molecule has a pair on the template's strand. Always, unless the molecules
+        /// have strands (`--strategy paired`) and every pair of this one at the end is on the
+        /// other.
+        strand_has_pair: bool,
     },
     /// It is a copy, but as close to two molecules as to any.
-    Ambiguous,
+    Ambiguous {
+        /// Whether one of them has a pair on the template's strand, as for [`Self::Joined`].
+        strand_has_pair: bool,
+    },
     /// It copies nothing at the end, or its UMI cannot be read.
     NoMatch,
 }
@@ -179,8 +192,9 @@ impl EndCopies {
             pairs.table(copy.table).matches(&copy.umi, &mut matches, &mut scratch);
             for &Match { distance, payload: (id, r1_strand), count } in &matches {
                 if tolerance.links(distance, count, copy.count) {
+                    let paired_strands = pairs.strands_with_pairs((id, r1_strand));
                     let target = Target { ordinal, via_upper_end, id, r1_strand };
-                    let nearest = Nearest { distance, target: Some(target) };
+                    let nearest = Nearest { distance, target: Some(target), paired_strands };
                     Nearest::merge(&mut copy.nearest, nearest);
                     any = true;
                 }
@@ -198,16 +212,24 @@ impl EndCopies {
         members.into_iter().map(move |member| {
             let Some((index, is_r2)) = member else { return Outcome::NoMatch };
             let umi = &umis[index as usize];
-            match umi.nearest {
-                None => Outcome::NoMatch,
-                Some(Nearest { target: None, .. }) => Outcome::Ambiguous,
-                Some(Nearest { target: Some(target), .. }) => {
-                    let Target { ordinal, via_upper_end, id, r1_strand } = target;
+            let Some(Nearest { target, paired_strands, .. }) = umi.nearest else {
+                return Outcome::NoMatch;
+            };
+            let strand_has_pair = paired_strands[usize::from(is_r2)];
+            match target {
+                None => Outcome::Ambiguous { strand_has_pair },
+                Some(Target { ordinal, via_upper_end, id, r1_strand }) => {
                     // The strand is that of the template's own read number in the molecule,
                     // whatever UMI it was reached through.
                     let strand = if is_r2 { opposite(r1_strand) } else { r1_strand };
                     let molecule = molecule(id, strand);
-                    Outcome::Joined { ordinal, via_upper_end, molecule, chained: umi.chained }
+                    Outcome::Joined {
+                        ordinal,
+                        via_upper_end,
+                        molecule,
+                        chained: umi.chained,
+                        strand_has_pair,
+                    }
                 }
             }
         })
@@ -235,7 +257,7 @@ impl EndCopies {
             let mut next = Vec::new();
             for parent in decided {
                 let parent = &self.umis[parent];
-                let target = parent.nearest.and_then(|nearest| nearest.target);
+                let Some(from) = parent.nearest else { continue };
                 matches.clear();
                 open[parent.table].matches(&parent.umi, &mut matches, &mut scratch);
                 for &Match { distance, payload, .. } in &matches {
@@ -246,7 +268,7 @@ impl EndCopies {
                         if reached[child].is_none() {
                             next.push(child);
                         }
-                        Nearest::merge(&mut reached[child], Nearest { distance, target });
+                        Nearest::merge(&mut reached[child], Nearest { distance, ..from });
                     }
                 }
             }
@@ -314,7 +336,7 @@ mod tests {
             .map(|outcome| match outcome {
                 Outcome::Joined { molecule, chained: false, .. } => Joined(molecule),
                 Outcome::Joined { molecule, chained: true, .. } => Chained(molecule),
-                Outcome::Ambiguous => Ambiguous,
+                Outcome::Ambiguous { .. } => Ambiguous,
                 Outcome::NoMatch => NoMatch,
             })
             .collect();

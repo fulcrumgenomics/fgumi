@@ -59,7 +59,7 @@
 //!    ahead of it, and join nothing more). Only a pair across contigs not in the "cross-first" form
 //!    (after which no pair on one contig sorts), a new contig or the end of the input ends the
 //!    pairs. Its half-mapped templates are left where they are, counted `late`, written as
-//!    unstamped input is: a `tc` on their primaries is removed (`Joiner::mark_late`).
+//!    unstamped input is: a `tc` on their primaries is removed (`mark_late`).
 //!    Fully unmapped templates sort after every contig, so they arrive as a contig of their own and
 //!    pass through.
 //! 6. **Leftovers.** Held templates that joined nothing are grouped by end (library and cell too),
@@ -112,28 +112,30 @@ use fgumi_umi::MoleculeId;
 use noodles::sam::Header;
 
 use crate::half_mapped::block::{HeldBlock, JoinCounts, Resolved};
+use crate::half_mapped::is_half_mapped;
 use crate::half_mapped::output::{
-    TailKey, TailOrder, cross_contig_tc, has_tc, is_cross_first_form, is_first_form,
-    is_lone_mate_keyed_first, is_resolved_by_earlier_join, mapped_tc, pair_tc, set_carried_tc,
-    set_joined_tc, set_one_primary_tc, set_unstamped_tc,
+    TailKey, TailOrder, cross_contig_tc, is_cross_first_form, is_first_form,
+    is_lone_mate_keyed_first, mapped_tc, pair_tc, set_carried_tc, set_joined_tc,
+    set_one_primary_tc,
 };
 use crate::half_mapped::set_aside::{SetAside, SetAsideGroup, is_set_aside_id};
 use crate::half_mapped::spill::{
     Codec, Extent, Parked, PieceReader, PieceWriter, Pieces, RECORD_READ_ERROR_BYTES,
     RecordReadError, SpillCounts, SpillDir, SpillQueue, Weighed, decoded_vec_bytes,
-    is_cancellation,
 };
-use crate::half_mapped::{is_half_mapped, is_lone_mate};
+use crate::pipeline::core::Unpushed;
 use crate::pipeline::core::held::HeldSlot;
 use crate::pipeline::core::outputs::OrderedBytesSingle;
 use crate::pipeline::core::queues::QueueSpec;
 use crate::pipeline::core::reorder::BranchOrdering;
 use crate::pipeline::core::step::{Step, StepCtx, StepKind, StepOutcome, StepProfile};
-use crate::pipeline::core::{PipelineSignal, Unpushed};
 use crate::pipeline::steps::group::position::{
     BatchedPendingPositionGroups, DEFAULT_TARGET_BATCH_COUNT,
 };
 use crate::pipeline::steps::group::processor::{FilteredPositionGroup, GroupProcessor};
+use crate::pipeline::steps::half_mapped_join::{
+    MAX_BATCHES_PER_CALL, Phase, mark_late, settle_cancellation,
+};
 use crate::template::Template;
 
 /// Bounded attachment metadata alongside the one complete output group being assembled.
@@ -242,21 +244,6 @@ fn admit_rows<M>(
 /// sort after every contig.
 fn is_no_contig(contig: i32) -> bool {
     contig < 0 || contig == GroupKey::UNKNOWN_REF
-}
-
-/// Where a contig's stream is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    /// No full pair of the contig yet: half-mapped templates with the "first" `tc` are held.
-    Head,
-    /// Groups of pairs across contigs in the "cross-first" form, which the sort puts after the
-    /// contig's half-mapped templates and before its pairs on one contig: no half-mapped template
-    /// with the "first" `tc` may follow.
-    Cross,
-    /// Groups of full pairs on one contig.
-    Pairs,
-    /// A pair across contigs has been seen: every pair on one contig is behind.
-    Tail,
 }
 
 /// A group waiting in the FIFO.
@@ -439,22 +426,6 @@ fn cross_tcs(group: &FilteredPositionGroup) -> Option<Vec<Option<TemplateCoordin
 /// form): on input, block 4 of that contig.
 fn is_carried_group(tcs: Option<&[Option<TemplateCoordinateTag>]>) -> bool {
     tcs.is_some_and(|tcs| tcs.iter().flatten().any(TemplateCoordinateTag::is_carried))
-}
-
-/// A join step's result, with a cancellation turned into the pipeline's own: the pipeline is
-/// cancelled and the step reports no progress, so the run ends as cancelled rather than failed
-/// (a step's error reaches the command as text, without its source).
-pub(crate) fn settle_cancellation(
-    signal: &PipelineSignal,
-    result: io::Result<StepOutcome>,
-) -> io::Result<StepOutcome> {
-    match result {
-        Err(error) if is_cancellation(&error) => {
-            signal.cancel();
-            Ok(StepOutcome::NoProgress)
-        }
-        result => result,
-    }
 }
 
 /// A group of a batch that the join writes on its far contig, whose records still take the
@@ -785,7 +756,7 @@ impl Joiner {
 
     /// Counts the late templates of a group of the tail and pushes it.
     fn push_tail(&mut self, mut group: FilteredPositionGroup) -> io::Result<()> {
-        self.mark_late(&mut group)?;
+        mark_late(&mut self.block, &group.key, &mut group.templates)?;
         let id = self.next_id();
         self.push(id, group, None)
     }
@@ -1197,29 +1168,6 @@ impl Joiner {
         Ok(())
     }
 
-    /// Counts the half-mapped templates of a group of the tail late, leaving them in place; one
-    /// whose primary records have a `tc` fgumi does not read (as `fgumi clip` can leave) loses it
-    /// ([`set_unstamped_tc`]), and one without stays without (an unstamped template's secondary
-    /// and supplementary records, which `fgumi zipper` stamps with the one-primary form, give it
-    /// none; `group` drops them before the join in any case). Either way it is written as
-    /// unstamped input is, so running `group` again on the output takes it as unstamped again,
-    /// with the fragments at its end, as this run did: the one-primary form on its primaries
-    /// would read as resolved by an earlier join, passed through apart from them. One that already
-    /// has the one-primary form (resolved by an earlier join) is passed through uncounted. Their
-    /// molecules are those assigned in their group.
-    fn mark_late(&mut self, group: &mut FilteredPositionGroup) -> io::Result<()> {
-        let key = group.key;
-        for template in &mut group.templates {
-            if !is_resolved_by_earlier_join(template) && is_half_mapped(template) {
-                self.block.count_late(is_lone_mate(template));
-                if template.primary_reads().any(has_tc) {
-                    set_unstamped_tc(template, &key)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Resolves every held template whose end is before `(contig, pos)`, an end at a time, once
     /// the far ends of the groups set aside before that position have been offered to them.
     fn resolve_through(&mut self, contig: i32, pos: i32) -> io::Result<()> {
@@ -1618,10 +1566,6 @@ impl JoinHalfMapped {
     }
 }
 
-/// Input batches [`JoinHalfMapped`] takes in one dispatch. Taking several per dispatch saves
-/// the scheduling round trip on the step that every group passes through in order.
-const MAX_BATCHES_PER_CALL: usize = 8;
-
 impl Step for JoinHalfMapped {
     type Input = BatchedPendingPositionGroups;
     type Outputs = OrderedBytesSingle<BatchedPendingPositionGroups>;
@@ -1912,6 +1856,7 @@ mod tests {
                 template,
                 key,
                 joined: (path < 2).then_some((id, MoleculeId::Single(0))),
+                copies_pair: false,
             })
             .collect();
         let result = match path {
@@ -1974,8 +1919,10 @@ mod tests {
         }
         joiner.block.records().fail_next_parked_read(&parked[&1], 13);
         let key = GroupKey::single(0, 101, 0, 0, 0, 0);
-        let requests =
-            parked.into_values().map(|template| Resolved { template, key, joined: None }).collect();
+        let requests = parked
+            .into_values()
+            .map(|template| Resolved { template, key, joined: None, copies_pair: false })
+            .collect();
         let error = joiner.place(requests).unwrap_err();
         let expected = io::Error::from_raw_os_error(13);
         assert_eq!(
@@ -2034,6 +1981,7 @@ mod tests {
                     template,
                     key,
                     joined: Some((id, MoleculeId::Single(0))),
+                    copies_pair: false,
                 })
                 .collect();
             joiner.place(requests).unwrap_err()
@@ -2077,6 +2025,7 @@ mod tests {
                 template,
                 key: GroupKey::default(),
                 joined: (path < 2).then_some((id, MoleculeId::Single(0))),
+                copies_pair: false,
             });
         }
         let result = match path {
@@ -2113,6 +2062,7 @@ mod tests {
                 template,
                 key: GroupKey::default(),
                 joined: Some((id, MoleculeId::Single(0))),
+                copies_pair: false,
             }])
             .unwrap();
         let error = joiner.take_ready(1).unwrap_err();
@@ -2150,6 +2100,7 @@ mod tests {
                     template,
                     key: GroupKey::default(),
                     joined: Some((id, MoleculeId::PairedB(2))),
+                    copies_pair: false,
                 }])
                 .unwrap();
         }
@@ -2207,6 +2158,7 @@ mod tests {
                 template,
                 key,
                 joined: (path < 2).then_some((id, MoleculeId::Single(0))),
+                copies_pair: false,
             });
         }
         if missing {
@@ -2292,7 +2244,7 @@ mod tests {
                 _ => (),
             }
             expected[destination].extend(carried_contents(&[t]));
-            requests.push(Resolved { template, key, joined });
+            requests.push(Resolved { template, key, joined, copies_pair: false });
         }
         joiner.place(requests).unwrap();
         let groups = joiner.set_aside.drain(1, None, 2).unwrap();
@@ -2464,6 +2416,7 @@ mod tests {
                 key,
                 joined: (path < 2)
                     .then_some((id, MoleculeId::Single(u64::try_from(i % 3).unwrap()))),
+                copies_pair: false,
             });
         }
         if reverse {
@@ -2604,7 +2557,7 @@ mod tests {
             let copy = half_template(&format!("copy{i}"), Some("AAAA"), 110, false, false);
             let template = joiner.block.park(copy).unwrap();
             let joined = Some((ids[1], MoleculeId::Single(0)));
-            joiner.place(vec![Resolved { template, key, joined }]).unwrap();
+            joiner.place(vec![Resolved { template, key, joined, copies_pair: false }]).unwrap();
         }
         let mut batches = Vec::new();
         let mut templates = Vec::new();
@@ -3458,6 +3411,7 @@ mod tests {
                         template,
                         key: GroupKey::default(),
                         joined: Some((id, molecule)),
+                        copies_pair: false,
                     }])
                     .unwrap();
             }
@@ -3527,6 +3481,7 @@ mod tests {
                     template,
                     key: GroupKey::default(),
                     joined: Some((id, MoleculeId::Single(id))),
+                    copies_pair: false,
                 }])
                 .unwrap();
         }
@@ -3567,6 +3522,7 @@ mod tests {
                 template,
                 key: GroupKey::default(),
                 joined: Some((id, MoleculeId::Single(0))),
+                copies_pair: false,
             }])
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -3584,6 +3540,7 @@ mod tests {
                 template,
                 key: GroupKey::default(),
                 joined: Some((id, MoleculeId::Single(0))),
+                copies_pair: false,
             }])
             .unwrap();
         *joiner.block.records() =
@@ -4256,23 +4213,5 @@ mod tests {
         assert_eq!(tc_and_group(&ready, "h").1, tc_and_group(&ready, "x0").1, "h joins x0");
         let (c0, _) = tc_and_group(&ready, "c0");
         assert!(c0.iter().all(|tc| tc[5] & TemplateCoordinateTag::CARRIED != 0), "{c0:?}");
-    }
-
-    /// A cancellation from the join cancels the pipeline and reports no progress; any other
-    /// result passes through, leaving the pipeline running.
-    #[test]
-    fn a_cancellation_cancels_the_pipeline() {
-        let signal = PipelineSignal::new();
-        let cancelled = io::Error::new(io::ErrorKind::Interrupted, crate::termination::Cancelled);
-        assert_eq!(settle_cancellation(&signal, Err(cancelled)).unwrap(), StepOutcome::NoProgress);
-        assert!(signal.is_cancelled());
-        let other = PipelineSignal::new();
-        let error = settle_cancellation(&other, Err(io::Error::other("boom"))).unwrap_err();
-        assert_eq!(error.to_string(), "boom");
-        assert_eq!(
-            settle_cancellation(&other, Ok(StepOutcome::Progress)).unwrap(),
-            StepOutcome::Progress
-        );
-        assert!(!other.is_cancelled());
     }
 }
